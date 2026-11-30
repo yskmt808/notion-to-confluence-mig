@@ -393,6 +393,124 @@ def print_verification_results(verify_results: List[Dict[str, Any]], verbose: bo
         print("💡 全ページの個別検証項目を表示するには `--verbose` または `--show-all-pages` を指定してください。")
 
 
+def write_failures_and_warnings_report(
+    finished_at: datetime,
+    pass2_errors: Optional[List[Dict[str, Any]]] = None,
+    telemetry_errors: Optional[List[Any]] = None,
+    telemetry_warnings: Optional[List[Any]] = None,
+    verify_results: Optional[List[Dict[str, Any]]] = None,
+    mapping: Optional[Dict[str, Dict[str, Any]]] = None,
+    total_elapsed: Optional[float] = None,
+    step1_elapsed: Optional[float] = None,
+    step2_elapsed: Optional[float] = None,
+    step3_elapsed: Optional[float] = None,
+    output_dir: str = "reports",
+) -> str:
+    """移行・検証の成功サマリーと全件の失敗・警告リストを日時付きファイル名で出力する（上書き防止）。"""
+    os.makedirs(output_dir, exist_ok=True)
+    ts_str = finished_at.strftime("%Y%m%d_%H%M%S")
+    report_path = os.path.join(output_dir, f"migration_issues_{ts_str}.md")
+    if os.path.exists(report_path):
+        ms = finished_at.strftime("%f")[:3]
+        candidate = os.path.join(output_dir, f"migration_issues_{ts_str}_{ms}.md")
+        seq = 1
+        while os.path.exists(candidate):
+            candidate = os.path.join(output_dir, f"migration_issues_{ts_str}_{ms}_{seq}.md")
+            seq += 1
+        report_path = candidate
+
+    p2_errs = list(pass2_errors or [])
+    tel_errs = list(telemetry_errors or [])
+    tel_warns = list(telemetry_warnings or [])
+    v_results = list(verify_results or [])
+    v_pass = sum(1 for r in v_results if r.get("status") == "PASS")
+    v_warn = sum(1 for r in v_results if r.get("status") == "WARN")
+    v_fail = sum(1 for r in v_results if r.get("status") == "FAIL")
+    v_fails = [r for r in v_results if r.get("issues")]
+    v_warns = [r for r in v_results if r.get("warnings")]
+
+    map_items = list((mapping or {}).values())
+    type_counts: Dict[str, int] = {}
+    for item in map_items:
+        nt = str(item.get("node_type") or "other")
+        type_counts[nt] = type_counts.get(nt, 0) + 1
+    type_breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(type_counts.items())) if type_counts else "なし"
+
+    timing_parts: List[str] = []
+    if total_elapsed is not None:
+        timing_parts.append(f"合計 {total_elapsed:.2f}s")
+    if step1_elapsed is not None:
+        timing_parts.append(f"抽出 {step1_elapsed:.2f}s")
+    if step2_elapsed is not None:
+        timing_parts.append(f"移行 {step2_elapsed:.2f}s")
+    if step3_elapsed is not None:
+        timing_parts.append(f"検証 {step3_elapsed:.2f}s")
+
+    lines: List[str] = [
+        "# 移行サマリー・失敗/警告レポート",
+        "",
+        f"- **生成日時**: {finished_at.isoformat()}",
+        f"- **移行済み総数**: {len(map_items)} 件（{type_breakdown}）",
+        f"- **整合性検証サマリー**: 合計 {len(v_results)} ページ | 正常(PASS): {v_pass} | 警告(WARN): {v_warn} | 失敗(FAIL): {v_fail}",
+        f"- **所要時間**: {' / '.join(timing_parts) if timing_parts else '-'}",
+        f"- **Step 2 Pass2 失敗**: {len(p2_errs)} 件",
+        f"- **テレメトリ エラー**: {len(tel_errs)} 件",
+        f"- **移行中の警告**: {len(tel_warns)} 件",
+        "",
+    ]
+
+    lines.append(f"## 1. Step 2 失敗一覧 ({len(p2_errs) + len(tel_errs)} 件)")
+    if p2_errs or tel_errs:
+        for pe in p2_errs:
+            lines.append(f"- [Pass2] [{pe.get('title')}] (ID: {pe.get('confluence_id')}): {pe.get('error')}")
+        for te in tel_errs:
+            if isinstance(te, dict):
+                ctx = te.get("context", "")
+                msg = te.get("message") or te.get("error") or str(te)
+                lines.append(f"- [Error]{f' ({ctx})' if ctx else ''}: {msg}")
+            else:
+                lines.append(f"- [Error]: {te}")
+    else:
+        lines.append("- なし")
+    lines.append("")
+
+    lines.append(f"## 2. 移行中の警告一覧 ({len(tel_warns)} 件)")
+    if tel_warns:
+        for tw in tel_warns:
+            lines.append(f"- {tw}")
+    else:
+        lines.append("- なし")
+    lines.append("")
+
+    lines.append(f"## 3. 整合性検証 (Step 3) 失敗一覧 ({len(v_fails)} ページ)")
+    if v_fails:
+        for r in v_fails:
+            lines.append(f"### ❌ [{r.get('status')}] {r.get('title')} (ID: {r.get('page_id')})")
+            for iss in r.get("issues", []):
+                lines.append(f"- ❌ {iss}")
+    else:
+        lines.append("- なし")
+    lines.append("")
+
+    lines.append(f"## 4. 整合性検証 (Step 3) 警告一覧 ({len(v_warns)} ページ)")
+    if v_warns:
+        for r in v_warns:
+            lines.append(f"### ⚠️ [{r.get('status')}] {r.get('title')} (ID: {r.get('page_id')})")
+            for w in r.get("warnings", []):
+                lines.append(f"- ⚠️ {w}")
+    else:
+        lines.append("- なし")
+    lines.append("")
+
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    try:
+        os.chmod(report_path, 0o600)
+    except Exception:
+        pass
+    return report_path
+
+
 def print_result_summary(mapping: Dict[str, Dict[str, Any]], result_path: str, show_all: bool = False, verbose: bool = False):
     """移行完了時のページURL一覧をサマライズ表示する。"""
     total = len(mapping)
@@ -1255,12 +1373,24 @@ def main():
         mapping = checkpoint.get_migration_map()
         if not mapping:
             print("⚠️ 警告: チェックポイントに検証対象の移行済みノードが記録されていません。")
-        _, step3_elapsed = _run_step3_verification(verify_client, mapping)
+        verify_results, step3_elapsed = _run_step3_verification(verify_client, mapping)
         end_time = datetime.now(resolved_tz)
         total_elapsed = (end_time - start_time).total_seconds()
         telemetry.record_timing("step1_extract_seconds", step1_elapsed)
         telemetry.record_timing("step3_verify_seconds", step3_elapsed)
         telemetry.record_timing("total_seconds", total_elapsed)
+        issues_report_path = write_failures_and_warnings_report(
+            finished_at=end_time,
+            telemetry_errors=getattr(telemetry, "errors", None),
+            telemetry_warnings=getattr(telemetry, "warnings", None),
+            verify_results=verify_results,
+            mapping=mapping,
+            total_elapsed=total_elapsed,
+            step1_elapsed=step1_elapsed,
+            step3_elapsed=step3_elapsed,
+            output_dir=args.debug_report_dir,
+        )
+        print(f"📝 失敗・警告レポートを出力しました: {issues_report_path}")
         if args.generate_debug_report:
             json_p = os.path.join(args.debug_report_dir, "debug_report.json")
             md_p = os.path.join(args.debug_report_dir, "debug_report.md")
@@ -1477,13 +1607,30 @@ def main():
     pass2_errors = raw_p2_errors if isinstance(raw_p2_errors, list) else []
     raw_tel_errors = getattr(telemetry, "errors", None)
     telemetry_errors = raw_tel_errors if isinstance(raw_tel_errors, list) else []
+    raw_tel_warnings = getattr(telemetry, "warnings", None)
+    tel_warnings = raw_tel_warnings if isinstance(raw_tel_warnings, list) else []
     has_import_errors = bool(pass2_errors or telemetry_errors)
+
+    issues_report_path = write_failures_and_warnings_report(
+        finished_at=end_time,
+        pass2_errors=pass2_errors,
+        telemetry_errors=telemetry_errors,
+        telemetry_warnings=tel_warnings,
+        verify_results=verify_results,
+        mapping=mapping,
+        total_elapsed=total_elapsed,
+        step1_elapsed=step1_elapsed,
+        step2_elapsed=step2_elapsed,
+        step3_elapsed=step3_elapsed,
+        output_dir=args.debug_report_dir,
+    )
 
     print("\n==================================================")
     if has_import_errors:
         _safe_mark_interrupted()
         total_err_count = max(len(pass2_errors), len(telemetry_errors))
         print(f"⚠️ 移行処理中にエラーが発生しました（失敗: {total_err_count} 件）。")
+        print(f"📝 失敗・警告レポートを出力しました: {issues_report_path}")
         for pe in pass2_errors[:5]:
             print(f"  - [{pe.get('title')}] (ID: {pe.get('confluence_id')}): {pe.get('error')}")
         if len(pass2_errors) > 5:
@@ -1501,10 +1648,9 @@ def main():
     print(f"総所要時間: {total_elapsed:.2f} 秒 (抽出: {step1_elapsed:.2f}s | 移行: {step2_elapsed:.2f}s | 検証: {step3_elapsed:.2f}s)")
     print(f"移行済みページ数: {len(mapping)} 件")
     print(f"結果ログファイル: {result_path}")
+    print(f"失敗・警告レポート: {issues_report_path}")
     print_result_summary(mapping, result_path, show_all=args.show_all_pages, verbose=args.verbose)
 
-    raw_tel_warnings = getattr(telemetry, "warnings", None)
-    tel_warnings = raw_tel_warnings if isinstance(raw_tel_warnings, list) else []
     if tel_warnings:
         print(f"\n⚠️ 移行中の警告 ({len(tel_warnings)} 件):")
         for tw in tel_warnings[:10]:

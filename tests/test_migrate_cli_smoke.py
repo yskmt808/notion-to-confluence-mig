@@ -702,6 +702,51 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
             self.assertEqual(cm.exception.code, 1)
             mock_ext.assert_not_called()
 
+    def test_write_failures_and_warnings_report_includes_all_items_and_avoids_overwrite(self):
+        """失敗・警告レポートが全件を出力し、日時付きファイル名で上書きされないこと"""
+        from datetime import datetime
+        dt = datetime(2026, 11, 30, 16, 38, 0, 123456)
+        out_dir = os.path.join(self.tmpdir, "issues_reports")
+        p1 = migrate.write_failures_and_warnings_report(
+            finished_at=dt,
+            pass2_errors=[{"title": f"ErrPage{i}", "confluence_id": f"c{i}", "error": f"err-{i}"} for i in range(7)],
+            telemetry_warnings=[f"warn-{i}" for i in range(12)],
+            verify_results=[
+                {"status": "PASS", "title": "OkP", "page_id": "9", "issues": [], "warnings": []},
+                {"status": "FAIL", "title": "FailP", "page_id": "10", "issues": ["missing body"], "warnings": []},
+                {"status": "WARN", "title": "WarnP", "page_id": "11", "issues": [], "warnings": ["ext link warn"]},
+            ],
+            mapping={
+                "n1": {"node_type": "page", "confluence_id": "9"},
+                "n2": {"node_type": "database", "confluence_id": "10"},
+            },
+            total_elapsed=12.5,
+            step1_elapsed=2.0,
+            step2_elapsed=8.0,
+            step3_elapsed=2.5,
+            output_dir=out_dir,
+        )
+        p2 = migrate.write_failures_and_warnings_report(
+            finished_at=dt,
+            pass2_errors=[],
+            telemetry_warnings=[],
+            verify_results=[],
+            output_dir=out_dir,
+        )
+        self.assertNotEqual(p1, p2)
+        self.assertIn("migration_issues_20261130_163800", os.path.basename(p1))
+        self.assertTrue(os.path.exists(p1))
+        self.assertTrue(os.path.exists(p2))
+        with open(p1, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("移行済み総数**: 2 件（database: 1, page: 1）", content)
+        self.assertIn("合計 3 ページ | 正常(PASS): 1 | 警告(WARN): 1 | 失敗(FAIL): 1", content)
+        self.assertIn("合計 12.50s / 抽出 2.00s / 移行 8.00s / 検証 2.50s", content)
+        self.assertIn("ErrPage6", content)
+        self.assertIn("warn-11", content)
+        self.assertIn("missing body", content)
+        self.assertIn("ext link warn", content)
+
 
 if __name__ == "__main__":
     unittest.main()
