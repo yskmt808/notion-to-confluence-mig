@@ -569,6 +569,64 @@ class TestDatabaseColumnTypeInference(unittest.TestCase):
         self.assertEqual(res["issues"], [])
         self.assertTrue(any("fell back to 'text'" in w for w in res["warnings"]))
 
+    def test_emoji_column_name_sanitized_in_csv_and_verified_in_verifier(self):
+        """カラム名に含まれる絵文字（🔍等）がCSV出力時に除去され、Verifierでもサニタイズ後列名で検証できること"""
+        conv = NotionToConfluenceConverter()
+        db_node = PageNode(
+            id="db-emoji-col",
+            title="🔍 Emoji Col DB",
+            node_type="database",
+            properties={
+                "title_column": "名前",
+                "schema": {
+                    "名前": {"type": "title"},
+                    "🔍 検索": {"type": "rich_text"},
+                    "🔎": {"type": "checkbox"},
+                },
+            },
+            children=[
+                PageNode(
+                    id="r1",
+                    title="Row 1",
+                    node_type="database_row",
+                    properties={
+                        "名前": {"type": "title", "value": "Row 1"},
+                        "🔍 検索": {"type": "rich_text", "value": "val"},
+                        "🔎": {"type": "checkbox", "value": True},
+                    },
+                )
+            ],
+        )
+        csv_out = conv.generate_database_csv(db_node, {})
+        self.assertIn("検索,text,", csv_out)
+        self.assertIn("列,checkbox,", csv_out)
+        self.assertNotIn("🔍", csv_out)
+        self.assertNotIn("🔎", csv_out)
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.auth = ("u", "t")
+        mock_client.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+        mock_client.get_database_entries.return_value = [{"id": "e1"}]
+        mock_client.get_database_fields.return_value = [
+            {"name": "名前", "type": "pageLink"},
+            {"name": "検索", "type": "text"},
+            {"name": "列", "type": "checkbox"},
+        ]
+        mock_db_res = MagicMock(ok=True)
+        mock_db_res.json.return_value = {"id": "conf-db-emoji", "title": "Emoji Col DB", "parentId": "p-1"}
+
+        verifier = MigrationVerifier(mock_client)
+        with patch("requests.get", return_value=mock_db_res):
+            res = verifier.verify_database_node(db_node, "conf-db-emoji", expected_parent_id="p-1")
+        self.assertEqual(res["status"], "PASS")
+
+        from src.importer import ConfluenceClient
+        client = ConfluenceClient("https://example.atlassian.net/wiki", "u", "t")
+        with patch("src.importer.requests.post", return_value=MagicMock(status_code=200, json=lambda: {"id": "d-new"})) as mock_post:
+            client.create_database("sp-1", "🔍 Emoji Col DB", None, csv_out)
+        self.assertEqual(mock_post.call_args.kwargs["json"]["title"], "Emoji Col DB")
+
 
 if __name__ == "__main__":
     unittest.main()

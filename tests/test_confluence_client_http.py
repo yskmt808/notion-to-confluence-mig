@@ -277,6 +277,13 @@ class TestSetPageEmoji(ClientTestCase):
         self.client.set_page_emoji("5", "🚀")
         self.assertEqual(self.req.put.call_count, 2)  # プロパティごとに 1 回のみ
 
+    def test_transient_503_is_retried(self):
+        self.req.get.return_value = R(200, {"version": {"number": 1}})
+        self.req.put.side_effect = [R(503), R(200), R(503), R(200)]
+        self.client.set_page_emoji("5", "🚀")
+        self.assertEqual(self.req.put.call_count, 4)
+        self.assertEqual(self.sleep.call_count, 2)
+
 
 class TestDatabaseCreateAndFieldOptions(ClientTestCase):
     def test_create_database_payload(self):

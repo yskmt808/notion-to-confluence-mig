@@ -493,11 +493,17 @@ class ConfluenceClient:
             return
         emoji_hex = "-".join(cps)
 
+        max_retries = 4
+        retryable_statuses = (409, 429, 502, 503, 504)
         for prop_key in ("emoji-title-published", "emoji-title-draft"):
             url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
-            for attempt in range(3):
+            for attempt in range(max_retries):
                 try:
                     get_res = requests.get(url, auth=self.auth, timeout=15)
+                    if get_res.status_code in retryable_statuses and attempt < max_retries - 1:
+                        backoff = (0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6)
+                        time.sleep(backoff)
+                        continue
                     if get_res.status_code == 200:
                         prop_data = get_res.json()
                         version = prop_data.get("version", {}).get("number", 1) + 1
@@ -517,8 +523,9 @@ class ConfluenceClient:
                             headers=self.headers,
                             timeout=15,
                         )
-                    if res.status_code == 429:
-                        time.sleep(1.0 * (attempt + 1))
+                    if res.status_code in retryable_statuses and attempt < max_retries - 1:
+                        backoff = (0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6)
+                        time.sleep(backoff)
                         continue
                     if res.status_code in (200, 201):
                         break
@@ -526,8 +533,8 @@ class ConfluenceClient:
                         logger.warning(f"Failed setting {prop_key} on page {page_id}: HTTP {res.status_code}")
                         break
                 except Exception as e:
-                    if attempt < 2:
-                        time.sleep(1.0)
+                    if attempt < max_retries - 1:
+                        time.sleep(0.5 * (2 ** attempt))
                     else:
                         logger.warning(f"Exception setting page emoji property for {page_id}: {e}")
 
@@ -720,7 +727,8 @@ class ConfluenceClient:
         csv_body: str,
     ) -> Dict[str, Any]:
         """Confluence Databases (type: database) を構造化CSVから新規作成する。"""
-        if title and len(title) > 255:
+        title = NotionToConfluenceConverter._strip_db_emojis(title) or "Untitled Database"
+        if len(title) > 255:
             title = title[:252] + "..."
         url = f"{self.base_url}/api/v2/databases"
         payload = {
@@ -3580,9 +3588,10 @@ class ConfluenceImporter:
                 logger.info(f"[DB Triage] Skipping database [{node.title}] (ID: {node.id}) as requested (mode=skip).")
                 return None
 
-            # 重複タイトル解決（同名DBが存在する場合に安全にユニークタイトルを採番）
+            # 重複タイトル解決（絵文字除去後、同名DBが存在する場合に安全にユニークタイトルを採番）
+            sanitized_db_title = NotionToConfluenceConverter._strip_db_emojis(node.title) or "Untitled Database"
             target_title, existing_db = self._resolve_unique_page_title(
-                base_title=node.title,
+                base_title=sanitized_db_title,
                 notion_node_id=node.id,
                 allow_existing_overwrite=overwrite,
                 is_database=True,
