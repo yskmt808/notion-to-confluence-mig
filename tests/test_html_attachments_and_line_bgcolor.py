@@ -1116,6 +1116,7 @@ class TestHtmlAttachmentsAndLineBgColor(unittest.TestCase):
 <body><article id="{root_id}" class="page sans"><header><h1 class="page-title">Task #1</h1></header>
 <div class="page-body">
   <figure class="image"><a href="Task%20%231/shot%20%231.png"><img src="Task%20%231/shot%20%231.png" /></a></figure>
+  <figure class="image"><a href="#1%20Task/shot_leading.png"><img src="#1%20Task/shot_leading.png" /></a></figure>
   <figure class="file"><a href="Task%20%231/doc%20%232.pdf">doc #2.pdf</a></figure>
 </div></article></body></html>"""
 
@@ -1124,17 +1125,24 @@ class TestHtmlAttachmentsAndLineBgColor(unittest.TestCase):
             with zipfile.ZipFile(zpath, "w") as zf:
                 zf.writestr(f"Task #1 {root_id}.html", html_doc)
                 zf.writestr("Task #1/shot #1.png", img_bytes)
+                zf.writestr("#1 Task/shot_leading.png", img_bytes)
                 zf.writestr("Task #1/doc #2.pdf", pdf_bytes)
             tree = HtmlZipExtractor(zpath).extract_tree()
 
-            self.assertEqual(len(tree.blocks), 2)
+            self.assertEqual(len(tree.blocks), 3)
             img_blk = tree.blocks[0]
             self.assertEqual(img_blk["type"], "image")
             self.assertEqual(img_blk.get("_attachment_filename"), "shot #1.png")
             self.assertEqual(img_blk.get("_attachment_bytes"), img_bytes)
             self.assertIsNone(img_blk.get("_missing_attachment_warning"))
 
-            pdf_blk = tree.blocks[1]
+            lead_blk = tree.blocks[1]
+            self.assertEqual(lead_blk["type"], "image")
+            self.assertEqual(lead_blk.get("_attachment_filename"), "shot_leading.png")
+            self.assertEqual(lead_blk.get("_attachment_bytes"), img_bytes)
+            self.assertIsNone(lead_blk.get("_missing_attachment_warning"))
+
+            pdf_blk = tree.blocks[2]
             self.assertEqual(pdf_blk["type"], "pdf")
             self.assertEqual(pdf_blk.get("_attachment_filename"), "doc #2.pdf")
             self.assertEqual(pdf_blk.get("_attachment_bytes"), pdf_bytes)

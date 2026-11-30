@@ -153,7 +153,7 @@ def is_broken_or_placeholder_url(url: Optional[str], allow_notion_page_url: bool
     if not url or not isinstance(url, str):
         return True
     s = url.strip()
-    if not s or s.startswith("#"):
+    if not s or (s.startswith("#") and "/" not in s):
         return True
     lower_s = s.lower()
     if lower_s in ("undefined", "null", "none", "about:blank"):

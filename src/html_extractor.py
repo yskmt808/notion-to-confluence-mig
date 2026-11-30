@@ -1619,8 +1619,13 @@ class HtmlZipExtractor:
 
     @staticmethod
     def _strip_url_fragment_and_unquote(raw_ref: str) -> str:
-        """URLフラグメント(#...)とクエリ(?...)を除去してからパーセントデコードする（%23=#を含むパスを壊さないため）。"""
-        return urllib.parse.unquote(str(raw_ref).strip().split("#", 1)[0].split("?", 1)[0])
+        """URLフラグメント(#...)とクエリ(?...)を除去してからパーセントデコードする（先頭や%23の#を含むパスを壊さないため）。"""
+        s = str(raw_ref).strip()
+        if s.startswith("#") and "/" in s:
+            s = s[0] + s[1:].split("#", 1)[0].split("?", 1)[0]
+        else:
+            s = s.split("#", 1)[0].split("?", 1)[0]
+        return urllib.parse.unquote(s)
 
     def _resolve_zip_attachment_path(
         self, zf: zipfile.ZipFile, current_dir: str, src: str
@@ -2202,7 +2207,11 @@ class HtmlZipExtractor:
                 href_path_lower = (
                     att_ref_match.group(2).strip().lower()
                     if att_ref_match
-                    else urllib.parse.unquote(urllib.parse.urlparse(str(href or "").strip().split("#", 1)[0]).path).lower()
+                    else (
+                        self._strip_url_fragment_and_unquote(href).lower()
+                        if (href and not str(href).strip().startswith(("http://", "https://")))
+                        else urllib.parse.unquote(urllib.parse.urlparse(str(href or "").strip().split("#", 1)[0]).path).lower()
+                    )
                 )
                 is_non_image_attachment = bool(
                     href_path_lower.endswith(
