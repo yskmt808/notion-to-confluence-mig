@@ -387,8 +387,12 @@ class MigrationVerifier:
                 for b in linked_db_blocks
             ] or [{"database_name": "外部データベース"}]
         if ext_dbs:
-            db_names = [str(item.get("database_name") or item.get("database_id") or "") for item in ext_dbs]
-            db_names = [n for n in db_names if n]
+            from src.extractor import format_notion_external_ref
+            db_names = [
+                format_notion_external_ref(item.get("database_name"), item.get("database_id"))
+                for item in ext_dbs
+                if item.get("database_name") or item.get("database_id")
+            ]
             name_suffix = f" [参照先DB: {', '.join(db_names[:3])}]" if db_names else ""
             warnings.append(
                 f"移行対象外（ZIP未収録）の外部データベース参照を検出しました ({len(ext_dbs)} 件){name_suffix}"
@@ -409,8 +413,12 @@ class MigrationVerifier:
         ):
             ext_pages = [{"target_title": "外部ページ", "kind": "fallback"}]
         if ext_pages:
-            page_labels = [str(item.get("target_title") or item.get("target_id") or "") for item in ext_pages]
-            page_labels = [lbl for lbl in page_labels if lbl]
+            from src.extractor import format_notion_external_ref
+            page_labels = [
+                format_notion_external_ref(item.get("target_title"), item.get("target_id"))
+                for item in ext_pages
+                if item.get("target_title") or item.get("target_id")
+            ]
             label_suffix = f" [参照先: {', '.join(page_labels[:3])}]" if page_labels else ""
             warnings.append(
                 f"移行対象外（ZIP未収録）の外部ページ参照を検出しました ({len(ext_pages)} 件){label_suffix}"

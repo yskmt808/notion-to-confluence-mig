@@ -421,7 +421,13 @@ def write_failures_and_warnings_report(
 
     p2_errs = list(pass2_errors or [])
     tel_errs = list(telemetry_errors or [])
-    tel_warns = list(telemetry_warnings or [])
+    # 整合性検証 (Step 3) の外部DB/ページ参照警告と重複するため、テレメトリ側の同種警告はレポートから除外する
+    tel_warns = [
+        w
+        for w in (telemetry_warnings or [])
+        if not str(w).startswith("Unresolved external database reference")
+        and not str(w).startswith("Unresolved external page reference")
+    ]
     v_results = list(verify_results or [])
     v_pass = sum(1 for r in v_results if r.get("status") == "PASS")
     v_warn = sum(1 for r in v_results if r.get("status") == "WARN")
@@ -509,6 +515,182 @@ def write_failures_and_warnings_report(
     except Exception:
         pass
     return report_path
+
+
+def find_target_database_nodes(root: PageNode, query: str, title_prefix: Optional[str] = None) -> List[PageNode]:
+    """ツリー全体からタイトルまたはNotion IDでデータベースノードを検索する。"""
+    from src.converter import NotionToConfluenceConverter
+
+    all_dbs: List[PageNode] = []
+
+    def _walk(n: PageNode) -> None:
+        if getattr(n, "node_type", None) == "database":
+            all_dbs.append(n)
+        for c in getattr(n, "children", []) or []:
+            _walk(c)
+
+    _walk(root)
+    q = str(query or "").strip()
+    if not q:
+        return []
+    q_hex = q.replace("-", "").lower()
+
+    # 1. ID 完全一致 / ハイフン除去一致
+    id_matches = [d for d in all_dbs if str(d.id or "").replace("-", "").lower() == q_hex]
+    if id_matches:
+        return id_matches
+
+    # 2. タイトル完全一致（元タイトル / プレフィックス除去後 / 絵文字除去後タイトル）
+    q_low = q.lower()
+    q_stripped = NotionToConfluenceConverter._strip_db_emojis(q).lower()
+    prefix = str(title_prefix or "")
+
+    def _candidate_titles(raw_title: str) -> List[str]:
+        t = str(raw_title or "").strip()
+        cands = [t]
+        if prefix and t.startswith(prefix):
+            cands.append(t[len(prefix):].strip())
+        expanded: List[str] = []
+        for c in cands:
+            expanded.append(c.lower())
+            s = NotionToConfluenceConverter._strip_db_emojis(c).lower()
+            if s:
+                expanded.append(s)
+        return expanded
+
+    exact_matches = [
+        d
+        for d in all_dbs
+        if q_low in _candidate_titles(d.title or "")
+        or (q_stripped and q_stripped in _candidate_titles(d.title or ""))
+    ]
+    if exact_matches:
+        return exact_matches
+
+    # 3. タイトル部分一致
+    return [d for d in all_dbs if q_low in str(d.title or "").lower()]
+
+
+def run_debug_create_db(
+    tree: PageNode,
+    target_query: str,
+    conf_url: str,
+    conf_user: str,
+    conf_token: str,
+    conf_space: str,
+    conf_parent_id: Optional[str] = None,
+    dry_run: bool = False,
+    cleanup: bool = False,
+    individual_db_child_threshold: int = 20,
+    db_mode_overrides: Optional[Dict[str, str]] = None,
+    output_dir: str = "reports",
+    title_prefix: Optional[str] = None,
+) -> int:
+    """指定した単一DBのCSV生成とConfluence DB作成APIを実行し、詳細を出力するデバッグ用ランナー。"""
+    from src.converter import NotionToConfluenceConverter
+    from src.db_triage import resolve_db_migration_mode
+    from src.importer import ConfluenceClient
+
+    matches = find_target_database_nodes(tree, target_query, title_prefix=title_prefix)
+    if not matches:
+        all_dbs: List[PageNode] = []
+
+        def _collect(n: PageNode) -> None:
+            if getattr(n, "node_type", None) == "database":
+                all_dbs.append(n)
+            for c in getattr(n, "children", []) or []:
+                _collect(c)
+
+        _collect(tree)
+        print(f"❌ 指定されたDBが見つかりません: {target_query!r}")
+        print(f"   ツリー内のDB一覧 ({len(all_dbs)} 件):")
+        for idx, d in enumerate(all_dbs[:30], 1):
+            print(f"   {idx:2d}. {d.title!r} (ID: {d.id}, rows={len(getattr(d, 'children', []) or [])})")
+        if len(all_dbs) > 30:
+            print(f"   ... 他 {len(all_dbs) - 30} 件")
+        return 1
+
+    if len(matches) > 1:
+        print(f"⚠️ 複数のDBが一致しました ({len(matches)} 件)。先頭の1件を対象にします（厳密にはIDを指定してください）:")
+        for idx, d in enumerate(matches, 1):
+            print(f"   {idx}. {d.title!r} (ID: {d.id}, rows={len(getattr(d, 'children', []) or [])})")
+
+    db_node = matches[0]
+    conv = NotionToConfluenceConverter()
+    sanitized_title = conv._strip_db_emojis(db_node.title) or "Untitled Database"
+    schema = (db_node.properties or {}).get("schema", {})
+    views = (db_node.properties or {}).get("views", [])
+    rows = getattr(db_node, "children", []) or []
+    db_mode = resolve_db_migration_mode(
+        db_node,
+        individual_db_child_threshold=individual_db_child_threshold,
+        mode_overrides=db_mode_overrides,
+    )
+    is_aggregated = db_mode == "aggregated_page"
+
+    csv_body = conv.generate_database_csv(
+        db_node,
+        page_link_map={},
+        use_text_title=True,
+        add_hidden_link_col=is_aggregated,
+    )
+
+    os.makedirs(output_dir, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_id = str(db_node.id or "unknown").replace("-", "")[:12]
+    csv_dump_path = os.path.join(output_dir, f"debug_db_{safe_id}_{ts}.csv")
+    with open(csv_dump_path, "w", encoding="utf-8") as f:
+        f.write(csv_body)
+
+    print("\n" + "=" * 60)
+    print("🧪 [DEBUG CREATE DB] 対象データベース詳細")
+    print("=" * 60)
+    print(f"- Notion ID         : {db_node.id}")
+    print(f"- 元タイトル        : {db_node.title!r}")
+    print(f"- サニタイズ後      : {sanitized_title!r}")
+    print(f"- DBモード判定      : {db_mode}")
+    print(f"- 行数 / 列数 / View: {len(rows)} 行 / {len(schema)} 列 / {len(views)} ビュー")
+    print(f"- CSVサイズ         : {len(csv_body.encode('utf-8'))} bytes ({len(csv_body.splitlines())} 行)")
+    print(f"- CSVダンプ保存先   : {csv_dump_path}")
+    print("-" * 60)
+    csv_lines = csv_body.splitlines()
+    preview_limit = 60
+    for ln in csv_lines[:preview_limit]:
+        print(ln)
+    if len(csv_lines) > preview_limit:
+        print(f"... (以下 {len(csv_lines) - preview_limit} 行省略。全内容は {csv_dump_path} を参照)")
+    print("=" * 60)
+
+    if dry_run:
+        print("💡 --dry-run が指定されているため、Confluence API 呼び出しはスキップしました。")
+        return 0
+
+    client = ConfluenceClient(conf_url, conf_user, conf_token)
+    space_id = client.get_space_id(conf_space)
+    if not space_id:
+        print(f"❌ Space ID の取得に失敗しました (space_key={conf_space!r})")
+        return 1
+
+    print(f"🚀 Confluence Database 作成APIを実行中 (space_id={space_id}, parent_id={conf_parent_id})...")
+    try:
+        res = client.create_database(
+            space_id=space_id,
+            title=db_node.title,
+            parent_id=conf_parent_id,
+            csv_body=csv_body,
+        )
+    except Exception as e:
+        print(f"❌ DB作成失敗: {e}")
+        return 1
+
+    created_id = res.get("id")
+    webui = res.get("_links", {}).get("webui", f"/spaces/{conf_space}/database/{created_id}")
+    print(f"✅ DB作成成功! ID={created_id}, Title={res.get('title')!r}")
+    print(f"   URL: {client.base_url}{webui}")
+    if cleanup and created_id:
+        ok = client.delete_database(created_id)
+        print(f"🧹 クリーンアップ (--debug-create-db-cleanup): delete_database({created_id}) -> {ok}")
+    return 0
 
 
 def print_result_summary(mapping: Dict[str, Dict[str, Any]], result_path: str, show_all: bool = False, verbose: bool = False):
@@ -896,6 +1078,17 @@ def main():
         const="reports/api_enrichment_dump.json",
         default=None,
         help="デバッグ用: --enrich-via-api で取得したDBプロパティ・View定義の詳細をJSONファイルにダンプする (デフォルト: reports/api_enrichment_dump.json)",
+    )
+    parser.add_argument(
+        "--debug-create-db",
+        type=str,
+        default=None,
+        help="デバッグ用: 指定したDB(タイトルまたはNotion ID)のCSV生成とConfluence DB作成APIのみを単発実行して詳細を表示する（チェックポイント非更新・フォールバックなし）",
+    )
+    parser.add_argument(
+        "--debug-create-db-cleanup",
+        action="store_true",
+        help="--debug-create-db で作成したテスト用Confluence DBを確認後に自動削除する",
     )
     parser.add_argument(
         "--export-worksheet",
@@ -1292,7 +1485,7 @@ def main():
 
     # テレメトリとチェックポイントにツリー情報を記録
     telemetry.record_tree(tree)
-    if not args.verify_only:
+    if not args.verify_only and not args.debug_create_db:
         checkpoint.source_info = build_checkpoint_source_info(
             args,
             use_zip=use_zip,
@@ -1324,6 +1517,27 @@ def main():
         individual_db_child_threshold=args.individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
     )
+
+    if args.debug_create_db:
+        dbg_out_dir = args.debug_report_dir if args.debug_report_dir != "." else "reports"
+        rc = run_debug_create_db(
+            tree=tree,
+            target_query=args.debug_create_db,
+            conf_url=conf_url,
+            conf_user=conf_user,
+            conf_token=conf_token,
+            conf_space=conf_space,
+            conf_parent_id=conf_parent_id,
+            dry_run=args.dry_run,
+            cleanup=args.debug_create_db_cleanup,
+            individual_db_child_threshold=args.individual_db_child_threshold,
+            db_mode_overrides=db_mode_overrides,
+            output_dir=dbg_out_dir,
+            title_prefix=title_prefix,
+        )
+        if rc != 0:
+            sys.exit(rc)
+        return
 
     if args.dry_run:
         if homonym_warnings:

@@ -710,7 +710,12 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         p1 = migrate.write_failures_and_warnings_report(
             finished_at=dt,
             pass2_errors=[{"title": f"ErrPage{i}", "confluence_id": f"c{i}", "error": f"err-{i}"} for i in range(7)],
-            telemetry_warnings=[f"warn-{i}" for i in range(12)],
+            telemetry_warnings=[
+                f"warn-{i}" for i in range(12)
+            ] + [
+                "Unresolved external database reference detected in page aaa, db_id=bbb",
+                "Unresolved external page reference via synced_block detected in page ccc, target_id=ddd",
+            ],
             verify_results=[
                 {"status": "PASS", "title": "OkP", "page_id": "9", "issues": [], "warnings": []},
                 {"status": "FAIL", "title": "FailP", "page_id": "10", "issues": ["missing body"], "warnings": []},
@@ -744,8 +749,75 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         self.assertIn("合計 12.50s / 抽出 2.00s / 移行 8.00s / 検証 2.50s", content)
         self.assertIn("ErrPage6", content)
         self.assertIn("warn-11", content)
+        self.assertNotIn("Unresolved external database reference", content)
+        self.assertNotIn("Unresolved external page reference", content)
+        self.assertIn("移行中の警告**: 12 件", content)
         self.assertIn("missing body", content)
         self.assertIn("ext link warn", content)
+
+    def test_debug_create_db_dry_run_and_live_mock(self):
+        """--debug-create-db で対象DBのみCSV生成・API単発実行でき、チェックポイントを作成しないこと"""
+        from unittest.mock import MagicMock, patch
+        import zipfile
+
+        root_id = "11111111-1111-1111-1111-111111111111"
+        db_id = "22222222-2222-2222-2222-222222222222"
+        zpath = os.path.join(self.tmpdir, "debug_db.zip")
+        root_html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Root</title></head>
+<body><article id="{root_id}" class="page sans"><header><h1 class="page-title">Root</h1></header>
+<div class="page-body"><div class="collection-content" id="v1"><h4 class="collection-title">🔍 課題DB</h4></div></div>
+</article></body></html>"""
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr(f"Root {root_id.replace('-', '')}.html", root_html)
+            zf.writestr(f"Root/🔍 課題DB {db_id.replace('-', '')}.csv", "名前,🔍 検索\n項目A,テスト\n")
+
+        cp_path = os.path.join(self.tmpdir, "should_not_exist_cp.json")
+        out_dir = os.path.join(self.tmpdir, "dbg_reports")
+
+        # 1. --dry-run 併用時は CSV 生成と表示のみで API を呼ばず、--title-prefix も適用される
+        out_dry, _ = self._run_main([
+            "--zip", zpath,
+            "--dry-run",
+            "--no-dashboard",
+            "--title-prefix", "[DBG] ",
+            "--debug-create-db", "課題DB",
+            "--debug-report-dir", out_dir,
+            "--checkpoint", cp_path,
+        ])
+        self.assertIn("[DEBUG CREATE DB]", out_dry)
+        self.assertIn("サニタイズ後      : '[DBG] 課題DB'", out_dry)
+        self.assertIn("DRY RUN", out_dry)
+        self.assertFalse(os.path.exists(cp_path))
+
+        # 2. 実APIモード（モック）では create_database と --debug-create-db-cleanup で delete_database が呼ばれる
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "sp-123"
+        mock_client.create_database.return_value = {"id": "9988", "title": "課題DB", "_links": {"webui": "/spaces/S/database/9988"}}
+        mock_client.delete_database.return_value = True
+
+        with (
+            patch("src.importer.ConfluenceClient", return_value=mock_client),
+            patch("migrate.validate_api_credentials", return_value=None),
+        ):
+            out_live, _ = self._run_main(
+                [
+                    "--zip", zpath,
+                    "--no-dashboard",
+                    "--title-prefix", "[DBG] ",
+                    "--debug-create-db", db_id,
+                    "--debug-create-db-cleanup",
+                    "--debug-report-dir", out_dir,
+                    "--checkpoint", cp_path,
+                ],
+                env=self.CONFLUENCE_ENV,
+            )
+        mock_client.create_database.assert_called_once()
+        self.assertEqual(mock_client.create_database.call_args.kwargs["title"], "[DBG] 🔍 課題DB")
+        mock_client.delete_database.assert_called_once_with("9988")
+        self.assertIn("DB作成成功! ID=9988", out_live)
+        self.assertFalse(os.path.exists(cp_path))
 
 
 if __name__ == "__main__":

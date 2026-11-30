@@ -1088,6 +1088,73 @@ class TestUnifiedMissingAndUnsupportedWarningsPlanA(unittest.TestCase):
         self.assertIn("移行対象外ページ", out_html)
         self.assertNotIn(f'href="/{external_id.replace("-", "")}"', out_html)
 
+    def test_unresolved_external_warnings_include_notion_url(self):
+        """未解決の外部DB/ページ警告で bare UUID ではなくクリック可能な Notion URL が出力されること"""
+        from src.extractor import format_notion_external_ref, mark_unresolved_external_references
+
+        db_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        page_uuid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        db_hex = db_uuid.replace("-", "")
+        page_hex = page_uuid.replace("-", "")
+
+        # 1. format_notion_external_ref の単体テスト
+        self.assertEqual(
+            format_notion_external_ref(db_uuid, db_uuid),
+            f"https://www.notion.so/{db_hex}",
+        )
+        self.assertEqual(
+            format_notion_external_ref("外部DB", db_uuid),
+            f"'外部DB' (https://www.notion.so/{db_hex})",
+        )
+        self.assertEqual(
+            format_notion_external_ref(f"ページ ({page_uuid})", None),
+            f"'ページ ({page_uuid})' (https://www.notion.so/{page_hex})",
+        )
+
+        # 2. mark_unresolved_external_references で DB / ページ警告に URL が含まれること
+        root = PageNode(
+            id="11111111-1111-1111-1111-111111111111",
+            title="Root",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "b-db",
+                    "type": "child_database",
+                    "is_linked_database": True,
+                    "database_id": db_uuid,
+                    "data_sources": [{"id": db_uuid, "name": db_uuid}],
+                },
+                {
+                    "id": "b-page",
+                    "type": "link_to_page",
+                    "link_to_page": {"type": "page_id", "page_id": page_uuid},
+                },
+            ],
+        )
+        mark_unresolved_external_references(root)
+        self.assertIn(f"https://www.notion.so/{db_hex}", root.unresolved_external_dbs[0]["message"])
+        self.assertIn(f"https://www.notion.so/{page_hex}", root.unresolved_external_pages[0]["message"])
+
+        # 3. MigrationVerifier.verify_page_node の警告にも URL が含まれること
+        mock_confluence = MagicMock()
+        mock_confluence.get_page_by_id.return_value = {
+            "id": "9001",
+            "title": "Root",
+            "body": {
+                "storage": {"value": "<p>ok</p>"},
+                "view": {"value": "<p>ok</p>"},
+            },
+            "ancestors": [],
+            "version": {"number": 1},
+        }
+        mock_confluence.get_child_pages.return_value = []
+        mock_confluence.get_attachments.return_value = []
+        verifier = MigrationVerifier(mock_confluence)
+        res = verifier.verify_page_node(root, "9001")
+        warnings_text = "\n".join(res["warnings"])
+        self.assertIn(f"https://www.notion.so/{db_hex}", warnings_text)
+        self.assertIn(f"https://www.notion.so/{page_hex}", warnings_text)
+
 
 if __name__ == "__main__":
     unittest.main()

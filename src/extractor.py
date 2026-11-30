@@ -148,6 +148,28 @@ KNOWN_UNSUPPORTED_SERVICE_NAMES = frozenset(rule[1] for rule in EXTERNAL_APP_SER
 UNSUPPORTED_PAGE_ELEMENT_TYPES = frozenset({"breadcrumb", "unsupported", "button", "template"})
 
 
+def format_notion_external_ref(label: Optional[str], raw_id: Optional[str] = None) -> str:
+    """未解決の外部Notionページ/DB参照を、タイトル＋クリック可能なNotion URL形式へ整形する。"""
+    clean_label = str(label or "").strip()
+    clean_id = str(raw_id or "").strip()
+    norm_id = clean_id.replace("-", "").lower()
+    notion_url = f"https://www.notion.so/{norm_id}" if re.fullmatch(r"[0-9a-f]{32}", norm_id) else ""
+    if not notion_url and clean_label:
+        m = _INLINE_UUID_RE.search(clean_label)
+        if m:
+            norm_from_lbl = m.group(0).replace("-", "").lower()
+            notion_url = f"https://www.notion.so/{norm_from_lbl}"
+    if clean_label and (clean_label == clean_id or (norm_id and clean_label.replace("-", "").lower() == norm_id)):
+        clean_label = ""
+    if clean_label and notion_url and notion_url not in clean_label:
+        return f"'{clean_label}' ({notion_url})"
+    if clean_label:
+        return f"'{clean_label}'"
+    if notion_url:
+        return notion_url
+    return clean_id or "不明"
+
+
 def is_broken_or_placeholder_url(url: Optional[str], allow_notion_page_url: bool = False) -> bool:
     """破損URL・プレースホルダーURL（空・#・app.notion.comundefined・undefined終端ホスト・不正app.notion.comパス等）を判定する。"""
     if not url or not isinstance(url, str):
@@ -949,12 +971,10 @@ def mark_unresolved_external_references(root_node: Any) -> int:
                                     data_sources[0]["id"] = matched_db_id
                     else:
                         db_id = str(b.get("database_id") or b.get("id") or "")
-                        db_label = source_name or db_id or "Unknown DB"
+                        ref_disp = format_notion_external_ref(source_name, db_id)
                         b["_is_unresolved_external_db"] = True
                         b["_external_db_warning"] = (
-                            f"移行対象外（ZIP未収録）の外部データベース '{db_label}' を参照しています"
-                            f"{via_suffix}"
-                            + (f" (ID: {db_id})" if db_id else "")
+                            f"移行対象外（ZIP未収録）の外部データベース {ref_disp} を参照しています{via_suffix}"
                         )
                 elif b_type == "link_to_page" and (b.get("link_to_page") or {}).get("database_id"):
                     db_id = str((b.get("link_to_page") or {}).get("database_id") or "")
@@ -962,9 +982,10 @@ def mark_unresolved_external_references(root_node: Any) -> int:
                         b.pop("_is_unresolved_external_db", None)
                         b.pop("_external_db_warning", None)
                     else:
+                        ref_disp = format_notion_external_ref("", db_id)
                         b["_is_unresolved_external_db"] = True
                         b["_external_db_warning"] = (
-                            f"移行対象外（ZIP未収録）の外部データベース (ID: {db_id}) を参照しています{via_suffix}"
+                            f"移行対象外（ZIP未収録）の外部データベース {ref_disp} を参照しています{via_suffix}"
                         )
 
                 # 2. 外部ページ参照フラグの更新 (ブロック型: child_page / link_to_page)
@@ -976,10 +997,10 @@ def mark_unresolved_external_references(root_node: Any) -> int:
                         b.pop("_is_unresolved_external_page", None)
                         b.pop("_external_page_warning", None)
                     else:
-                        label = title or raw_id or "外部ページ"
+                        ref_disp = format_notion_external_ref(title or "外部ページ", raw_id)
                         b["_is_unresolved_external_page"] = True
                         b["_external_page_warning"] = (
-                            f"移行対象外（ZIP未収録）の外部ページ '{label}' を参照しています{via_suffix}"
+                            f"移行対象外（ZIP未収録）の外部ページ {ref_disp} を参照しています{via_suffix}"
                         )
                 elif b_type == "link_to_page" and (b.get("link_to_page") or {}).get("page_id"):
                     page_id = str((b.get("link_to_page") or {}).get("page_id") or "")
@@ -987,9 +1008,10 @@ def mark_unresolved_external_references(root_node: Any) -> int:
                         b.pop("_is_unresolved_external_page", None)
                         b.pop("_external_page_warning", None)
                     else:
+                        ref_disp = format_notion_external_ref("", page_id)
                         b["_is_unresolved_external_page"] = True
                         b["_external_page_warning"] = (
-                            f"移行対象外（ZIP未収録）の外部ページリンク (ID: {page_id}) を参照しています{via_suffix}"
+                            f"移行対象外（ZIP未収録）の外部ページリンク {ref_disp} を参照しています{via_suffix}"
                         )
 
                 # 3. 外部ページ参照フラグの更新 (文中インラインリンク・ページメンション)
