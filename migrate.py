@@ -700,7 +700,7 @@ def main():
         "--title-prefix",
         type=str,
         default=None,
-        help="移行先Confluenceページのタイトルに付与するプレフィックス (ZIP移行時のデフォルト: '[HTML] ')",
+        help="移行先Confluenceページのタイトルに付与するプレフィックス (デフォルト: なし)",
     )
     parser.add_argument(
         "--new-tree",
@@ -1018,10 +1018,8 @@ def main():
         conf_token=conf_token if need_conf_check else None,
     )
 
-    # タイトルプレフィックスの決定
+    # タイトルプレフィックスの決定 (明示指定時のみ付与)
     title_prefix = args.title_prefix
-    if title_prefix is None and (use_zip or args.new_tree):
-        title_prefix = "[HTML] "
 
     # 公開範囲（プライベートモード）の決定
     private_mode = bool(args.private or args.visibility == "private")

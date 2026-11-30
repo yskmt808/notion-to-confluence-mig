@@ -355,9 +355,9 @@ class TestExternalSyncedBlockCliIntegration(unittest.TestCase):
         mock_imp_cls.assert_not_called()
         self.assertIn("ドライラン結果サマリー: WARNING 2 件", out)
         self.assertIn("外部同期ブロックを 2 件検出しました（対象ページ: 2 件）", out)
-        self.assertIn("[HTML] Root Hub", out)
-        self.assertIn("[HTML] External Ref Child", out)
-        self.assertNotIn("- [page] [HTML] Internal Sync Child", out)
+        self.assertIn("Root Hub", out)
+        self.assertIn("External Ref Child", out)
+        self.assertNotIn("- [page] Internal Sync Child", out)
 
         with open(os.path.join(report_dir, "debug_report.json"), "r", encoding="utf-8") as f:
             report_data = json.load(f)
@@ -380,13 +380,13 @@ class TestExternalSyncedBlockCliIntegration(unittest.TestCase):
             pages = {
                 "5001": {
                     "id": "5001",
-                    "title": "[HTML] Root Hub",
+                    "title": "Root Hub",
                     "ancestors": [{"id": "999"}],
                     "body": {"storage": {"value": "<p>ルート本文</p>"}, "view": {"value": "<p>ルート本文</p>"}},
                 },
                 "5002": {
                     "id": "5002",
-                    "title": "[HTML] External Ref Child",
+                    "title": "External Ref Child",
                     "ancestors": [{"id": "5001"}],
                     "body": {
                         "storage": {"value": "<p>子ページ本文</p><p>🔄 <em>同期ブロック（同期元: orig-outside-777）</em></p>"},
@@ -395,7 +395,7 @@ class TestExternalSyncedBlockCliIntegration(unittest.TestCase):
                 },
                 "5003": {
                     "id": "5003",
-                    "title": "[HTML] Internal Sync Child",
+                    "title": "Internal Sync Child",
                     "ancestors": [{"id": "5001"}],
                     "body": {
                         "storage": {"value": '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>内部同期ブロック本文</p></ac:rich-text-body></ac:structured-macro>'},
@@ -410,9 +410,9 @@ class TestExternalSyncedBlockCliIntegration(unittest.TestCase):
         mock_importer = MagicMock()
         mock_importer.client = mock_client
         mock_importer.import_tree.return_value = {
-            root_id: {"title": "[HTML] Root Hub", "node_type": "page", "confluence_id": "5001", "url": "https://example.invalid/5001"},
-            child_ext_id: {"title": "[HTML] External Ref Child", "node_type": "page", "confluence_id": "5002", "url": "https://example.invalid/5002"},
-            child_ok_id: {"title": "[HTML] Internal Sync Child", "node_type": "page", "confluence_id": "5003", "url": "https://example.invalid/5003"},
+            root_id: {"title": "Root Hub", "node_type": "page", "confluence_id": "5001", "url": "https://example.invalid/5001"},
+            child_ext_id: {"title": "External Ref Child", "node_type": "page", "confluence_id": "5002", "url": "https://example.invalid/5002"},
+            child_ok_id: {"title": "Internal Sync Child", "node_type": "page", "confluence_id": "5003", "url": "https://example.invalid/5003"},
         }
 
         with patch("migrate.validate_api_credentials"), \
@@ -428,9 +428,9 @@ class TestExternalSyncedBlockCliIntegration(unittest.TestCase):
             )
 
         self.assertIn("検証サマリー: 合計 3 ページ | 正常: 1 | 警告: 2 | 失敗: 0", out)
-        self.assertIn("⚠️ [WARN] [HTML] Root Hub (ID: 5001)", out)
-        self.assertIn("⚠️ [WARN] [HTML] External Ref Child (ID: 5002)", out)
-        self.assertNotIn("✅ [PASS] [HTML] Internal Sync Child (ID: 5003)", out)
+        self.assertIn("⚠️ [WARN] Root Hub (ID: 5001)", out)
+        self.assertIn("⚠️ [WARN] External Ref Child (ID: 5002)", out)
+        self.assertNotIn("✅ [PASS] Internal Sync Child (ID: 5003)", out)
         self.assertIn("HTMLエクスポート未収録・未展開の外部同期ブロックを検出しました", out)
         self.assertIn("orig-outside-777", out)
 
@@ -508,7 +508,7 @@ class TestExternalSyncedBlockCliIntegration(unittest.TestCase):
         mock_imp_cls.assert_not_called()
         self.assertIn("ドライラン結果サマリー: WARNING 1 件", out)
         self.assertIn("移行対象外（ZIP未収録）の外部データベース参照を 1 件検出しました（対象ページ: 1 件）", out)
-        self.assertIn("[HTML] Child", out)
+        self.assertIn("Child", out)
         self.assertIn("外部DB", out)
 
         with open(os.path.join(report_dir, "debug_report.json"), "r", encoding="utf-8") as f:

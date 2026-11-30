@@ -106,7 +106,8 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
 
         mock_importer_cls.assert_not_called()
         self.assertIn("DRY RUN モード", out)
-        self.assertIn("[HTML] DryRun Page", out)
+        self.assertIn("DryRun Page", out)
+        self.assertNotIn("[HTML] DryRun Page", out)
         self.assertTrue(os.path.exists(cp_path))
         self.assertTrue(os.path.exists(os.path.join(report_dir, "debug_report.json")))
         self.assertTrue(os.path.exists(os.path.join(report_dir, "debug_report.md")))
