@@ -1106,6 +1106,52 @@ class TestHtmlAttachmentsAndLineBgColor(unittest.TestCase):
         self.assertEqual(len(db_node.children), 1)
         self.assertEqual(db_node.children[0].title, "行1")
 
+    def test_zip_embedded_image_and_pdf_with_hash_in_page_name(self):
+        """ページ名に # (%23) を含む場合でも ZIP 内埋め込み画像とPDFが欠損せず読み込まれること"""
+        root_id = "aaaa1111111111111111111111111199"
+        img_bytes = b"\x89PNG\r\n\x1a\n#hash-test-image"
+        pdf_bytes = b"%PDF-1.4 #hash-test-pdf"
+        html_doc = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Task #1</title></head>
+<body><article id="{root_id}" class="page sans"><header><h1 class="page-title">Task #1</h1></header>
+<div class="page-body">
+  <figure class="image"><a href="Task%20%231/shot%20%231.png"><img src="Task%20%231/shot%20%231.png" /></a></figure>
+  <figure class="file"><a href="Task%20%231/doc%20%232.pdf">doc #2.pdf</a></figure>
+</div></article></body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zpath = os.path.join(tmpdir, "hash_page.zip")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr(f"Task #1 {root_id}.html", html_doc)
+                zf.writestr("Task #1/shot #1.png", img_bytes)
+                zf.writestr("Task #1/doc #2.pdf", pdf_bytes)
+            tree = HtmlZipExtractor(zpath).extract_tree()
+
+            self.assertEqual(len(tree.blocks), 2)
+            img_blk = tree.blocks[0]
+            self.assertEqual(img_blk["type"], "image")
+            self.assertEqual(img_blk.get("_attachment_filename"), "shot #1.png")
+            self.assertEqual(img_blk.get("_attachment_bytes"), img_bytes)
+            self.assertIsNone(img_blk.get("_missing_attachment_warning"))
+
+            pdf_blk = tree.blocks[1]
+            self.assertEqual(pdf_blk["type"], "pdf")
+            self.assertEqual(pdf_blk.get("_attachment_filename"), "doc #2.pdf")
+            self.assertEqual(pdf_blk.get("_attachment_bytes"), pdf_bytes)
+            self.assertIsNone(pdf_blk.get("_missing_attachment_warning"))
+
+    def test_render_latex_to_png_supports_japanese_expressions(self):
+        """日本語を含むLaTeX式でも font rm glyph エラーやパースエラーにならずPNGバイト列を生成できること"""
+        from src.importer import render_latex_to_png, _prepare_matplotlib_latex_text
+
+        self.assertEqual(_prepare_matplotlib_latex_text(r"\text{売上} = x + y"), "売上$ = x + y$")
+        png_bytes = render_latex_to_png(r"\text{売上} = \frac{x + y}{2}")
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # \frac{日本語}{2} のような構造でもフォールバックでクラッシュせずPNGを返すこと
+        png_fb = render_latex_to_png(r"\frac{合計}{件数}")
+        self.assertTrue(png_fb.startswith(b"\x89PNG\r\n\x1a\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

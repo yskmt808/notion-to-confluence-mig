@@ -1617,6 +1617,11 @@ class HtmlZipExtractor:
         filename = f"embedded_image_{content_hash}{ext}"
         return data_bytes, filename, mime_type
 
+    @staticmethod
+    def _strip_url_fragment_and_unquote(raw_ref: str) -> str:
+        """URLフラグメント(#...)とクエリ(?...)を除去してからパーセントデコードする（%23=#を含むパスを壊さないため）。"""
+        return urllib.parse.unquote(str(raw_ref).strip().split("#", 1)[0].split("?", 1)[0])
+
     def _resolve_zip_attachment_path(
         self, zf: zipfile.ZipFile, current_dir: str, src: str
     ) -> Optional[str]:
@@ -1631,7 +1636,7 @@ class HtmlZipExtractor:
             ref_uuid = att_match.group(1).replace("-", "").lower()
             raw_path = att_match.group(2).strip()
         else:
-            raw_path = raw_unquoted.split("#", 1)[0].split("?", 1)[0]
+            raw_path = self._strip_url_fragment_and_unquote(src)
 
         clean_src = raw_path.replace("\\", "/").lstrip("/")
         if not clean_src:
@@ -2197,7 +2202,7 @@ class HtmlZipExtractor:
                 href_path_lower = (
                     att_ref_match.group(2).strip().lower()
                     if att_ref_match
-                    else urllib.parse.urlparse(unquoted_href.split("#", 1)[0]).path.lower()
+                    else urllib.parse.unquote(urllib.parse.urlparse(str(href or "").strip().split("#", 1)[0]).path).lower()
                 )
                 is_non_image_attachment = bool(
                     href_path_lower.endswith(
@@ -2277,7 +2282,7 @@ class HtmlZipExtractor:
                             )
                         else:
                             is_external = src.startswith(("http://", "https://"))
-                            img_filename = unicodedata.normalize("NFC", os.path.basename(urllib.parse.unquote(src).split("#", 1)[0].split("?", 1)[0]))
+                            img_filename = unicodedata.normalize("NFC", os.path.basename(self._strip_url_fragment_and_unquote(src)))
                             resolved_path = None
                             if not is_external:
                                 resolved_path = self._resolve_zip_attachment_path(zf, current_dir, src)
@@ -2378,7 +2383,7 @@ class HtmlZipExtractor:
                         if att_ref_match:
                             att_filename = unicodedata.normalize("NFC", os.path.basename(att_ref_match.group(2).strip()))
                         else:
-                            href_path = urllib.parse.urlparse(unquoted_href).path if is_external else unquoted_href.split("#", 1)[0].split("?", 1)[0]
+                            href_path = urllib.parse.urlparse(unquoted_href).path if is_external else self._strip_url_fragment_and_unquote(clean_href)
                             att_filename = unicodedata.normalize("NFC", os.path.basename(href_path))
 
                         resolved_path = None

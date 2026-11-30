@@ -305,6 +305,20 @@ class TestDatabaseCreateAndFieldOptions(ClientTestCase):
         self.assertIn("400", str(ctx.exception))
         self.assertIn("invalid csv", str(ctx.exception))
 
+    def test_create_database_logs_diagnostics_on_500_empty_body(self):
+        csv_body = "<fields>\nfield_name,type,configuration\n名前,text,\n</fields>\n<views>\nview_name,layout,filters,sorts,hidden_fields\n</views>\n<data>\n名前\nA\n</data>"
+        resp = R(500, text="")
+        resp.headers = {"atl-traceid": "trace-xyz"}
+        self.req.post.return_value = resp
+        with self.assertLogs("src.importer", level="ERROR") as cm:
+            with self.assertRaises(RuntimeError):
+                self.client.create_database("sp-1", "Err DB", "p-1", csv_body)
+        log_out = "\n".join(cm.output)
+        self.assertIn("[DB-CREATE-ERROR]", log_out)
+        self.assertIn("trace_id='trace-xyz'", log_out)
+        self.assertIn("data_lines=1", log_out)
+        self.assertIn("名前,text,", log_out)
+
     def test_update_field_options_noop_when_nothing_to_set(self):
         self.assertTrue(self.client.update_database_field_options("d1", [], []))
         self.req.get.assert_not_called()

@@ -121,6 +121,45 @@ def _is_safe_external_url(url: str) -> bool:
 
 
 
+_CJK_MATPLOTLIB_FONTS = [
+    "Hiragino Sans",
+    "Hiragino Kaku Gothic ProN",
+    "YuGothic",
+    "Yu Gothic",
+    "Noto Sans CJK JP",
+    "IPAexGothic",
+    "IPAPGothic",
+    "TakaoGothic",
+    "MS Gothic",
+    "Meiryo",
+    "AppleGothic",
+]
+
+
+def _prepare_matplotlib_latex_text(clean_expr: str) -> str:
+    """日本語等の非ASCII文字を含むLaTeX式で、非ASCII部分だけを$...$の外に出してmatplotlibのmathtext欠損を防ぐ。"""
+    if not any(ord(ch) > 127 for ch in clean_expr):
+        return f"${clean_expr}$"
+
+    # \text{日本語} / \mathrm{日本語} / \mbox{日本語} をプレーンセグメントとして展開
+    normalized = re.sub(
+        r"\\(?:text|mathrm|mbox)\{([^{}]*[^\x00-\x7f][^{}]*)\}",
+        r"\1",
+        clean_expr,
+    )
+    parts: List[str] = []
+    for seg in re.split(r"([^\x00-\x7f]+)", normalized):
+        if not seg:
+            continue
+        if any(ord(ch) > 127 for ch in seg):
+            parts.append(seg)
+        elif seg.strip():
+            parts.append(f"${seg}$")
+        else:
+            parts.append(seg)
+    return "".join(parts) or clean_expr
+
+
 def render_latex_to_png(expr: str, dpi: int = 300, fontsize: int = 18) -> bytes:
     """LaTeX式をローカルPC上で完全オフラインで高解像度PNG画像にレンダリングする。
     情報セキュリティ要件に準拠し、外部サービスへの通信は一切行わない。"""
@@ -131,12 +170,27 @@ def render_latex_to_png(expr: str, dpi: int = 300, fontsize: int = 18) -> bytes:
     elif clean_expr.startswith("$") and clean_expr.endswith("$"):
         clean_expr = clean_expr[1:-1].strip()
 
-    fig = plt.figure(figsize=(0.01, 0.01))
-    fig.text(0, 0, f"${clean_expr}$", fontsize=fontsize)
-    buffer = io.BytesIO()
-    fig.savefig(buffer, format="png", bbox_inches="tight", transparent=False, dpi=dpi, pad_inches=0.05)
-    plt.close(fig)
-    return buffer.getvalue()
+    has_non_ascii = any(ord(ch) > 127 for ch in clean_expr)
+    if has_non_ascii:
+        existing_sans = list(plt.rcParams.get("font.sans-serif") or [])
+        plt.rcParams["font.sans-serif"] = _CJK_MATPLOTLIB_FONTS + [
+            f for f in existing_sans if f not in _CJK_MATPLOTLIB_FONTS
+        ]
+
+    rendered_text = _prepare_matplotlib_latex_text(clean_expr)
+    for candidate_text in (rendered_text, clean_expr):
+        fig = plt.figure(figsize=(0.01, 0.01))
+        try:
+            fig.text(0, 0, candidate_text, fontsize=fontsize)
+            buffer = io.BytesIO()
+            fig.savefig(buffer, format="png", bbox_inches="tight", transparent=False, dpi=dpi, pad_inches=0.05)
+            return buffer.getvalue()
+        except Exception:
+            if candidate_text == clean_expr:
+                raise
+        finally:
+            plt.close(fig)
+    return b""
 
 
 class ConfluenceClient:
@@ -683,6 +737,51 @@ class ConfluenceClient:
         res = requests.post(url, json=payload, auth=self.auth, timeout=60)
         if res.status_code in (200, 201):
             return res.json()
+
+        csv_lines = (csv_body or "").splitlines()
+        fields_section: List[str] = []
+        views_section: List[str] = []
+        in_fields = False
+        in_views = False
+        data_row_count = 0
+        in_data = False
+        max_line_len = max((len(ln) for ln in csv_lines), default=0)
+        for ln in csv_lines:
+            if ln == "<fields>":
+                in_fields = True
+            elif ln == "</fields>":
+                fields_section.append(ln)
+                in_fields = False
+            elif ln == "<views>":
+                in_views = True
+            elif ln == "</views>":
+                views_section.append(ln)
+                in_views = False
+            elif ln == "<data>":
+                in_data = True
+            elif ln == "</data>":
+                in_data = False
+            elif in_data:
+                data_row_count += 1
+            if in_fields:
+                fields_section.append(ln)
+            elif in_views:
+                views_section.append(ln)
+
+        res_headers = getattr(res, "headers", None) or {}
+        trace_id = (
+            res_headers.get("atl-traceid")
+            or res_headers.get("x-arequestid")
+            or res_headers.get("x-request-id")
+            or ""
+        )
+        logger.error(
+            f"[DB-CREATE-ERROR] title={title!r}, space_id={space_id!r}, parent_id={parent_id!r}, "
+            f"status={res.status_code}, trace_id={trace_id!r}, "
+            f"csv_bytes={len((csv_body or '').encode('utf-8'))}, total_lines={len(csv_lines)}, "
+            f"data_lines={max(0, data_row_count - 1)}, max_line_len={max_line_len}, "
+            f"fields={fields_section}, views={views_section}, body={res.text!r}"
+        )
         raise RuntimeError(f"Failed to create Confluence database [{title}]: {res.status_code} - {res.text}")
 
     def delete_database(self, database_id: str) -> bool:
@@ -1886,8 +1985,6 @@ class ConfluenceImporter:
                 if sorts and "すべてのデータ" in existing_names:
                     _apply_sorts_to_existing_view("すべてのデータ", sorts)
                 continue
-            if v_name in existing_names:
-                continue
 
             if v_type == "board":
                 gb = v_cfg.get("group_by")
@@ -1898,14 +1995,28 @@ class ConfluenceImporter:
                         gb_field = prop_id_to_name.get(str(gb_raw), str(gb_raw))
                 elif isinstance(gb, str) and gb:
                     gb_field = prop_id_to_name.get(gb, gb)
-                if not gb_field:
+                if gb_field and sanitize_fn:
+                    gb_field = sanitize_fn(gb_field) or gb_field
+                if single_props and gb_field not in single_props:
+                    gb_field = single_props[0]
+                elif not gb_field:
                     gb_field = single_props[0] if single_props else None
-                if gb_field and v_name not in existing_board_names:
+                board_view_name = v_name
+                if board_view_name in ("Untitled", "Default view") or (
+                    board_view_name in existing_names and board_view_name not in existing_board_names
+                ):
+                    board_view_name = f"{gb_field}別ボード" if gb_field else "ボード"
+                if not gb_field:
+                    _record_view_warning(
+                        f"DB [{node.title}] のボードビュー [{board_view_name}] はグループ化可能な select/status 列がないため作成をスキップしました。"
+                    )
+                    continue
+                if board_view_name not in existing_board_names:
                     url_get = f"{self.client.base_url}/api/v2/databases/{confluence_page_id}"
                     r_get = requests.get(url_get, auth=self.client.auth, timeout=15)
                     if r_get.ok:
                         cur_v = r_get.json().get("version", {}).get("number", 1)
-                        b_csv = f"<metadata>\nadd_view,{v_name},board,{gb_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
+                        b_csv = f"<metadata>\nadd_view,{board_view_name},board,{gb_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
                         r_put = requests.put(
                             url_get,
                             json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
@@ -1913,17 +2024,20 @@ class ConfluenceImporter:
                             timeout=30,
                         )
                         if r_put.ok:
-                            existing_names.add(v_name)
-                            existing_board_names.add(v_name)
-                            logger.info(f"Created API board view [{v_name}] on database [{node.title}]")
+                            existing_names.add(board_view_name)
+                            existing_board_names.add(board_view_name)
+                            logger.info(f"Created API board view [{board_view_name}] on database [{node.title}]")
                         else:
                             _record_view_warning(
-                                f"DB [{node.title}] のボードビュー [{v_name}] 作成に失敗しました: HTTP {r_put.status_code} - {r_put.text}"
+                                f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました: HTTP {r_put.status_code} - {r_put.text}"
                             )
                     else:
                         _record_view_warning(
-                            f"DB [{node.title}] のボードビュー [{v_name}] 作成に失敗しました (DB取得 HTTP {r_get.status_code})"
+                            f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました (DB取得 HTTP {r_get.status_code})"
                         )
+                continue
+
+            if v_name in existing_names:
                 continue
 
             if v_type == "gallery":

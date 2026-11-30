@@ -995,6 +995,47 @@ class TestSmartDbViews(unittest.TestCase):
         self.assertEqual(views[0]["name"], "0件ビュー")
         self.assertIn(f"/v1/views/{vid}", mock_get.call_args_list[1].args[0])
 
+    @patch("src.importer.requests.put")
+    @patch("src.importer.requests.get")
+    def test_board_view_untitled_or_non_tag_group_by_creates_valid_board_view(self, mock_get, mock_put):
+        """Untitledのボードビューや非tag列group_byでも既存Untitledテーブルに潰されず有効なボードビューが作成されること"""
+        importer = ConfluenceImporter("https://example.atlassian.net", "u", "t", "TEST")
+        importer.client = MagicMock()
+        importer.client.base_url = "https://example.atlassian.net/wiki"
+        importer.client.auth = ("u", "t")
+        mock_get.return_value = MagicMock(ok=True, json=lambda: {"version": {"number": 1}})
+        mock_put.return_value = MagicMock(ok=True, status_code=200)
+
+        db_node = PageNode(
+            id="db-board-fix",
+            title="ボードDB",
+            node_type="database",
+            properties={
+                "schema": {
+                    "名前": {"type": "title"},
+                    "ステータス": {"type": "status", "id": "p_status"},
+                    "担当者": {"type": "people", "id": "p_people"},
+                }
+            },
+        )
+        views_config = [
+            {
+                "id": "v-board",
+                "name": "Untitled",
+                "type": "board",
+                "configuration": {"group_by": {"property_id": "p_people"}},
+            }
+        ]
+        existing_views = [
+            {"id": "v-all", "name": "すべてのデータ", "type": "table"},
+            {"id": "v-unt", "name": "Untitled", "type": "table"},
+        ]
+        importer._apply_api_views_config("db-conf-board", db_node, views_config, existing_views, ["ステータス"], [])
+
+        mock_put.assert_called_once()
+        put_csv = mock_put.call_args.kwargs["json"]["body"]["value"]
+        self.assertIn("add_view,ステータス別ボード,board,ステータス", put_csv)
+
 
 if __name__ == "__main__":
     unittest.main()
