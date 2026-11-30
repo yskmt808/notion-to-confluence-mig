@@ -571,6 +571,155 @@ def find_target_database_nodes(root: PageNode, query: str, title_prefix: Optiona
     return [d for d in all_dbs if q_low in str(d.title or "").lower()]
 
 
+def _split_database_csv_for_bisect(csv_body: str) -> Tuple[List[str], str, List[str], List[str]]:
+    """構造化CSV (<fields>, <views>, <data>) をヘッダ部・データ行・フッタ部に分解する。"""
+    lines = (csv_body or "").splitlines()
+    try:
+        data_start = lines.index("<data>")
+        data_end = lines.index("</data>", data_start + 1)
+    except ValueError:
+        return lines, "", [], []
+    if data_start + 1 >= data_end:
+        return lines[: data_start + 1], "", [], lines[data_end:]
+    prefix_lines = lines[: data_start + 1]
+    header_line = lines[data_start + 1]
+    data_lines = lines[data_start + 2 : data_end]
+    suffix_lines = lines[data_end:]
+    return prefix_lines, header_line, data_lines, suffix_lines
+
+
+def _replace_views_with_minimal(prefix_lines: List[str]) -> List[str]:
+    """<views>...</views> セクションをデフォルトの1テーブルビューのみに簡素化する。"""
+    try:
+        v_start = prefix_lines.index("<views>")
+        v_end = prefix_lines.index("</views>", v_start + 1)
+    except ValueError:
+        return list(prefix_lines)
+    minimal_views = [
+        "<views>",
+        "view_name,layout,filters,sorts,hidden_fields",
+        'すべてのデータ,table,"","",""',
+        "</views>",
+    ]
+    return prefix_lines[:v_start] + minimal_views + prefix_lines[v_end + 1 :]
+
+
+def _build_bisect_csv(prefix_lines: List[str], header_line: str, subset_lines: List[str], suffix_lines: List[str]) -> str:
+    out_lines = list(prefix_lines)
+    if header_line:
+        out_lines.append(header_line)
+    out_lines.extend(subset_lines)
+    out_lines.extend(suffix_lines)
+    return "\n".join(out_lines) + "\n"
+
+
+def run_debug_create_db_bisect(
+    client: Any,
+    space_id: str,
+    base_title: str,
+    parent_id: Optional[str],
+    csv_body: str,
+) -> int:
+    """二分探索で DB 作成失敗の原因箇所（スキーマ/ビュー/特定レコード行）を自動特定する。"""
+    import csv as _csv
+    import io as _io
+
+    prefix_lines, header_line, data_lines, suffix_lines = _split_database_csv_for_bisect(csv_body)
+    if not header_line:
+        print("❌ <data> ヘッダ行が見つからないため二分探索できません。")
+        return 1
+
+    ts_tag = datetime.now().strftime("%H%M%S")
+    attempt_counter = [0]
+
+    def _try_create(label: str, body: str) -> Tuple[bool, str]:
+        attempt_counter[0] += 1
+        trial_title = f"{base_title[:200]} [bisect-{ts_tag}-{attempt_counter[0]}]"
+        try:
+            res = client.create_database(
+                space_id=space_id,
+                title=trial_title,
+                parent_id=parent_id,
+                csv_body=body,
+            )
+            created_id = res.get("id")
+            if created_id:
+                client.delete_database(created_id)
+            print(f"   ✅ [{label}] 成功 (作成後即削除)")
+            return True, ""
+        except Exception as e:
+            err_str = str(e)
+            print(f"   ❌ [{label}] 失敗: {err_str[:220]}")
+            return False, err_str
+
+    print("\n🔎 [BISECT] 原因切り分けを開始します（成功したテストDBは都度自動削除します）")
+
+    # Step 1: レコード 0 件テスト
+    zero_csv = _build_bisect_csv(prefix_lines, header_line, [], suffix_lines)
+    ok_zero, err_zero = _try_create("0件 (スキーマ+ビューのみ)", zero_csv)
+    if not ok_zero:
+        print("👉 レコード 0 件でも失敗したため、原因は <fields> または <views> にあります。")
+        min_prefix = _replace_views_with_minimal(prefix_lines)
+        min_zero_csv = _build_bisect_csv(min_prefix, header_line, [], suffix_lines)
+        ok_min, _ = _try_create("0件 + デフォルトViewのみ", min_zero_csv)
+        if ok_min:
+            print("🎯 [原因特定] <views> 定義（ビュー/フィルタ/ソート/非表示列等）に原因があります！")
+            return 1
+        print("🎯 [原因特定] <fields> 定義（カラム名/型/設定）またはタイトル等に原因があります。")
+        print(f"   エラー詳細: {err_zero}")
+        return 1
+
+    if not data_lines:
+        print("ℹ️ レコードは 0 件であり、0件テストは成功しました。")
+        return 0
+
+    # Step 2: 全件テスト（本当にレコードありで失敗するか確認）
+    full_csv = _build_bisect_csv(prefix_lines, header_line, data_lines, suffix_lines)
+    ok_full, _ = _try_create(f"全件 ({len(data_lines)} 行)", full_csv)
+    if ok_full:
+        print("ℹ️ 全件でも成功しました（再現しませんでした）。")
+        return 0
+
+    # Step 3: 先頭 k 行で失敗する最小の k (1 <= k <= len(data_lines)) を二分探索
+    lo, hi = 1, len(data_lines)
+    last_err = ""
+    while lo < hi:
+        mid = (lo + hi) // 2
+        sub_csv = _build_bisect_csv(prefix_lines, header_line, data_lines[:mid], suffix_lines)
+        ok_mid, err_mid = _try_create(f"先頭 {mid}/{len(data_lines)} 行", sub_csv)
+        if ok_mid:
+            lo = mid + 1
+        else:
+            hi = mid
+            last_err = err_mid
+
+    suspect_idx = lo - 1
+    suspect_line = data_lines[suspect_idx]
+    print("\n" + "=" * 60)
+    print(f"🎯 [BISECT 境界特定] 先頭 {lo - 1} 行は成功し、{lo} 行目を追加した時点で失敗しました！")
+    print(f"   対象行 (1-based data row #{lo}): {suspect_line}")
+    try:
+        headers = next(_csv.reader(_io.StringIO(header_line)))
+        vals = next(_csv.reader(_io.StringIO(suspect_line)))
+        for col_name, col_val in zip(headers, vals):
+            print(f"   - {col_name}: {col_val!r}")
+    except Exception:
+        pass
+
+    # Step 4: 境界行 1 行単体で失敗するか検証
+    single_csv = _build_bisect_csv(prefix_lines, header_line, [suspect_line], suffix_lines)
+    ok_single, err_single = _try_create(f"行 #{lo} 単体 (1行のみ)", single_csv)
+    if not ok_single:
+        print(f"🚨 [原因確定] 行 #{lo} は単体でも失敗するため、この行の内容自体が原因です。")
+        print(f"   エラー詳細: {err_single}")
+    else:
+        print(f"🚨 [原因確定] 行 #{lo} 単体では成功するため、先行行との重複・組み合わせ、または行数/容量上限が原因です。")
+        if last_err:
+            print(f"   失敗時エラー: {last_err}")
+    print("=" * 60)
+    return 1
+
+
 def run_debug_create_db(
     tree: PageNode,
     target_query: str,
@@ -585,6 +734,7 @@ def run_debug_create_db(
     db_mode_overrides: Optional[Dict[str, str]] = None,
     output_dir: str = "reports",
     title_prefix: Optional[str] = None,
+    bisect: bool = False,
 ) -> int:
     """指定した単一DBのCSV生成とConfluence DB作成APIを実行し、詳細を出力するデバッグ用ランナー。"""
     from src.converter import NotionToConfluenceConverter
@@ -670,6 +820,15 @@ def run_debug_create_db(
     if not space_id:
         print(f"❌ Space ID の取得に失敗しました (space_key={conf_space!r})")
         return 1
+
+    if bisect:
+        return run_debug_create_db_bisect(
+            client=client,
+            space_id=space_id,
+            base_title=sanitized_title,
+            parent_id=conf_parent_id,
+            csv_body=csv_body,
+        )
 
     print(f"🚀 Confluence Database 作成APIを実行中 (space_id={space_id}, parent_id={conf_parent_id})...")
     try:
@@ -1089,6 +1248,11 @@ def main():
         "--debug-create-db-cleanup",
         action="store_true",
         help="--debug-create-db で作成したテスト用Confluence DBを確認後に自動削除する",
+    )
+    parser.add_argument(
+        "--debug-create-db-bisect",
+        action="store_true",
+        help="--debug-create-db 併用時: レコード0件→ビュー最小化→レコード行の二分探索で失敗原因箇所を自動特定する（作成成功DBは都度自動削除）",
     )
     parser.add_argument(
         "--export-worksheet",
@@ -1534,6 +1698,7 @@ def main():
             db_mode_overrides=db_mode_overrides,
             output_dir=dbg_out_dir,
             title_prefix=title_prefix,
+            bisect=args.debug_create_db_bisect,
         )
         if rc != 0:
             sys.exit(rc)

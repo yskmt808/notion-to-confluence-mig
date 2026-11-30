@@ -819,6 +819,78 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         self.assertIn("DB作成成功! ID=9988", out_live)
         self.assertFalse(os.path.exists(cp_path))
 
+    def test_debug_create_db_bisect_pinpoints_bad_row_and_bad_views(self):
+        """--debug-create-db-bisect が二分探索で原因行および<views>原因を自動特定し、テストDBを削除すること"""
+        from unittest.mock import MagicMock
+
+        csv_body = (
+            "<fields>\nfield_name,type,configuration\n名前,text,\n値,text,\n</fields>\n"
+            "<views>\nview_name,layout,filters,sorts,hidden_fields\n"
+            'すべてのデータ,table,"","",""\n'
+            'カンバン,board,"","",""\n'
+            "</views>\n"
+            "<data>\n名前,値\n"
+            "row1,ok1\n"
+            "row2,ok2\n"
+            "row3,POISON\n"
+            "row4,ok4\n"
+            "row5,ok5\n"
+            "</data>\n"
+        )
+
+        # 1. row3 ("POISON") が含まれると 500 エラーになるケース
+        mock_client = MagicMock()
+        seq = [0]
+
+        def fake_create_row_poison(space_id, title, parent_id, csv_body):
+            if "POISON" in csv_body:
+                raise RuntimeError("500 internal error")
+            seq[0] += 1
+            return {"id": f"tmp-{seq[0]}"}
+
+        mock_client.create_database.side_effect = fake_create_row_poison
+        mock_client.delete_database.return_value = True
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = migrate.run_debug_create_db_bisect(
+                client=mock_client,
+                space_id="sp-1",
+                base_title="TestDB",
+                parent_id=None,
+                csv_body=csv_body,
+            )
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("先頭 2 行は成功し、3 行目を追加した時点で失敗しました", out)
+        self.assertIn("行 #3 は単体でも失敗するため、この行の内容自体が原因です", out)
+        self.assertEqual(mock_client.delete_database.call_count, seq[0])
+
+        # 2. 0件でも失敗するが、デフォルトViewのみにすると成功するケース (<views> 原因)
+        mock_client2 = MagicMock()
+
+        def fake_create_bad_views(space_id, title, parent_id, csv_body):
+            if "カンバン" in csv_body:
+                raise RuntimeError("500 view error")
+            return {"id": "tmp-min"}
+
+        mock_client2.create_database.side_effect = fake_create_bad_views
+        mock_client2.delete_database.return_value = True
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = migrate.run_debug_create_db_bisect(
+                client=mock_client2,
+                space_id="sp-1",
+                base_title="TestDB",
+                parent_id=None,
+                csv_body=csv_body,
+            )
+        out2 = buf2.getvalue()
+        self.assertEqual(rc2, 1)
+        self.assertIn("<views> 定義（ビュー/フィルタ/ソート/非表示列等）に原因があります", out2)
+        mock_client2.delete_database.assert_called_once_with("tmp-min")
+
 
 if __name__ == "__main__":
     unittest.main()
