@@ -2129,41 +2129,15 @@ class NotionToConfluenceConverter:
         return False
 
     @staticmethod
-    def _is_emoji_or_control_char(ch: str) -> bool:
-        """DBカラム名から除去すべき制御文字・不可視文字・絵文字（4バイト文字等）かを判定する。"""
-        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co"):
-            return True
-        cp = ord(ch)
-        if 0x1F000 <= cp <= 0x1FAFF:
-            return True
-        if 0x2600 <= cp <= 0x27BF or 0x2B00 <= cp <= 0x2BFF:
-            return True
-        if 0xFE00 <= cp <= 0xFE0F or cp in (0x200D, 0x20E3):
-            return True
-        return False
-
-    @staticmethod
-    def _strip_db_emojis(name: Any) -> str:
-        """DB名等から絵文字・制御文字のみを除去する（全角スペース等の空白種別は保持）。"""
-        if name is None:
-            return ""
-        s = unicodedata.normalize("NFC", str(name))
-        cleaned = "".join(
-            ch for ch in s
-            if not NotionToConfluenceConverter._is_emoji_or_control_char(ch)
-        )
-        return re.sub(r" {2,}", " ", cleaned).strip()
-
-    @staticmethod
     def _sanitize_db_field_name(name: Any) -> str:
-        """DBカラム名から不可視文字・制御文字・絵文字を除去して正規化する。"""
+        """DBカラム名から不可視文字・制御文字（BOM/ゼロ幅スペース等）を除去して正規化する。"""
         if name is None:
             return ""
         s = unicodedata.normalize("NFC", str(name))
         s = s.replace("\u00a0", " ")
         cleaned = "".join(
             ch for ch in s
-            if not NotionToConfluenceConverter._is_emoji_or_control_char(ch)
+            if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co")
         )
         return re.sub(r"\s+", " ", cleaned).strip()
 
@@ -2471,15 +2445,9 @@ class NotionToConfluenceConverter:
         if schema:
             for p_name, p_info in schema.items():
                 p_type = p_info.get("type", "rich_text")
-                if p_type == "title":
+                clean_p_name = self._sanitize_db_field_name(p_name)
+                if not clean_p_name or clean_p_name.lower() in seen_field_names or p_type == "title":
                     continue
-                base_clean = self._sanitize_db_field_name(p_name) or "列"
-                clean_p_name = base_clean
-                if clean_p_name.lower() in seen_field_names:
-                    suffix = 2
-                    while f"{base_clean} ({suffix})".lower() in seen_field_names:
-                        suffix += 1
-                    clean_p_name = f"{base_clean} ({suffix})"
                 seen_field_names.add(clean_p_name.lower())
                 if p_type in ("select", "status", "multi_select"):
                     conf_type = "tag"

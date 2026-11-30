@@ -172,8 +172,14 @@ class TestInPageLinkRepairer(unittest.TestCase):
             }
         }
 
+        del mock_client.space_key
         conv = NotionToConfluenceConverter()
-        repairer = InPageLinkRepairer(mock_client, notion_token="secret_test", report_path=self.report_path)
+        repairer = InPageLinkRepairer(
+            mock_client,
+            notion_token="secret_test",
+            report_path=self.report_path,
+            space_key="TESTSPACE",
+        )
 
         with patch.object(repairer, "fetch_notion_block", return_value=mock_notion_block):
             result = repairer.repair_pages(root_node=page_node, converter=conv)
@@ -184,6 +190,7 @@ class TestInPageLinkRepairer(unittest.TestCase):
         # Confluence update_page が呼び出されたことの検証
         mock_client.update_page.assert_called_once()
         call_kwargs = mock_client.update_page.call_args[1]
+        self.assertEqual(call_kwargs["space_key"], "TESTSPACE")
         updated_body = call_kwargs["body"]
 
         # リンク側に ac:anchor="4137be77284d80739dcaeedb54b028dd" が設定されていること

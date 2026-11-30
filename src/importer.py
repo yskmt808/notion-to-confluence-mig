@@ -64,6 +64,34 @@ def split_aggregated_rows_evenly(
         idx += size
     return chunks
 
+
+MAX_CONFLUENCE_DB_CREATE_ROWS = 600
+
+
+def _split_database_csv_for_row_limit(
+    csv_body: str,
+    max_rows: int = MAX_CONFLUENCE_DB_CREATE_ROWS,
+) -> Tuple[str, str, int]:
+    """構造化CSVのデータ行数が max_rows を超える場合、スキーマのみCSVとWebUIインポート用純粋CSVに分離する。"""
+    lines = (csv_body or "").splitlines()
+    try:
+        data_start = lines.index("<data>")
+        data_end = lines.index("</data>", data_start + 1)
+    except ValueError:
+        return csv_body, "", 0
+    if data_start + 1 >= data_end:
+        return csv_body, "", 0
+    header_line = lines[data_start + 1]
+    data_rows = lines[data_start + 2 : data_end]
+    row_count = len(data_rows)
+    if row_count <= max_rows:
+        return csv_body, "", row_count
+
+    schema_only_lines = lines[: data_start + 2] + lines[data_end:]
+    schema_only_csv = "\n".join(schema_only_lines) + "\n"
+    plain_import_csv = "\n".join([header_line] + data_rows) + "\n"
+    return schema_only_csv, plain_import_csv, row_count
+
 ATTACHMENT_MIME_MAP = {
     ".pdf": "application/pdf",
     ".ppt": "application/vnd.ms-powerpoint",
@@ -727,8 +755,7 @@ class ConfluenceClient:
         csv_body: str,
     ) -> Dict[str, Any]:
         """Confluence Databases (type: database) を構造化CSVから新規作成する。"""
-        title = NotionToConfluenceConverter._strip_db_emojis(title) or "Untitled Database"
-        if len(title) > 255:
+        if title and len(title) > 255:
             title = title[:252] + "..."
         url = f"{self.base_url}/api/v2/databases"
         payload = {
@@ -3588,10 +3615,9 @@ class ConfluenceImporter:
                 logger.info(f"[DB Triage] Skipping database [{node.title}] (ID: {node.id}) as requested (mode=skip).")
                 return None
 
-            # 重複タイトル解決（絵文字除去後、同名DBが存在する場合に安全にユニークタイトルを採番）
-            sanitized_db_title = NotionToConfluenceConverter._strip_db_emojis(node.title) or "Untitled Database"
+            # 重複タイトル解決（同名DBが存在する場合に安全にユニークタイトルを採番）
             target_title, existing_db = self._resolve_unique_page_title(
-                base_title=sanitized_db_title,
+                base_title=node.title,
                 notion_node_id=node.id,
                 allow_existing_overwrite=overwrite,
                 is_database=True,
@@ -3750,11 +3776,20 @@ class ConfluenceImporter:
                     use_text_title=use_text_title,
                     add_hidden_link_col=is_aggregated_mode,
                 )
+                create_csv_body, overflow_plain_csv, total_data_rows = _split_database_csv_for_row_limit(
+                    csv_body,
+                    max_rows=MAX_CONFLUENCE_DB_CREATE_ROWS,
+                )
 
                 # 3. Confluence Database を新規作成
                 space_id = self.client.get_space_id(self.space_key)
                 if not space_id:
                     raise RuntimeError(f"Could not resolve Confluence Space ID for space key '{self.space_key}'.")
+                if overflow_plain_csv:
+                    logger.warning(
+                        f"Database [{node.title}] has {total_data_rows} rows (> {MAX_CONFLUENCE_DB_CREATE_ROWS}). "
+                        f"Creating schema-only database and attaching WebUI import CSV."
+                    )
                 logger.info(f"Creating native Confluence Database: [{node.title}] under parent {parent_id}")
                 try:
                     with self._get_parent_lock(parent_id):
@@ -3762,11 +3797,45 @@ class ConfluenceImporter:
                             space_id=space_id,
                             title=node.title,
                             parent_id=parent_id,
-                            csv_body=csv_body,
+                            csv_body=create_csv_body,
                         )
                     confluence_page_id = db_res["id"]
                     webui = db_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/database/{confluence_page_id}")
                     confluence_url = f"{self.client.base_url}{webui}"
+                    if overflow_plain_csv:
+                        safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
+                        csv_filename = f"{safe_db_name}_webui_import_{total_data_rows}rows.csv"
+                        csv_bytes = overflow_plain_csv.encode("utf-8")
+                        target_att_page_id = parent_id or agg_page_id
+                        attached_ok = False
+                        if target_att_page_id:
+                            try:
+                                att_res = self.client.upload_attachment(
+                                    target_att_page_id,
+                                    csv_filename,
+                                    csv_bytes,
+                                    mime_type="text/csv",
+                                )
+                                attached_ok = bool(att_res)
+                            except Exception as att_err:
+                                logger.warning(f"Failed to attach WebUI import CSV [{csv_filename}] to page {target_att_page_id}: {att_err}")
+                        if attached_ok:
+                            msg = (
+                                f"Database [{node.title}] ({total_data_rows} rows > {MAX_CONFLUENCE_DB_CREATE_ROWS} API limit): "
+                                f"created schema-only DB (ID: {confluence_page_id}) and attached WebUI import CSV [{csv_filename}] to parent page {target_att_page_id}."
+                            )
+                        else:
+                            os.makedirs("reports", exist_ok=True)
+                            local_csv_path = os.path.join("reports", csv_filename)
+                            with open(local_csv_path, "wb") as lf:
+                                lf.write(csv_bytes)
+                            msg = (
+                                f"Database [{node.title}] ({total_data_rows} rows > {MAX_CONFLUENCE_DB_CREATE_ROWS} API limit): "
+                                f"created schema-only DB (ID: {confluence_page_id}) and saved WebUI import CSV locally at [{local_csv_path}]."
+                            )
+                        logger.warning(msg)
+                        if self.telemetry:
+                            self.telemetry.record_warning(msg)
                 except Exception as e:
                     logger.warning(f"Failed to create native Confluence Database for [{node.title}] ({e}). Falling back to standard Confluence page with overview table.")
                     fallback_body = self.converter.generate_page_content(node)

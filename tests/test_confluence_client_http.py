@@ -572,6 +572,80 @@ class TestDatabaseViews(ClientTestCase):
             self.assertEqual(out, [{"label": "A", "saved_view_id": "v1"}])
 
 
+class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
+    def test_split_database_csv_for_row_limit(self):
+        from src.importer import _split_database_csv_for_row_limit
+
+        header = "<fields>\nf,text,\n</fields>\n<views>\nv,table,\"\",\"\",\"\"\n</views>\n<data>\n名前,詳細リンク\n"
+        rows_600 = "".join(f"r{i},https://example/p#{i}\n" for i in range(600))
+        csv_600 = header + rows_600 + "</data>\n"
+        s_only, plain, cnt = _split_database_csv_for_row_limit(csv_600, max_rows=600)
+        self.assertEqual(cnt, 600)
+        self.assertEqual(plain, "")
+        self.assertEqual(s_only, csv_600)
+
+        rows_601 = "".join(f"r{i},https://example/p#{i}\n" for i in range(601))
+        csv_601 = header + rows_601 + "</data>\n"
+        s_only2, plain2, cnt2 = _split_database_csv_for_row_limit(csv_601, max_rows=600)
+        self.assertEqual(cnt2, 601)
+        self.assertEqual(s_only2, header + "</data>\n")
+        self.assertTrue(plain2.startswith("名前,詳細リンク\nr0,https://example/p#0\n"))
+        self.assertEqual(len(plain2.splitlines()), 602)
+
+    def test_importer_creates_schema_only_db_and_attaches_csv_when_over_limit(self):
+        from src.extractor import PageNode
+        from src.importer import ConfluenceImporter, MAX_CONFLUENCE_DB_CREATE_ROWS
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "sp-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.create_page.return_value = {"id": "agg-1", "_links": {"webui": "/spaces/S/pages/agg-1"}}
+        mock_client.create_database.return_value = {"id": "db-1", "title": "Tasks", "_links": {"webui": "/spaces/S/database/db-1"}}
+        mock_client.upload_attachment.return_value = {"id": "att-1"}
+        mock_client.get_database_entries.return_value = []
+
+        rows = [
+            PageNode(
+                id=f"row-{i}",
+                title=f"Task {i}",
+                node_type="database_row",
+                properties={"名前": {"type": "title", "value": f"Task {i}"}},
+                blocks=[{"id": f"b-{i}", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": f"detail {i}"}]}}],
+            )
+            for i in range(MAX_CONFLUENCE_DB_CREATE_ROWS + 1)
+        ]
+        db_node = PageNode(
+            id="db-root",
+            title="Tasks",
+            node_type="database",
+            properties={"title_column": "名前", "schema": {"名前": {"type": "title"}}},
+            children=rows,
+        )
+
+        imp = ConfluenceImporter("https://example.atlassian.net", "u", "t", "S", individual_db_child_threshold=0)
+        imp.client = mock_client
+        imp._import_node_recursive(db_node, parent_id="parent-99", overwrite=False)
+
+        # create_database は 0件（ヘッダ行のみ）で呼ばれること
+        mock_client.create_database.assert_called_once()
+        sent_csv = mock_client.create_database.call_args.kwargs["csv_body"]
+        data_section = sent_csv.split("<data>\n", 1)[1].split("</data>", 1)[0].splitlines()
+        self.assertEqual(len(data_section), 1)  # ヘッダ行のみ
+
+        # 親ページへ純粋CSV（601行＋分割子ページリンク付き）が添付されること
+        mock_client.upload_attachment.assert_called_once()
+        att_args = mock_client.upload_attachment.call_args
+        self.assertEqual(att_args.args[0], "parent-99")
+        self.assertTrue(att_args.args[1].endswith("_webui_import_601rows.csv"))
+        self.assertEqual(att_args.kwargs["mime_type"], "text/csv")
+        attached_csv = att_args.args[2].decode("utf-8")
+        attached_lines = attached_csv.splitlines()
+        self.assertEqual(len(attached_lines), MAX_CONFLUENCE_DB_CREATE_ROWS + 2)
+        self.assertIn("https://example.atlassian.net/wiki/spaces/S/pages/agg-1#", attached_csv)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -20,10 +20,12 @@ class InPageLinkRepairer:
         confluence_client: ConfluenceClient,
         notion_token: str,
         report_path: str = "reports/inpage_link_repair_candidates.json",
+        space_key: str = "",
     ):
         self.client = confluence_client
         self.notion_token = notion_token.strip()
         self.report_path = report_path
+        self.space_key = (space_key or "").strip()
         self.headers = {
             "Authorization": f"Bearer {self.notion_token}",
             "Notion-Version": "2022-06-28",
@@ -178,13 +180,19 @@ class InPageLinkRepairer:
                     converter.explicit_link_anchors[(p_id, lt)] = anc
                     converter.referenced_anchors.add(anc)
 
-                latest = self.client.get_page_by_id(conf_id, expand="version")
+                latest = self.client.get_page_by_id(conf_id, expand="version,space")
                 if latest:
                     cur_ver = latest.get("version", {}).get("number", 1)
+                    resolved_space_key = (
+                        self.space_key
+                        or (latest.get("space") or {}).get("key", "")
+                        or getattr(self.client, "space_key", "")
+                        or ""
+                    )
                     new_body = converter.generate_page_content(node)
                     self.client.update_page(
                         page_id=conf_id,
-                        space_key=self.client.space_key or "",
+                        space_key=resolved_space_key,
                         title=latest.get("title") or page_title,
                         body=new_body,
                         current_version=cur_ver,

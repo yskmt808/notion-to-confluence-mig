@@ -570,26 +570,19 @@ class MigrationVerifier:
             }
 
         conf_title = db_data.get("title", "")
-        # 1-a. タイトル検証 (240文字制限による切り詰め・絵文字サニタイズ・重複解決サフィックスを考慮)
-        from src.converter import NotionToConfluenceConverter
+        # 1-a. タイトル検証 (240文字制限による切り詰めや重複解決サフィックスを考慮)
         expected_title = node.title
-        sanitized_expected_title = NotionToConfluenceConverter._strip_db_emojis(expected_title) or expected_title
         expected_truncated = expected_title[:237] + "..." if len(expected_title) > 240 else expected_title
-        sanitized_truncated = sanitized_expected_title[:237] + "..." if len(sanitized_expected_title) > 240 else sanitized_expected_title
         is_untitled_match = (
             (not expected_title.strip() or expected_title in ("Untitled Database", "無題のデータベース", "Untitled"))
             and conf_title in ("Untitled Database", "無題のデータベース", "Untitled", "")
         )
-        conf_base = re.sub(r"\s*\(\d+\)$", "", conf_title).strip()
         is_dedup_suffix_match = bool(
-            conf_base == re.sub(r"\s*\(\d+\)$", "", expected_title).strip()
-            or conf_base == re.sub(r"\s*\(\d+\)$", "", sanitized_expected_title).strip()
+            re.sub(r"\s*\(\d+\)$", "", conf_title).strip() == re.sub(r"\s*\(\d+\)$", "", expected_title).strip()
         )
         if (
             conf_title == expected_title
             or conf_title == expected_truncated
-            or conf_title == sanitized_expected_title
-            or conf_title == sanitized_truncated
             or (len(conf_title) >= 237 and expected_title.startswith(conf_title.rstrip(".")))
             or is_untitled_match
             or is_dedup_suffix_match
@@ -697,15 +690,9 @@ class MigrationVerifier:
                             expected_set = {"text"}
                         else:
                             expected_set = expected_conf_type_map.get(n_type)
-                        sanitized_f_name = NotionToConfluenceConverter._sanitize_db_field_name(f_name)
-                        conf_f_name = (
-                            f_name
-                            if f_name in conf_field_types
-                            else (sanitized_f_name if sanitized_f_name in conf_field_types else None)
-                        )
-                        if not expected_set or not conf_f_name:
+                        if not expected_set or f_name not in conf_field_types:
                             continue
-                        actual_type = conf_field_types[conf_f_name]
+                        actual_type = conf_field_types[f_name]
                         if actual_type in expected_set:
                             matched_fields.append(f"{f_name}:{actual_type}")
                         elif (

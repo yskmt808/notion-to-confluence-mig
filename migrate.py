@@ -540,29 +540,21 @@ def find_target_database_nodes(root: PageNode, query: str, title_prefix: Optiona
     if id_matches:
         return id_matches
 
-    # 2. タイトル完全一致（元タイトル / プレフィックス除去後 / 絵文字除去後タイトル）
+    # 2. タイトル完全一致（元タイトル / プレフィックス除去後）
     q_low = q.lower()
-    q_stripped = NotionToConfluenceConverter._strip_db_emojis(q).lower()
     prefix = str(title_prefix or "")
 
     def _candidate_titles(raw_title: str) -> List[str]:
         t = str(raw_title or "").strip()
-        cands = [t]
+        cands = [t.lower()]
         if prefix and t.startswith(prefix):
-            cands.append(t[len(prefix):].strip())
-        expanded: List[str] = []
-        for c in cands:
-            expanded.append(c.lower())
-            s = NotionToConfluenceConverter._strip_db_emojis(c).lower()
-            if s:
-                expanded.append(s)
-        return expanded
+            cands.append(t[len(prefix):].strip().lower())
+        return cands
 
     exact_matches = [
         d
         for d in all_dbs
         if q_low in _candidate_titles(d.title or "")
-        or (q_stripped and q_stripped in _candidate_titles(d.title or ""))
     ]
     if exact_matches:
         return exact_matches
@@ -767,7 +759,7 @@ def run_debug_create_db(
 
     db_node = matches[0]
     conv = NotionToConfluenceConverter()
-    sanitized_title = conv._strip_db_emojis(db_node.title) or "Untitled Database"
+    sanitized_title = db_node.title or "Untitled Database"
     schema = (db_node.properties or {}).get("schema", {})
     views = (db_node.properties or {}).get("views", [])
     rows = getattr(db_node, "children", []) or []
@@ -1919,6 +1911,7 @@ def main():
             repairer = InPageLinkRepairer(
                 confluence_client=importer.client,
                 notion_token=args.notion_token,
+                space_key=conf_space or importer.space_key or "",
             )
             repairer.repair_pages(root_node=tree, converter=importer.converter)
 

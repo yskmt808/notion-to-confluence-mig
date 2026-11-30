@@ -400,6 +400,7 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         mock_repair_cls.assert_called_once_with(
             confluence_client=mock_importer.client,
             notion_token="ntn_repair",
+            space_key="DOCS",
         )
         mock_repair_cls.return_value.repair_pages.assert_called_once_with(
             root_node=root_node,
@@ -786,7 +787,7 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
             "--checkpoint", cp_path,
         ])
         self.assertIn("[DEBUG CREATE DB]", out_dry)
-        self.assertIn("サニタイズ後      : '[DBG] 課題DB'", out_dry)
+        self.assertIn("サニタイズ後      : '[DBG] 🔍 課題DB'", out_dry)
         self.assertIn("DRY RUN", out_dry)
         self.assertFalse(os.path.exists(cp_path))
 
