@@ -1234,6 +1234,7 @@ class ConfluenceImporter:
         self._reserved_titles: Set[str] = set()
         self._node_to_title: Dict[str, str] = {}
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
+        self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
         self.pass2_errors: List[Dict[str, str]] = []
         self.client = ConfluenceClient(url, username, token)
         if self.private_mode:
@@ -2252,6 +2253,7 @@ class ConfluenceImporter:
             self._resolve_and_update_page_links(root_node)
 
             # ページ内アンカー欠落リンクの検知レポートを出力
+            self._flush_pending_db_csv_notices()
             self.save_inpage_repair_candidates()
 
             if self.dashboard:
@@ -2266,6 +2268,56 @@ class ConfluenceImporter:
                 except Exception:
                     pass
             raise
+
+    def _flush_pending_db_csv_notices(self) -> None:
+        """600件超DBのWebUIインポート用CSVを添付したページの本文先頭に、ダウンロードリンク付き案内パネルを追記する。"""
+        with self._lock:
+            items = list(self._pending_db_csv_notices.items())
+            self._pending_db_csv_notices.clear()
+        if not items:
+            return
+
+        from html import escape as _xml_escape
+
+        for page_id, notices in items:
+            try:
+                latest = self.client.get_page_by_id(page_id, expand="version,body.storage,space")
+                if not latest:
+                    continue
+                cur_ver = (latest.get("version") or {}).get("number", 1)
+                cur_title = latest.get("title") or ""
+                cur_body = ((latest.get("body") or {}).get("storage") or {}).get("value") or ""
+                cur_space = ((latest.get("space") or {}).get("key")) or self.space_key
+
+                panel_parts: List[str] = []
+                for n in notices:
+                    fname = str(n.get("filename") or "")
+                    if not fname or fname in cur_body:
+                        continue
+                    db_title = _xml_escape(str(n.get("db_title") or ""))
+                    row_count = int(n.get("rows") or 0)
+                    esc_fname = _xml_escape(fname)
+                    panel_parts.append(
+                        f'<ac:structured-macro ac:name="info"><ac:rich-text-body>'
+                        f"<p><strong>データベース「{db_title}」は API 作成上限（{MAX_CONFLUENCE_DB_CREATE_ROWS}件）を超えるため（{row_count}件）、スキーマのみ作成しました。</strong></p>"
+                        f"<p>Web UI からインポートする CSV ファイルを添付しています: "
+                        f'<ac:link><ri:attachment ri:filename="{esc_fname}" />'
+                        f"<ac:plain-text-link-body><![CDATA[{fname}]]></ac:plain-text-link-body></ac:link></p>"
+                        f"</ac:rich-text-body></ac:structured-macro>"
+                    )
+                if not panel_parts:
+                    continue
+                new_body = "".join(panel_parts) + cur_body
+                self.client.update_page(
+                    page_id=page_id,
+                    space_key=cur_space,
+                    title=cur_title,
+                    body=new_body,
+                    current_version=cur_ver,
+                )
+                logger.info(f"Added WebUI import CSV download notice to page [{cur_title}] (ID: {page_id}, v{cur_ver + 1}).")
+            except Exception as e:
+                logger.warning(f"Failed adding WebUI import CSV notice to page {page_id}: {e}")
 
     def save_inpage_repair_candidates(self, output_path: str = "reports/inpage_link_repair_candidates.json") -> Optional[str]:
         """移行中に検出されたアンカー欠落の可能性のある自ページリンク一覧をJSONレポートとして出力する。"""
@@ -3806,6 +3858,10 @@ class ConfluenceImporter:
                         safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
                         csv_filename = f"{safe_db_name}_webui_import_{total_data_rows}rows.csv"
                         csv_bytes = overflow_plain_csv.encode("utf-8")
+                        os.makedirs("reports", exist_ok=True)
+                        local_csv_path = os.path.join("reports", csv_filename)
+                        with open(local_csv_path, "wb") as lf:
+                            lf.write(csv_bytes)
                         target_att_page_id = parent_id or agg_page_id
                         attached_ok = False
                         if target_att_page_id:
@@ -3820,15 +3876,21 @@ class ConfluenceImporter:
                             except Exception as att_err:
                                 logger.warning(f"Failed to attach WebUI import CSV [{csv_filename}] to page {target_att_page_id}: {att_err}")
                         if attached_ok:
+                            with self._lock:
+                                self._pending_db_csv_notices.setdefault(str(target_att_page_id), []).append(
+                                    {
+                                        "db_title": node.title,
+                                        "filename": csv_filename,
+                                        "rows": total_data_rows,
+                                    }
+                                )
+                            target_page_url = f"{self.client.base_url}/spaces/{self.space_key}/pages/{target_att_page_id}"
                             msg = (
                                 f"Database [{node.title}] ({total_data_rows} rows > {MAX_CONFLUENCE_DB_CREATE_ROWS} API limit): "
-                                f"created schema-only DB (ID: {confluence_page_id}) and attached WebUI import CSV [{csv_filename}] to parent page {target_att_page_id}."
+                                f"created schema-only DB (ID: {confluence_page_id}), attached WebUI import CSV [{csv_filename}] "
+                                f"to {target_page_url}, and saved local copy at [{local_csv_path}]."
                             )
                         else:
-                            os.makedirs("reports", exist_ok=True)
-                            local_csv_path = os.path.join("reports", csv_filename)
-                            with open(local_csv_path, "wb") as lf:
-                                lf.write(csv_bytes)
                             msg = (
                                 f"Database [{node.title}] ({total_data_rows} rows > {MAX_CONFLUENCE_DB_CREATE_ROWS} API limit): "
                                 f"created schema-only DB (ID: {confluence_page_id}) and saved WebUI import CSV locally at [{local_csv_path}]."

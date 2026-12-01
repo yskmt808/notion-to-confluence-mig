@@ -593,6 +593,8 @@ class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
         self.assertEqual(len(plain2.splitlines()), 602)
 
     def test_importer_creates_schema_only_db_and_attaches_csv_when_over_limit(self):
+        import os
+        import tempfile
         from src.extractor import PageNode
         from src.importer import ConfluenceImporter, MAX_CONFLUENCE_DB_CREATE_ROWS
 
@@ -605,6 +607,13 @@ class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
         mock_client.create_database.return_value = {"id": "db-1", "title": "Tasks", "_links": {"webui": "/spaces/S/database/db-1"}}
         mock_client.upload_attachment.return_value = {"id": "att-1"}
         mock_client.get_database_entries.return_value = []
+        mock_client.get_page_by_id.return_value = {
+            "id": "parent-99",
+            "title": "Parent Page",
+            "version": {"number": 2},
+            "body": {"storage": {"value": "<p>existing</p>"}},
+            "space": {"key": "S"},
+        }
 
         rows = [
             PageNode(
@@ -624,9 +633,17 @@ class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
             children=rows,
         )
 
-        imp = ConfluenceImporter("https://example.atlassian.net", "u", "t", "S", individual_db_child_threshold=0)
-        imp.client = mock_client
-        imp._import_node_recursive(db_node, parent_id="parent-99", overwrite=False)
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                os.chdir(tmpdir)
+                imp = ConfluenceImporter("https://example.atlassian.net", "u", "t", "S", individual_db_child_threshold=0)
+                imp.client = mock_client
+                imp._import_node_recursive(db_node, parent_id="parent-99", overwrite=False)
+                imp._flush_pending_db_csv_notices()
+                self.assertTrue(os.path.exists(os.path.join(tmpdir, "reports", "Tasks_webui_import_601rows.csv")))
+            finally:
+                os.chdir(orig_cwd)
 
         # create_database は 0件（ヘッダ行のみ）で呼ばれること
         mock_client.create_database.assert_called_once()
@@ -644,6 +661,13 @@ class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
         attached_lines = attached_csv.splitlines()
         self.assertEqual(len(attached_lines), MAX_CONFLUENCE_DB_CREATE_ROWS + 2)
         self.assertIn("https://example.atlassian.net/wiki/spaces/S/pages/agg-1#", attached_csv)
+
+        # 親ページの本文先頭にダウンロードリンク付きパネルが追記されること
+        mock_client.update_page.assert_called_once()
+        upd_kwargs = mock_client.update_page.call_args.kwargs
+        self.assertEqual(upd_kwargs["page_id"], "parent-99")
+        self.assertIn('<ri:attachment ri:filename="Tasks_webui_import_601rows.csv" />', upd_kwargs["body"])
+        self.assertTrue(upd_kwargs["body"].endswith("<p>existing</p>"))
 
 
 if __name__ == "__main__":
