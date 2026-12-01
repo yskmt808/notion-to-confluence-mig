@@ -1639,50 +1639,61 @@ class HtmlZipExtractor:
         att_match = ATTACHMENT_REF_PATTERN.match(raw_unquoted)
         if att_match:
             ref_uuid = att_match.group(1).replace("-", "").lower()
-            raw_path = att_match.group(2).strip()
+            candidate_raw_paths = [att_match.group(2).strip()]
         else:
-            raw_path = self._strip_url_fragment_and_unquote(src)
-
-        clean_src = raw_path.replace("\\", "/").lstrip("/")
-        if not clean_src:
-            return None
-        cand1 = os.path.normpath(os.path.join(current_dir, clean_src)).replace("\\", "/")
-        cand2 = clean_src
-        basename = os.path.basename(clean_src)
-        nfc_cand1 = unicodedata.normalize("NFC", cand1)
-        nfc_cand2 = unicodedata.normalize("NFC", cand2)
-        nfc_basename = unicodedata.normalize("NFC", basename)
+            no_query = raw_unquoted.split("?", 1)[0].strip()
+            stripped_frag = self._strip_url_fragment_and_unquote(src)
+            candidate_raw_paths = [no_query]
+            if stripped_frag and stripped_frag != no_query:
+                candidate_raw_paths.append(stripped_frag)
 
         name_map = getattr(self, "_name_map", None) or {f.replace("\\", "/"): f for f in zf.namelist()}
         nfc_name_map = {unicodedata.normalize("NFC", k): v for k, v in name_map.items()}
 
-        if cand1 in name_map:
-            return name_map[cand1]
-        if nfc_cand1 in nfc_name_map:
-            return nfc_name_map[nfc_cand1]
-        if cand2 in name_map:
-            return name_map[cand2]
-        if nfc_cand2 in nfc_name_map:
-            return nfc_name_map[nfc_cand2]
+        def _lookup_path(raw_path: str) -> Optional[str]:
+            clean_src = raw_path.replace("\\", "/").lstrip("/")
+            if not clean_src:
+                return None
+            cand1 = os.path.normpath(os.path.join(current_dir, clean_src)).replace("\\", "/")
+            cand2 = clean_src
+            basename = os.path.basename(clean_src)
+            nfc_cand1 = unicodedata.normalize("NFC", cand1)
+            nfc_cand2 = unicodedata.normalize("NFC", cand2)
+            nfc_basename = unicodedata.normalize("NFC", basename)
 
-        # attachment:<uuid>:<filename> の場合、UUIDとファイル名が両方一致するエントリを優先探索
-        if ref_uuid:
+            if cand1 in name_map:
+                return name_map[cand1]
+            if nfc_cand1 in nfc_name_map:
+                return nfc_name_map[nfc_cand1]
+            if cand2 in name_map:
+                return name_map[cand2]
+            if nfc_cand2 in nfc_name_map:
+                return nfc_name_map[nfc_cand2]
+
+            # attachment:<uuid>:<filename> の場合、UUIDとファイル名が両方一致するエントリを優先探索
+            if ref_uuid:
+                for norm_f, orig_f in name_map.items():
+                    nfc_norm_f = unicodedata.normalize("NFC", norm_f)
+                    if (
+                        ref_uuid in nfc_norm_f.replace("-", "").lower()
+                        and (nfc_norm_f.endswith("/" + nfc_basename) or nfc_norm_f == nfc_basename)
+                    ):
+                        return orig_f
+
+            # 末尾一致のフォールバック探索（Unicode NFC/NFD揺れも吸収）
+            for norm_f, orig_f in name_map.items():
+                if norm_f.endswith("/" + basename) or norm_f == basename:
+                    return orig_f
             for norm_f, orig_f in name_map.items():
                 nfc_norm_f = unicodedata.normalize("NFC", norm_f)
-                if (
-                    ref_uuid in nfc_norm_f.replace("-", "").lower()
-                    and (nfc_norm_f.endswith("/" + nfc_basename) or nfc_norm_f == nfc_basename)
-                ):
+                if nfc_norm_f.endswith("/" + nfc_basename) or nfc_norm_f == nfc_basename:
                     return orig_f
+            return None
 
-        # 末尾一致のフォールバック探索（Unicode NFC/NFD揺れも吸収）
-        for norm_f, orig_f in name_map.items():
-            if norm_f.endswith("/" + basename) or norm_f == basename:
-                return orig_f
-        for norm_f, orig_f in name_map.items():
-            nfc_norm_f = unicodedata.normalize("NFC", norm_f)
-            if nfc_norm_f.endswith("/" + nfc_basename) or nfc_norm_f == nfc_basename:
-                return orig_f
+        for cand_raw in candidate_raw_paths:
+            found = _lookup_path(cand_raw)
+            if found:
+                return found
 
         return None
 
@@ -2208,7 +2219,7 @@ class HtmlZipExtractor:
                     att_ref_match.group(2).strip().lower()
                     if att_ref_match
                     else (
-                        self._strip_url_fragment_and_unquote(href).lower()
+                        unquoted_href.split("?", 1)[0].lower()
                         if (href and not str(href).strip().startswith(("http://", "https://")))
                         else urllib.parse.unquote(urllib.parse.urlparse(str(href or "").strip().split("#", 1)[0]).path).lower()
                     )
@@ -2291,10 +2302,13 @@ class HtmlZipExtractor:
                             )
                         else:
                             is_external = src.startswith(("http://", "https://"))
-                            img_filename = unicodedata.normalize("NFC", os.path.basename(self._strip_url_fragment_and_unquote(src)))
                             resolved_path = None
                             if not is_external:
                                 resolved_path = self._resolve_zip_attachment_path(zf, current_dir, src)
+                            if resolved_path:
+                                img_filename = unicodedata.normalize("NFC", os.path.basename(resolved_path))
+                            else:
+                                img_filename = unicodedata.normalize("NFC", os.path.basename(self._strip_url_fragment_and_unquote(src)))
 
                             block_obj = AttachmentBlockDict({
                                 "id": el_id,
@@ -2400,7 +2414,7 @@ class HtmlZipExtractor:
                             resolved_path = self._resolve_zip_attachment_path(zf, current_dir, clean_href)
                             if not resolved_path and display_name and display_name != att_filename:
                                 resolved_path = self._resolve_zip_attachment_path(zf, current_dir, display_name)
-                        if not att_filename and resolved_path:
+                        if resolved_path:
                             att_filename = unicodedata.normalize("NFC", os.path.basename(resolved_path))
                         if not att_filename and display_name:
                             att_filename = unicodedata.normalize("NFC", os.path.basename(display_name))

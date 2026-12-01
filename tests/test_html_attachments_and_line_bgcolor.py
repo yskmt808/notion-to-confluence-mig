@@ -1160,6 +1160,47 @@ class TestHtmlAttachmentsAndLineBgColor(unittest.TestCase):
         png_fb = render_latex_to_png(r"\frac{合計}{件数}")
         self.assertTrue(png_fb.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_embedded_image_path_with_hash_in_middle_resolves_from_zip(self):
+        """埋め込み画像のパス途中に # を含む場合もURLフラグメントと誤認せずZIP内から解決できること"""
+        from src.html_extractor import HtmlZipExtractor
+
+        img1 = b"\x89PNG\r\n\x1a\nimg1"
+        img2 = b"\xff\xd8\xff\xe0img2"
+        img3 = b"\x89PNG\r\n\x1a\nimg3"
+        html = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Hash Image Page</title></head>
+<body><article id="11111111-1111-1111-1111-111111111111" class="page sans">
+<header><h1 class="page-title">Hash Image Page</h1></header>
+<div class="page-body">
+  <figure class="image"><a href="Hash Image Page/画像#1.png"><img src="Hash Image Page/画像#1.png"/></a></figure>
+  <figure class="image"><img src="Hash Image Page/sub#dir/photo#2.jpg"/></figure>
+  <figure class="image"><img src="Hash Image Page/%23encoded%23img.png"/></figure>
+</div>
+</article></body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zpath = os.path.join(tmpdir, "hash_mid.zip")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("Hash Image Page 11111111111111111111111111111111.html", html)
+                zf.writestr("Hash Image Page/画像#1.png", img1)
+                zf.writestr("Hash Image Page/sub#dir/photo#2.jpg", img2)
+                zf.writestr("Hash Image Page/#encoded#img.png", img3)
+
+            tree = HtmlZipExtractor(zpath).extract_tree()
+            imgs = [b for b in tree.blocks if b.get("type") == "image"]
+            self.assertEqual(len(imgs), 3)
+            self.assertEqual(imgs[0].get("_attachment_bytes"), img1)
+            self.assertEqual(imgs[0].get("_attachment_filename"), "画像#1.png")
+            self.assertIsNone(imgs[0].get("_missing_attachment_warning"))
+
+            self.assertEqual(imgs[1].get("_attachment_bytes"), img2)
+            self.assertEqual(imgs[1].get("_attachment_filename"), "photo#2.jpg")
+            self.assertIsNone(imgs[1].get("_missing_attachment_warning"))
+
+            self.assertEqual(imgs[2].get("_attachment_bytes"), img3)
+            self.assertEqual(imgs[2].get("_attachment_filename"), "#encoded#img.png")
+            self.assertIsNone(imgs[2].get("_missing_attachment_warning"))
+
 
 if __name__ == "__main__":
     unittest.main()

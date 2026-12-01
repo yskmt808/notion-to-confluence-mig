@@ -6,6 +6,7 @@ Confluence Storage Format (XHTML) に変換するモジュール。
 import os
 import re
 import html
+import math
 import logging
 import unicodedata
 import urllib.parse
@@ -2181,6 +2182,53 @@ class NotionToConfluenceConverter:
                 return True
         return False
 
+    @staticmethod
+    def _normalize_number_for_csv(val: Any) -> str:
+        """Notion の数値・通貨・パーセント表記を Confluence number カラム用の純粋な有限数値文字列へ正規化する。"""
+        if val is None or val == "" or isinstance(val, bool):
+            return ""
+        if isinstance(val, (int, float)):
+            if not math.isfinite(val):
+                return ""
+            return str(val)
+
+        s_num = unicodedata.normalize("NFKC", str(val)).strip()
+        if not s_num:
+            return ""
+        if re.match(r"^[+-]?(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?$", s_num):
+            return s_num.replace(",", "")
+
+        # 通貨記号・通貨コード・単位・パーセント等を除去して数値部分を取り出す
+        cleaned = re.sub(
+            r"^(?:US\$|JP¥|JPY|USD|EUR|GBP|CNY|KRW|[¥￥$€£₩₹฿₫₱₪₴₦₲₵₡₮₭₯₰₳₶₷₸₺₻₼₽₾₿])\s*",
+            "",
+            s_num,
+            flags=re.IGNORECASE,
+        )
+        # 符号が通貨記号の前にあった場合（例: -¥1,980）も考慮
+        if cleaned == s_num:
+            m_sign_curr = re.match(
+                r"^([+-])\s*(?:US\$|JP¥|JPY|USD|EUR|GBP|CNY|KRW|[¥￥$€£₩₹฿₫₱₪₴₦₲₵₡₮₭₯₰₳₶₷₸₺₻₼₽₾₿])\s*(.+)$",
+                s_num,
+                flags=re.IGNORECASE,
+            )
+            if m_sign_curr:
+                cleaned = f"{m_sign_curr.group(1)}{m_sign_curr.group(2)}"
+
+        cleaned = re.sub(r"\s*(?:円|元|%|JPY|USD|EUR|GBP|CNY|KRW)$", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = cleaned.replace(",", "").replace(" ", "")
+        if re.match(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$", cleaned):
+            try:
+                num_f = float(cleaned)
+                if math.isfinite(num_f):
+                    if "." not in cleaned and not cleaned.startswith("+"):
+                        return str(int(cleaned))
+                    return cleaned.lstrip("+")
+            except ValueError:
+                pass
+        logger.warning(f"Non-numeric value {val!r} in 'number' column; emitting empty cell to avoid Confluence HTTP 400.")
+        return ""
+
     def _format_single_datetime_for_csv(self, raw_val: Any, preserve_time: bool) -> str:
         """単一の日付/日時値を CSV 用文字列（YYYY-MM-DD または YYYY-MM-DD HH:MM）へ整形する。"""
         s_val = str(raw_val).strip()
@@ -2302,12 +2350,7 @@ class NotionToConfluenceConverter:
             return s_val
         elif p_type == "number":
             val = prop.get("value") if prop.get("value") is not None else prop.get("number")
-            if val is None or val == "":
-                return ""
-            s_num = str(val).strip()
-            if re.match(r"^[+-]?(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?$", s_num):
-                return s_num.replace(",", "")
-            return s_num
+            return self._normalize_number_for_csv(val)
         elif p_type in ("people", "created_by", "last_edited_by"):
             users = prop.get("users") or ([prop[p_type]] if isinstance(prop.get(p_type), dict) and prop[p_type] else [])
             if self.user_mapper and self.user_mapper.mappings:

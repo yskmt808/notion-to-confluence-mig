@@ -569,6 +569,50 @@ class TestDatabaseColumnTypeInference(unittest.TestCase):
         self.assertEqual(res["issues"], [])
         self.assertTrue(any("fell back to 'text'" in w for w in res["warnings"]))
 
+    def test_currency_and_formatted_numbers_normalized_for_csv(self):
+        """通貨（円・ドル等）やパーセント表記の number カラム値が純粋な数値文字列へ正規化されること"""
+        conv = NotionToConfluenceConverter()
+        self.assertEqual(conv._normalize_number_for_csv("¥1,980"), "1980")
+        self.assertEqual(conv._normalize_number_for_csv("￥1,000"), "1000")
+        self.assertEqual(conv._normalize_number_for_csv("-¥500"), "-500")
+        self.assertEqual(conv._normalize_number_for_csv("¥-500"), "-500")
+        self.assertEqual(conv._normalize_number_for_csv("1,200円"), "1200")
+        self.assertEqual(conv._normalize_number_for_csv("$1,234.50"), "1234.50")
+        self.assertEqual(conv._normalize_number_for_csv("50%"), "50")
+        self.assertEqual(conv._normalize_number_for_csv("未定"), "")
+
+        db_node = PageNode(
+            id="db-yen",
+            title="同じ名前",
+            node_type="database",
+            properties={
+                "title_column": "名前",
+                "schema": {
+                    "名前": {"type": "title"},
+                    "金額": {"type": "number", "format": "yen"},
+                },
+            },
+            children=[
+                PageNode(
+                    id="r1",
+                    title="Row 1",
+                    node_type="database_row",
+                    properties={"名前": {"type": "title", "value": "Row 1"}, "金額": {"type": "number", "value": "¥1,980"}},
+                ),
+                PageNode(
+                    id="r2",
+                    title="Row 2",
+                    node_type="database_row",
+                    properties={"名前": {"type": "title", "value": "Row 2"}, "金額": {"type": "number", "value": 1000}},
+                ),
+            ],
+        )
+        csv_out = conv.generate_database_csv(db_node, {}, use_text_title=True)
+        self.assertIn("金額,number,number_format:number", csv_out)
+        self.assertIn("Row 1,1980", csv_out)
+        self.assertIn("Row 2,1000", csv_out)
+        self.assertNotIn("¥", csv_out)
+
 
 if __name__ == "__main__":
     unittest.main()
