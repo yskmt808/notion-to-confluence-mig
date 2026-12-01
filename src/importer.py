@@ -72,7 +72,7 @@ def _split_database_csv_for_row_limit(
     csv_body: str,
     max_rows: int = MAX_CONFLUENCE_DB_CREATE_ROWS,
 ) -> Tuple[str, str, int]:
-    """構造化CSVのデータ行数が max_rows を超える場合、スキーマのみCSVとWebUIインポート用純粋CSVに分離する。"""
+    """構造化CSVのデータ行数が max_rows を超える場合、先頭 max_rows 件入りDB作成CSVと残り行のみのWebUI追記用CSVに分離する。"""
     lines = (csv_body or "").splitlines()
     try:
         data_start = lines.index("<data>")
@@ -87,10 +87,12 @@ def _split_database_csv_for_row_limit(
     if row_count <= max_rows:
         return csv_body, "", row_count
 
-    schema_only_lines = lines[: data_start + 2] + lines[data_end:]
-    schema_only_csv = "\n".join(schema_only_lines) + "\n"
-    plain_import_csv = "\n".join([header_line] + data_rows) + "\n"
-    return schema_only_csv, plain_import_csv, row_count
+    head_rows = data_rows[:max_rows]
+    remaining_rows = data_rows[max_rows:]
+    head_csv_lines = lines[: data_start + 2] + head_rows + lines[data_end:]
+    head_csv = "\n".join(head_csv_lines) + "\n"
+    remaining_plain_csv = "\n".join([header_line] + remaining_rows) + "\n"
+    return head_csv, remaining_plain_csv, row_count
 
 ATTACHMENT_MIME_MAP = {
     ".pdf": "application/pdf",
@@ -2296,11 +2298,13 @@ class ConfluenceImporter:
                         continue
                     db_title = _xml_escape(str(n.get("db_title") or ""))
                     row_count = int(n.get("rows") or 0)
+                    rem_count = int(n.get("remaining_rows") or max(0, row_count - MAX_CONFLUENCE_DB_CREATE_ROWS))
                     esc_fname = _xml_escape(fname)
                     panel_parts.append(
                         f'<ac:structured-macro ac:name="info"><ac:rich-text-body>'
-                        f"<p><strong>データベース「{db_title}」は API 作成上限（{MAX_CONFLUENCE_DB_CREATE_ROWS}件）を超えるため（{row_count}件）、スキーマのみ作成しました。</strong></p>"
-                        f"<p>Web UI からインポートする CSV ファイルを添付しています: "
+                        f"<p><strong>データベース「{db_title}」は API 作成上限（{MAX_CONFLUENCE_DB_CREATE_ROWS}件）を超えるため（全{row_count}件）、"
+                        f"先頭 {MAX_CONFLUENCE_DB_CREATE_ROWS} 件で作成しました。</strong></p>"
+                        f"<p>既存レコードがあるため、Web UI から残り {rem_count} 件の CSV ファイルをインポートすると View・カラム型を保持したままレコード追加できます: "
                         f'<ac:link><ri:attachment ri:filename="{esc_fname}" />'
                         f"<ac:plain-text-link-body><![CDATA[{fname}]]></ac:plain-text-link-body></ac:link></p>"
                         f"</ac:rich-text-body></ac:structured-macro>"
@@ -3838,9 +3842,10 @@ class ConfluenceImporter:
                 if not space_id:
                     raise RuntimeError(f"Could not resolve Confluence Space ID for space key '{self.space_key}'.")
                 if overflow_plain_csv:
+                    remaining_data_rows = max(0, total_data_rows - MAX_CONFLUENCE_DB_CREATE_ROWS)
                     logger.warning(
                         f"Database [{node.title}] has {total_data_rows} rows (> {MAX_CONFLUENCE_DB_CREATE_ROWS}). "
-                        f"Creating schema-only database and attaching WebUI import CSV."
+                        f"Creating DB with first {MAX_CONFLUENCE_DB_CREATE_ROWS} rows and attaching remaining {remaining_data_rows} rows CSV."
                     )
                 logger.info(f"Creating native Confluence Database: [{node.title}] under parent {parent_id}")
                 try:
@@ -3855,8 +3860,9 @@ class ConfluenceImporter:
                     webui = db_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/database/{confluence_page_id}")
                     confluence_url = f"{self.client.base_url}{webui}"
                     if overflow_plain_csv:
+                        remaining_data_rows = max(0, total_data_rows - MAX_CONFLUENCE_DB_CREATE_ROWS)
                         safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
-                        csv_filename = f"{safe_db_name}_webui_import_{total_data_rows}rows.csv"
+                        csv_filename = f"{safe_db_name}_webui_import_remaining_{remaining_data_rows}rows.csv"
                         csv_bytes = overflow_plain_csv.encode("utf-8")
                         os.makedirs("reports", exist_ok=True)
                         local_csv_path = os.path.join("reports", csv_filename)
@@ -3882,18 +3888,21 @@ class ConfluenceImporter:
                                         "db_title": node.title,
                                         "filename": csv_filename,
                                         "rows": total_data_rows,
+                                        "remaining_rows": remaining_data_rows,
                                     }
                                 )
                             target_page_url = f"{self.client.base_url}/spaces/{self.space_key}/pages/{target_att_page_id}"
                             msg = (
                                 f"Database [{node.title}] ({total_data_rows} rows > {MAX_CONFLUENCE_DB_CREATE_ROWS} API limit): "
-                                f"created schema-only DB (ID: {confluence_page_id}), attached WebUI import CSV [{csv_filename}] "
-                                f"to {target_page_url}, and saved local copy at [{local_csv_path}]."
+                                f"created DB with first {MAX_CONFLUENCE_DB_CREATE_ROWS} rows (ID: {confluence_page_id}), "
+                                f"attached remaining {remaining_data_rows} rows CSV [{csv_filename}] to {target_page_url}, "
+                                f"and saved local copy at [{local_csv_path}]."
                             )
                         else:
                             msg = (
                                 f"Database [{node.title}] ({total_data_rows} rows > {MAX_CONFLUENCE_DB_CREATE_ROWS} API limit): "
-                                f"created schema-only DB (ID: {confluence_page_id}) and saved WebUI import CSV locally at [{local_csv_path}]."
+                                f"created DB with first {MAX_CONFLUENCE_DB_CREATE_ROWS} rows (ID: {confluence_page_id}) "
+                                f"and saved remaining {remaining_data_rows} rows CSV locally at [{local_csv_path}]."
                             )
                         logger.warning(msg)
                         if self.telemetry:

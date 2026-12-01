@@ -892,6 +892,73 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         self.assertIn("<views> 定義（ビュー/フィルタ/ソート/非表示列等）に原因があります", out2)
         mock_client2.delete_database.assert_called_once_with("tmp-min")
 
+    def test_recover_db_deletes_old_db_reuses_checkpoint_and_recreates(self):
+        """--recover-db が既存チェックポイントの親/子情報を再利用しつつ旧DB削除→再作成→検証まで行うこと"""
+        from unittest.mock import MagicMock, patch
+        import zipfile
+        from src.checkpoint import MigrationCheckpoint
+
+        root_id = "11111111-1111-1111-1111-111111111111"
+        db_id = "22222222-2222-2222-2222-222222222222"
+        zpath = os.path.join(self.tmpdir, "recover_db.zip")
+        root_html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Root</title></head>
+<body><article id="{root_id}" class="page sans"><header><h1 class="page-title">Root</h1></header>
+<div class="page-body"><div class="collection-content" id="v1"><h4 class="collection-title">課題DB</h4></div></div>
+</article></body></html>"""
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr(f"Root {root_id.replace('-', '')}.html", root_html)
+            zf.writestr(f"Root/課題DB {db_id.replace('-', '')}.csv", "名前,メモ\n項目A,テスト\n")
+
+        cp_path = os.path.join(self.tmpdir, "recover_cp.json")
+        cp = MigrationCheckpoint(checkpoint_path=cp_path)
+        cp.record_pass1(root_id, "conf-root-10", "Root", "https://example.atlassian.net/wiki/spaces/DOCS/pages/conf-root-10", "page")
+        cp.record_pass1(db_id, "conf-old-db-99", "課題DB", "https://example.atlassian.net/wiki/spaces/DOCS/database/conf-old-db-99", "database")
+        cp.save(force=True)
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "sp-1"
+        mock_client.get_database_by_title.return_value = None
+        mock_client.delete_database.return_value = True
+        mock_client.create_database.return_value = {
+            "id": "conf-new-db-100",
+            "title": "課題DB",
+            "_links": {"webui": "/spaces/DOCS/database/conf-new-db-100"},
+        }
+        mock_client.get_database_by_id.return_value = {
+            "id": "conf-new-db-100",
+            "title": "課題DB",
+            "parentId": "conf-root-10",
+        }
+        mock_client.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+        mock_client.get_database_entries.return_value = [{"id": "e1"}]
+        mock_client.get_database_fields.return_value = [{"name": "名前", "type": "text"}, {"name": "メモ", "type": "text"}]
+
+        with (
+            patch("src.importer.ConfluenceClient", return_value=mock_client),
+            patch("migrate.validate_api_credentials", return_value=None),
+            patch("src.verifier.requests.get", return_value=MagicMock(ok=True, json=lambda: {"id": "conf-new-db-100", "title": "課題DB", "parentId": "conf-root-10"})),
+        ):
+            out, _ = self._run_main(
+                [
+                    "--zip", zpath,
+                    "--no-dashboard",
+                    "--recover-db", "課題DB",
+                    "--checkpoint", cp_path,
+                ],
+                env=self.CONFLUENCE_ENV,
+            )
+
+        mock_client.delete_database.assert_called_once_with("conf-old-db-99")
+        mock_client.create_database.assert_called_once()
+        self.assertEqual(mock_client.create_database.call_args.kwargs["parent_id"], "conf-root-10")
+        self.assertIn("DBリカバリ完了! ID=conf-new-db-100", out)
+
+        cp_after = MigrationCheckpoint(checkpoint_path=cp_path)
+        cp_after.load()
+        self.assertEqual(cp_after.get_node_info(db_id)["confluence_id"], "conf-new-db-100")
+
 
 if __name__ == "__main__":
     unittest.main()

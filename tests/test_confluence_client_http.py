@@ -586,11 +586,12 @@ class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
 
         rows_601 = "".join(f"r{i},https://example/p#{i}\n" for i in range(601))
         csv_601 = header + rows_601 + "</data>\n"
-        s_only2, plain2, cnt2 = _split_database_csv_for_row_limit(csv_601, max_rows=600)
+        head_csv, rem_csv, cnt2 = _split_database_csv_for_row_limit(csv_601, max_rows=600)
         self.assertEqual(cnt2, 601)
-        self.assertEqual(s_only2, header + "</data>\n")
-        self.assertTrue(plain2.startswith("名前,詳細リンク\nr0,https://example/p#0\n"))
-        self.assertEqual(len(plain2.splitlines()), 602)
+        head_data = head_csv.split("<data>\n", 1)[1].split("</data>", 1)[0].splitlines()
+        self.assertEqual(len(head_data), 601)  # ヘッダ1行 + 先頭600行
+        self.assertTrue(rem_csv.startswith("名前,詳細リンク\nr600,https://example/p#600\n"))
+        self.assertEqual(len(rem_csv.splitlines()), 2)  # ヘッダ1行 + 残り1行
 
     def test_importer_creates_schema_only_db_and_attaches_csv_when_over_limit(self):
         import os
@@ -641,32 +642,32 @@ class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
                 imp.client = mock_client
                 imp._import_node_recursive(db_node, parent_id="parent-99", overwrite=False)
                 imp._flush_pending_db_csv_notices()
-                self.assertTrue(os.path.exists(os.path.join(tmpdir, "reports", "Tasks_webui_import_601rows.csv")))
+                self.assertTrue(os.path.exists(os.path.join(tmpdir, "reports", "Tasks_webui_import_remaining_1rows.csv")))
             finally:
                 os.chdir(orig_cwd)
 
-        # create_database は 0件（ヘッダ行のみ）で呼ばれること
+        # create_database は先頭 600 件入り（ヘッダ1行 + 600行 = 601行）で呼ばれること
         mock_client.create_database.assert_called_once()
         sent_csv = mock_client.create_database.call_args.kwargs["csv_body"]
         data_section = sent_csv.split("<data>\n", 1)[1].split("</data>", 1)[0].splitlines()
-        self.assertEqual(len(data_section), 1)  # ヘッダ行のみ
+        self.assertEqual(len(data_section), MAX_CONFLUENCE_DB_CREATE_ROWS + 1)
 
-        # 親ページへ純粋CSV（601行＋分割子ページリンク付き）が添付されること
+        # 親ページへ残り1行の純粋CSV（分割子ページリンク付き）が添付されること
         mock_client.upload_attachment.assert_called_once()
         att_args = mock_client.upload_attachment.call_args
         self.assertEqual(att_args.args[0], "parent-99")
-        self.assertTrue(att_args.args[1].endswith("_webui_import_601rows.csv"))
+        self.assertTrue(att_args.args[1].endswith("_webui_import_remaining_1rows.csv"))
         self.assertEqual(att_args.kwargs["mime_type"], "text/csv")
         attached_csv = att_args.args[2].decode("utf-8")
         attached_lines = attached_csv.splitlines()
-        self.assertEqual(len(attached_lines), MAX_CONFLUENCE_DB_CREATE_ROWS + 2)
+        self.assertEqual(len(attached_lines), 2)  # ヘッダ1行 + 残り1行
         self.assertIn("https://example.atlassian.net/wiki/spaces/S/pages/agg-1#", attached_csv)
 
         # 親ページの本文先頭にダウンロードリンク付きパネルが追記されること
         mock_client.update_page.assert_called_once()
         upd_kwargs = mock_client.update_page.call_args.kwargs
         self.assertEqual(upd_kwargs["page_id"], "parent-99")
-        self.assertIn('<ri:attachment ri:filename="Tasks_webui_import_601rows.csv" />', upd_kwargs["body"])
+        self.assertIn('<ri:attachment ri:filename="Tasks_webui_import_remaining_1rows.csv" />', upd_kwargs["body"])
         self.assertTrue(upd_kwargs["body"].endswith("<p>existing</p>"))
 
 

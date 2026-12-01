@@ -844,6 +844,120 @@ def run_debug_create_db(
     return 0
 
 
+def _find_parent_node(root: PageNode, target_id: str) -> Optional[PageNode]:
+    """ツリー全体から target_id を直下の子に持つ親ノードを検索する。"""
+    for child in getattr(root, "children", []) or []:
+        if getattr(child, "id", None) == target_id:
+            return root
+        found = _find_parent_node(child, target_id)
+        if found is not None:
+            return found
+    return None
+
+
+def run_recover_db(
+    tree: PageNode,
+    target_query: str,
+    checkpoint: MigrationCheckpoint,
+    telemetry: SanitizedTelemetry,
+    conf_url: str,
+    conf_user: str,
+    conf_token: str,
+    conf_space: str,
+    conf_parent_id: Optional[str] = None,
+    dry_run: bool = False,
+    title_prefix: Optional[str] = None,
+    individual_db_child_threshold: int = 20,
+    db_mode_overrides: Optional[Dict[str, str]] = None,
+    timezone: Optional[Any] = None,
+    user_mapper: Optional[Any] = None,
+    metadata_template: Optional[str] = None,
+    private_mode: bool = False,
+) -> int:
+    """指定した単一DBのみをリカバリ（既存DB削除→チェックポイントの子ページ再利用→再作成→後処理）する。"""
+    from src.importer import ConfluenceImporter
+    from src.verifier import MigrationVerifier
+
+    matches = find_target_database_nodes(tree, target_query, title_prefix=title_prefix)
+    if not matches:
+        print(f"❌ リカバリ対象のDBが見つかりません: {target_query!r}")
+        return 1
+    if len(matches) > 1:
+        print(f"⚠️ 複数のDBが一致しました ({len(matches)} 件)。先頭の1件を対象にします（厳密にはIDを指定してください）:")
+        for idx, d in enumerate(matches, 1):
+            print(f"   {idx}. {d.title!r} (ID: {d.id})")
+
+    db_node = matches[0]
+    parent_node = _find_parent_node(tree, db_node.id)
+    target_parent_id = conf_parent_id
+    if parent_node is not None:
+        p_info = checkpoint.get_node_info(parent_node.id)
+        if p_info and p_info.get("confluence_id"):
+            target_parent_id = str(p_info["confluence_id"])
+
+    old_info = checkpoint.get_node_info(db_node.id)
+    old_conf_id = str(old_info["confluence_id"]) if old_info and old_info.get("confluence_id") else None
+
+    print("\n" + "=" * 60)
+    print("🛠️ [RECOVER DB] 対象データベース リカバリ計画")
+    print("=" * 60)
+    print(f"- Notion ID         : {db_node.id}")
+    print(f"- タイトル          : {db_node.title!r}")
+    print(f"- 親ページID        : {target_parent_id}")
+    print(f"- 既存Confluence DB : {old_conf_id or 'なし (新規作成)'}")
+    print("=" * 60)
+
+    if dry_run:
+        print("💡 --dry-run が指定されているため、削除・再作成はスキップしました。")
+        return 0
+
+    importer = ConfluenceImporter(
+        url=conf_url,
+        username=conf_user,
+        token=conf_token,
+        space_key=conf_space,
+        checkpoint=checkpoint,
+        telemetry=telemetry,
+        timezone=timezone,
+        user_mapper=user_mapper,
+        metadata_template=metadata_template,
+        private_mode=private_mode,
+        individual_db_child_threshold=individual_db_child_threshold,
+        db_mode_overrides=db_mode_overrides or None,
+    )
+
+    if old_conf_id:
+        deleted = importer.client.delete_database(old_conf_id)
+        print(f"🗑️ 旧 Confluence DB 削除試行 (ID: {old_conf_id}) -> {'成功' if deleted else '未存在/スキップ'}")
+    checkpoint.remove_node(db_node.id)
+
+    try:
+        new_conf_id = importer._import_node_recursive(db_node, parent_id=target_parent_id, overwrite=True)
+        importer._flush_pending_db_csv_notices()
+        importer.resolve_pending_database_row_views(tree)
+        checkpoint.save(force=True)
+    except Exception as e:
+        print(f"❌ DBリカバリ失敗: {e}")
+        return 1
+
+    new_info = importer.migration_map.get(db_node.id, {})
+    print(f"✅ DBリカバリ完了! ID={new_conf_id}, URL={new_info.get('url', '')}")
+
+    if new_conf_id:
+        verifier = MigrationVerifier(
+            importer.client,
+            db_mode_overrides=db_mode_overrides or None,
+            individual_db_child_threshold=individual_db_child_threshold,
+        )
+        vres = verifier.verify_database_node(db_node, str(new_conf_id), expected_parent_id=target_parent_id)
+        print(f"🔍 検証結果: [{vres.get('status')}] issues={len(vres.get('issues', []))}, warnings={len(vres.get('warnings', []))}")
+        for w in vres.get("warnings", []):
+            print(f"   ⚠️ {w}")
+        for iss in vres.get("issues", []):
+            print(f"   ❌ {iss}")
+    return 0
+
+
 def print_result_summary(mapping: Dict[str, Dict[str, Any]], result_path: str, show_all: bool = False, verbose: bool = False):
     """移行完了時のページURL一覧をサマライズ表示する。"""
     total = len(mapping)
@@ -1247,6 +1361,12 @@ def main():
         help="--debug-create-db 併用時: レコード0件→ビュー最小化→レコード行の二分探索で失敗原因箇所を自動特定する（作成成功DBは都度自動削除）",
     )
     parser.add_argument(
+        "--recover-db",
+        type=str,
+        default=None,
+        help="特定のDB(タイトルまたはNotion ID)のみを再作成・リカバリする（チェックポイントから子ページを再利用し、対象DBのみ削除→再作成）",
+    )
+    parser.add_argument(
         "--export-worksheet",
         type=str,
         nargs="?",
@@ -1380,6 +1500,9 @@ def main():
                 setup_logger(args.verbose)
             logging.info(f"[Resume] チェックポイントから前回のオプションを自動復元しました: {', '.join(restored_opts)}")
             print(f"   復元された前回オプション: {', '.join(restored_opts)}")
+    elif args.recover_db and os.path.exists(args.checkpoint):
+        if checkpoint.load():
+            print(f"🛠️ チェックポイントを読み込みました (--recover-db): {len(checkpoint.nodes)} 件のノードが記録済み")
 
     # SIGINT/SIGTERM 安全中断ハンドラーの登録 (Task B.7)
     def _on_cancel_checkpoint():
@@ -1641,7 +1764,7 @@ def main():
 
     # テレメトリとチェックポイントにツリー情報を記録
     telemetry.record_tree(tree)
-    if not args.verify_only and not args.debug_create_db:
+    if not args.verify_only and not args.debug_create_db and not args.recover_db:
         checkpoint.source_info = build_checkpoint_source_info(
             args,
             use_zip=use_zip,
@@ -1691,6 +1814,29 @@ def main():
             output_dir=dbg_out_dir,
             title_prefix=title_prefix,
             bisect=args.debug_create_db_bisect,
+        )
+        if rc != 0:
+            sys.exit(rc)
+        return
+
+    if args.recover_db:
+        rc = run_recover_db(
+            tree=tree,
+            target_query=args.recover_db,
+            checkpoint=checkpoint,
+            telemetry=telemetry,
+            conf_url=conf_url,
+            conf_user=conf_user,
+            conf_token=conf_token,
+            conf_space=conf_space,
+            conf_parent_id=conf_parent_id,
+            dry_run=args.dry_run,
+            title_prefix=title_prefix,
+            individual_db_child_threshold=args.individual_db_child_threshold,
+            db_mode_overrides=db_mode_overrides,
+            timezone=resolved_tz,
+            user_mapper=user_mapper,
+            private_mode=private_mode,
         )
         if rc != 0:
             sys.exit(rc)
