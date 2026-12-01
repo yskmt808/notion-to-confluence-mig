@@ -405,6 +405,8 @@ def write_failures_and_warnings_report(
     step2_elapsed: Optional[float] = None,
     step3_elapsed: Optional[float] = None,
     output_dir: str = "reports",
+    confluence_base_url: Optional[str] = None,
+    space_key: Optional[str] = None,
 ) -> str:
     """移行・検証の成功サマリーと全件の失敗・警告リストを日時付きファイル名で出力する（上書き防止）。"""
     os.makedirs(output_dir, exist_ok=True)
@@ -436,10 +438,31 @@ def write_failures_and_warnings_report(
     v_warns = [r for r in v_results if r.get("warnings")]
 
     map_items = list((mapping or {}).values())
+    conf_id_to_url: Dict[str, str] = {}
     type_counts: Dict[str, int] = {}
     for item in map_items:
         nt = str(item.get("node_type") or "other")
         type_counts[nt] = type_counts.get(nt, 0) + 1
+        cid = str(item.get("confluence_id") or "").strip()
+        curl = str(item.get("url") or "").strip()
+        if cid and curl and cid not in conf_id_to_url:
+            conf_id_to_url[cid] = curl
+
+    norm_base = str(confluence_base_url or "").strip().rstrip("/")
+    if norm_base and not norm_base.endswith("/wiki"):
+        norm_base = f"{norm_base}/wiki"
+    norm_space = str(space_key or "").strip()
+
+    def _format_conf_id_link(raw_id: Any) -> str:
+        cid = str(raw_id or "").strip()
+        if not cid:
+            return "(ID: 不明)"
+        url = conf_id_to_url.get(cid, "")
+        if not url and norm_base and norm_space:
+            url = f"{norm_base}/spaces/{norm_space}/pages/{cid}"
+        if url:
+            return f"([{cid}]({url}))"
+        return f"(ID: {cid})"
     type_breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(type_counts.items())) if type_counts else "なし"
 
     timing_parts: List[str] = []
@@ -468,7 +491,7 @@ def write_failures_and_warnings_report(
     lines.append(f"## 1. Step 2 失敗一覧 ({len(p2_errs) + len(tel_errs)} 件)")
     if p2_errs or tel_errs:
         for pe in p2_errs:
-            lines.append(f"- [Pass2] [{pe.get('title')}] (ID: {pe.get('confluence_id')}): {pe.get('error')}")
+            lines.append(f"- [Pass2] [{pe.get('title')}] {_format_conf_id_link(pe.get('confluence_id'))}: {pe.get('error')}")
         for te in tel_errs:
             if isinstance(te, dict):
                 ctx = te.get("context", "")
@@ -491,7 +514,7 @@ def write_failures_and_warnings_report(
     lines.append(f"## 3. 整合性検証 (Step 3) 失敗一覧 ({len(v_fails)} ページ)")
     if v_fails:
         for r in v_fails:
-            lines.append(f"### ❌ [{r.get('status')}] {r.get('title')} (ID: {r.get('page_id')})")
+            lines.append(f"### ❌ [{r.get('status')}] {r.get('title')} {_format_conf_id_link(r.get('page_id'))}")
             for iss in r.get("issues", []):
                 lines.append(f"- ❌ {iss}")
     else:
@@ -501,7 +524,7 @@ def write_failures_and_warnings_report(
     lines.append(f"## 4. 整合性検証 (Step 3) 警告一覧 ({len(v_warns)} ページ)")
     if v_warns:
         for r in v_warns:
-            lines.append(f"### ⚠️ [{r.get('status')}] {r.get('title')} (ID: {r.get('page_id')})")
+            lines.append(f"### ⚠️ [{r.get('status')}] {r.get('title')} {_format_conf_id_link(r.get('page_id'))}")
             for w in r.get("warnings", []):
                 lines.append(f"- ⚠️ {w}")
     else:
@@ -933,6 +956,48 @@ def run_recover_db(
 
     try:
         new_conf_id = importer._import_node_recursive(db_node, parent_id=target_parent_id, overwrite=True)
+        importer.converter.migration_map = importer.migration_map
+
+        # 1. 集約詳細ページ (__details) の DB 戻りリンク・相互リンクを更新
+        if importer._is_aggregated_db(db_node):
+            importer._update_aggregated_detail_page_pass2(db_node)
+
+        # 2. 個別子ページ (database_row) の DB 戻りリンクを更新
+        if new_conf_id and not importer._is_aggregated_db(db_node):
+            db_web_url = f"{importer.client.base_url}/spaces/{importer.space_key}/database/{new_conf_id}"
+            for child in getattr(db_node, "children", []) or []:
+                if child.id in importer.migration_map:
+                    child.parent_db_title = db_node.title
+                    child.parent_db_url = db_web_url
+                    if child.id in checkpoint.nodes:
+                        checkpoint.nodes[child.id]["pass2_done"] = False
+                    importer._resolve_and_update_single_node(child)
+
+        # 3. 親ページおよび対象DBを参照している他ページの埋め込み/リンクを更新
+        db_id_hex = str(db_node.id or "").replace("-", "").lower()
+        affected_pages: List[PageNode] = []
+        seen_aff_ids: Set[str] = set()
+        if parent_node is not None and parent_node.id in importer.migration_map:
+            affected_pages.append(parent_node)
+            seen_aff_ids.add(parent_node.id)
+
+        def _collect_ref_pages(n: PageNode) -> None:
+            if n.id not in seen_aff_ids and n.node_type in ("page", "database_row") and n.id in importer.migration_map:
+                if n.blocks:
+                    ref_ids = importer._extract_referenced_node_ids(n.blocks)
+                    if db_id_hex in ref_ids:
+                        affected_pages.append(n)
+                        seen_aff_ids.add(n.id)
+            for c in getattr(n, "children", []) or []:
+                _collect_ref_pages(c)
+
+        _collect_ref_pages(tree)
+        for p_node in affected_pages:
+            if p_node.id in checkpoint.nodes:
+                checkpoint.nodes[p_node.id]["pass2_done"] = False
+            importer._resolve_and_update_single_node(p_node)
+
+        # 4. 親ページPass2更新後に、600件超DBのCSVダウンロード案内パネルを先頭追記
         importer._flush_pending_db_csv_notices()
         importer.resolve_pending_database_row_views(tree)
         checkpoint.save(force=True)
@@ -1906,6 +1971,8 @@ def main():
             step1_elapsed=step1_elapsed,
             step3_elapsed=step3_elapsed,
             output_dir=args.debug_report_dir,
+            confluence_base_url=conf_url,
+            space_key=conf_space,
         )
         print(f"📝 失敗・警告レポートを出力しました: {issues_report_path}")
         if args.generate_debug_report:
@@ -2141,6 +2208,8 @@ def main():
         step2_elapsed=step2_elapsed,
         step3_elapsed=step3_elapsed,
         output_dir=args.debug_report_dir,
+        confluence_base_url=conf_url,
+        space_key=conf_space,
     )
 
     print("\n==================================================")

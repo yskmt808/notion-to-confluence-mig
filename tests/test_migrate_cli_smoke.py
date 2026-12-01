@@ -723,14 +723,16 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
                 {"status": "WARN", "title": "WarnP", "page_id": "11", "issues": [], "warnings": ["ext link warn"]},
             ],
             mapping={
-                "n1": {"node_type": "page", "confluence_id": "9"},
-                "n2": {"node_type": "database", "confluence_id": "10"},
+                "n1": {"node_type": "page", "confluence_id": "9", "url": "https://example.atlassian.net/wiki/spaces/S/pages/9"},
+                "n2": {"node_type": "database", "confluence_id": "10", "url": "https://example.atlassian.net/wiki/spaces/S/database/10"},
             },
             total_elapsed=12.5,
             step1_elapsed=2.0,
             step2_elapsed=8.0,
             step3_elapsed=2.5,
             output_dir=out_dir,
+            confluence_base_url="https://example.atlassian.net",
+            space_key="S",
         )
         p2 = migrate.write_failures_and_warnings_report(
             finished_at=dt,
@@ -755,6 +757,9 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         self.assertIn("移行中の警告**: 12 件", content)
         self.assertIn("missing body", content)
         self.assertIn("ext link warn", content)
+        self.assertIn("[10](https://example.atlassian.net/wiki/spaces/S/database/10)", content)
+        self.assertIn("[11](https://example.atlassian.net/wiki/spaces/S/pages/11)", content)
+        self.assertIn("[c6](https://example.atlassian.net/wiki/spaces/S/pages/c6)", content)
 
     def test_debug_create_db_dry_run_and_live_mock(self):
         """--debug-create-db で対象DBのみCSV生成・API単発実行でき、チェックポイントを作成しないこと"""
@@ -934,6 +939,13 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         mock_client.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
         mock_client.get_database_entries.return_value = [{"id": "e1"}]
         mock_client.get_database_fields.return_value = [{"name": "名前", "type": "text"}, {"name": "メモ", "type": "text"}]
+        mock_client.get_page_by_id.return_value = {
+            "id": "conf-root-10",
+            "title": "Root",
+            "version": {"number": 1},
+            "body": {"storage": {"value": "<p>old</p>"}},
+            "space": {"key": "DOCS"},
+        }
 
         with (
             patch("src.importer.ConfluenceClient", return_value=mock_client),
@@ -953,6 +965,8 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         mock_client.delete_database.assert_called_once_with("conf-old-db-99")
         mock_client.create_database.assert_called_once()
         self.assertEqual(mock_client.create_database.call_args.kwargs["parent_id"], "conf-root-10")
+        mock_client.update_page.assert_called()
+        self.assertIn("conf-new-db-100", mock_client.update_page.call_args.kwargs["body"])
         self.assertIn("DBリカバリ完了! ID=conf-new-db-100", out)
 
         cp_after = MigrationCheckpoint(checkpoint_path=cp_path)
