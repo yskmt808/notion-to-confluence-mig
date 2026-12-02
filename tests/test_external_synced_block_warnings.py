@@ -1155,6 +1155,48 @@ class TestUnifiedMissingAndUnsupportedWarningsPlanA(unittest.TestCase):
         self.assertIn(f"https://www.notion.so/{db_hex}", warnings_text)
         self.assertIn(f"https://www.notion.so/{page_hex}", warnings_text)
 
+    def test_verify_page_and_db_accept_dedup_suffix_titles(self):
+        """重複名称で (2) 等が付与されたページ・DBでも verify_page_node / verify_database_node がタイトル一致で PASS すること"""
+        mock_confluence = MagicMock()
+        mock_confluence.base_url = "https://example.atlassian.net/wiki"
+        mock_confluence.auth = ("u", "t")
+        mock_confluence.get_page_by_id.return_value = {
+            "id": "9101",
+            "title": "議事録 (2)",
+            "body": {"storage": {"value": "<p>hello</p>"}, "view": {"value": "<p>hello</p>"}},
+            "ancestors": [],
+            "version": {"number": 1},
+        }
+        mock_confluence.get_page_attachments.return_value = []
+        verifier = MigrationVerifier(mock_confluence)
+
+        page_node = PageNode(
+            id="p-dup",
+            title="議事録",
+            node_type="page",
+            blocks=[{"id": "b1", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "hello"}]}}],
+        )
+        res_p = verifier.verify_page_node(page_node, "9101")
+        self.assertEqual(res_p["status"], "PASS")
+        self.assertEqual(res_p["issues"], [])
+
+        long_title = "あ" * 250
+        truncated_dup = long_title[:237] + "... (3)"
+        mock_confluence.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+        mock_confluence.get_database_entries.return_value = []
+        mock_confluence.get_database_fields.return_value = [{"name": "名前", "type": "text"}]
+        db_node = PageNode(
+            id="db-dup",
+            title=long_title,
+            node_type="database",
+            properties={"title_column": "名前", "schema": {"名前": {"type": "title"}}},
+            children=[],
+        )
+        with patch("src.verifier.requests.get", return_value=MagicMock(ok=True, json=lambda: {"id": "d-dup", "title": truncated_dup})):
+            res_db = verifier.verify_database_node(db_node, "d-dup")
+        self.assertEqual(res_db["status"], "PASS")
+        self.assertEqual(res_db["issues"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

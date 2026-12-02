@@ -97,6 +97,25 @@ class TestPageLookup(ClientTestCase):
         self.req.get.side_effect = RuntimeError("boom")
         self.assertEqual(self.client.get_page_attachments("5"), [])
 
+    def test_get_page_attachments_follows_pagination(self):
+        self.req.get.side_effect = [
+            R(200, {
+                "results": [{"title": "a.png"}],
+                "_links": {"next": "/rest/api/content/5/child/attachment?start=1&limit=100"},
+            }),
+            R(200, {
+                "results": [{"title": "b.png"}],
+                "_links": {},
+            }),
+        ]
+        atts = self.client.get_page_attachments("5")
+        self.assertEqual(atts, [{"title": "a.png"}, {"title": "b.png"}])
+        self.assertEqual(self.req.get.call_count, 2)
+        self.assertEqual(
+            self.req.get.call_args_list[1].args[0],
+            f"{BASE}/rest/api/content/5/child/attachment?start=1&limit=100",
+        )
+
     def test_get_database_by_id_v2_then_v1_fallback(self):
         self.req.get.return_value = R(200, {"id": "d1", "v": 2})
         self.assertEqual(self.client.get_database_by_id("d1"), {"id": "d1", "v": 2})
@@ -418,6 +437,12 @@ class TestDatabaseViews(ClientTestCase):
 
     def test_404_is_retried_with_delay_until_available(self):
         self.req.get.side_effect = [R(404), R(404), R(200, {"results": [{"id": "v1"}]})]
+        self.assertEqual(self.client.get_database_views("d1", delay=0.5), [{"id": "v1"}])
+        self.assertEqual(self.sleep.call_count, 2)
+        self.sleep.assert_called_with(0.5)
+
+    def test_429_and_503_are_retried_with_delay_until_available(self):
+        self.req.get.side_effect = [R(429), R(503), R(200, {"results": [{"id": "v1"}]})]
         self.assertEqual(self.client.get_database_views("d1", delay=0.5), [{"id": "v1"}])
         self.assertEqual(self.sleep.call_count, 2)
         self.sleep.assert_called_with(0.5)

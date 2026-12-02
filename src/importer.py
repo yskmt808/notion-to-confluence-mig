@@ -330,15 +330,42 @@ class ConfluenceClient:
         return None
 
     def get_page_attachments(self, page_id: str) -> List[Dict[str, Any]]:
-        """指定されたConfluenceページの添付ファイル一覧を取得する。"""
-        url = f"{self.base_url}/rest/api/content/{page_id}/child/attachment"
+        """指定されたConfluenceページの添付ファイル一覧をページネーション対応で全件取得する。"""
+        base_att_url = f"{self.base_url}/rest/api/content/{page_id}/child/attachment"
+        all_results: List[Dict[str, Any]] = []
+        next_url: Optional[str] = base_att_url
+        visited_urls: Set[str] = set()
+        is_first = True
         try:
-            res = requests.get(url, auth=self.auth, timeout=30)
-            if res.status_code == 200:
-                return res.json().get("results", [])
+            for _ in range(50):
+                if not next_url or next_url in visited_urls:
+                    break
+                visited_urls.add(next_url)
+                if is_first:
+                    res = requests.get(next_url, params={"limit": 100}, auth=self.auth, timeout=30)
+                    is_first = False
+                else:
+                    res = requests.get(next_url, auth=self.auth, timeout=30)
+                if res.status_code != 200:
+                    break
+                data = res.json() or {}
+                page_results = data.get("results") or []
+                if not isinstance(page_results, list):
+                    page_results = []
+                all_results.extend(page_results)
+                next_link = (data.get("_links") or {}).get("next")
+                if next_link and page_results:
+                    if next_link.startswith(("http://", "https://")):
+                        next_url = next_link
+                    elif next_link.startswith(("/rest/", "/api/")) and self.base_url.rstrip("/").endswith("/wiki"):
+                        next_url = f"{self.base_url.rstrip('/')}{next_link}"
+                    else:
+                        next_url = urllib.parse.urljoin(self.base_url, next_link)
+                else:
+                    next_url = None
         except Exception as e:
             logger.warning(f"Failed to get attachments for page {page_id}: {e}")
-        return []
+        return all_results
 
     def move_page_position(self, page_id: str, position: str, target_id: str) -> bool:
         """ページをターゲットページに対して相対配置（before / after / append）で並び替える。"""
@@ -933,19 +960,52 @@ class ConfluenceClient:
         return last_results
 
     def get_database_views(self, database_id: str, retries: int = 3, delay: float = 2.0) -> List[Dict[str, Any]]:
-        """Confluence Databases の定義済みビュー一覧を取得する。"""
-        url = f"{self.base_url}/api/v2/databases/{database_id}/views"
+        """Confluence Databases の定義済みビュー一覧を取得する（一時エラー/反映待ちリトライ・ページネーション対応）。"""
+        base_url = f"{self.base_url}/api/v2/databases/{database_id}/views"
+        retryable_statuses = (404, 409, 429, 500, 502, 503, 504)
         for attempt in range(retries):
             try:
-                res = requests.get(url, auth=self.auth, timeout=15)
-                if res.ok:
-                    results = res.json().get("results") or []
-                    if not isinstance(results, list):
-                        results = []
-                    if results or attempt == retries - 1:
-                        return results
-                elif res.status_code == 404 and attempt < retries - 1:
+                all_results: List[Dict[str, Any]] = []
+                next_url: Optional[str] = base_url
+                visited_urls: Set[str] = set()
+                ok_flag = True
+                last_status: Optional[int] = None
+                for _ in range(20):
+                    if not next_url or next_url in visited_urls:
+                        break
+                    visited_urls.add(next_url)
+                    res = requests.get(next_url, auth=self.auth, timeout=15)
+                    last_status = res.status_code
+                    if not res.ok:
+                        ok_flag = False
+                        break
+                    data = res.json() or {}
+                    page_results = data.get("results") or []
+                    if not isinstance(page_results, list):
+                        page_results = []
+                    all_results.extend(page_results)
+                    next_link = (data.get("_links") or {}).get("next")
+                    if next_link and page_results:
+                        if next_link.startswith(("http://", "https://")):
+                            next_url = next_link
+                        elif next_link.startswith("/api/") and self.base_url.rstrip("/").endswith("/wiki"):
+                            next_url = f"{self.base_url.rstrip('/')}{next_link}"
+                        else:
+                            next_url = urllib.parse.urljoin(self.base_url, next_link)
+                    else:
+                        next_url = None
+
+                if ok_flag:
+                    if all_results or attempt == retries - 1:
+                        return all_results
+                    if attempt < retries - 1:
+                        time.sleep(delay)
+                elif last_status in retryable_statuses and attempt < retries - 1:
+                    logger.warning(f"Retrying get_database_views for {database_id} (HTTP {last_status}, attempt {attempt + 1}/{retries})...")
                     time.sleep(delay)
+                else:
+                    logger.warning(f"Failed to get database views for {database_id}: HTTP {last_status}")
+                    break
             except Exception as e:
                 logger.warning(f"Failed to get database views for {database_id} (attempt {attempt + 1}): {e}")
                 if attempt < retries - 1:

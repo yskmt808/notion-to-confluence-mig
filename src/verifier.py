@@ -48,6 +48,40 @@ class MigrationVerifier:
             kwargs["individual_db_child_threshold"] = self.individual_db_child_threshold
         return resolve_db_migration_mode(node, **kwargs)
 
+    @staticmethod
+    def _is_title_match(expected_title: str, conf_title: str, is_database: bool = False) -> bool:
+        """240文字切り詰め・無題正規化・重複名称サフィックス ' (N)' を考慮してタイトル一致を判定する。"""
+        raw_exp = str(expected_title or "")
+        cleaned_exp = raw_exp.strip().replace("\n", " ").replace("\r", "")
+        actual = str(conf_title or "").strip()
+
+        def _trunc(t: str) -> str:
+            return t[:237] + "..." if len(t) > 240 else t
+
+        exp_variants = {raw_exp, cleaned_exp, _trunc(raw_exp), _trunc(cleaned_exp)}
+        if actual in exp_variants:
+            return True
+        if len(actual) >= 237 and (raw_exp.startswith(actual.rstrip(".")) or cleaned_exp.startswith(actual.rstrip("."))):
+            return True
+
+        actual_base = re.sub(r"\s*\(\d+\)$", "", actual).strip()
+        for ev in exp_variants:
+            ev_base = re.sub(r"\s*\(\d+\)$", "", ev).strip()
+            if actual_base == ev_base:
+                return True
+            if len(actual_base) >= 237 and ev_base.startswith(actual_base.rstrip(".")):
+                return True
+
+        untitled_set = (
+            ("Untitled Database", "無題のデータベース", "Untitled", "")
+            if is_database
+            else ("Untitled", "無題", "")
+        )
+        if not cleaned_exp or cleaned_exp in untitled_set:
+            if actual in untitled_set or actual_base in untitled_set:
+                return True
+        return False
+
     def verify_page_node(
         self,
         node: PageNode,
@@ -76,14 +110,9 @@ class MigrationVerifier:
         view_body = conf_page.get("body", {}).get("view", {}).get("value", "")
         ancestors = conf_page.get("ancestors", [])
 
-        # 2. タイトル検証 (240文字制限による切り詰めやサフィックスを考慮)
+        # 2. タイトル検証 (240文字制限による切り詰めや重複解決サフィックスを考慮)
         expected_title = node.title
-        expected_truncated = expected_title[:237] + "..." if len(expected_title) > 240 else expected_title
-        if (
-            conf_title == expected_title
-            or conf_title == expected_truncated
-            or (len(conf_title) >= 237 and expected_title.startswith(conf_title.rstrip(".")))
-        ):
+        if self._is_title_match(expected_title, conf_title, is_database=False):
             checks_passed.append(f"Title match: '{conf_title}'")
         else:
             issues.append(f"Title mismatch: Expected '{node.title}', got '{conf_title}'")
@@ -571,22 +600,7 @@ class MigrationVerifier:
 
         conf_title = db_data.get("title", "")
         # 1-a. タイトル検証 (240文字制限による切り詰めや重複解決サフィックスを考慮)
-        expected_title = node.title
-        expected_truncated = expected_title[:237] + "..." if len(expected_title) > 240 else expected_title
-        is_untitled_match = (
-            (not expected_title.strip() or expected_title in ("Untitled Database", "無題のデータベース", "Untitled"))
-            and conf_title in ("Untitled Database", "無題のデータベース", "Untitled", "")
-        )
-        is_dedup_suffix_match = bool(
-            re.sub(r"\s*\(\d+\)$", "", conf_title).strip() == re.sub(r"\s*\(\d+\)$", "", expected_title).strip()
-        )
-        if (
-            conf_title == expected_title
-            or conf_title == expected_truncated
-            or (len(conf_title) >= 237 and expected_title.startswith(conf_title.rstrip(".")))
-            or is_untitled_match
-            or is_dedup_suffix_match
-        ):
+        if self._is_title_match(node.title, conf_title, is_database=True):
             checks_passed.append(f"Database title match: '{conf_title}'")
         else:
             issues.append(f"Database title mismatch: Expected '{node.title}', got '{conf_title}'")
