@@ -493,6 +493,40 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual(res, {"id": "99", "title": "Page"})
         self.assertEqual(self.req.get.call_count, 3)
 
+    def test_get_page_by_id_falls_back_to_v2_on_401(self):
+        self.req.get.side_effect = [
+            R(401),
+            R(
+                200,
+                {
+                    "id": "99",
+                    "title": "Page",
+                    "parentId": "10",
+                    "spaceId": "s1",
+                    "version": {"number": 2},
+                    "body": {"storage": {"value": "<p>ok</p>"}},
+                },
+            ),
+        ]
+        res = self.client.get_page_by_id("99", expand="body.storage,version")
+        self.assertEqual(res["id"], "99")
+        self.assertEqual(res["title"], "Page")
+        self.assertEqual(res["body"]["storage"]["value"], "<p>ok</p>")
+        self.assertEqual(res["ancestors"], [{"id": "10"}])
+        self.assertEqual(res["space"]["id"], "s1")
+        self.assertIn("/api/v2/pages/99", self.req.get.call_args_list[1].args[0])
+
+    def test_get_page_attachments_falls_back_to_v2_on_401(self):
+        self.req.get.side_effect = [
+            R(401),
+            R(200, {"results": [{"id": "a1", "title": "img.png"}], "_links": {"next": "/wiki/api/v2/pages/5/attachments?cursor=c2"}}),
+            R(200, {"results": [{"id": "a2", "title": "doc.pdf"}], "_links": {}}),
+        ]
+        res = self.client.get_page_attachments("5")
+        self.assertEqual([a["id"] for a in res], ["a1", "a2"])
+        self.assertIn("/api/v2/pages/5/attachments", self.req.get.call_args_list[1].args[0])
+        self.assertEqual(self.req.get.call_args_list[2].args[0], "https://example.atlassian.net/wiki/api/v2/pages/5/attachments?cursor=c2")
+
     def test_api_url_and_web_url_separation(self):
         from src.importer import ConfluenceImporter
 

@@ -1248,6 +1248,7 @@ def validate_api_credentials(
     conf_user: Optional[str] = None,
     conf_token: Optional[str] = None,
     conf_space: Optional[str] = None,
+    allow_v2_only: bool = False,
 ) -> None:
     """移行開始前に Notion / Confluence API キーの有効性を検証し、無効時はエラー終了する。"""
     if notion_token:
@@ -1319,20 +1320,24 @@ def validate_api_credentials(
                             timeout=15,
                         )
                         if res_v2.ok and res_c.status_code in (401, 403):
+                            if allow_v2_only:
+                                verified = True
+                            else:
+                                print(
+                                    "❌ エラー: Confluence v2 API には接続できましたが、本ツールが必須で使用する "
+                                    f"v1 REST API (/rest/api/content) が HTTP {res_c.status_code} で拒否されました。\n"
+                                    "   スコープ付き API トークンをご利用の場合、Granular スコープに加えて "
+                                    "Classic スコープ（read:confluence-content.all, write:confluence-content, "
+                                    "read:confluence-space.summary, read:confluence-user 等）の付与が必要です。"
+                                )
+                                sys.exit(1)
+                        else:
+                            detail = res_v2.text[:200] if isinstance(getattr(res_v2, "text", None), str) else ""
                             print(
-                                "❌ エラー: Confluence v2 API には接続できましたが、本ツールが必須で使用する "
-                                f"v1 REST API (/rest/api/content) が HTTP {res_c.status_code} で拒否されました。\n"
-                                "   スコープ付き API トークンをご利用の場合、Granular スコープに加えて "
-                                "Classic スコープ（read:confluence-content.all, write:confluence-content, "
-                                "read:confluence-space.summary, read:confluence-user 等）の付与が必要です。"
+                                "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
+                                f"が無効または接続できません (v1 HTTP {res_c.status_code}, v2 HTTP {res_v2.status_code}: {detail})。"
                             )
                             sys.exit(1)
-                        detail = res_v2.text[:200] if isinstance(getattr(res_v2, "text", None), str) else ""
-                        print(
-                            "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
-                            f"が無効または接続できません (v1 HTTP {res_c.status_code}, v2 HTTP {res_v2.status_code}: {detail})。"
-                        )
-                        sys.exit(1)
         except SystemExit:
             raise
         except Exception as e:
@@ -1715,6 +1720,7 @@ def main():
         conf_user=conf_user if need_conf_check else None,
         conf_token=conf_token if need_conf_check else None,
         conf_space=conf_space if need_conf_check else None,
+        allow_v2_only=bool(args.verify_only),
     )
 
     # タイトルプレフィックスの決定 (明示指定時のみ付与)

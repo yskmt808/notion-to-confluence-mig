@@ -334,6 +334,26 @@ class ConfluenceClient:
                     logger.warning(f"Retrying get_page_by_id({page_id}) due to HTTP {res.status_code} (attempt {attempt + 1}/{max_attempts})...")
                     time.sleep(wait_sec)
                     continue
+                if res.status_code in (401, 403):
+                    # スコープ付きAPIトークン等で v1 が 401/403 の場合、v2 /api/v2/pages/{id} へフォールバック
+                    v2_url = f"{self.base_url}/api/v2/pages/{page_id}"
+                    v2_params = {"body-format": "storage"} if "body.storage" in (expand or "") else {}
+                    v2_res = requests.get(v2_url, params=v2_params, auth=self.auth, timeout=30)
+                    if v2_res.status_code == 200:
+                        v2_data = v2_res.json() or {}
+                        parent_id = v2_data.get("parentId")
+                        storage_val = ((v2_data.get("body") or {}).get("storage") or {}).get("value", "")
+                        return {
+                            "id": str(v2_data.get("id") or page_id),
+                            "title": v2_data.get("title", ""),
+                            "version": v2_data.get("version") or {"number": 1},
+                            "ancestors": [{"id": str(parent_id)}] if parent_id else [],
+                            "body": {
+                                "storage": {"value": storage_val},
+                                "view": {"value": ""},
+                            },
+                            "space": {"id": v2_data.get("spaceId", "")},
+                        }
                 if res.status_code != 404:
                     logger.warning(f"Failed to get page {page_id}: HTTP {res.status_code}")
                 return None
@@ -378,6 +398,38 @@ class ConfluenceClient:
                     is_first = False
                 else:
                     res = requests.get(next_url, auth=self.auth, timeout=30)
+                if res.status_code in (401, 403) and not all_results and next_url == base_att_url:
+                    # スコープ付きトークン等で v1 が 401/403 の場合、v2 /api/v2/pages/{id}/attachments へ切り替え
+                    v2_att_url: Optional[str] = f"{self.base_url}/api/v2/pages/{page_id}/attachments"
+                    v2_first = True
+                    v2_visited: Set[str] = set()
+                    for _ in range(50):
+                        if not v2_att_url or v2_att_url in v2_visited:
+                            break
+                        v2_visited.add(v2_att_url)
+                        v2_res = (
+                            requests.get(v2_att_url, params={"limit": 100}, auth=self.auth, timeout=30)
+                            if v2_first
+                            else requests.get(v2_att_url, auth=self.auth, timeout=30)
+                        )
+                        v2_first = False
+                        if v2_res.status_code != 200:
+                            break
+                        v2_data = v2_res.json() or {}
+                        v2_rows = v2_data.get("results") or []
+                        if isinstance(v2_rows, list):
+                            all_results.extend(v2_rows)
+                        v2_next = (v2_data.get("_links") or {}).get("next")
+                        if v2_next and v2_rows:
+                            if v2_next.startswith(("http://", "https://")):
+                                v2_att_url = v2_next
+                            elif v2_next.startswith("/api/") and self.base_url.rstrip("/").endswith("/wiki"):
+                                v2_att_url = f"{self.base_url.rstrip('/')}{v2_next}"
+                            else:
+                                v2_att_url = urllib.parse.urljoin(self.base_url, v2_next)
+                        else:
+                            v2_att_url = None
+                    break
                 if res.status_code != 200:
                     break
                 data = res.json() or {}

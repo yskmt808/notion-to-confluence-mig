@@ -1009,6 +1009,19 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
             )
         self.assertEqual(cm.exception.code, 1)
 
+        # allow_v2_only=True (--verify-only) の場合は v2/spaces 200 で通過すること
+        with (
+            patch("src.importer.ConfluenceClient", return_value=mock_client),
+            patch("requests.get", side_effect=[MagicMock(ok=False, status_code=401), MagicMock(ok=True, status_code=200)]),
+        ):
+            migrate.validate_api_credentials(
+                conf_url="https://api.atlassian.com/ex/confluence/cloud-1/wiki",
+                conf_user="u",
+                conf_token="tok",
+                conf_space="S",
+                allow_v2_only=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
