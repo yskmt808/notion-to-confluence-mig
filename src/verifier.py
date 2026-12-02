@@ -616,7 +616,14 @@ class MigrationVerifier:
         # 2. ビュー設定の比較検証 (Views Comparison)
         conf_views = self.client.get_database_views(confluence_db_id)
         if not conf_views:
-            issues.append(f"No views found in Confluence database {confluence_db_id}.")
+            last_err_map = getattr(self.client, "_last_views_error_status", None)
+            last_err_status = last_err_map.get(confluence_db_id) if isinstance(last_err_map, dict) else None
+            if last_err_status == 413:
+                warnings.append(
+                    f"Could not fetch views for Confluence database {confluence_db_id} due to HTTP 413 (response too large)."
+                )
+            else:
+                issues.append(f"No views found in Confluence database {confluence_db_id}.")
         else:
             view_names = [v.get("name", "") for v in conf_views]
             view_types = {v.get("name", ""): v.get("type", "") for v in conf_views}

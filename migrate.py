@@ -1318,15 +1318,21 @@ def validate_api_credentials(
                             auth=client.auth,
                             timeout=15,
                         )
-                        if res_v2.ok:
-                            verified = True
-                        else:
-                            detail = res_v2.text[:200] if getattr(res_v2, "text", None) else ""
+                        if res_v2.ok and res_c.status_code in (401, 403):
                             print(
-                                "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
-                                f"が無効または接続できません (v1 HTTP {res_c.status_code}, v2 HTTP {res_v2.status_code}: {detail})。"
+                                "❌ エラー: Confluence v2 API には接続できましたが、本ツールが必須で使用する "
+                                f"v1 REST API (/rest/api/content) が HTTP {res_c.status_code} で拒否されました。\n"
+                                "   スコープ付き API トークンをご利用の場合、Granular スコープに加えて "
+                                "Classic スコープ（read:confluence-content.all, write:confluence-content, "
+                                "read:confluence-space.summary, read:confluence-user 等）の付与が必要です。"
                             )
                             sys.exit(1)
+                        detail = res_v2.text[:200] if isinstance(getattr(res_v2, "text", None), str) else ""
+                        print(
+                            "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
+                            f"が無効または接続できません (v1 HTTP {res_c.status_code}, v2 HTTP {res_v2.status_code}: {detail})。"
+                        )
+                        sys.exit(1)
         except SystemExit:
             raise
         except Exception as e:

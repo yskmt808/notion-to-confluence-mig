@@ -994,11 +994,11 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
             )
         mock_client.get_space_id.assert_called_once_with("S")
 
-        # get_space_id も /rest/api/content も失敗する場合は SystemExit(1)
+        # get_space_id も /rest/api/content も失敗する場合（v2/spaces が 200 でも）は SystemExit(1)
         mock_client.get_space_id.return_value = None
         with (
             patch("src.importer.ConfluenceClient", return_value=mock_client),
-            patch("requests.get", return_value=MagicMock(ok=False, status_code=401)),
+            patch("requests.get", side_effect=[MagicMock(ok=False, status_code=401), MagicMock(ok=True, status_code=200)]),
             self.assertRaises(SystemExit) as cm,
         ):
             migrate.validate_api_credentials(

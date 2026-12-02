@@ -239,6 +239,7 @@ class ConfluenceClient:
         self.auth = (username, token)
         self.headers = {"Content-Type": "application/json"}
         self._space_title_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
+        self._last_views_error_status: Dict[str, int] = {}
 
     def get_page_by_title(
         self, space_key: str, title: str, title_prefix: str = "", cql_fallback: bool = False, use_cache: bool = False
@@ -314,9 +315,34 @@ class ConfluenceClient:
     def get_page_by_id(self, page_id: str, expand: str = "version,ancestors") -> Optional[Dict[str, Any]]:
         url = f"{self.base_url}/rest/api/content/{page_id}"
         params = {"expand": expand}
-        res = requests.get(url, params=params, auth=self.auth, timeout=30)
-        if res.status_code == 200:
-            return res.json()
+        retryable_statuses = (429, 500, 502, 503, 504)
+        max_attempts = 4
+        for attempt in range(max_attempts):
+            try:
+                res = requests.get(url, params=params, auth=self.auth, timeout=30)
+                if res.status_code == 200:
+                    return res.json()
+                if res.status_code in retryable_statuses and attempt < max_attempts - 1:
+                    wait_sec = 1.0 * (2 ** attempt)
+                    res_headers = getattr(res, "headers", None)
+                    raw_ra = res_headers.get("Retry-After") if hasattr(res_headers, "get") else None
+                    if raw_ra is not None:
+                        try:
+                            wait_sec = max(wait_sec, min(float(raw_ra), 30.0))
+                        except (TypeError, ValueError):
+                            pass
+                    logger.warning(f"Retrying get_page_by_id({page_id}) due to HTTP {res.status_code} (attempt {attempt + 1}/{max_attempts})...")
+                    time.sleep(wait_sec)
+                    continue
+                if res.status_code != 404:
+                    logger.warning(f"Failed to get page {page_id}: HTTP {res.status_code}")
+                return None
+            except Exception as e:
+                if attempt < max_attempts - 1:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                logger.warning(f"Exception getting page {page_id}: {e}")
+                return None
         return None
 
     def get_database_by_id(self, database_id: str) -> Optional[Dict[str, Any]]:
@@ -966,21 +992,24 @@ class ConfluenceClient:
         return last_results
 
     def get_database_views(self, database_id: str, retries: int = 3, delay: float = 2.0) -> List[Dict[str, Any]]:
-        """Confluence Databases の定義済みビュー一覧を取得する（429バックオフ/413縮小/反映待ちリトライ・ページネーション対応）。"""
+        """Confluence Databases の定義済みビュー一覧を取得する（429バックオフ/413段階縮小/反映待ちリトライ・ページネーション対応）。"""
         base_url = f"{self.base_url}/api/v2/databases/{database_id}/views"
         retryable_statuses = (404, 409, 413, 429, 500, 502, 503, 504)
-        max_attempts = max(retries, 5)  # 429レート制限時は最大5回まで粘り強く再試行
-        use_small_limit = False
+        max_attempts = max(retries, 5)  # 429/413時は最大5回まで粘り強く再試行
+        limit_steps = (None, 25, 5, 1)
+        limit_step_idx = 0
+        self._last_views_error_status.pop(database_id, None)
         attempt = 0
         while attempt < max_attempts:
             try:
                 all_results: List[Dict[str, Any]] = []
-                next_url: Optional[str] = f"{base_url}?limit=25" if use_small_limit else base_url
+                cur_limit = limit_steps[min(limit_step_idx, len(limit_steps) - 1)]
+                next_url: Optional[str] = f"{base_url}?limit={cur_limit}" if cur_limit is not None else base_url
                 visited_urls: Set[str] = set()
                 ok_flag = True
                 last_status: Optional[int] = None
                 last_headers: Dict[str, Any] = {}
-                for _ in range(20):
+                for _ in range(50):
                     if not next_url or next_url in visited_urls:
                         break
                     visited_urls.add(next_url)
@@ -1008,16 +1037,19 @@ class ConfluenceClient:
 
                 if ok_flag:
                     if all_results or attempt >= retries - 1:
+                        self._last_views_error_status.pop(database_id, None)
                         return all_results
                     time.sleep(delay)
                     attempt += 1
                     continue
 
-                is_rate_limit = last_status == 429
-                allowed_limit = max_attempts if is_rate_limit else retries
+                if last_status:
+                    self._last_views_error_status[database_id] = last_status
+                allowed_limit = max_attempts if last_status in (413, 429) else retries
                 if last_status in retryable_statuses and attempt < allowed_limit - 1:
                     if last_status == 413:
-                        use_small_limit = True
+                        if limit_step_idx < len(limit_steps) - 1:
+                            limit_step_idx += 1
                         wait_sec = delay
                     elif last_status == 429:
                         wait_sec = delay * (2 ** attempt)

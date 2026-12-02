@@ -462,10 +462,36 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual(self.sleep.call_args_list[0].args[0], 3.0)
 
     def test_413_retries_with_smaller_limit(self):
-        self.req.get.side_effect = [R(413), R(200, {"results": [{"id": "v1"}]})]
+        self.req.get.side_effect = [R(413), R(413), R(200, {"results": [{"id": "v1"}]})]
         self.assertEqual(self.client.get_database_views("d1", delay=0.5), [{"id": "v1"}])
-        self.assertEqual(self.req.get.call_count, 2)
+        self.assertEqual(self.req.get.call_count, 3)
         self.assertIn("limit=25", self.req.get.call_args_list[1].args[0])
+        self.assertIn("limit=5", self.req.get.call_args_list[2].args[0])
+
+    def test_413_exhausted_records_status_and_verifier_warns_instead_of_fail(self):
+        from src.extractor import PageNode
+        from src.verifier import MigrationVerifier
+
+        self.req.get.return_value = R(413)
+        self.assertEqual(self.client.get_database_views("d1", delay=0.1), [])
+        self.assertEqual(self.client._last_views_error_status.get("d1"), 413)
+
+        db_node = PageNode(id="db-1", title="BigDB", node_type="database", properties={"title_column": "名前", "schema": {"名前": {"type": "title"}}}, children=[])
+        with (
+            patch.object(self.client, "get_database_entries", return_value=[]),
+            patch.object(self.client, "get_database_fields", return_value=[{"name": "名前", "type": "text"}]),
+            patch("src.verifier.requests.get", return_value=R(200, {"id": "d1", "title": "BigDB"})),
+        ):
+            res = MigrationVerifier(self.client).verify_database_node(db_node, "d1")
+        self.assertEqual(res["status"], "WARN")
+        self.assertEqual(res["issues"], [])
+        self.assertTrue(any("HTTP 413" in w for w in res["warnings"]))
+
+    def test_get_page_by_id_retries_429_and_503(self):
+        self.req.get.side_effect = [R(429), R(503), R(200, {"id": "99", "title": "Page"})]
+        res = self.client.get_page_by_id("99")
+        self.assertEqual(res, {"id": "99", "title": "Page"})
+        self.assertEqual(self.req.get.call_count, 3)
 
     def test_api_url_and_web_url_separation(self):
         from src.importer import ConfluenceImporter
