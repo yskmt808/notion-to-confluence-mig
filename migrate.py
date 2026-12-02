@@ -1312,11 +1312,21 @@ def validate_api_credentials(
                     if res_c.ok:
                         verified = True
                     else:
-                        print(
-                            "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
-                            f"が無効または接続できません (HTTP {res_c.status_code})。"
+                        res_v2 = requests.get(
+                            f"{client.base_url}/api/v2/spaces",
+                            params={"limit": 1},
+                            auth=client.auth,
+                            timeout=15,
                         )
-                        sys.exit(1)
+                        if res_v2.ok:
+                            verified = True
+                        else:
+                            detail = res_v2.text[:200] if getattr(res_v2, "text", None) else ""
+                            print(
+                                "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
+                                f"が無効または接続できません (v1 HTTP {res_c.status_code}, v2 HTTP {res_v2.status_code}: {detail})。"
+                            )
+                            sys.exit(1)
         except SystemExit:
             raise
         except Exception as e:
