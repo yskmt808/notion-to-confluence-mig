@@ -693,8 +693,10 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
 
         # 2. 無効な Confluence API キー (通常実行)
         with patch("src.importer.ConfluenceClient") as mock_client_cls, \
+             patch("requests.get", return_value=MagicMock(ok=False, status_code=401)), \
              patch("migrate.MultiZipExtractor") as mock_ext:
             mock_client_cls.return_value.get_current_user.return_value = None
+            mock_client_cls.return_value.get_space_id.return_value = None
             with self.assertRaises(SystemExit) as cm:
                 self._run_main(
                     ["--zip", zpath, "--no-dashboard"],
@@ -972,6 +974,40 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         cp_after = MigrationCheckpoint(checkpoint_path=cp_path)
         cp_after.load()
         self.assertEqual(cp_after.get_node_info(db_id)["confluence_id"], "conf-new-db-100")
+
+    def test_validate_api_credentials_falls_back_to_space_for_scoped_token(self):
+        """read:user:confluence がないスコープ付きトークンでも get_space_id 成功時は認証チェックを通過すること"""
+        from unittest.mock import MagicMock, patch
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://api.atlassian.com/ex/confluence/cloud-1/wiki"
+        mock_client.auth = ("u", "tok")
+        mock_client.get_current_user.return_value = None
+        mock_client.get_space_id.return_value = "65899"
+
+        with patch("src.importer.ConfluenceClient", return_value=mock_client):
+            migrate.validate_api_credentials(
+                conf_url="https://api.atlassian.com/ex/confluence/cloud-1/wiki",
+                conf_user="u",
+                conf_token="tok",
+                conf_space="S",
+            )
+        mock_client.get_space_id.assert_called_once_with("S")
+
+        # get_space_id も /rest/api/content も失敗する場合は SystemExit(1)
+        mock_client.get_space_id.return_value = None
+        with (
+            patch("src.importer.ConfluenceClient", return_value=mock_client),
+            patch("requests.get", return_value=MagicMock(ok=False, status_code=401)),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            migrate.validate_api_credentials(
+                conf_url="https://api.atlassian.com/ex/confluence/cloud-1/wiki",
+                conf_user="u",
+                conf_token="tok",
+                conf_space="S",
+            )
+        self.assertEqual(cm.exception.code, 1)
 
 
 if __name__ == "__main__":

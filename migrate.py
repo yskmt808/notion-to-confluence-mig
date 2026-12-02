@@ -1247,6 +1247,7 @@ def validate_api_credentials(
     conf_url: Optional[str] = None,
     conf_user: Optional[str] = None,
     conf_token: Optional[str] = None,
+    conf_space: Optional[str] = None,
 ) -> None:
     """移行開始前に Notion / Confluence API キーの有効性を検証し、無効時はエラー終了する。"""
     if notion_token:
@@ -1291,16 +1292,31 @@ def validate_api_credentials(
             sys.exit(1)
 
     if conf_url and conf_user and conf_token:
+        import requests
         from src.importer import ConfluenceClient
         try:
             client = ConfluenceClient(conf_url, conf_user, conf_token)
             user_info = client.get_current_user()
             if not user_info:
-                print(
-                    "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
-                    "が無効または接続できません。"
-                )
-                sys.exit(1)
+                # スコープ付きAPIトークンで read:user:confluence が未付与の場合、スペースまたはコンテンツ参照で検証する
+                verified = False
+                if conf_space and client.get_space_id(conf_space):
+                    verified = True
+                if not verified:
+                    res_c = requests.get(
+                        f"{client.base_url}/rest/api/content",
+                        params={"limit": 1},
+                        auth=client.auth,
+                        timeout=15,
+                    )
+                    if res_c.ok:
+                        verified = True
+                    else:
+                        print(
+                            "❌ エラー: Confluence API キー (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) "
+                            f"が無効または接続できません (HTTP {res_c.status_code})。"
+                        )
+                        sys.exit(1)
         except SystemExit:
             raise
         except Exception as e:
@@ -1682,6 +1698,7 @@ def main():
         conf_url=conf_api_url if need_conf_check else None,
         conf_user=conf_user if need_conf_check else None,
         conf_token=conf_token if need_conf_check else None,
+        conf_space=conf_space if need_conf_check else None,
     )
 
     # タイトルプレフィックスの決定 (明示指定時のみ付与)
