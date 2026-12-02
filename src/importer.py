@@ -226,10 +226,16 @@ def render_latex_to_png(expr: str, dpi: int = 300, fontsize: int = 18) -> bytes:
 class ConfluenceClient:
     """Confluence Cloud REST API の直接ラッパー"""
 
-    def __init__(self, base_url: str, username: str, token: str):
+    def __init__(self, base_url: str, username: str, token: str, web_url: Optional[str] = None):
         self.base_url = base_url.strip().rstrip("/")
         if not self.base_url.endswith("/wiki"):
             self.base_url = f"{self.base_url}/wiki"
+        if web_url and str(web_url).strip():
+            self.web_url = str(web_url).strip().rstrip("/")
+            if not self.web_url.endswith("/wiki"):
+                self.web_url = f"{self.web_url}/wiki"
+        else:
+            self.web_url = self.base_url
         self.auth = (username, token)
         self.headers = {"Content-Type": "application/json"}
         self._space_title_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
@@ -960,22 +966,27 @@ class ConfluenceClient:
         return last_results
 
     def get_database_views(self, database_id: str, retries: int = 3, delay: float = 2.0) -> List[Dict[str, Any]]:
-        """Confluence Databases の定義済みビュー一覧を取得する（一時エラー/反映待ちリトライ・ページネーション対応）。"""
+        """Confluence Databases の定義済みビュー一覧を取得する（429バックオフ/413縮小/反映待ちリトライ・ページネーション対応）。"""
         base_url = f"{self.base_url}/api/v2/databases/{database_id}/views"
-        retryable_statuses = (404, 409, 429, 500, 502, 503, 504)
-        for attempt in range(retries):
+        retryable_statuses = (404, 409, 413, 429, 500, 502, 503, 504)
+        max_attempts = max(retries, 5)  # 429レート制限時は最大5回まで粘り強く再試行
+        use_small_limit = False
+        attempt = 0
+        while attempt < max_attempts:
             try:
                 all_results: List[Dict[str, Any]] = []
-                next_url: Optional[str] = base_url
+                next_url: Optional[str] = f"{base_url}?limit=25" if use_small_limit else base_url
                 visited_urls: Set[str] = set()
                 ok_flag = True
                 last_status: Optional[int] = None
+                last_headers: Dict[str, Any] = {}
                 for _ in range(20):
                     if not next_url or next_url in visited_urls:
                         break
                     visited_urls.add(next_url)
                     res = requests.get(next_url, auth=self.auth, timeout=15)
                     last_status = res.status_code
+                    last_headers = getattr(res, "headers", None) or {}
                     if not res.ok:
                         ok_flag = False
                         break
@@ -996,20 +1007,41 @@ class ConfluenceClient:
                         next_url = None
 
                 if ok_flag:
-                    if all_results or attempt == retries - 1:
+                    if all_results or attempt >= retries - 1:
                         return all_results
-                    if attempt < retries - 1:
-                        time.sleep(delay)
-                elif last_status in retryable_statuses and attempt < retries - 1:
-                    logger.warning(f"Retrying get_database_views for {database_id} (HTTP {last_status}, attempt {attempt + 1}/{retries})...")
                     time.sleep(delay)
-                else:
-                    logger.warning(f"Failed to get database views for {database_id}: HTTP {last_status}")
-                    break
+                    attempt += 1
+                    continue
+
+                is_rate_limit = last_status == 429
+                allowed_limit = max_attempts if is_rate_limit else retries
+                if last_status in retryable_statuses and attempt < allowed_limit - 1:
+                    if last_status == 413:
+                        use_small_limit = True
+                        wait_sec = delay
+                    elif last_status == 429:
+                        wait_sec = delay * (2 ** attempt)
+                        raw_ra = last_headers.get("Retry-After") if hasattr(last_headers, "get") else None
+                        if raw_ra is not None:
+                            try:
+                                wait_sec = max(wait_sec, min(float(raw_ra), 30.0))
+                            except (TypeError, ValueError):
+                                pass
+                    else:
+                        wait_sec = delay
+                    logger.warning(f"Retrying get_database_views for {database_id} (HTTP {last_status}, attempt {attempt + 1}/{allowed_limit})...")
+                    time.sleep(wait_sec)
+                    attempt += 1
+                    continue
+                logger.warning(f"Failed to get database views for {database_id}: HTTP {last_status}")
+                break
             except Exception as e:
                 logger.warning(f"Failed to get database views for {database_id} (attempt {attempt + 1}): {e}")
                 if attempt < retries - 1:
                     time.sleep(delay)
+                    attempt += 1
+                    continue
+                break
         return []
 
     def get_database_fields(self, database_id: str) -> List[Dict[str, Any]]:
@@ -1146,11 +1178,16 @@ class ConfluenceClient:
 
         if views_to_create:
             url_get = f"{self.base_url}/api/v2/databases/{database_id}"
-            r_get = requests.get(url_get, auth=self.auth, timeout=15)
-            if r_get.ok:
+            chunk_size = 15
+            for idx in range(0, len(views_to_create), chunk_size):
+                chunk_vals = views_to_create[idx : idx + chunk_size]
+                r_get = requests.get(url_get, auth=self.auth, timeout=15)
+                if not r_get.ok:
+                    logger.warning(f"Failed to fetch database [{database_id}] for grouped views: HTTP {r_get.status_code}")
+                    break
                 cur_version = r_get.json().get("version", {}).get("number", 1)
                 metadata_lines = ["<metadata>"]
-                for val in views_to_create:
+                for val in chunk_vals:
                     vname = f"{group_field}: {val}"
                     metadata_lines.append(f"add_view,{vname},table")
                     metadata_lines.append(f'add_filter,{vname},{group_field},"[\'{group_field}\' {operator} \'{val}\']"')
@@ -1163,13 +1200,14 @@ class ConfluenceClient:
                     "body": {"representation": "csv", "value": csv_body},
                 }
                 r_put = requests.put(url_get, json=payload, auth=self.auth, timeout=30)
-                if r_put.ok:
-                    time.sleep(2)
-                    updated_views = {v["name"]: v for v in self.get_database_views(database_id)}
-                    for val in views_to_create:
-                        vname = f"{group_field}: {val}"
-                        if vname in updated_views:
-                            results.append({"label": val, "saved_view_id": updated_views[vname]["id"]})
+                if not r_put.ok:
+                    logger.warning(f"Failed to create grouped views on database [{database_id}]: HTTP {r_put.status_code} - {r_put.text}")
+            time.sleep(2)
+            updated_views = {v["name"]: v for v in self.get_database_views(database_id)}
+            for val in views_to_create:
+                vname = f"{group_field}: {val}"
+                if vname in updated_views:
+                    results.append({"label": val, "saved_view_id": updated_views[vname]["id"]})
 
         return results
 
@@ -1273,6 +1311,7 @@ class ConfluenceImporter:
         individual_db_child_threshold: int = 0,
         db_mode_overrides: Optional[Dict[str, str]] = None,
         verify_resume_remote: bool = True,
+        api_url: Optional[str] = None,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -1298,7 +1337,7 @@ class ConfluenceImporter:
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
         self.pass2_errors: List[Dict[str, str]] = []
-        self.client = ConfluenceClient(url, username, token)
+        self.client = ConfluenceClient(api_url or url, username, token, web_url=url)
         if self.private_mode:
             current_user = self.client.get_current_user()
             if current_user:
@@ -1314,7 +1353,7 @@ class ConfluenceImporter:
         if self.metadata_template is not None:
             conv_kwargs["metadata_template"] = self.metadata_template
         self.converter = NotionToConfluenceConverter(**conv_kwargs)
-        self.converter.confluence_base_url = self.client.base_url
+        self.converter.confluence_base_url = self.client.web_url
         self.converter.space_key = self.space_key
         self.migration_map: Dict[str, Dict[str, Any]] = {}
 
@@ -1331,6 +1370,11 @@ class ConfluenceImporter:
 
         if external_mapping:
             self._preload_external_mapping(external_mapping)
+
+    def _web_base_url(self) -> str:
+        """ブラウザ表示・リンク生成用の Confluence ベース URL を返す。"""
+        w = getattr(self.client, "web_url", None)
+        return w if isinstance(w, str) and w else self.client.base_url
 
     def _preload_external_mapping(self, external_mapping_paths: Union[str, List[str]]) -> int:
         """先行移行の実行結果マッピングファイル (migration_result.json 等) を読み込み、初期マップへ反映する。"""
@@ -1359,7 +1403,7 @@ class ConfluenceImporter:
                     norm_id = str(nid).replace("-", "").lower()
                     title = ninfo.get("title") or ""
                     conf_id = str(ninfo.get("confluence_id")) if ninfo.get("confluence_id") is not None else ""
-                    url = ninfo.get("url") or (f"{self.client.base_url}/spaces/{self.space_key}/pages/{conf_id}" if conf_id else "")
+                    url = ninfo.get("url") or (f"{self._web_base_url()}/spaces/{self.space_key}/pages/{conf_id}" if conf_id else "")
                     node_type = ninfo.get("node_type", "page")
 
                     entry = {
@@ -1442,7 +1486,7 @@ class ConfluenceImporter:
 
             conf_id = str(found_db.get("id"))
             real_title = found_db.get("title") or candidate_title or "Remote Database"
-            db_url = f"{self.client.base_url}/spaces/{self.space_key}/database/{conf_id}"
+            db_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{conf_id}"
 
             views_list = self.client.get_database_views(conf_id)
             views_dict = {v["name"]: v["id"] for v in views_list if v.get("name") and v.get("id")}
@@ -1522,7 +1566,7 @@ class ConfluenceImporter:
 
             conf_id = str(found_p.get("id"))
             real_title = found_p.get("title") or candidate_title or ""
-            p_url = f"{self.client.base_url}/spaces/{self.space_key}/pages/{conf_id}"
+            p_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{conf_id}"
 
             page_entry = {
                 "confluence_id": conf_id,
@@ -2600,7 +2644,7 @@ class ConfluenceImporter:
             return
 
         db_conf_id = str(db_info["confluence_id"])
-        db_web_url = f"{self.client.base_url}/spaces/{self.space_key}/database/{db_conf_id}"
+        db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{db_conf_id}"
         body_children = [
             c for c in (db_node.children or [])
             if not self.is_empty_database_row(c) and database_row_has_substantive_body(c)
@@ -2968,7 +3012,7 @@ class ConfluenceImporter:
                 entries = self.client.get_database_entries(db_conf_id, expected_count=expected, timeout_sec=25)
                 page_to_entry_map = self._build_page_to_entry_map(entries)
 
-                db_web_url = f"{self.client.base_url}/spaces/{self.space_key}/database/{db_conf_id}"
+                db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{db_conf_id}"
                 resolved_items = []
                 resolved_child_ids = []
                 for child in node.children:
@@ -3166,13 +3210,13 @@ class ConfluenceImporter:
             if self.checkpoint and self.checkpoint.is_pass1_done(agg_node_id) and cached_agg and cached_agg.get("confluence_id"):
                 agg_page_id = str(cached_agg["confluence_id"])
                 agg_page_title = cached_agg.get("title") or base_title
-                agg_page_url = cached_agg.get("url") or f"{self.client.base_url}/spaces/{self.space_key}/pages/{agg_page_id}"
+                agg_page_url = cached_agg.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{agg_page_id}"
             elif is_resume:
                 if not (cached_agg and cached_agg.get("confluence_id")):
                     return None
                 agg_page_id = str(cached_agg["confluence_id"])
                 agg_page_title = cached_agg.get("title") or base_title
-                agg_page_url = cached_agg.get("url") or f"{self.client.base_url}/spaces/{self.space_key}/pages/{agg_page_id}"
+                agg_page_url = cached_agg.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{agg_page_id}"
             else:
                 agg_page_title, existing_agg = self._resolve_unique_page_title(
                     base_title=base_title,
@@ -3192,7 +3236,7 @@ class ConfluenceImporter:
                         )
                     agg_page_id = str(agg_res["id"])
                     agg_webui = agg_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{agg_page_id}")
-                agg_page_url = f"{self.client.base_url}{agg_webui}"
+                agg_page_url = f"{self._web_base_url()}{agg_webui}"
                 if self.checkpoint:
                     self.checkpoint.record_pass1(
                         node_id=agg_node_id,
@@ -3654,7 +3698,7 @@ class ConfluenceImporter:
                 with self._lock:
                     self._reserved_titles.add(saved_title)
                     self._node_to_title[node.id] = saved_title
-                confluence_url = cached.get("url", f"{self.client.base_url}/spaces/{self.space_key}/pages/{confluence_page_id}")
+                confluence_url = cached.get("url", f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}")
                 logger.info(f"[RESUME] Skipping creation for [{node.title}] (already migrated to ID {confluence_page_id})")
                 if self.dashboard:
                     self.dashboard.record_pass1_skip(node.title)
@@ -3671,7 +3715,7 @@ class ConfluenceImporter:
                     self.migration_map[node.id]["views_info"] = cached["views_info"]
 
                 if node.node_type == "database":
-                    resume_db_web_url = f"{self.client.base_url}/spaces/{self.space_key}/database/{confluence_page_id}"
+                    resume_db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"
                     for child in node.children:
                         child.parent_db_title = node.title
                         child.parent_db_url = resume_db_web_url
@@ -3763,7 +3807,7 @@ class ConfluenceImporter:
                 existing_db = None
 
             existing_db_url = (
-                f"{self.client.base_url}/spaces/{self.space_key}/database/{existing_db['id']}"
+                f"{self._web_base_url()}/spaces/{self.space_key}/database/{existing_db['id']}"
                 if existing_db else None
             )
 
@@ -3838,10 +3882,10 @@ class ConfluenceImporter:
                             self.migration_map[child.id] = {
                                 "confluence_id": cid,
                                 "title": child.title,
-                                "url": cached.get("url", f"{self.client.base_url}/spaces/{self.space_key}/pages/{cid}"),
+                                "url": cached.get("url", f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"),
                                 "node_type": child.node_type,
                             }
-                        child_link_map[child.id] = f"{self.client.base_url}/spaces/{self.space_key}/pages/{cid}"
+                        child_link_map[child.id] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
                     else:
                         unmigrated_children.append(child)
 
@@ -3877,13 +3921,13 @@ class ConfluenceImporter:
                     self.dashboard.set_main_task(f"Pass 1: DB子レコード作成中 (DB: [{node.title}], {len(unmigrated_children)} 件)")
                 for c in unmigrated_children:
                     chid, cid = _migrate_child_task(c)
-                    child_link_map[chid] = f"{self.client.base_url}/spaces/{self.space_key}/pages/{cid}"
+                    child_link_map[chid] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
 
             if existing_db:
                 logger.info(f"Reusing existing Confluence Database: [{node.title}] (ID: {existing_db['id']})")
                 confluence_page_id = existing_db["id"]
                 webui = existing_db.get("_links", {}).get("webui", f"/spaces/{self.space_key}/database/{confluence_page_id}")
-                confluence_url = f"{self.client.base_url}{webui}"
+                confluence_url = f"{self._web_base_url()}{webui}"
             else:
                 # 2. Confluence Database 用の構造化CSVを生成
                 csv_body = self.converter.generate_database_csv(
@@ -3918,7 +3962,7 @@ class ConfluenceImporter:
                         )
                     confluence_page_id = db_res["id"]
                     webui = db_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/database/{confluence_page_id}")
-                    confluence_url = f"{self.client.base_url}{webui}"
+                    confluence_url = f"{self._web_base_url()}{webui}"
                     if overflow_plain_csv:
                         remaining_data_rows = max(0, total_data_rows - MAX_CONFLUENCE_DB_CREATE_ROWS)
                         safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
@@ -3951,7 +3995,7 @@ class ConfluenceImporter:
                                         "remaining_rows": remaining_data_rows,
                                     }
                                 )
-                            target_page_url = f"{self.client.base_url}/spaces/{self.space_key}/pages/{target_att_page_id}"
+                            target_page_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{target_att_page_id}"
                             msg = (
                                 f"Database [{node.title}] ({total_data_rows} rows > {MAX_CONFLUENCE_DB_CREATE_ROWS} API limit): "
                                 f"created DB with first {MAX_CONFLUENCE_DB_CREATE_ROWS} rows (ID: {confluence_page_id}), "
@@ -3978,7 +4022,7 @@ class ConfluenceImporter:
                     )
                     confluence_page_id = res["id"]
                     webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
-                    confluence_url = f"{self.client.base_url}{webui}"
+                    confluence_url = f"{self._web_base_url()}{webui}"
 
             if skip_row_pages:
                 self._register_skipped_db_rows(node, confluence_url)
@@ -4160,7 +4204,7 @@ class ConfluenceImporter:
             page_to_entry_map = self._build_page_to_entry_map(entries)
             text_to_entry_map = self._build_text_key_to_entry_map(entries) if is_aggregated_mode else {}
 
-            db_web_url = f"{self.client.base_url}/spaces/{self.space_key}/database/{confluence_page_id}"
+            db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"
 
             indexed_children = []
             pending_children = []
@@ -4263,7 +4307,7 @@ class ConfluenceImporter:
                 parent_id=parent_id,
             )
             webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
-            confluence_url = f"{self.client.base_url}{webui}"
+            confluence_url = f"{self._web_base_url()}{webui}"
 
         else:
             # 新規作成フロー
@@ -4299,7 +4343,7 @@ class ConfluenceImporter:
                 parent_id=parent_id,
             )
             webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
-            confluence_url = f"{self.client.base_url}{webui}"
+            confluence_url = f"{self._web_base_url()}{webui}"
 
         # ページ絵文字アイコンの設定
         if node.icon:
@@ -4503,5 +4547,5 @@ class ConfluenceImporter:
             )
         page_id = res["id"]
         webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{page_id}")
-        page_url = f"{self.client.base_url}{webui}"
+        page_url = f"{self._web_base_url()}{webui}"
         return page_id, page_url

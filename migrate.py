@@ -750,6 +750,7 @@ def run_debug_create_db(
     output_dir: str = "reports",
     title_prefix: Optional[str] = None,
     bisect: bool = False,
+    conf_api_url: Optional[str] = None,
 ) -> int:
     """指定した単一DBのCSV生成とConfluence DB作成APIを実行し、詳細を出力するデバッグ用ランナー。"""
     from src.converter import NotionToConfluenceConverter
@@ -830,7 +831,7 @@ def run_debug_create_db(
         print("💡 --dry-run が指定されているため、Confluence API 呼び出しはスキップしました。")
         return 0
 
-    client = ConfluenceClient(conf_url, conf_user, conf_token)
+    client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
     space_id = client.get_space_id(conf_space)
     if not space_id:
         print(f"❌ Space ID の取得に失敗しました (space_key={conf_space!r})")
@@ -860,7 +861,7 @@ def run_debug_create_db(
     created_id = res.get("id")
     webui = res.get("_links", {}).get("webui", f"/spaces/{conf_space}/database/{created_id}")
     print(f"✅ DB作成成功! ID={created_id}, Title={res.get('title')!r}")
-    print(f"   URL: {client.base_url}{webui}")
+    print(f"   URL: {getattr(client, 'web_url', None) or client.base_url}{webui}")
     if cleanup and created_id:
         ok = client.delete_database(created_id)
         print(f"🧹 クリーンアップ (--debug-create-db-cleanup): delete_database({created_id}) -> {ok}")
@@ -896,6 +897,7 @@ def run_recover_db(
     user_mapper: Optional[Any] = None,
     metadata_template: Optional[str] = None,
     private_mode: bool = False,
+    conf_api_url: Optional[str] = None,
 ) -> int:
     """指定した単一DBのみをリカバリ（既存DB削除→チェックポイントの子ページ再利用→再作成→後処理）する。"""
     from src.importer import ConfluenceImporter
@@ -947,6 +949,7 @@ def run_recover_db(
         private_mode=private_mode,
         individual_db_child_threshold=individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides or None,
+        api_url=conf_api_url,
     )
 
     if old_conf_id:
@@ -964,7 +967,7 @@ def run_recover_db(
 
         # 2. 個別子ページ (database_row) の DB 戻りリンクを更新
         if new_conf_id and not importer._is_aggregated_db(db_node):
-            db_web_url = f"{importer.client.base_url}/spaces/{importer.space_key}/database/{new_conf_id}"
+            db_web_url = f"{importer._web_base_url()}/spaces/{importer.space_key}/database/{new_conf_id}"
             for child in getattr(db_node, "children", []) or []:
                 if child.id in importer.migration_map:
                     child.parent_db_title = db_node.title
@@ -1344,6 +1347,12 @@ def main():
         help="Confluence移行先の親ページID (未指定時は .env の CONFLUENCE_PARENT_PAGE_ID またはスペース直下)",
     )
     parser.add_argument(
+        "--confluence-api-url",
+        type=str,
+        default=None,
+        help="API呼び出し専用のConfluenceベースURL (例: https://api.atlassian.com/ex/confluence/<cloudId>/wiki, 未指定時は環境変数 CONFLUENCE_API_URL または CONFLUENCE_URL)",
+    )
+    parser.add_argument(
         "--no-overwrite",
         action="store_true",
         help="Confluence上に同名ページが存在する場合に上書きせず、連番を付与して新規作成する",
@@ -1648,6 +1657,8 @@ def main():
 
     # 2. Confluence設定の確認
     conf_url = os.getenv("CONFLUENCE_URL")
+    conf_api_url = (args.confluence_api_url or os.getenv("CONFLUENCE_API_URL") or conf_url or "").strip() or None
+    conf_url = (conf_url or conf_api_url or "").strip() or None
     conf_user = os.getenv("CONFLUENCE_USERNAME")
     conf_token = os.getenv("CONFLUENCE_API_TOKEN")
     conf_space = os.getenv("CONFLUENCE_SPACE_KEY")
@@ -1660,7 +1671,7 @@ def main():
         if env_parent and env_parent.strip():
             conf_parent_id = env_parent.strip()
 
-    if not args.dry_run and (not conf_url or not conf_user or not conf_token or not conf_space):
+    if not args.dry_run and (not conf_api_url or not conf_user or not conf_token or not conf_space):
         print("エラー: Confluence の設定 (.env) が不足しています。")
         sys.exit(1)
 
@@ -1668,7 +1679,7 @@ def main():
     need_conf_check = not args.dry_run
     validate_api_credentials(
         notion_token=notion_token if need_notion_check else None,
-        conf_url=conf_url if need_conf_check else None,
+        conf_url=conf_api_url if need_conf_check else None,
         conf_user=conf_user if need_conf_check else None,
         conf_token=conf_token if need_conf_check else None,
     )
@@ -1786,7 +1797,7 @@ def main():
         conf_client = None
         if conf_url and conf_user and conf_token:
             from src.importer import ConfluenceClient
-            conf_client = ConfluenceClient(conf_url, conf_user, conf_token)
+            conf_client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
         count = UserMappingManager.export_template(
             output_path=args.export_user_mapping,
             tree_node=tree,
@@ -1879,6 +1890,7 @@ def main():
             output_dir=dbg_out_dir,
             title_prefix=title_prefix,
             bisect=args.debug_create_db_bisect,
+            conf_api_url=conf_api_url,
         )
         if rc != 0:
             sys.exit(rc)
@@ -1902,6 +1914,7 @@ def main():
             timezone=resolved_tz,
             user_mapper=user_mapper,
             private_mode=private_mode,
+            conf_api_url=conf_api_url,
         )
         if rc != 0:
             sys.exit(rc)
@@ -1951,7 +1964,7 @@ def main():
 
     if args.verify_only:
         from src.importer import ConfluenceClient
-        verify_client = ConfluenceClient(conf_url, conf_user, conf_token)
+        verify_client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
         mapping = checkpoint.get_migration_map()
         if not mapping:
             print("⚠️ 警告: チェックポイントに検証対象の移行済みノードが記録されていません。")
@@ -2022,6 +2035,7 @@ def main():
         individual_db_child_threshold=args.individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
         verify_resume_remote=not (args.resume and args.no_verify),
+        api_url=conf_api_url,
     )
 
     def _safe_mark_interrupted():

@@ -447,6 +447,41 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual(self.sleep.call_count, 2)
         self.sleep.assert_called_with(0.5)
 
+    def test_429_retries_beyond_3_attempts_with_backoff_and_retry_after(self):
+        r1 = R(429)
+        r1.headers = {"Retry-After": "3"}
+        self.req.get.side_effect = [
+            r1,
+            R(429),
+            R(429),
+            R(200, {"results": [{"id": "v1"}]}),
+        ]
+        self.assertEqual(self.client.get_database_views("d1", delay=0.5), [{"id": "v1"}])
+        self.assertEqual(self.req.get.call_count, 4)
+        self.assertEqual(self.sleep.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list[0].args[0], 3.0)
+
+    def test_413_retries_with_smaller_limit(self):
+        self.req.get.side_effect = [R(413), R(200, {"results": [{"id": "v1"}]})]
+        self.assertEqual(self.client.get_database_views("d1", delay=0.5), [{"id": "v1"}])
+        self.assertEqual(self.req.get.call_count, 2)
+        self.assertIn("limit=25", self.req.get.call_args_list[1].args[0])
+
+    def test_api_url_and_web_url_separation(self):
+        from src.importer import ConfluenceImporter
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net",
+            username="u",
+            token="t",
+            space_key="S",
+            api_url="https://api.atlassian.com/ex/confluence/cloud-123/wiki",
+        )
+        self.assertEqual(imp.client.base_url, "https://api.atlassian.com/ex/confluence/cloud-123/wiki")
+        self.assertEqual(imp.client.web_url, "https://example.atlassian.net/wiki")
+        self.assertEqual(imp.converter.confluence_base_url, "https://example.atlassian.net/wiki")
+        self.assertEqual(imp._web_base_url(), "https://example.atlassian.net/wiki")
+
     def test_exceptions_exhaust_retries_and_return_empty(self):
         self.req.get.side_effect = RuntimeError("net")
         self.assertEqual(self.client.get_database_views("d1"), [])
