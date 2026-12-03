@@ -1192,10 +1192,17 @@ class ConfluenceClient:
                     time.sleep(wait_sec)
                     attempt += 1
                     continue
-                logger.warning(
-                    f"Failed to get database views for {database_id}: HTTP {last_status}"
-                    + (f" - {last_body}" if last_body else "")
-                )
+                if last_status == 404:
+                    logger.info(
+                        f"No views returned for database {database_id} (HTTP 404"
+                        + (f" - {last_body}" if last_body else "")
+                        + "; treating as default view only)."
+                    )
+                else:
+                    logger.warning(
+                        f"Failed to get database views for {database_id}: HTTP {last_status}"
+                        + (f" - {last_body}" if last_body else "")
+                    )
                 break
             except Exception as e:
                 logger.warning(f"Failed to get database views for {database_id} (attempt {attempt + 1}): {e}")
@@ -1956,6 +1963,7 @@ class ConfluenceImporter:
                     "needs_gallery": False,
                     "group_by_fields": set(),
                     "requested_contexts": set(),
+                    "embedded_views": [],
                 }
             return reqs[db_norm_id]
 
@@ -2023,6 +2031,10 @@ class ConfluenceImporter:
                             gb_prop = gb.get("property_name") if isinstance(gb, dict) else None
                             if v_name:
                                 r["requested_contexts"].add(v_name)
+                                if v_type != "board" and "ボード" not in v_name and "board" not in v_name.lower() and "カンバン" not in v_name:
+                                    ev_layout = "gallery" if (v_type == "gallery" or "ギャラリー" in v_name or "gallery" in v_name.lower()) else "table"
+                                    if not any(ev["name"] == v_name for ev in r["embedded_views"]):
+                                        r["embedded_views"].append({"name": v_name, "layout": ev_layout})
                             if v_type == "board" or "ボード" in v_name or "board" in v_name.lower() or "カンバン" in v_name:
                                 r["needs_board"] = True
                                 if gb_prop:
@@ -4186,11 +4198,26 @@ class ConfluenceImporter:
                 confluence_url = f"{self._web_base_url()}{webui}"
             else:
                 # 2. Confluence Database 用の構造化CSVを生成
+                extra_views_for_create: List[Dict[str, Any]] = []
+                for c_title in (getattr(node, "_consolidated_source_titles", None) or []):
+                    extra_views_for_create.append({"name": c_title, "layout": "table"})
+                db_req_for_create = getattr(self, "_db_view_requirements", {}).get(node.id.replace("-", "").lower(), {})
+                if db_req_for_create.get("needs_gallery"):
+                    extra_views_for_create.append({"name": "ギャラリービュー", "layout": "gallery"})
+                for ev in (db_req_for_create.get("embedded_views") or []):
+                    if isinstance(ev, dict) and ev.get("name"):
+                        extra_views_for_create.append(ev)
+
+                csv_kwargs: Dict[str, Any] = {
+                    "use_text_title": use_text_title,
+                    "add_hidden_link_col": is_aggregated_mode,
+                }
+                if extra_views_for_create:
+                    csv_kwargs["extra_views"] = extra_views_for_create
                 csv_body = self.converter.generate_database_csv(
                     node,
                     child_link_map,
-                    use_text_title=use_text_title,
-                    add_hidden_link_col=is_aggregated_mode,
+                    **csv_kwargs,
                 )
                 create_csv_body, overflow_plain_csv, total_data_rows = _split_database_csv_for_row_limit(
                     csv_body,

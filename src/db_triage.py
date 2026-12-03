@@ -467,6 +467,13 @@ def apply_db_consolidations(
 
         merged_rows = [winning_rows[k][0] for k in key_order]
         target_db.children = merged_rows + non_row_children
+        target_db._consolidated_source_titles = list(
+            dict.fromkeys(
+                (getattr(db_by_norm[s], "title", "") or "").strip()
+                for s in src_nids
+                if (getattr(db_by_norm[s], "title", "") or "").strip()
+            )
+        )
 
     return resolved_map, row_alias_map
 

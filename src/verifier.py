@@ -624,6 +624,16 @@ class MigrationVerifier:
                 warnings.append(
                     f"Could not fetch views for Confluence database {confluence_db_id} due to HTTP 413 (response too large)."
                 )
+            elif last_err_status == 404:
+                expects_board, expects_gallery, expects_filtered = self._compute_expected_db_views(node)
+                if expects_board or expects_gallery or expects_filtered:
+                    warnings.append(
+                        f"Could not fetch views for Confluence database {confluence_db_id} (HTTP 404)."
+                    )
+                else:
+                    checks_passed.append(
+                        f"Confluence database {confluence_db_id} uses default view (views endpoint returned HTTP 404)."
+                    )
             else:
                 issues.append(f"No views found in Confluence database {confluence_db_id}.")
         else:

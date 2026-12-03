@@ -2476,6 +2476,7 @@ class NotionToConfluenceConverter:
         page_link_map: Dict[str, str],
         use_text_title: bool = False,
         add_hidden_link_col: bool = False,
+        extra_views: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """Confluence Databases (type: database) 用の構造化CSV (<fields>, <views>, <data>) を生成する。"""
         schema = db_node.properties.get("schema", {})
@@ -2638,8 +2639,29 @@ class NotionToConfluenceConverter:
             "<views>",
             "view_name,layout,filters,sorts,hidden_fields",
             f'すべてのデータ,table,"","",{hidden_fields_cell}',
-            "</views>",
         ]
+        seen_view_names = {"すべてのデータ"}
+        for ev in (extra_views or []):
+            if not isinstance(ev, dict):
+                continue
+            ev_name = str(ev.get("name") or "").strip()
+            if not ev_name or ev_name in seen_view_names:
+                continue
+            seen_view_names.add(ev_name)
+            ev_layout = str(ev.get("layout") or "table").strip().lower()
+            if ev_layout not in ("table", "gallery", "card"):
+                ev_layout = "table"
+            ev_filters = self._escape_csv_cell(str(ev.get("filters") or ""))
+            ev_sorts = self._escape_csv_cell(str(ev.get("sorts") or ""))
+            ev_hidden = ev.get("hidden_fields")
+            if isinstance(ev_hidden, list):
+                ev_hidden_cell = f'"{",".join(str(x) for x in ev_hidden)}"' if ev_hidden else '""'
+            else:
+                ev_hidden_cell = hidden_fields_cell
+            view_lines.append(
+                f"{self._escape_csv_cell(ev_name)},{ev_layout},{ev_filters},{ev_sorts},{ev_hidden_cell}"
+            )
+        view_lines.append("</views>")
 
         header_cols = [f[0] for f in fields]
         data_lines = [

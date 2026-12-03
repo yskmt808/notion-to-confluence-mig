@@ -506,6 +506,51 @@ class TestDbTriage(unittest.TestCase):
         self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/conf-db-1?savedViewId=v-b", html_out)
         self.assertIn('data-card-appearance="embed"', html_out)
 
+    def test_generate_database_csv_includes_extra_views_for_creation_without_put(self):
+        """POST /api/v2/databases 用のCSVに埋め込みビュー・統合元ビューを含められること"""
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        db = PageNode(
+            id="db-extra-views",
+            title="MasterDB",
+            node_type="database",
+            children=[_row("r1", "Row1")],
+        )
+        csv_body = conv.generate_database_csv(
+            db,
+            {"r1": "https://example.atlassian.net/wiki/spaces/S/pages/101"},
+            use_text_title=True,
+            extra_views=[
+                {"name": "別名B", "layout": "table"},
+                {"name": "別名B", "layout": "table"},  # 重複は除外
+                {"name": "ギャラリービュー", "layout": "gallery"},
+            ],
+        )
+        self.assertIn('すべてのデータ,table,"","",', csv_body)
+        self.assertIn('別名B,table,"","",', csv_body)
+        self.assertIn('ギャラリービュー,gallery,"","",', csv_body)
+        self.assertEqual(csv_body.count("別名B,table"), 1)
+
+    def test_verifier_treats_404_on_views_as_default_view_when_no_extra_views_expected(self):
+        """view未定義等で /views が404を返す場合、追加ビュー不要なDBはFAILではなくPASS扱いになること"""
+        from unittest.mock import MagicMock, patch
+        from src.verifier import MigrationVerifier
+
+        client = MagicMock()
+        client.base_url = "https://example.atlassian.net/wiki"
+        client.auth = ("u", "t")
+        client.get_database_views.return_value = []
+        client._last_views_error_status = {"d-404": 404}
+        client.get_database_entries.return_value = []
+        client.get_database_fields.return_value = [{"name": "名前", "type": "text"}]
+
+        db = PageNode(id="n-db", title="SimpleDB", node_type="database", properties={"title_column": "名前", "schema": {"名前": {"type": "text"}}})
+        with patch("src.verifier.requests.get", return_value=MagicMock(ok=True, status_code=200, json=lambda: {"id": "d-404", "title": "SimpleDB"})):
+            res = MigrationVerifier(client).verify_database_node(db, "d-404")
+        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["issues"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
