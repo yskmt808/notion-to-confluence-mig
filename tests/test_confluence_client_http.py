@@ -587,6 +587,23 @@ class TestDatabaseViews(ClientTestCase):
             "https://api.atlassian.com/ex/confluence/cloud-123/wiki/api/v2/databases/d1/entries?cursor=c2",
         )
 
+    def test_set_page_emoji_falls_back_to_v2_and_caches(self):
+        self.req.get.side_effect = [
+            R(401),  # v1 GET emoji-title-published -> 401
+            R(200, {"results": []}),  # v2 GET emoji-title-published
+            R(200, {"results": [{"id": "p-draft", "key": "emoji-title-draft", "version": {"number": 1}}]}),  # v2 GET draft (直接v2)
+        ]
+        self.req.post.return_value = R(201, {"id": "p-pub"})
+        self.req.put.return_value = R(200, {"id": "p-draft"})
+
+        self.client.set_page_emoji("99", "🚀")
+
+        self.assertTrue(self.client._prefer_v2_content_read)
+        self.req.post.assert_called_once()
+        self.assertIn("/api/v2/pages/99/properties", self.req.post.call_args.args[0])
+        self.req.put.assert_called_once()
+        self.assertIn("/api/v2/pages/99/properties/p-draft", self.req.put.call_args.args[0])
+
     def test_api_url_and_web_url_separation(self):
         from src.importer import ConfluenceImporter
 

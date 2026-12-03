@@ -628,23 +628,140 @@ class ConfluenceClient:
 
         # 既存添付ファイルがあるか確認
         try:
-            get_res = requests.get(url, params={"filename": filename}, auth=self.auth, timeout=30)
-            if get_res.status_code == 200:
-                results = get_res.json().get("results", [])
-                if results:
-                    att_id = results[0]["id"]
-                    # 既存添付ファイルを更新アップロード
-                    update_url = f"{url}/{att_id}/data"
-                    res = requests.post(update_url, auth=self.auth, headers=headers, files=files, timeout=60)
-                    if res.status_code == 200:
-                        return res.json()
+            att_id = None
+            if self._prefer_v2_content_read:
+                for att in self._get_page_attachments_v2(page_id):
+                    if att.get("title") == filename and att.get("id"):
+                        att_id = att["id"]
+                        break
+            else:
+                get_res = requests.get(url, params={"filename": filename}, auth=self.auth, timeout=30)
+                if get_res.status_code == 200:
+                    results = get_res.json().get("results", [])
+                    if results:
+                        att_id = results[0]["id"]
+                elif get_res.status_code in (401, 403):
+                    self._prefer_v2_content_read = True
+                    for att in self._get_page_attachments_v2(page_id):
+                        if att.get("title") == filename and att.get("id"):
+                            att_id = att["id"]
+                            break
+            if att_id:
+                # 既存添付ファイルを更新アップロード
+                update_url = f"{url}/{att_id}/data"
+                res = requests.post(update_url, auth=self.auth, headers=headers, files=files, timeout=60)
+                if res.status_code == 200:
+                    return res.json()
         except Exception as e:
             logger.warning(f"Error checking existing attachment {filename}: {e}")
 
         res = requests.post(url, auth=self.auth, headers=headers, files=files, timeout=60)
         if res.status_code not in (200, 201):
-            logger.warning(f"Failed to upload attachment [{filename}] to page {page_id}: {res.status_code} - {res.text}")
+            extra = " (v2に添付アップロードAPIが無いため、Scopedトークンに write:confluence-content / write:attachment:confluence が必要です)" if res.status_code in (401, 403) else ""
+            logger.warning(f"Failed to upload attachment [{filename}] to page {page_id}: {res.status_code} - {res.text}{extra}")
         return res.json() if res.status_code in (200, 201) else None
+
+    def _upsert_page_property_v2(
+        self,
+        page_id: str,
+        prop_key: str,
+        prop_value: Any,
+        max_retries: int = 3,
+    ) -> bool:
+        """v2 Content Properties API (/api/v2/pages/{id}/properties) でプロパティを作成・更新する。"""
+        retryable_statuses = (409, 429, 502, 503, 504)
+        base_v2_url = f"{self.base_url}/api/v2/pages/{page_id}/properties"
+        for attempt in range(max_retries):
+            try:
+                existing = self._get_page_property_v2(page_id, prop_key)
+                if existing and existing.get("id"):
+                    prop_id = existing["id"]
+                    version = ((existing.get("version") or {}).get("number") or 1) + 1
+                    res = requests.put(
+                        f"{base_v2_url}/{prop_id}",
+                        json={"key": prop_key, "value": prop_value, "version": {"number": version, "message": ""}},
+                        auth=self.auth,
+                        headers=self.headers,
+                        timeout=15,
+                    )
+                else:
+                    res = requests.post(
+                        base_v2_url,
+                        json={"key": prop_key, "value": prop_value},
+                        auth=self.auth,
+                        headers=self.headers,
+                        timeout=15,
+                    )
+                if res.status_code in retryable_statuses and attempt < max_retries - 1:
+                    time.sleep((0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6))
+                    continue
+                if res.status_code in (200, 201):
+                    return True
+                logger.warning(f"Failed setting {prop_key} via v2 on page {page_id}: HTTP {res.status_code}")
+                return False
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    time.sleep(0.5 * (2 ** attempt))
+                else:
+                    logger.warning(f"Exception setting {prop_key} via v2 for {page_id}: {e}")
+        return False
+
+    def _upsert_page_property(
+        self,
+        page_id: str,
+        prop_key: str,
+        prop_value: Any,
+        max_retries: int = 3,
+    ) -> bool:
+        """Content Property を設定する（v1 が 401/403 の場合は v2 へフォールバック＆キャッシュ）。"""
+        if self._prefer_v2_content_read:
+            return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
+        retryable_statuses = (409, 429, 502, 503, 504)
+        url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
+        for attempt in range(max_retries):
+            try:
+                get_res = requests.get(url, auth=self.auth, timeout=15)
+                if get_res.status_code in (401, 403):
+                    self._prefer_v2_content_read = True
+                    return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
+                if get_res.status_code in retryable_statuses and attempt < max_retries - 1:
+                    time.sleep((0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6))
+                    continue
+                if get_res.status_code == 200:
+                    prop_data = get_res.json()
+                    version = prop_data.get("version", {}).get("number", 1) + 1
+                    res = requests.put(
+                        url,
+                        json={"key": prop_key, "value": prop_value, "version": {"number": version}},
+                        auth=self.auth,
+                        headers=self.headers,
+                        timeout=15,
+                    )
+                else:
+                    post_url = f"{self.base_url}/rest/api/content/{page_id}/property"
+                    res = requests.post(
+                        post_url,
+                        json={"key": prop_key, "value": prop_value},
+                        auth=self.auth,
+                        headers=self.headers,
+                        timeout=15,
+                    )
+                if res.status_code in (401, 403):
+                    self._prefer_v2_content_read = True
+                    return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
+                if res.status_code in retryable_statuses and attempt < max_retries - 1:
+                    time.sleep((0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6))
+                    continue
+                if res.status_code in (200, 201):
+                    return True
+                logger.warning(f"Failed setting {prop_key} on page {page_id}: HTTP {res.status_code}")
+                return False
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    time.sleep(0.5 * (2 ** attempt))
+                else:
+                    logger.warning(f"Exception setting {prop_key} for {page_id}: {e}")
+        return False
 
     def set_page_emoji(self, page_id: str, emoji_char: str):
         """Notionの絵文字をConfluenceのページタイトル絵文字プロパティに設定する。"""
@@ -659,50 +776,8 @@ class ConfluenceClient:
             return
         emoji_hex = "-".join(cps)
 
-        max_retries = 4
-        retryable_statuses = (409, 429, 502, 503, 504)
         for prop_key in ("emoji-title-published", "emoji-title-draft"):
-            url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
-            for attempt in range(max_retries):
-                try:
-                    get_res = requests.get(url, auth=self.auth, timeout=15)
-                    if get_res.status_code in retryable_statuses and attempt < max_retries - 1:
-                        backoff = (0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6)
-                        time.sleep(backoff)
-                        continue
-                    if get_res.status_code == 200:
-                        prop_data = get_res.json()
-                        version = prop_data.get("version", {}).get("number", 1) + 1
-                        res = requests.put(
-                            url,
-                            json={"key": prop_key, "value": emoji_hex, "version": {"number": version}},
-                            auth=self.auth,
-                            headers=self.headers,
-                            timeout=15,
-                        )
-                    else:
-                        post_url = f"{self.base_url}/rest/api/content/{page_id}/property"
-                        res = requests.post(
-                            post_url,
-                            json={"key": prop_key, "value": emoji_hex},
-                            auth=self.auth,
-                            headers=self.headers,
-                            timeout=15,
-                        )
-                    if res.status_code in retryable_statuses and attempt < max_retries - 1:
-                        backoff = (0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6)
-                        time.sleep(backoff)
-                        continue
-                    if res.status_code in (200, 201):
-                        break
-                    else:
-                        logger.warning(f"Failed setting {prop_key} on page {page_id}: HTTP {res.status_code}")
-                        break
-                except Exception as e:
-                    if attempt < max_retries - 1:
-                        time.sleep(0.5 * (2 ** attempt))
-                    else:
-                        logger.warning(f"Exception setting page emoji property for {page_id}: {e}")
+            self._upsert_page_property(page_id, prop_key, emoji_hex, max_retries=4)
 
     def set_page_cover(self, page_id: str, cover_id: str, position: int = 50) -> bool:
         """Confluenceのページヘッダーカバー画像プロパティ（cover-picture-id-published / cover-picture-id-draft）を設定する。"""
@@ -716,43 +791,8 @@ class ConfluenceClient:
         success_any = False
 
         for prop_key in ("cover-picture-id-published", "cover-picture-id-draft"):
-            url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
-            for attempt in range(3):
-                try:
-                    get_res = requests.get(url, auth=self.auth, timeout=15)
-                    if get_res.status_code == 200:
-                        prop_data = get_res.json()
-                        version = prop_data.get("version", {}).get("number", 1) + 1
-                        res = requests.put(
-                            url,
-                            json={"key": prop_key, "value": val_str, "version": {"number": version}},
-                            auth=self.auth,
-                            headers=self.headers,
-                            timeout=15,
-                        )
-                    else:
-                        post_url = f"{self.base_url}/rest/api/content/{page_id}/property"
-                        res = requests.post(
-                            post_url,
-                            json={"key": prop_key, "value": val_str},
-                            auth=self.auth,
-                            headers=self.headers,
-                            timeout=15,
-                        )
-                    if res.status_code == 429:
-                        time.sleep(1.0 * (attempt + 1))
-                        continue
-                    if res.status_code in (200, 201):
-                        success_any = True
-                        break
-                    else:
-                        logger.warning(f"Failed setting {prop_key} on page {page_id}: HTTP {res.status_code}")
-                        break
-                except Exception as e:
-                    if attempt < 2:
-                        time.sleep(1.0)
-                    else:
-                        logger.warning(f"Exception setting page cover property {prop_key} for {page_id}: {e}")
+            if self._upsert_page_property(page_id, prop_key, val_str, max_retries=3):
+                success_any = True
         return success_any
 
     def _get_page_property_v2(self, page_id: str, prop_key: str) -> Optional[Dict[str, Any]]:
@@ -1097,6 +1137,7 @@ class ConfluenceClient:
                 visited_urls: Set[str] = set()
                 ok_flag = True
                 last_status: Optional[int] = None
+                last_body: str = ""
                 last_headers: Dict[str, Any] = {}
                 for _ in range(50):
                     if not next_url or next_url in visited_urls:
@@ -1106,6 +1147,8 @@ class ConfluenceClient:
                     last_status = res.status_code
                     last_headers = getattr(res, "headers", None) or {}
                     if not res.ok:
+                        raw_txt = getattr(res, "text", "")
+                        last_body = raw_txt[:200] if isinstance(raw_txt, str) else ""
                         ok_flag = False
                         break
                     data = res.json() or {}
@@ -1149,7 +1192,10 @@ class ConfluenceClient:
                     time.sleep(wait_sec)
                     attempt += 1
                     continue
-                logger.warning(f"Failed to get database views for {database_id}: HTTP {last_status}")
+                logger.warning(
+                    f"Failed to get database views for {database_id}: HTTP {last_status}"
+                    + (f" - {last_body}" if last_body else "")
+                )
                 break
             except Exception as e:
                 logger.warning(f"Failed to get database views for {database_id} (attempt {attempt + 1}): {e}")
