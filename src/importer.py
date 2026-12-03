@@ -226,7 +226,15 @@ def render_latex_to_png(expr: str, dpi: int = 300, fontsize: int = 18) -> bytes:
 class ConfluenceClient:
     """Confluence Cloud REST API の直接ラッパー"""
 
-    def __init__(self, base_url: str, username: str, token: str, web_url: Optional[str] = None):
+    def __init__(
+        self,
+        base_url: str,
+        username: str,
+        token: str,
+        web_url: Optional[str] = None,
+        db_put_base_url: Optional[str] = None,
+        db_put_auth: Optional[Tuple[str, str]] = None,
+    ):
         self.base_url = base_url.strip().rstrip("/")
         if not self.base_url.endswith("/wiki"):
             self.base_url = f"{self.base_url}/wiki"
@@ -237,6 +245,13 @@ class ConfluenceClient:
         else:
             self.web_url = self.base_url
         self.auth = (username, token)
+        if db_put_base_url and str(db_put_base_url).strip():
+            self._db_put_base_url = str(db_put_base_url).strip().rstrip("/")
+            if not self._db_put_base_url.endswith("/wiki"):
+                self._db_put_base_url = f"{self._db_put_base_url}/wiki"
+        else:
+            self._db_put_base_url = self.base_url
+        self._db_put_auth = db_put_auth if db_put_auth else self.auth
         self.headers = {"Content-Type": "application/json"}
         self._space_title_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
         self._last_views_error_status: Dict[str, int] = {}
@@ -1034,8 +1049,8 @@ class ConfluenceClient:
         if not single_select_fields and not multi_select_fields:
             return True
 
-        url_get = f"{self.base_url}/api/v2/databases/{database_id}"
-        r_get = requests.get(url_get, auth=self.auth, timeout=30)
+        url_get = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
+        r_get = requests.get(url_get, auth=self._db_put_auth, timeout=30)
         if not r_get.ok:
             logger.warning(f"Failed to fetch database {database_id} for field option update: {r_get.status_code}")
             return False
@@ -1059,7 +1074,7 @@ class ConfluenceClient:
         ]
         update_csv = "\n".join(metadata_lines + data_lines)
 
-        url_put = f"{self.base_url}/api/v2/databases/{database_id}"
+        url_put = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
         payload = {
             "id": str(database_id),
             "version": {
@@ -1070,7 +1085,7 @@ class ConfluenceClient:
                 "value": update_csv
             }
         }
-        r_put = requests.put(url_put, json=payload, auth=self.auth, timeout=30)
+        r_put = requests.put(url_put, json=payload, auth=self._db_put_auth, timeout=30)
         if r_put.ok:
             logger.info(f"Successfully configured field select options for database [{database_id}]")
             return True
@@ -1124,7 +1139,7 @@ class ConfluenceClient:
         """Confluence Databases の定義済みビュー一覧を取得する（429バックオフ/413段階縮小/反映待ちリトライ・ページネーション対応）。"""
         base_url = f"{self.base_url}/api/v2/databases/{database_id}/views"
         retryable_statuses = (404, 409, 413, 429, 500, 502, 503, 504)
-        max_attempts = max(retries, 5)  # 429/413時は最大5回まで粘り強く再試行
+        max_attempts = max(retries, 7)  # 404(DB作成直後の非同期反映待ち)/429/413時は粘り強く再試行
         limit_steps = (None, 25, 5, 1)
         limit_step_idx = 0
         self._last_views_error_status.pop(database_id, None)
@@ -1172,12 +1187,15 @@ class ConfluenceClient:
 
                 if last_status:
                     self._last_views_error_status[database_id] = last_status
-                allowed_limit = max_attempts if last_status in (413, 429) else retries
+                allowed_limit = max_attempts if last_status in (404, 413, 429) else retries
                 if last_status in retryable_statuses and attempt < allowed_limit - 1:
                     if last_status == 413:
                         if limit_step_idx < len(limit_steps) - 1:
                             limit_step_idx += 1
                         wait_sec = min(delay * (2 ** attempt), 30.0)
+                    elif last_status == 404:
+                        # 最初の2回は delay のまま待機し、3回目以降は指数バックオフでDB反映待ち（計約48秒）
+                        wait_sec = delay if attempt < 2 else min(delay * (2 ** (attempt - 1)), 16.0)
                     elif last_status == 429:
                         wait_sec = delay * (2 ** attempt)
                         raw_ra = last_headers.get("Retry-After") if hasattr(last_headers, "get") else None
@@ -1248,8 +1266,8 @@ class ConfluenceClient:
             if (v.get("name") or "").strip() == norm_view_name:
                 return v
 
-        url_get = f"{self.base_url}/api/v2/databases/{database_id}"
-        r_get = requests.get(url_get, auth=self.auth, timeout=15)
+        url_get = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
+        r_get = requests.get(url_get, auth=self._db_put_auth, timeout=15)
         if not r_get.ok:
             logger.warning(
                 f"Failed to fetch database [{database_id}] before creating view [{view_name}]: "
@@ -1297,7 +1315,7 @@ class ConfluenceClient:
             "version": {"number": cur_version + 1},
             "body": {"representation": "csv", "value": csv_body},
         }
-        r_put = requests.put(url_get, json=payload, auth=self.auth, timeout=30)
+        r_put = requests.put(url_get, json=payload, auth=self._db_put_auth, timeout=30)
         if not r_put.ok:
             logger.warning(
                 f"Failed to create view [{view_name}] on database [{database_id}]: "
@@ -1346,11 +1364,11 @@ class ConfluenceClient:
                 views_to_create.append(val)
 
         if views_to_create:
-            url_get = f"{self.base_url}/api/v2/databases/{database_id}"
+            url_get = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
             chunk_size = 15
             for idx in range(0, len(views_to_create), chunk_size):
                 chunk_vals = views_to_create[idx : idx + chunk_size]
-                r_get = requests.get(url_get, auth=self.auth, timeout=15)
+                r_get = requests.get(url_get, auth=self._db_put_auth, timeout=15)
                 if not r_get.ok:
                     logger.warning(f"Failed to fetch database [{database_id}] for grouped views: HTTP {r_get.status_code}")
                     break
@@ -1368,7 +1386,7 @@ class ConfluenceClient:
                     "version": {"number": cur_version + 1},
                     "body": {"representation": "csv", "value": csv_body},
                 }
-                r_put = requests.put(url_get, json=payload, auth=self.auth, timeout=30)
+                r_put = requests.put(url_get, json=payload, auth=self._db_put_auth, timeout=30)
                 if not r_put.ok:
                     logger.warning(f"Failed to create grouped views on database [{database_id}]: HTTP {r_put.status_code} - {r_put.text}")
             time.sleep(2)
@@ -1482,6 +1500,9 @@ class ConfluenceImporter:
         db_consolidations: Optional[Dict[str, str]] = None,
         verify_resume_remote: bool = True,
         api_url: Optional[str] = None,
+        db_put_url: Optional[str] = None,
+        db_put_user: Optional[str] = None,
+        db_put_token: Optional[str] = None,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -1510,7 +1531,15 @@ class ConfluenceImporter:
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
         self.pass2_errors: List[Dict[str, str]] = []
-        self.client = ConfluenceClient(api_url or url, username, token, web_url=url)
+        db_put_auth = (db_put_user, db_put_token) if (db_put_user and db_put_token) else None
+        self.client = ConfluenceClient(
+            api_url or url,
+            username,
+            token,
+            web_url=url,
+            db_put_base_url=db_put_url,
+            db_put_auth=db_put_auth,
+        )
         if self.private_mode:
             current_user = self.client.get_current_user()
             if current_user:
@@ -2239,8 +2268,8 @@ class ConfluenceImporter:
                 self.dashboard.record_warning(msg)
 
         def _apply_sorts_to_existing_view(view_name: str, view_sorts: List[Dict[str, Any]]) -> None:
-            url_get = f"{self.client.base_url}/api/v2/databases/{confluence_page_id}"
-            r_get = requests.get(url_get, auth=self.client.auth, timeout=15)
+            url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+            r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
             if not r_get.ok:
                 logger.warning(
                     f"Failed to fetch database [{confluence_page_id}] before applying sorts to [{view_name}]: "
@@ -2258,7 +2287,7 @@ class ConfluenceImporter:
             r_put = requests.put(
                 url_get,
                 json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": csv_body}},
-                auth=self.client.auth,
+                auth=self.client._db_put_auth,
                 timeout=30,
             )
             if r_put.ok:
@@ -2332,15 +2361,15 @@ class ConfluenceImporter:
                     )
                     continue
                 if board_view_name not in existing_board_names:
-                    url_get = f"{self.client.base_url}/api/v2/databases/{confluence_page_id}"
-                    r_get = requests.get(url_get, auth=self.client.auth, timeout=15)
+                    url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                    r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
                     if r_get.ok:
                         cur_v = r_get.json().get("version", {}).get("number", 1)
                         b_csv = f"<metadata>\nadd_view,{board_view_name},board,{gb_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
                         r_put = requests.put(
                             url_get,
                             json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                            auth=self.client.auth,
+                            auth=self.client._db_put_auth,
                             timeout=30,
                         )
                         if r_put.ok:
@@ -4342,15 +4371,15 @@ class ConfluenceImporter:
                         v_group = cv.get("group_by")
                         if v_layout == "board" and v_group:
                             if v_name not in existing_board_names:
-                                url_get = f"{self.client.base_url}/api/v2/databases/{confluence_page_id}"
-                                r_get = requests.get(url_get, auth=self.client.auth, timeout=15)
+                                url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                                r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
                                 if r_get.ok:
                                     cur_v = r_get.json().get("version", {}).get("number", 1)
                                     b_csv = f"<metadata>\nadd_view,{v_name},board,{v_group}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
                                     requests.put(
                                         url_get,
                                         json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                                        auth=self.client.auth,
+                                        auth=self.client._db_put_auth,
                                         timeout=30,
                                     )
                                     logger.info(f"Created confirmed board view [{v_name}] on database [{node.title}]")
@@ -4396,15 +4425,15 @@ class ConfluenceImporter:
                             logger.info(f"Board view [{board_view_name}] already exists on database [{node.title}], reusing it.")
                             continue
 
-                        url_get = f"{self.client.base_url}/api/v2/databases/{confluence_page_id}"
-                        r_get = requests.get(url_get, auth=self.client.auth, timeout=15)
+                        url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                        r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
                         if r_get.ok:
                             cur_v = r_get.json().get("version", {}).get("number", 1)
                             b_csv = f"<metadata>\nadd_view,{board_view_name},board,{s_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
                             requests.put(
                                 url_get,
                                 json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                                auth=self.client.auth,
+                                auth=self.client._db_put_auth,
                                 timeout=30,
                             )
                             logger.info(f"Created board view [{board_view_name}] on database [{node.title}]")

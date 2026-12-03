@@ -1698,8 +1698,24 @@ def main():
     conf_url = os.getenv("CONFLUENCE_URL")
     conf_api_url = (args.confluence_api_url or os.getenv("CONFLUENCE_API_URL") or conf_url or "").strip() or None
     conf_url = (conf_url or conf_api_url or "").strip() or None
-    conf_user = os.getenv("CONFLUENCE_USERNAME")
-    conf_token = os.getenv("CONFLUENCE_API_TOKEN")
+    non_scoped_user = (os.getenv("CONFLUENCE_USERNAME") or "").strip() or None
+    non_scoped_token = (os.getenv("CONFLUENCE_API_TOKEN") or "").strip() or None
+    scoped_user = (os.getenv("CONFLUENCE_SCOPED_USERNAME") or "").strip() or None
+    scoped_token = (os.getenv("CONFLUENCE_SCOPED_API_TOKEN") or "").strip() or None
+
+    db_put_url: Optional[str] = None
+    db_put_user: Optional[str] = None
+    db_put_token: Optional[str] = None
+    if scoped_token:
+        conf_user = scoped_user or non_scoped_user
+        conf_token = scoped_token
+        if non_scoped_user and non_scoped_token:
+            db_put_url = conf_url
+            db_put_user = non_scoped_user
+            db_put_token = non_scoped_token
+    else:
+        conf_user = non_scoped_user
+        conf_token = non_scoped_token
     conf_space = os.getenv("CONFLUENCE_SPACE_KEY")
 
     # Confluence移行先の親ページIDの決定
@@ -2092,6 +2108,7 @@ def main():
         verify_resume_remote=not (args.resume and args.no_verify),
         api_url=conf_api_url,
         **({"db_consolidations": db_consolidations} if db_consolidations else {}),
+        **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
     )
 
     def _safe_mark_interrupted():

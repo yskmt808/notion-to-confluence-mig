@@ -441,6 +441,11 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual(self.sleep.call_count, 2)
         self.sleep.assert_called_with(0.5)
 
+    def test_404_uses_extended_exponential_backoff_for_slow_db_provisioning(self):
+        self.req.get.side_effect = [R(404), R(404), R(404), R(404), R(404), R(200, {"results": [{"id": "v1"}]})]
+        self.assertEqual(self.client.get_database_views("d1", delay=2.0), [{"id": "v1"}])
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [2.0, 2.0, 4.0, 8.0, 16.0])
+
     def test_429_and_503_are_retried_with_delay_until_available(self):
         self.req.get.side_effect = [R(429), R(503), R(200, {"results": [{"id": "v1"}]})]
         self.assertEqual(self.client.get_database_views("d1", delay=0.5), [{"id": "v1"}])
@@ -603,6 +608,30 @@ class TestDatabaseViews(ClientTestCase):
         self.assertIn("/api/v2/pages/99/properties", self.req.post.call_args.args[0])
         self.req.put.assert_called_once()
         self.assertIn("/api/v2/pages/99/properties/p-draft", self.req.put.call_args.args[0])
+
+    def test_hybrid_db_put_auth_uses_non_scoped_credentials_for_put_database(self):
+        from src.importer import ConfluenceClient
+
+        hybrid = ConfluenceClient(
+            "https://api.atlassian.com/ex/confluence/cloud-1/wiki",
+            "svc-user",
+            "scoped-tok",
+            web_url="https://example.atlassian.net",
+            db_put_base_url="https://example.atlassian.net",
+            db_put_auth=("human-user", "classic-tok"),
+        )
+        self.req.post.return_value = R(201, {"id": "db-1"})
+        hybrid.create_database("sp-1", "DB", "p-1", "<data>\na\n</data>")
+        self.assertEqual(self.req.post.call_args.kwargs["auth"], ("svc-user", "scoped-tok"))
+        self.assertIn("api.atlassian.com/ex/confluence/cloud-1/wiki/api/v2/databases", self.req.post.call_args.args[0])
+
+        self.req.get.return_value = R(200, {"version": {"number": 1}})
+        self.req.put.return_value = R(200, {"id": "db-1"})
+        ok = hybrid.update_database_field_options("db-1", ["状態"], [])
+        self.assertTrue(ok)
+        self.assertEqual(self.req.get.call_args.kwargs["auth"], ("human-user", "classic-tok"))
+        self.assertEqual(self.req.put.call_args.kwargs["auth"], ("human-user", "classic-tok"))
+        self.assertEqual(self.req.put.call_args.args[0], "https://example.atlassian.net/wiki/api/v2/databases/db-1")
 
     def test_api_url_and_web_url_separation(self):
         from src.importer import ConfluenceImporter
