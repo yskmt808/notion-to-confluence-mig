@@ -39,7 +39,7 @@ from src.extractor import (
 )
 from src.converter import NotionToConfluenceConverter, make_aggregated_row_anchor_id
 from src.checkpoint import CheckpointWriteError
-from src.db_triage import resolve_db_migration_mode
+from src.db_triage import apply_db_consolidations, resolve_db_migration_mode
 
 logger = logging.getLogger(__name__)
 
@@ -1426,6 +1426,7 @@ class ConfluenceImporter:
         external_mapping: Optional[Union[str, List[str]]] = None,
         individual_db_child_threshold: int = 0,
         db_mode_overrides: Optional[Dict[str, str]] = None,
+        db_consolidations: Optional[Dict[str, str]] = None,
         verify_resume_remote: bool = True,
         api_url: Optional[str] = None,
     ):
@@ -1442,6 +1443,9 @@ class ConfluenceImporter:
         self.title_prefix = title_prefix or ""
         self.individual_db_child_threshold = max(0, int(individual_db_child_threshold or 0))
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
+        self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
+        self._resolved_consolidations: Dict[str, str] = {}
+        self._consolidated_row_aliases: Dict[str, str] = {}
         self.verify_resume_remote = bool(verify_resume_remote)
         self._current_user_account_id: Optional[str] = None
         from src.timezone_util import resolve_timezone, format_iso_datetime
@@ -2381,6 +2385,15 @@ class ConfluenceImporter:
         """PageNodeのツリーをConfluenceへ階層構造を維持して再帰的にインポートする。"""
         root_node._is_root = True
         self.pass2_errors = []
+        self._resolved_consolidations, self._consolidated_row_aliases = apply_db_consolidations(
+            root_node,
+            self.db_consolidations,
+        )
+        if self._resolved_consolidations:
+            logger.info(
+                f"[DB Triage] Consolidated {len(self._resolved_consolidations)} copy database(s) into target DB(s) "
+                f"(newest records & union of deleted records preserved)."
+            )
         # 全ノードのNotion ID -> Title マップを構築（リレーションのスマートリンク解決用）
         id_title_map = {}
         def collect_titles(n: PageNode):
@@ -2464,6 +2477,7 @@ class ConfluenceImporter:
                     ninfo["views_info"] = views
                     logger.info(f"Refreshed views for database [{ninfo['title']}]: {list(ninfo['views'].keys())}")
 
+            self._populate_consolidated_aliases(root_node)
             self.converter.migration_map = self.migration_map
 
             if self.dashboard:
@@ -2878,6 +2892,43 @@ class ConfluenceImporter:
             for t in rendered_tasks:
                 _update_one(t)
 
+    def _populate_consolidated_aliases(self, root_node: PageNode) -> None:
+        """統合元DBおよび敗者レコードのIDを統合先DB/勝者レコードのmigration_mapへエイリアス登録する。"""
+        if not self._resolved_consolidations and not self._consolidated_row_aliases:
+            return
+        db_by_norm: Dict[str, PageNode] = {}
+
+        def _index(n: PageNode) -> None:
+            if n.node_type == "database":
+                nid = n.id.replace("-", "").lower()
+                if nid:
+                    db_by_norm[nid] = n
+            for c in n.children:
+                _index(c)
+
+        _index(root_node)
+        with self._lock:
+            for src_nid, tgt_nid in self._resolved_consolidations.items():
+                src_db = db_by_norm.get(src_nid)
+                tgt_db = db_by_norm.get(tgt_nid)
+                if not src_db or not tgt_db:
+                    continue
+                tgt_info = self.migration_map.get(tgt_db.id)
+                if not tgt_info:
+                    for mid, minfo in self.migration_map.items():
+                        if mid.replace("-", "").lower() == tgt_nid:
+                            tgt_info = minfo
+                            break
+                if tgt_info:
+                    alias_info = dict(tgt_info)
+                    alias_info["is_consolidated_alias"] = True
+                    alias_info["consolidated_from_id"] = src_db.id
+                    self.migration_map[src_db.id] = alias_info
+
+            for losing_id, winning_id in self._consolidated_row_aliases.items():
+                if winning_id in self.migration_map and losing_id not in self.migration_map:
+                    self.migration_map[losing_id] = dict(self.migration_map[winning_id])
+
     def _resolve_and_update_page_links(self, root_node: PageNode):
         """パス2: 全データベースおよびページの作成完了後、相互リンクおよび埋め込みDBビューを完全に解決して更新する（並行実行）。"""
         all_nodes: List[PageNode] = []
@@ -2885,7 +2936,7 @@ class ConfluenceImporter:
         def _collect(n: PageNode):
             if n.node_type == "database_row" and self.is_empty_database_row(n):
                 return
-            if n.node_type == "database" and self._get_db_migration_mode(n) == "skip":
+            if n.node_type == "database" and self._get_db_migration_mode(n) in ("skip", "consolidate"):
                 return
             all_nodes.append(n)
             if n.node_type == "database":
@@ -3889,6 +3940,12 @@ class ConfluenceImporter:
             db_mode = self._get_db_migration_mode(node)
             if db_mode == "skip":
                 logger.info(f"[DB Triage] Skipping database [{node.title}] (ID: {node.id}) as requested (mode=skip).")
+                return None
+            if db_mode == "consolidate":
+                logger.info(
+                    f"[DB Triage] Consolidating database [{node.title}] (ID: {node.id}) into target DB "
+                    f"(skipping duplicate DB creation; references will become default view embeds)."
+                )
                 return None
 
             # 重複タイトル解決（同名DBが存在する場合に安全にユニークタイトルを採番）

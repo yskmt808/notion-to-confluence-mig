@@ -36,9 +36,11 @@ from src.importer import ConfluenceImporter
 from src.verifier import MigrationVerifier
 from src.checkpoint import MigrationCheckpoint, CheckpointWriteError
 from src.db_triage import (
+    apply_db_consolidations,
     collect_db_triage_rows,
     export_db_triage_csv,
     format_db_triage_table,
+    load_db_triage_consolidations,
     load_db_triage_overrides,
 )
 from src.cancellation import CancellationManager, MigrationCancelledException
@@ -1867,10 +1869,15 @@ def main():
 
     # DBトリアージCSVの上書き読込
     db_mode_overrides: Dict[str, str] = {}
+    db_consolidations: Dict[str, str] = {}
     if args.import_db_triage:
         try:
             db_mode_overrides = load_db_triage_overrides(args.import_db_triage)
-            print(f"📋 DBトリアージ上書き定義を読み込みました: {len(db_mode_overrides)} 件 ({args.import_db_triage})\n")
+            db_consolidations = load_db_triage_consolidations(args.import_db_triage)
+            msg = f"📋 DBトリアージ上書き定義を読み込みました: {len(db_mode_overrides)} 件"
+            if db_consolidations:
+                msg += f" (うち統合 consolidate: {len(db_consolidations)} 件)"
+            print(f"{msg} ({args.import_db_triage})\n")
         except Exception as e:
             err_msg = f"DBトリアージCSVの読み込みに失敗しました: {e}"
             logging.error(err_msg)
@@ -1960,6 +1967,10 @@ def main():
         return
 
     if args.dry_run:
+        if db_consolidations:
+            resolved_c, _ = apply_db_consolidations(tree, db_consolidations)
+            if resolved_c:
+                print(f"🔗 DB統合 (consolidate) をプレビュー適用しました: {len(resolved_c)} 件のコピーDBを統合先へ集約\n")
         if homonym_warnings:
             print_homonym_warnings(homonym_warnings)
         print_dry_run_summary(
@@ -1988,10 +1999,15 @@ def main():
     def _run_step3_verification(confluence_client, target_mapping):
         step3_start = datetime.now(resolved_tz)
         print(f"🔍 [Step 3/3] テキストベース移行整合性を自動検証中... (開始: {step3_start.strftime('%H:%M:%S')})")
+        verifier_kwargs: Dict[str, Any] = {
+            "db_mode_overrides": db_mode_overrides or None,
+            "individual_db_child_threshold": getattr(args, "individual_db_child_threshold", None),
+        }
+        if db_consolidations:
+            verifier_kwargs["db_consolidations"] = db_consolidations
         verifier = MigrationVerifier(
             confluence_client,
-            db_mode_overrides=db_mode_overrides or None,
-            individual_db_child_threshold=getattr(args, "individual_db_child_threshold", None),
+            **verifier_kwargs,
         )
         page_id_map = {nid: item["confluence_id"] for nid, item in target_mapping.items() if item.get("confluence_id")}
         results = verifier.verify_tree(tree, page_id_map, conf_parent_id)
@@ -2075,6 +2091,7 @@ def main():
         db_mode_overrides=db_mode_overrides,
         verify_resume_remote=not (args.resume and args.no_verify),
         api_url=conf_api_url,
+        **({"db_consolidations": db_consolidations} if db_consolidations else {}),
     )
 
     def _safe_mark_interrupted():

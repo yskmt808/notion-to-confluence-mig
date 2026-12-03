@@ -24,7 +24,7 @@ from src.extractor import (
     is_unsupported_page_element_block,
 )
 from src.converter import NotionToConfluenceConverter
-from src.db_triage import resolve_db_migration_mode
+from src.db_triage import apply_db_consolidations, resolve_db_migration_mode
 from src.importer import ConfluenceClient, ConfluenceImporter
 
 logger = logging.getLogger(__name__)
@@ -36,10 +36,12 @@ class MigrationVerifier:
         confluence_client: ConfluenceClient,
         db_mode_overrides: Optional[Dict[str, str]] = None,
         individual_db_child_threshold: Optional[int] = None,
+        db_consolidations: Optional[Dict[str, str]] = None,
     ):
         self.client = confluence_client
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
         self.individual_db_child_threshold: Optional[int] = individual_db_child_threshold
+        self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
 
     def _resolve_db_mode(self, node: PageNode) -> str:
@@ -834,6 +836,8 @@ class MigrationVerifier:
     ) -> List[Dict[str, Any]]:
         """ツリー全体（通常ページおよびデータベース）を再帰的に検証する。"""
         if _analyze_root:
+            if self.db_consolidations:
+                apply_db_consolidations(node, self.db_consolidations)
             self._db_view_requirements = ConfluenceImporter._analyze_database_view_requirements(node)
         results = []
         conf_id = page_id_map.get(node.id)
@@ -841,7 +845,7 @@ class MigrationVerifier:
         db_override_mode = None
         if node.node_type == "database":
             db_override_mode = self._resolve_db_mode(node)
-            if db_override_mode == "skip":
+            if db_override_mode in ("skip", "consolidate"):
                 return results
             skip_db_children = bool(
                 getattr(node, "_skipped_row_child_pages", False)

@@ -1473,7 +1473,7 @@ def count_migratable_nodes(
             return 0
         if ntype == "database":
             override_mode = _get_db_override(n)
-            if override_mode == "skip":
+            if override_mode in ("skip", "consolidate"):
                 return 0
             db_stats = analyze_database_child_page_stats(n)
             if db_stats["skip_child_pages"]:

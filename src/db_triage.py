@@ -3,7 +3,8 @@
 import csv
 import os
 import re
-from typing import Any, Dict, List, Optional, Set
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.extractor import (
     analyze_database_child_page_stats,
@@ -14,7 +15,7 @@ from src.extractor import (
     normalize_notion_id,
 )
 
-VALID_DB_MODES = ("aggregated", "individual", "skip")
+VALID_DB_MODES = ("aggregated", "individual", "skip", "consolidate")
 
 LARGE_DB_ROW_THRESHOLD = 300
 LARGE_DB_BODY_BLOCKS_THRESHOLD = 1000
@@ -227,6 +228,7 @@ def collect_db_triage_rows(
                 "total_body_blocks": total_body_blocks,
                 "embedded_view_count": embedded_counts.get(norm_id, 0),
                 "migration_mode": mode,
+                "consolidate_target": "",
                 "recommendation": _recommend_db_triage(
                     stats["total_rows"],
                     stats["body_rows"],
@@ -238,6 +240,16 @@ def collect_db_triage_rows(
             _walk(child)
 
     _walk(root_node)
+    # 同名DBが複数存在する場合は consolidate 候補として注記を付与
+    title_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        nt = normalize_db_title(r["db_title"]) or r["db_title"].strip().lower()
+        if nt:
+            title_groups.setdefault(nt, []).append(r)
+    for grp in title_groups.values():
+        if len(grp) > 1:
+            for r in grp:
+                r["recommendation"] = f"{r['recommendation']} / 同名DB({len(grp)}件)あり: consolidate候補"
     return rows
 
 
@@ -255,6 +267,7 @@ def export_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> str:
         "total_body_blocks",
         "embedded_view_count",
         "migration_mode",
+        "consolidate_target",
         "recommendation",
     ]
     with open(output_path, "w", encoding="utf-8-sig", newline="") as f:
@@ -265,11 +278,12 @@ def export_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> str:
     return output_path
 
 
-def load_db_triage_overrides(csv_path: str) -> Dict[str, str]:
-    """編集済みトリアージ CSV から DB ID -> migration_mode の上書きマップを読み込む。"""
+def _parse_triage_csv_rows(csv_path: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """編集済みトリアージ CSV から (mode_overrides, consolidations) を読み込む。"""
     if not os.path.exists(csv_path):
         raise FileNotFoundError(f"DBトリアージCSVが見つかりません: {csv_path}")
     overrides: Dict[str, str] = {}
+    consolidations: Dict[str, str] = {}
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         if not reader.fieldnames or "db_id" not in reader.fieldnames or "migration_mode" not in reader.fieldnames:
@@ -278,17 +292,183 @@ def load_db_triage_overrides(csv_path: str) -> Dict[str, str]:
             )
         for line_no, row in enumerate(reader, start=2):
             raw_id = (row.get("db_id") or "").strip()
-            mode = (row.get("migration_mode") or "").strip().lower()
+            raw_mode = (row.get("migration_mode") or "").strip()
+            mode = raw_mode.lower()
+            raw_target = (row.get("consolidate_target") or "").strip()
             if not raw_id or not mode:
                 continue
+            if mode.startswith("consolidate:"):
+                raw_target = raw_mode.split(":", 1)[1].strip()
+                mode = "consolidate"
             if mode not in VALID_DB_MODES:
                 raise ValueError(
                     f"DBトリアージCSV {line_no}行目の migration_mode '{mode}' は不正です "
                     f"(指定可能: {', '.join(VALID_DB_MODES)})"
                 )
             norm_id = normalize_notion_id(raw_id) or raw_id
-            overrides[norm_id] = mode
+            if mode == "consolidate":
+                if not raw_target:
+                    raise ValueError(
+                        f"DBトリアージCSV {line_no}行目で migration_mode='consolidate' が指定されていますが "
+                        f"consolidate_target が空です。"
+                    )
+                norm_target = normalize_notion_id(raw_target) or raw_target
+                if norm_target == norm_id:
+                    # 統合先自身に consolidate が指定された場合は通常移行（aggregated）として扱う
+                    overrides[norm_id] = "aggregated"
+                else:
+                    overrides[norm_id] = "consolidate"
+                    consolidations[norm_id] = norm_target
+            else:
+                overrides[norm_id] = mode
+    return overrides, consolidations
+
+
+def load_db_triage_overrides(csv_path: str) -> Dict[str, str]:
+    """編集済みトリアージ CSV から DB ID -> migration_mode の上書きマップを読み込む。"""
+    overrides, _ = _parse_triage_csv_rows(csv_path)
     return overrides
+
+
+def load_db_triage_consolidations(csv_path: str) -> Dict[str, str]:
+    """編集済みトリアージ CSV から 統合元DB ID -> 統合先DB ID のマップを読み込む。"""
+    _, consolidations = _parse_triage_csv_rows(csv_path)
+    return consolidations
+
+
+def _parse_iso_timestamp(ts: Optional[str]) -> float:
+    if not ts or not isinstance(ts, str):
+        return 0.0
+    s = ts.strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def apply_db_consolidations(
+    root_node: Any,
+    consolidations: Optional[Dict[str, str]],
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """
+    consolidations (source_db_id -> target_db_id) に従い、統合元DBのレコードを統合先DBへマージする。
+    同一タイトルレコードは last_edited_time が最新のもの（子ページ含む）を採用し、
+    片方にしか存在しないレコード（コピー後に別側で削除されたレコード等）も和集合として保持する。
+    戻り値: (解決済み source_norm_id -> target_norm_id, 敗者 row_id -> 勝者 row_id)
+    """
+    if not root_node or not consolidations:
+        return {}, {}
+
+    db_by_norm: Dict[str, Any] = {}
+
+    def _index_dbs(node: Any) -> None:
+        if getattr(node, "node_type", "") == "database":
+            nid = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
+            if nid:
+                db_by_norm[nid] = node
+        for c in (getattr(node, "children", None) or []):
+            _index_dbs(c)
+
+    _index_dbs(root_node)
+
+    # 正規化 & 連鎖解決 (A -> B -> C の場合は A -> C)
+    raw_map: Dict[str, str] = {}
+    for src, tgt in consolidations.items():
+        ns = normalize_notion_id(src) or src
+        nt = normalize_notion_id(tgt) or tgt
+        if ns and nt and ns != nt:
+            raw_map[ns] = nt
+
+    resolved_map: Dict[str, str] = {}
+    for src in raw_map:
+        cur = raw_map[src]
+        seen = {src}
+        while cur in raw_map and cur not in seen:
+            seen.add(cur)
+            cur = raw_map[cur]
+        if cur != src and cur in db_by_norm and src in db_by_norm:
+            resolved_map[src] = cur
+
+    if not resolved_map:
+        return {}, {}
+
+    # 統合先DBごとにグループ化
+    groups: Dict[str, List[str]] = {}
+    for src, tgt in resolved_map.items():
+        groups.setdefault(tgt, []).append(src)
+
+    row_alias_map: Dict[str, str] = {}
+
+    for tgt_nid, src_nids in groups.items():
+        target_db = db_by_norm[tgt_nid]
+        if getattr(target_db, "_consolidated_applied", False):
+            continue
+        target_db._consolidated_applied = True
+
+        target_props = getattr(target_db, "properties", None)
+        if not isinstance(target_props, dict):
+            target_props = {}
+            target_db.properties = target_props
+        target_schema = target_props.setdefault("schema", {})
+
+        # 統合先・統合元の全DBからレコードを収集（ターゲットDBを先に走査）
+        ordered_dbs = [target_db] + [db_by_norm[s] for s in src_nids]
+        winning_rows: Dict[str, Tuple[Any, bool]] = {}  # key -> (row_node, is_from_target)
+        key_order: List[str] = []
+        non_row_children: List[Any] = [
+            c for c in (getattr(target_db, "children", None) or [])
+            if getattr(c, "node_type", "") != "database_row"
+        ]
+
+        for db_idx, db_obj in enumerate(ordered_dbs):
+            is_target = (db_idx == 0)
+            src_props = getattr(db_obj, "properties", None) or {}
+            src_schema = src_props.get("schema") if isinstance(src_props, dict) else None
+            if isinstance(src_schema, dict) and isinstance(target_schema, dict):
+                for col_name, col_info in src_schema.items():
+                    if col_name not in target_schema:
+                        target_schema[col_name] = col_info
+
+            for row in (getattr(db_obj, "children", None) or []):
+                if getattr(row, "node_type", "") != "database_row":
+                    continue
+                if is_empty_database_row(row):
+                    continue
+                row_title = (getattr(row, "title", "") or "").strip()
+                row_key = row_title if row_title else f"__id__:{normalize_notion_id(getattr(row, 'id', '') or '') or getattr(row, 'id', '')}"
+
+                if row_key not in winning_rows:
+                    winning_rows[row_key] = (row, is_target)
+                    key_order.append(row_key)
+                else:
+                    cur_row, cur_is_target = winning_rows[row_key]
+                    cur_ts = _parse_iso_timestamp(getattr(cur_row, "last_edited_time", None))
+                    new_ts = _parse_iso_timestamp(getattr(row, "last_edited_time", None))
+                    replace = False
+                    if new_ts > cur_ts:
+                        replace = True
+                    elif new_ts == cur_ts:
+                        new_has_body = database_row_has_substantive_body(row)
+                        cur_has_body = database_row_has_substantive_body(cur_row)
+                        if new_has_body and not cur_has_body:
+                            replace = True
+                    if replace:
+                        row_alias_map[cur_row.id] = row.id
+                        winning_rows[row_key] = (row, is_target)
+                    else:
+                        row_alias_map[row.id] = cur_row.id
+
+            if not is_target:
+                db_obj._consolidated_into = target_db.id
+
+        merged_rows = [winning_rows[k][0] for k in key_order]
+        target_db.children = merged_rows + non_row_children
+
+    return resolved_map, row_alias_map
 
 
 def format_db_triage_table(rows: List[Dict[str, Any]]) -> str:

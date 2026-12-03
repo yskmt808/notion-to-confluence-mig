@@ -1441,6 +1441,9 @@ class NotionToConfluenceConverter:
 
                     if db_info:
                         db_url = db_info.get("url")
+                        if db_info.get("is_consolidated_alias") and db_url:
+                            output.append(self.generate_database_view_embed(db_url, None))
+                            continue
                         conf_views = db_info.get("views", {})
 
                         primary_view = views_info[0] if views_info else {}
@@ -1550,11 +1553,19 @@ class NotionToConfluenceConverter:
                     db_title = b.get("database_title") or b.get("child_database", {}).get("title", "Untitled Database")
                     escaped_title = html.escape(db_title)
                     db_url = None
+                    is_consolidated_alias = False
                     if hasattr(self, "migration_map") and self.migration_map:
                         # Notion ID またはタイトル一致でマッピングされた Confluence Database の URL を検索
                         m_entry = self.migration_map.get(b.get("id"))
+                        if not m_entry and b.get("id"):
+                            norm_bid = str(b.get("id")).replace("-", "").lower()
+                            for mid, minfo in self.migration_map.items():
+                                if str(mid).replace("-", "").lower() == norm_bid:
+                                    m_entry = minfo
+                                    break
                         if m_entry and m_entry.get("node_type") in ("database", "page"):
                             db_url = m_entry.get("url")
+                            is_consolidated_alias = bool(m_entry.get("is_consolidated_alias"))
                         if not db_url:
                             norm_db_t = normalize_db_title(db_title)
                             for m in self.migration_map.values():
@@ -1570,11 +1581,15 @@ class NotionToConfluenceConverter:
                                         break
 
                     if db_url:
-                        # Confluence Databases は page ではなく database オブジェクトのため、スマートリンク（URL）として出力
-                        escaped_db_url = html.escape(db_url)
-                        output.append(
-                            f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
-                        )
+                        if is_consolidated_alias:
+                            # 統合元DBの配置箇所は統合先DBのデフォルトビュー埋め込みへ転換する
+                            output.append(self.generate_database_view_embed(db_url, None))
+                        else:
+                            # Confluence Databases は page ではなく database オブジェクトのため、スマートリンク（URL）として出力
+                            escaped_db_url = html.escape(db_url)
+                            output.append(
+                                f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
+                            )
                     else:
                         output.append(
                             f'<p><ac:link ac:card-appearance="inline">'

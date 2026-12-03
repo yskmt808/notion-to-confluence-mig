@@ -322,6 +322,135 @@ class TestDbTriage(unittest.TestCase):
         self.assertIn("individual推奨", triage_rows["参照先DB"]["recommendation"])
         self.assertEqual(triage_rows["独立標準DB"]["recommendation"], "✅ 標準 (aggregated推奨)")
 
+    def test_db_triage_consolidate_csv_roundtrip_and_duplicate_hint(self):
+        """同名DBが複数ある場合にconsolidate候補が提示され、CSVでconsolidate/consolidate_targetを読み込めること"""
+        from src.db_triage import load_db_triage_consolidations
+
+        db1 = PageNode(id="11111111-1111-1111-1111-111111111111", title="案件管理", node_type="database", children=[_row("r1", "A")])
+        db2 = PageNode(id="22222222-2222-2222-2222-222222222222", title="案件管理", node_type="database", children=[_row("r2", "B")])
+        root = PageNode(id="root-c", title="Root", node_type="page", children=[db1, db2])
+
+        rows = collect_db_triage_rows(root)
+        self.assertTrue(all("consolidate候補" in r["recommendation"] for r in rows))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "triage.csv")
+            rows[1]["migration_mode"] = "consolidate"
+            rows[1]["consolidate_target"] = rows[0]["db_id"]
+            export_db_triage_csv(rows, csv_path)
+
+            overrides = load_db_triage_overrides(csv_path)
+            consolidations = load_db_triage_consolidations(csv_path)
+            self.assertEqual(overrides["22222222222222222222222222222222"], "consolidate")
+            self.assertEqual(
+                consolidations["22222222222222222222222222222222"],
+                "11111111111111111111111111111111",
+            )
+
+    def test_apply_db_consolidations_selects_newest_per_title_and_unions_deleted_rows(self):
+        """統合時に同一タイトル行はlast_edited_timeが最新のものを採用し、片方にしか無い削除済みレコードも和集合で残すこと"""
+        from src.db_triage import apply_db_consolidations
+        from src.extractor import count_migratable_nodes
+
+        r_old = PageNode(
+            id="row-old",
+            title="共通タスク",
+            node_type="database_row",
+            last_edited_time="2026-01-01T00:00:00.000Z",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "古い本文"}]}}],
+        )
+        r_new = PageNode(
+            id="row-new",
+            title="共通タスク",
+            node_type="database_row",
+            last_edited_time="2026-05-01T00:00:00.000Z",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "新しい本文"}]}}],
+        )
+        r_deleted_in_target = PageNode(
+            id="row-only-in-copy",
+            title="コピー元で残っていたタスク",
+            node_type="database_row",
+            last_edited_time="2026-02-01T00:00:00.000Z",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "削除分"}]}}],
+        )
+        r_only_in_target = PageNode(
+            id="row-only-in-target",
+            title="統合先のみのタスク",
+            node_type="database_row",
+            last_edited_time="2026-03-01T00:00:00.000Z",
+        )
+
+        db_target = PageNode(
+            id="aaaa1111-1111-1111-1111-111111111111",
+            title="Tasks",
+            node_type="database",
+            children=[r_old, r_only_in_target],
+        )
+        db_copy = PageNode(
+            id="bbbb2222-2222-2222-2222-222222222222",
+            title="Tasks",
+            node_type="database",
+            children=[r_new, r_deleted_in_target],
+        )
+        root = PageNode(id="root-merge", title="Root", node_type="page", children=[db_target, db_copy])
+
+        resolved, row_aliases = apply_db_consolidations(
+            root,
+            {"bbbb2222222222222222222222222222": "aaaa1111111111111111111111111111"},
+        )
+        self.assertEqual(resolved, {"bbbb2222222222222222222222222222": "aaaa1111111111111111111111111111"})
+        self.assertEqual(row_aliases.get("row-old"), "row-new")
+
+        merged_ids = [c.id for c in db_target.children]
+        self.assertEqual(merged_ids, ["row-new", "row-only-in-target", "row-only-in-copy"])
+        self.assertEqual(
+            count_migratable_nodes(
+                root,
+                db_mode_overrides={"bbbb2222222222222222222222222222": "consolidate"},
+            ),
+            3,  # Root(1) + db_target(1) + 集約詳細ページ(1), db_copyは0
+        )
+
+    def test_converter_renders_consolidated_source_db_as_default_view_embed(self):
+        """統合元DBの配置箇所およびリンクDB参照が統合先DBのデフォルトビュー埋め込みに変換されること"""
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        conv.migration_map = {
+            "bbbb2222-2222-2222-2222-222222222222": {
+                "confluence_id": "db-target-conf-1",
+                "title": "Tasks",
+                "url": "https://example.atlassian.net/wiki/spaces/S/database/db-target-conf-1",
+                "node_type": "database",
+                "views": {"All": "v-all"},
+                "is_consolidated_alias": True,
+            }
+        }
+        page = PageNode(
+            id="parent-copy-holder",
+            title="コピー元親ページ",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "bbbb2222-2222-2222-2222-222222222222",
+                    "type": "child_database",
+                    "database_title": "Tasks",
+                },
+                {
+                    "id": "link-block-1",
+                    "type": "child_database",
+                    "is_linked_database": True,
+                    "database_id": "bbbb2222-2222-2222-2222-222222222222",
+                    "data_sources": [{"name": "Tasks", "id": "bbbb2222-2222-2222-2222-222222222222"}],
+                    "views": [{"name": "Board", "type": "board"}],
+                },
+            ],
+        )
+        html_out = conv.generate_page_content(page)
+        self.assertEqual(html_out.count('data-card-appearance="embed"'), 2)
+        self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/db-target-conf-1", html_out)
+        self.assertNotIn("savedViewId=", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()
