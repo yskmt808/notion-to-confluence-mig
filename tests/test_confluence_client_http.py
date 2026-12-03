@@ -566,6 +566,27 @@ class TestDatabaseViews(ClientTestCase):
         for call in self.req.get.call_args_list[1:]:
             self.assertIn("/api/v2/", call.args[0])
 
+    def test_get_database_entries_pagination_preserves_scoped_gateway_prefix(self):
+        from src.importer import ConfluenceClient
+
+        scoped_client = ConfluenceClient(
+            "https://api.atlassian.com/ex/confluence/cloud-123/wiki",
+            "u",
+            "t",
+        )
+        page1 = [{"id": f"e{i}"} for i in range(100)]
+        page2 = [{"id": f"e{i}"} for i in range(100, 150)]
+        self.req.get.side_effect = [
+            R(200, {"results": page1, "_links": {"next": "/wiki/api/v2/databases/d1/entries?cursor=c2"}}),
+            R(200, {"results": page2, "_links": {}}),
+        ]
+        entries = scoped_client.get_database_entries("d1", expected_count=150, timeout_sec=5)
+        self.assertEqual(len(entries), 150)
+        self.assertEqual(
+            self.req.get.call_args_list[1].args[0],
+            "https://api.atlassian.com/ex/confluence/cloud-123/wiki/api/v2/databases/d1/entries?cursor=c2",
+        )
+
     def test_api_url_and_web_url_separation(self):
         from src.importer import ConfluenceImporter
 

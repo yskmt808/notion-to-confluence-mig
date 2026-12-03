@@ -242,6 +242,18 @@ class ConfluenceClient:
         self._last_views_error_status: Dict[str, int] = {}
         self._prefer_v2_content_read: bool = False
 
+    def _resolve_next_link(self, next_link: str) -> str:
+        """ページネーションの _links.next を base_url (/ex/confluence/{cloudId}/wiki 等) を保ったまま解決する。"""
+        if next_link.startswith(("http://", "https://")):
+            return next_link
+        base = self.base_url.rstrip("/")
+        if base.endswith("/wiki"):
+            if next_link.startswith("/wiki/"):
+                return f"{base}{next_link[len('/wiki'):]}"
+            if next_link.startswith(("/rest/", "/api/")):
+                return f"{base}{next_link}"
+        return urllib.parse.urljoin(self.base_url, next_link)
+
     def get_page_by_title(
         self, space_key: str, title: str, title_prefix: str = "", cql_fallback: bool = False, use_cache: bool = False
     ) -> Optional[Dict[str, Any]]:
@@ -418,12 +430,7 @@ class ConfluenceClient:
                     all_results.extend(v2_rows)
                 v2_next = (v2_data.get("_links") or {}).get("next")
                 if v2_next and v2_rows:
-                    if v2_next.startswith(("http://", "https://")):
-                        v2_att_url = v2_next
-                    elif v2_next.startswith("/api/") and self.base_url.rstrip("/").endswith("/wiki"):
-                        v2_att_url = f"{self.base_url.rstrip('/')}{v2_next}"
-                    else:
-                        v2_att_url = urllib.parse.urljoin(self.base_url, v2_next)
+                    v2_att_url = self._resolve_next_link(v2_next)
                 else:
                     v2_att_url = None
         except Exception as e:
@@ -462,12 +469,7 @@ class ConfluenceClient:
                 all_results.extend(page_results)
                 next_link = (data.get("_links") or {}).get("next")
                 if next_link and page_results:
-                    if next_link.startswith(("http://", "https://")):
-                        next_url = next_link
-                    elif next_link.startswith(("/rest/", "/api/")) and self.base_url.rstrip("/").endswith("/wiki"):
-                        next_url = f"{self.base_url.rstrip('/')}{next_link}"
-                    else:
-                        next_url = urllib.parse.urljoin(self.base_url, next_link)
+                    next_url = self._resolve_next_link(next_link)
                 else:
                     next_url = None
         except Exception as e:
@@ -1066,12 +1068,7 @@ class ConfluenceClient:
                     all_results.extend(page_results)
                     next_link = (data.get("_links") or {}).get("next")
                     if next_link and page_results:
-                        if next_link.startswith(("http://", "https://")):
-                            next_url = next_link
-                        elif next_link.startswith("/api/") and self.base_url.rstrip("/").endswith("/wiki"):
-                            next_url = f"{self.base_url.rstrip('/')}{next_link}"
-                        else:
-                            next_url = urllib.parse.urljoin(self.base_url, next_link)
+                        next_url = self._resolve_next_link(next_link)
                     else:
                         next_url = None
                 if all_results:
@@ -1118,12 +1115,7 @@ class ConfluenceClient:
                     all_results.extend(page_results)
                     next_link = (data.get("_links") or {}).get("next")
                     if next_link and page_results:
-                        if next_link.startswith(("http://", "https://")):
-                            next_url = next_link
-                        elif next_link.startswith("/api/") and self.base_url.rstrip("/").endswith("/wiki"):
-                            next_url = f"{self.base_url.rstrip('/')}{next_link}"
-                        else:
-                            next_url = urllib.parse.urljoin(self.base_url, next_link)
+                        next_url = self._resolve_next_link(next_link)
                     else:
                         next_url = None
 
