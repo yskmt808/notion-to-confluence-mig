@@ -467,6 +467,7 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual(self.req.get.call_count, 3)
         self.assertIn("limit=25", self.req.get.call_args_list[1].args[0])
         self.assertIn("limit=5", self.req.get.call_args_list[2].args[0])
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [0.5, 1.0])
 
     def test_413_exhausted_records_status_and_verifier_warns_instead_of_fail(self):
         from src.extractor import PageNode
@@ -526,6 +527,44 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual([a["id"] for a in res], ["a1", "a2"])
         self.assertIn("/api/v2/pages/5/attachments", self.req.get.call_args_list[1].args[0])
         self.assertEqual(self.req.get.call_args_list[2].args[0], "https://example.atlassian.net/wiki/api/v2/pages/5/attachments?cursor=c2")
+
+    def test_get_page_property_falls_back_to_v2_on_401(self):
+        self.req.get.side_effect = [
+            R(401),
+            R(
+                200,
+                {
+                    "results": [
+                        {"id": "p1", "key": "cover-picture-id-published", "value": {"id": "att-1"}},
+                    ]
+                },
+            ),
+        ]
+        res = self.client.get_page_property("99", "cover-picture-id-published")
+        self.assertEqual(res, {"id": "p1", "key": "cover-picture-id-published", "value": {"id": "att-1"}})
+        self.assertIn("/api/v2/pages/99/properties", self.req.get.call_args_list[1].args[0])
+        self.assertEqual(self.req.get.call_args_list[1].kwargs["params"], {"key": "cover-picture-id-published"})
+
+    def test_v2_fallback_state_is_cached_across_content_reads(self):
+        self.req.get.side_effect = [
+            R(401),
+            R(200, {"id": "99", "title": "Page", "version": {"number": 1}, "body": {"storage": {"value": "<p>ok</p>"}}}),
+            R(200, {"id": "100", "title": "Page2", "version": {"number": 1}, "body": {"storage": {"value": "<p>2</p>"}}}),
+            R(200, {"results": [{"id": "a1"}], "_links": {}}),
+            R(200, {"results": [{"id": "p1", "key": "cover-picture-id-published", "value": {"id": "a1"}}]}),
+        ]
+        self.client.get_page_by_id("99", expand="body.storage")
+        self.assertTrue(self.client._prefer_v2_content_read)
+        p2 = self.client.get_page_by_id("100", expand="body.storage")
+        atts = self.client.get_page_attachments("100")
+        prop = self.client.get_page_property("100", "cover-picture-id-published")
+        self.assertEqual(p2["id"], "100")
+        self.assertEqual([a["id"] for a in atts], ["a1"])
+        self.assertEqual(prop["value"]["id"], "a1")
+        # 初回の /rest/api/content/99 以降はすべて /api/v2/ のみ呼ばれること
+        self.assertEqual(self.req.get.call_count, 5)
+        for call in self.req.get.call_args_list[1:]:
+            self.assertIn("/api/v2/", call.args[0])
 
     def test_api_url_and_web_url_separation(self):
         from src.importer import ConfluenceImporter

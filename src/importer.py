@@ -240,6 +240,7 @@ class ConfluenceClient:
         self.headers = {"Content-Type": "application/json"}
         self._space_title_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
         self._last_views_error_status: Dict[str, int] = {}
+        self._prefer_v2_content_read: bool = False
 
     def get_page_by_title(
         self, space_key: str, title: str, title_prefix: str = "", cql_fallback: bool = False, use_cache: bool = False
@@ -312,7 +313,35 @@ class ConfluenceClient:
             self._space_title_cache[cache_key] = None
         return None
 
+    def _get_page_by_id_v2(self, page_id: str, expand: str = "version,ancestors") -> Optional[Dict[str, Any]]:
+        v2_url = f"{self.base_url}/api/v2/pages/{page_id}"
+        v2_params = {"body-format": "storage"} if "body.storage" in (expand or "") else {}
+        try:
+            v2_res = requests.get(v2_url, params=v2_params, auth=self.auth, timeout=30)
+            if v2_res.status_code == 200:
+                v2_data = v2_res.json() or {}
+                parent_id = v2_data.get("parentId")
+                storage_val = ((v2_data.get("body") or {}).get("storage") or {}).get("value", "")
+                return {
+                    "id": str(v2_data.get("id") or page_id),
+                    "title": v2_data.get("title", ""),
+                    "version": v2_data.get("version") or {"number": 1},
+                    "ancestors": [{"id": str(parent_id)}] if parent_id else [],
+                    "body": {
+                        "storage": {"value": storage_val},
+                        "view": {"value": ""},
+                    },
+                    "space": {"id": v2_data.get("spaceId", "")},
+                }
+            if v2_res.status_code != 404:
+                logger.warning(f"Failed to get page {page_id} via v2: HTTP {v2_res.status_code}")
+        except Exception as e:
+            logger.warning(f"Exception getting page {page_id} via v2: {e}")
+        return None
+
     def get_page_by_id(self, page_id: str, expand: str = "version,ancestors") -> Optional[Dict[str, Any]]:
+        if self._prefer_v2_content_read:
+            return self._get_page_by_id_v2(page_id, expand=expand)
         url = f"{self.base_url}/rest/api/content/{page_id}"
         params = {"expand": expand}
         retryable_statuses = (429, 500, 502, 503, 504)
@@ -335,25 +364,9 @@ class ConfluenceClient:
                     time.sleep(wait_sec)
                     continue
                 if res.status_code in (401, 403):
-                    # スコープ付きAPIトークン等で v1 が 401/403 の場合、v2 /api/v2/pages/{id} へフォールバック
-                    v2_url = f"{self.base_url}/api/v2/pages/{page_id}"
-                    v2_params = {"body-format": "storage"} if "body.storage" in (expand or "") else {}
-                    v2_res = requests.get(v2_url, params=v2_params, auth=self.auth, timeout=30)
-                    if v2_res.status_code == 200:
-                        v2_data = v2_res.json() or {}
-                        parent_id = v2_data.get("parentId")
-                        storage_val = ((v2_data.get("body") or {}).get("storage") or {}).get("value", "")
-                        return {
-                            "id": str(v2_data.get("id") or page_id),
-                            "title": v2_data.get("title", ""),
-                            "version": v2_data.get("version") or {"number": 1},
-                            "ancestors": [{"id": str(parent_id)}] if parent_id else [],
-                            "body": {
-                                "storage": {"value": storage_val},
-                                "view": {"value": ""},
-                            },
-                            "space": {"id": v2_data.get("spaceId", "")},
-                        }
+                    # スコープ付きAPIトークン等で v1 が 401/403 の場合、以降は v2 を優先し /api/v2/pages/{id} へフォールバック
+                    self._prefer_v2_content_read = True
+                    return self._get_page_by_id_v2(page_id, expand=expand)
                 if res.status_code != 404:
                     logger.warning(f"Failed to get page {page_id}: HTTP {res.status_code}")
                 return None
@@ -381,8 +394,46 @@ class ConfluenceClient:
             logger.warning(f"Error checking database {database_id} existence: {e}")
         return None
 
+    def _get_page_attachments_v2(self, page_id: str) -> List[Dict[str, Any]]:
+        v2_att_url: Optional[str] = f"{self.base_url}/api/v2/pages/{page_id}/attachments"
+        all_results: List[Dict[str, Any]] = []
+        v2_first = True
+        v2_visited: Set[str] = set()
+        try:
+            for _ in range(50):
+                if not v2_att_url or v2_att_url in v2_visited:
+                    break
+                v2_visited.add(v2_att_url)
+                v2_res = (
+                    requests.get(v2_att_url, params={"limit": 100}, auth=self.auth, timeout=30)
+                    if v2_first
+                    else requests.get(v2_att_url, auth=self.auth, timeout=30)
+                )
+                v2_first = False
+                if v2_res.status_code != 200:
+                    break
+                v2_data = v2_res.json() or {}
+                v2_rows = v2_data.get("results") or []
+                if isinstance(v2_rows, list):
+                    all_results.extend(v2_rows)
+                v2_next = (v2_data.get("_links") or {}).get("next")
+                if v2_next and v2_rows:
+                    if v2_next.startswith(("http://", "https://")):
+                        v2_att_url = v2_next
+                    elif v2_next.startswith("/api/") and self.base_url.rstrip("/").endswith("/wiki"):
+                        v2_att_url = f"{self.base_url.rstrip('/')}{v2_next}"
+                    else:
+                        v2_att_url = urllib.parse.urljoin(self.base_url, v2_next)
+                else:
+                    v2_att_url = None
+        except Exception as e:
+            logger.warning(f"Error fetching page attachments via v2 for {page_id}: {e}")
+        return all_results
+
     def get_page_attachments(self, page_id: str) -> List[Dict[str, Any]]:
         """指定されたConfluenceページの添付ファイル一覧をページネーション対応で全件取得する。"""
+        if self._prefer_v2_content_read:
+            return self._get_page_attachments_v2(page_id)
         base_att_url = f"{self.base_url}/rest/api/content/{page_id}/child/attachment"
         all_results: List[Dict[str, Any]] = []
         next_url: Optional[str] = base_att_url
@@ -399,37 +450,9 @@ class ConfluenceClient:
                 else:
                     res = requests.get(next_url, auth=self.auth, timeout=30)
                 if res.status_code in (401, 403) and not all_results and next_url == base_att_url:
-                    # スコープ付きトークン等で v1 が 401/403 の場合、v2 /api/v2/pages/{id}/attachments へ切り替え
-                    v2_att_url: Optional[str] = f"{self.base_url}/api/v2/pages/{page_id}/attachments"
-                    v2_first = True
-                    v2_visited: Set[str] = set()
-                    for _ in range(50):
-                        if not v2_att_url or v2_att_url in v2_visited:
-                            break
-                        v2_visited.add(v2_att_url)
-                        v2_res = (
-                            requests.get(v2_att_url, params={"limit": 100}, auth=self.auth, timeout=30)
-                            if v2_first
-                            else requests.get(v2_att_url, auth=self.auth, timeout=30)
-                        )
-                        v2_first = False
-                        if v2_res.status_code != 200:
-                            break
-                        v2_data = v2_res.json() or {}
-                        v2_rows = v2_data.get("results") or []
-                        if isinstance(v2_rows, list):
-                            all_results.extend(v2_rows)
-                        v2_next = (v2_data.get("_links") or {}).get("next")
-                        if v2_next and v2_rows:
-                            if v2_next.startswith(("http://", "https://")):
-                                v2_att_url = v2_next
-                            elif v2_next.startswith("/api/") and self.base_url.rstrip("/").endswith("/wiki"):
-                                v2_att_url = f"{self.base_url.rstrip('/')}{v2_next}"
-                            else:
-                                v2_att_url = urllib.parse.urljoin(self.base_url, v2_next)
-                        else:
-                            v2_att_url = None
-                    break
+                    # スコープ付きトークン等で v1 が 401/403 の場合、以降は v2 を優先し /api/v2/pages/{id}/attachments へ切り替え
+                    self._prefer_v2_content_read = True
+                    return self._get_page_attachments_v2(page_id)
                 if res.status_code != 200:
                     break
                 data = res.json() or {}
@@ -730,13 +753,30 @@ class ConfluenceClient:
                         logger.warning(f"Exception setting page cover property {prop_key} for {page_id}: {e}")
         return success_any
 
+    def _get_page_property_v2(self, page_id: str, prop_key: str) -> Optional[Dict[str, Any]]:
+        v2_url = f"{self.base_url}/api/v2/pages/{page_id}/properties"
+        try:
+            res_v2 = requests.get(v2_url, params={"key": prop_key}, auth=self.auth, timeout=15)
+            if res_v2.status_code == 200:
+                for item in (res_v2.json() or {}).get("results", []):
+                    if isinstance(item, dict) and item.get("key") == prop_key:
+                        return item
+        except Exception as e:
+            logger.debug(f"Error fetching page property {prop_key} via v2 for {page_id}: {e}")
+        return None
+
     def get_page_property(self, page_id: str, prop_key: str) -> Optional[Dict[str, Any]]:
         """指定したConfluenceページのContent Propertyを取得する。"""
+        if self._prefer_v2_content_read:
+            return self._get_page_property_v2(page_id, prop_key)
         url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
         try:
             res = requests.get(url, auth=self.auth, timeout=15)
             if res.status_code == 200:
                 return res.json()
+            if res.status_code in (401, 403):
+                self._prefer_v2_content_read = True
+                return self._get_page_property_v2(page_id, prop_key)
         except Exception as e:
             logger.debug(f"Error fetching page property {prop_key} for {page_id}: {e}")
         return None
@@ -1102,7 +1142,7 @@ class ConfluenceClient:
                     if last_status == 413:
                         if limit_step_idx < len(limit_steps) - 1:
                             limit_step_idx += 1
-                        wait_sec = delay
+                        wait_sec = min(delay * (2 ** attempt), 30.0)
                     elif last_status == 429:
                         wait_sec = delay * (2 ** attempt)
                         raw_ra = last_headers.get("Retry-After") if hasattr(last_headers, "get") else None
