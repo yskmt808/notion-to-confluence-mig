@@ -1442,7 +1442,7 @@ class NotionToConfluenceConverter:
                     if db_info:
                         db_url = db_info.get("url")
                         if db_info.get("is_consolidated_alias") and db_url:
-                            output.append(self.generate_database_view_embed(db_url, None))
+                            output.append(self.generate_database_view_embed(db_url, db_info.get("consolidated_view_id")))
                             continue
                         conf_views = db_info.get("views", {})
 
@@ -1554,6 +1554,7 @@ class NotionToConfluenceConverter:
                     escaped_title = html.escape(db_title)
                     db_url = None
                     is_consolidated_alias = False
+                    consolidated_view_id = None
                     if hasattr(self, "migration_map") and self.migration_map:
                         # Notion ID またはタイトル一致でマッピングされた Confluence Database の URL を検索
                         m_entry = self.migration_map.get(b.get("id"))
@@ -1566,6 +1567,7 @@ class NotionToConfluenceConverter:
                         if m_entry and m_entry.get("node_type") in ("database", "page"):
                             db_url = m_entry.get("url")
                             is_consolidated_alias = bool(m_entry.get("is_consolidated_alias"))
+                            consolidated_view_id = m_entry.get("consolidated_view_id")
                         if not db_url:
                             norm_db_t = normalize_db_title(db_title)
                             for m in self.migration_map.values():
@@ -1582,8 +1584,8 @@ class NotionToConfluenceConverter:
 
                     if db_url:
                         if is_consolidated_alias:
-                            # 統合元DBの配置箇所は統合先DBのデフォルトビュー埋め込みへ転換する
-                            output.append(self.generate_database_view_embed(db_url, None))
+                            # 統合元DBの配置箇所は統合先DBの共通ビュー（未設定時はデフォルトビュー）埋め込みへ転換する
+                            output.append(self.generate_database_view_embed(db_url, consolidated_view_id))
                         else:
                             # Confluence Databases は page ではなく database オブジェクトのため、スマートリンク（URL）として出力
                             escaped_db_url = html.escape(db_url)

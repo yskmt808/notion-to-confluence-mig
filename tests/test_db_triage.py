@@ -451,6 +451,61 @@ class TestDbTriage(unittest.TestCase):
         self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/db-target-conf-1", html_out)
         self.assertNotIn("savedViewId=", html_out)
 
+    def test_populate_consolidated_aliases_reuses_shared_view_per_unique_source_name(self):
+        """重複する別名DB名に対して統合先DB上で共通ビューを1つだけ作成・再利用し、savedViewId付きで埋め込むこと"""
+        from unittest.mock import MagicMock
+        from src.converter import NotionToConfluenceConverter
+        from src.importer import ConfluenceImporter
+
+        db_target = PageNode(id="aaaa1111-1111-1111-1111-111111111111", title="統合先DB", node_type="database")
+        db_b1 = PageNode(id="bbbb2222-2222-2222-2222-222222222222", title="別名B", node_type="database")
+        db_b2 = PageNode(id="cccc3333-3333-3333-3333-333333333333", title="別名B", node_type="database")
+        db_c1 = PageNode(id="dddd4444-4444-4444-4444-444444444444", title="別名C", node_type="database")
+        root = PageNode(id="root-alias", title="Root", node_type="page", children=[db_target, db_b1, db_b2, db_c1])
+
+        imp = ConfluenceImporter.__new__(ConfluenceImporter)
+        imp._lock = __import__("threading").RLock()
+        imp._resolved_consolidations = {
+            "bbbb2222222222222222222222222222": "aaaa1111111111111111111111111111",
+            "cccc3333333333333333333333333333": "aaaa1111111111111111111111111111",
+            "dddd4444444444444444444444444444": "aaaa1111111111111111111111111111",
+        }
+        imp._consolidated_row_aliases = {}
+        imp.migration_map = {
+            db_target.id: {
+                "confluence_id": "conf-db-1",
+                "title": "統合先DB",
+                "url": "https://example.atlassian.net/wiki/spaces/S/database/conf-db-1",
+                "node_type": "database",
+                "views": {"All": "v-all"},
+            }
+        }
+        imp.client = MagicMock()
+        imp.client.create_database_view.side_effect = [
+            {"id": "v-b", "name": "別名B"},
+            {"id": "v-c", "name": "別名C"},
+        ]
+
+        imp._populate_consolidated_aliases(root)
+
+        # 「別名B」は2つあるが create_database_view は1回だけ呼ばれること
+        self.assertEqual(imp.client.create_database_view.call_count, 2)
+        self.assertEqual(imp.migration_map[db_b1.id]["consolidated_view_id"], "v-b")
+        self.assertEqual(imp.migration_map[db_b2.id]["consolidated_view_id"], "v-b")
+        self.assertEqual(imp.migration_map[db_c1.id]["consolidated_view_id"], "v-c")
+
+        conv = NotionToConfluenceConverter()
+        conv.migration_map = imp.migration_map
+        page = PageNode(
+            id="p-b2",
+            title="親",
+            node_type="page",
+            blocks=[{"id": db_b2.id, "type": "child_database", "database_title": "別名B"}],
+        )
+        html_out = conv.generate_page_content(page)
+        self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/conf-db-1?savedViewId=v-b", html_out)
+        self.assertIn('data-card-appearance="embed"', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2908,21 +2908,58 @@ class ConfluenceImporter:
 
         _index(root_node)
         with self._lock:
+            # 統合先DBごとに、重複しない元のDB名を集約して共通ビューを作成/再利用する
+            target_groups: Dict[str, List[PageNode]] = {}
             for src_nid, tgt_nid in self._resolved_consolidations.items():
                 src_db = db_by_norm.get(src_nid)
-                tgt_db = db_by_norm.get(tgt_nid)
-                if not src_db or not tgt_db:
-                    continue
+                if src_db and tgt_nid in db_by_norm:
+                    target_groups.setdefault(tgt_nid, []).append(src_db)
+
+            for tgt_nid, src_dbs in target_groups.items():
+                tgt_db = db_by_norm[tgt_nid]
                 tgt_info = self.migration_map.get(tgt_db.id)
                 if not tgt_info:
                     for mid, minfo in self.migration_map.items():
                         if mid.replace("-", "").lower() == tgt_nid:
                             tgt_info = minfo
                             break
-                if tgt_info:
+                if not tgt_info:
+                    continue
+
+                db_conf_id = tgt_info.get("confluence_id")
+                views_map = tgt_info.setdefault("views", {})
+                unique_view_names = list(
+                    dict.fromkeys((s.title or "").strip() for s in src_dbs if (s.title or "").strip())
+                )
+                for v_name in unique_view_names:
+                    existing_vid = next(
+                        (vid for vn, vid in views_map.items() if (vn or "").strip() == v_name and vid),
+                        None,
+                    )
+                    if not existing_vid and db_conf_id:
+                        try:
+                            created_v = self.client.create_database_view(db_conf_id, v_name, layout="table")
+                            if created_v and created_v.get("id"):
+                                views_map[v_name] = created_v["id"]
+                                logger.info(
+                                    f"[DB Triage] Created/reused shared view [{v_name}] (ID: {created_v['id']}) "
+                                    f"on consolidated DB [{tgt_db.title}]"
+                                )
+                        except Exception as e:
+                            logger.warning(f"[DB Triage] Failed to create shared view [{v_name}] on DB {db_conf_id}: {e}")
+
+                for src_db in src_dbs:
+                    src_v_name = (src_db.title or "").strip()
+                    src_v_id = next(
+                        (vid for vn, vid in views_map.items() if (vn or "").strip() == src_v_name and vid),
+                        None,
+                    )
                     alias_info = dict(tgt_info)
                     alias_info["is_consolidated_alias"] = True
                     alias_info["consolidated_from_id"] = src_db.id
+                    alias_info["consolidated_view_name"] = src_v_name
+                    if src_v_id:
+                        alias_info["consolidated_view_id"] = src_v_id
                     self.migration_map[src_db.id] = alias_info
 
             for losing_id, winning_id in self._consolidated_row_aliases.items():
