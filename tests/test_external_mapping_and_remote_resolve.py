@@ -217,9 +217,9 @@ class TestRemoteDatabaseAndPageDynamicResolution(unittest.TestCase):
         self.assertIn("ステータス別ボード", db_info["views"])
         self.assertTrue(db_info.get("_is_remote_resolved"))
 
-        # converter によるストレージ形式生成で database-view (embed) が正しく出力されること
+        # converter によるストレージ形式生成で native-embed:database が正しく出力されること
         content = self.importer.converter.generate_page_content(b_page)
-        self.assertIn('data-card-appearance="embed"', content)
+        self.assertIn('ac:name="native-embed:database"', content)
         self.assertIn("conf_db_99", content)
         self.assertIn("savedViewId=v_board", content)
         # 未解決警告マクロが出力されていないこと
@@ -372,7 +372,7 @@ class TestSplitExecutionCrossZipScenario(unittest.TestCase):
             update_call = mock_client.update_page.call_args
             self.assertIsNotNone(update_call)
             body_arg = update_call.kwargs.get("body", "")
-            self.assertIn('data-card-appearance="embed"', body_arg)
+            self.assertIn('ac:name="native-embed:database"', body_arg)
             self.assertIn("conf_db_run1_01", body_arg)
             self.assertIn("savedViewId=v_run1_board", body_arg)
             self.assertIn('<ri:page ri:content-title="[HTML] A-01 テンプレート見出し集" />', body_arg)

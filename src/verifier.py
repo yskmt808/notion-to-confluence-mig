@@ -311,7 +311,7 @@ class MigrationVerifier:
             and not b.get("_attachment_missing_in_zip")
         ]
         if real_video_blocks:
-            if ('data-card-appearance="embed"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:structured-macro ac:name="widget"' in storage_body or '<ac:link' in storage_body):
+            if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:structured-macro ac:name="widget"' in storage_body or '<ac:link' in storage_body):
                 checks_passed.append("Video block converted to embedded card / multimedia player.")
             else:
                 issues.append("Video block detected in Notion, but embed/multimedia not found in Confluence.")
@@ -323,7 +323,7 @@ class MigrationVerifier:
             and not b.get("_attachment_missing_in_zip")
         ]
         if real_audio_blocks:
-            if ('data-card-appearance="embed"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:link' in storage_body):
+            if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:link' in storage_body):
                 checks_passed.append("Audio block converted to multimedia audio player / link.")
             else:
                 issues.append("Audio block detected in Notion, but audio player/link not found in Confluence.")

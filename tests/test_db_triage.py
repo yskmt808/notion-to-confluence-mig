@@ -447,7 +447,7 @@ class TestDbTriage(unittest.TestCase):
             ],
         )
         html_out = conv.generate_page_content(page)
-        self.assertEqual(html_out.count('data-card-appearance="embed"'), 2)
+        self.assertEqual(html_out.count('ac:name="native-embed:database"'), 2)
         self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/db-target-conf-1", html_out)
         self.assertNotIn("savedViewId=", html_out)
 
@@ -504,7 +504,7 @@ class TestDbTriage(unittest.TestCase):
         )
         html_out = conv.generate_page_content(page)
         self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/conf-db-1?savedViewId=v-b", html_out)
-        self.assertIn('data-card-appearance="embed"', html_out)
+        self.assertIn('ac:name="native-embed:database"', html_out)
 
     def test_generate_database_csv_includes_extra_views_for_creation_without_put(self):
         """POST /api/v2/databases 用のCSVに埋め込みビュー・統合元ビューを含められること"""

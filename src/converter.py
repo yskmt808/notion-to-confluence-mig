@@ -2704,10 +2704,18 @@ class NotionToConfluenceConverter:
 
     @staticmethod
     def generate_database_view_embed(db_web_url: str, saved_view_id: Optional[str] = None) -> str:
-        """Confluence Databases のビューを埋め込むためのスマートカードHTMLを生成する。"""
+        """Confluence Databases のビューを埋め込むためのネイティブマクロHTML (native-embed:database) を生成する。"""
         url = f"{db_web_url}?savedViewId={saved_view_id}" if saved_view_id else db_web_url
         escaped_url = html.escape(url)
-        return f'<p><a href="{escaped_url}" data-layout="center" data-width="100.00" data-card-appearance="embed">{escaped_url}</a></p>'
+        return (
+            f'<ac:structured-macro ac:name="native-embed:database" ac:schema-version="1" data-layout="default">'
+            f'<ac:parameter ac:name="isMaxWidth">false</ac:parameter>'
+            f'<ac:parameter ac:name="alignment">center</ac:parameter>'
+            f'<ac:parameter ac:name="url">{escaped_url}</ac:parameter>'
+            f'<ac:parameter ac:name="alwaysShowTitle">true</ac:parameter>'
+            f'<ac:parameter ac:name="height">600</ac:parameter>'
+            f'</ac:structured-macro>'
+        )
 
     @classmethod
     def generate_grouped_database_views_html(
