@@ -3028,6 +3028,9 @@ class ConfluenceImporter:
                         None,
                     )
                     if not existing_vid and db_conf_id:
+                        dash = getattr(self, "dashboard", None)
+                        if dash and threading.current_thread() is threading.main_thread():
+                            dash.set_main_task(f"Pass 2: 統合DB共通ビュー作成中 ({tgt_db.title}: {v_name})")
                         try:
                             created_v = self.client.create_database_view(db_conf_id, v_name, layout="table")
                             if created_v and created_v.get("id"):
@@ -4358,6 +4361,8 @@ class ConfluenceImporter:
             single_props, multi_props = self.converter.get_select_field_configurations(node)
             if single_props or multi_props:
                 logger.info(f"Applying select/multi-select field options for [{node.title}]: single={single_props}, multi={multi_props}")
+                if self.dashboard:
+                    self.dashboard.set_worker_busy(f"{node.title} (列設定)", node_type="db_fields")
                 self.client.update_database_field_options(
                     confluence_page_id,
                     single_select_fields=single_props,
@@ -4374,6 +4379,8 @@ class ConfluenceImporter:
                         f"(PUT /api/v2/databases/{{id}} unsupported on current token; using views created at POST time)."
                     )
                     raise StopIteration()
+                if self.dashboard:
+                    self.dashboard.set_worker_busy(f"{node.title} (ビュー確認)", node_type="db_view")
                 existing_views = self.client.get_database_views(confluence_page_id)
                 existing_board_names = {v.get("name") for v in existing_views if v.get("type") == "board"}
                 has_gallery_view = any(v.get("type") == "gallery" or "ギャラリー" in v.get("name", "") for v in existing_views)
@@ -4440,6 +4447,8 @@ class ConfluenceImporter:
                         if board_view_name in existing_board_names:
                             logger.info(f"Board view [{board_view_name}] already exists on database [{node.title}], reusing it.")
                             continue
+                        if self.dashboard:
+                            self.dashboard.set_worker_busy(f"{node.title}: {board_view_name}", node_type="db_view")
 
                         url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
                         r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
@@ -4457,6 +4466,8 @@ class ConfluenceImporter:
                     # 3.6-b. ギャラリービュー (Gallery): 他ページから明示的に参照されている場合のみ生成
                     if db_req.get("needs_gallery"):
                         if not has_gallery_view:
+                            if self.dashboard:
+                                self.dashboard.set_worker_busy(f"{node.title}: ギャラリー", node_type="db_view")
                             self.client.create_database_view(confluence_page_id, view_name="ギャラリービュー", layout="gallery")
                         else:
                             logger.info(f"Gallery view already exists on database [{node.title}], reusing it.")
@@ -4487,6 +4498,8 @@ class ConfluenceImporter:
                         if f_vals_set:
                             sorted_vals = sorted(list(f_vals_set))
                             logger.info(f"Setting up filtered views for [{node.title}] on field [{f_field}]: {sorted_vals}")
+                            if self.dashboard:
+                                self.dashboard.set_worker_busy(f"{node.title}: {f_field}別", node_type="db_view")
                             if f_field in multi_props:
                                 self.client.setup_grouped_database_views(confluence_page_id, f_field, sorted_vals, operator="contains")
                             else:
