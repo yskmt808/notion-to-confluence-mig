@@ -256,6 +256,7 @@ class ConfluenceClient:
         self._space_title_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
         self._last_views_error_status: Dict[str, int] = {}
         self._prefer_v2_content_read: bool = False
+        self._database_put_unsupported: bool = False
 
     def _resolve_next_link(self, next_link: str) -> str:
         """ページネーションの _links.next を base_url (/ex/confluence/{cloudId}/wiki 等) を保ったまま解決する。"""
@@ -1048,6 +1049,8 @@ class ConfluenceClient:
         """
         if not single_select_fields and not multi_select_fields:
             return True
+        if self._database_put_unsupported:
+            return False
 
         url_get = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
         r_get = requests.get(url_get, auth=self._db_put_auth, timeout=30)
@@ -1090,6 +1093,8 @@ class ConfluenceClient:
             logger.info(f"Successfully configured field select options for database [{database_id}]")
             return True
         else:
+            if r_put.status_code in (401, 403):
+                self._database_put_unsupported = True
             logger.warning(f"Failed to update database field select options: {r_put.status_code} - {r_put.text}")
             return False
 
@@ -1260,6 +1265,8 @@ class ConfluenceClient:
         - sorts: [{"field": "期日", "direction": "asc"}]
         - hidden_fields: ["メモ", "詳細リンク"]
         """
+        if self._database_put_unsupported:
+            return None
         norm_view_name = view_name.strip()
         existing_views = self.get_database_views(database_id)
         for v in existing_views:
@@ -1317,6 +1324,8 @@ class ConfluenceClient:
         }
         r_put = requests.put(url_get, json=payload, auth=self._db_put_auth, timeout=30)
         if not r_put.ok:
+            if r_put.status_code in (401, 403):
+                self._database_put_unsupported = True
             logger.warning(
                 f"Failed to create view [{view_name}] on database [{database_id}]: "
                 f"HTTP {r_put.status_code} - {r_put.text} | metadata={metadata_lines}"
@@ -1525,6 +1534,8 @@ class ConfluenceImporter:
         from src.timezone_util import resolve_timezone, format_iso_datetime
         self.timezone = resolve_timezone(timezone)
         self._lock = threading.RLock()
+        self._slot_lock = threading.Lock()
+        self._available_parallel_slots = self.page_workers
         self._parent_locks: Dict[str, threading.Lock] = {}
         self._reserved_titles: Set[str] = set()
         self._node_to_title: Dict[str, str] = {}
@@ -4358,6 +4369,12 @@ class ConfluenceImporter:
             view_id_map = {}
             views_info_list = []
             try:
+                if getattr(self.client, "_database_put_unsupported", False) is True:
+                    logger.info(
+                        f"Skipping post-create view provisioning/refresh for [{node.title}] "
+                        f"(PUT /api/v2/databases/{{id}} unsupported on current token; using views created at POST time)."
+                    )
+                    raise StopIteration()
                 existing_views = self.client.get_database_views(confluence_page_id)
                 existing_board_names = {v.get("name") for v in existing_views if v.get("type") == "board"}
                 has_gallery_view = any(v.get("type") == "gallery" or "ギャラリー" in v.get("name", "") for v in existing_views)
@@ -4505,6 +4522,8 @@ class ConfluenceImporter:
                     elif v.get("type") == "gallery":
                         view_id_map[v.get("name", "")] = v.get("id")
 
+            except StopIteration:
+                pass
             except Exception as e:
                 logger.warning(f"Error provisioning additional database views for [{node.title}]: {e}")
 
@@ -4784,30 +4803,52 @@ class ConfluenceImporter:
                     self.dashboard.set_worker_idle()
 
         workers = min(self.page_workers, len(children))
-        if allow_sub_parallel and workers > 1:
+        granted_slots = 0
+        if allow_sub_parallel and len(children) > 1 and workers > 1:
+            if not hasattr(self, "_slot_lock"):
+                self._slot_lock = threading.Lock()
+                self._available_parallel_slots = self.page_workers
+            with self._slot_lock:
+                granted_slots = min(workers, self._available_parallel_slots)
+                if granted_slots >= 2:
+                    self._available_parallel_slots -= granted_slots
+                else:
+                    granted_slots = 0
+
+        if allow_sub_parallel and granted_slots >= 2:
             logger.info(
                 f"Concurrently importing {len(children)} branch subtrees under [{parent_node.title}] "
-                f"(Parent ID: {parent_id}) with {workers} worker threads (DFS per branch)..."
+                f"(Parent ID: {parent_id}) with {granted_slots} worker threads..."
             )
             if self.dashboard:
                 self.dashboard.set_main_task(f"Pass 1: ブランチ並行作成中 (親: [{parent_node.title}], {len(children)} 本)")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_child = {executor.submit(_child_task, c, False): c for c in children}
-                for future in concurrent.futures.as_completed(future_to_child):
-                    c = future_to_child[future]
-                    try:
-                        future.result()
-                    except Exception as e:
-                        err_msg = f"Worker failed importing branch [{c.title}]: {e}"
-                        logger.error(err_msg)
-                        if self.telemetry:
-                            self.telemetry.record_warning(err_msg)
-                        if self.cancel_manager:
-                            self.cancel_manager.trigger_error_halt(err_msg)
-                        raise
+            remaining_slots = granted_slots
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=granted_slots) as executor:
+                    future_to_child = {executor.submit(_child_task, c, True): c for c in children}
+                    for future in concurrent.futures.as_completed(future_to_child):
+                        c = future_to_child[future]
+                        if remaining_slots > 0:
+                            with self._slot_lock:
+                                self._available_parallel_slots += 1
+                            remaining_slots -= 1
+                        try:
+                            future.result()
+                        except Exception as e:
+                            err_msg = f"Worker failed importing branch [{c.title}]: {e}"
+                            logger.error(err_msg)
+                            if self.telemetry:
+                                self.telemetry.record_warning(err_msg)
+                            if self.cancel_manager:
+                                self.cancel_manager.trigger_error_halt(err_msg)
+                            raise
+            finally:
+                if remaining_slots > 0:
+                    with self._slot_lock:
+                        self._available_parallel_slots += remaining_slots
         else:
-            # 深さ優先（DFS）逐次実行
-            sub_par = (len(children) == 1 and allow_sub_parallel)
+            # 深さ優先（DFS）逐次実行（親の allow_sub_parallel は継承し、空きスロットが出れば配下で並列化可能）
+            sub_par = allow_sub_parallel
             for child in children:
                 _child_task(child, sub_par)
 

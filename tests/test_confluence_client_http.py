@@ -633,6 +633,20 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual(self.req.put.call_args.kwargs["auth"], ("human-user", "classic-tok"))
         self.assertEqual(self.req.put.call_args.args[0], "https://example.atlassian.net/wiki/api/v2/databases/db-1")
 
+    def test_database_put_401_is_cached_and_skips_subsequent_puts(self):
+        self.req.get.return_value = R(200, {"version": {"number": 1}})
+        self.req.put.return_value = R(401, text="Unauthorized")
+
+        self.assertFalse(self.client.update_database_field_options("d1", ["状態"], []))
+        self.assertTrue(self.client._database_put_unsupported)
+        self.assertEqual(self.req.put.call_count, 1)
+
+        # 2回目以降の update_database_field_options と create_database_view は HTTP を叩かず即スキップされる
+        self.assertFalse(self.client.update_database_field_options("d2", ["状態"], []))
+        self.assertIsNone(self.client.create_database_view("d2", "Board", layout="board"))
+        self.assertEqual(self.req.put.call_count, 1)
+        self.assertEqual(self.req.get.call_count, 1)
+
     def test_api_url_and_web_url_separation(self):
         from src.importer import ConfluenceImporter
 
