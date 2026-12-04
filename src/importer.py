@@ -3677,6 +3677,8 @@ class ConfluenceImporter:
                     else:
                         logger.info(f"Locally rendering LaTeX equation for page {page_id}: {filename}")
                         try:
+                            if self.dashboard:
+                                self.dashboard.set_worker_busy(filename, node_type="attachment")
                             png_bytes = render_latex_to_png(expr)
                             self.client.upload_attachment(
                                 page_id=page_id,
@@ -3702,6 +3704,8 @@ class ConfluenceImporter:
                 else:
                     logger.info(f"Uploading attachment for page {page_id}: {filename}")
                     try:
+                        if self.dashboard:
+                            self.dashboard.set_worker_busy(filename, node_type="attachment")
                         mime_type = detect_attachment_mime_type(filename)
                         upload_res = self.client.upload_attachment(
                             page_id=page_id,
@@ -3758,6 +3762,8 @@ class ConfluenceImporter:
                         try:
                             resp = requests.get(file_url, headers=headers, timeout=30)
                             if resp.status_code == 200:
+                                if self.dashboard:
+                                    self.dashboard.set_worker_busy(filename, node_type="attachment")
                                 content_type = resp.headers.get("Content-Type", "application/octet-stream")
                                 upload_res = self.client.upload_attachment(
                                     page_id=page_id,
@@ -4813,7 +4819,7 @@ class ConfluenceImporter:
                 f"Concurrently importing {len(children)} branch subtrees under [{parent_node.title}] "
                 f"(Parent ID: {parent_id}) with {granted_slots} worker threads..."
             )
-            if self.dashboard:
+            if self.dashboard and threading.current_thread() is threading.main_thread():
                 self.dashboard.set_main_task(f"Pass 1: ブランチ並行作成中 (親: [{parent_node.title}], {len(children)} 本)")
             remaining_slots = granted_slots
             try:
@@ -4856,7 +4862,7 @@ class ConfluenceImporter:
                         valid_cids.append(str(info["confluence_id"]))
 
                 if len(valid_cids) > 1:
-                    if self.dashboard:
+                    if self.dashboard and threading.current_thread() is threading.main_thread():
                         self.dashboard.set_main_task(f"Pass 1: 子ノード並び順を整列中 (親: [{parent_node.title}])")
                     for i in range(1, len(valid_cids)):
                         prev_cid = valid_cids[i - 1]
