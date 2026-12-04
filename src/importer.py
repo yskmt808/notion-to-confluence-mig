@@ -65,7 +65,7 @@ def split_aggregated_rows_evenly(
     return chunks
 
 
-MAX_CONFLUENCE_DB_CREATE_ROWS = 600
+MAX_CONFLUENCE_DB_CREATE_ROWS = 500
 
 
 def _split_database_csv_for_row_limit(
@@ -1141,19 +1141,16 @@ class ConfluenceClient:
         return last_results
 
     def get_database_views(self, database_id: str, retries: int = 3, delay: float = 2.0) -> List[Dict[str, Any]]:
-        """Confluence Databases の定義済みビュー一覧を取得する（429バックオフ/413段階縮小/反映待ちリトライ・ページネーション対応）。"""
+        """Confluence Databases の定義済みビュー一覧を取得する（429バックオフ/404反映待ちリトライ/413即時アラート・ページネーション対応）。"""
         base_url = f"{self.base_url}/api/v2/databases/{database_id}/views"
-        retryable_statuses = (404, 409, 413, 429, 500, 502, 503, 504)
-        max_attempts = max(retries, 7)  # 404(DB作成直後の非同期反映待ち)/429/413時は粘り強く再試行
-        limit_steps = (None, 25, 5, 1)
-        limit_step_idx = 0
+        retryable_statuses = (404, 409, 429, 500, 502, 503, 504)
+        max_attempts = max(retries, 7)  # 404(DB作成直後の非同期反映待ち)/429時は粘り強く再試行
         self._last_views_error_status.pop(database_id, None)
         attempt = 0
         while attempt < max_attempts:
             try:
                 all_results: List[Dict[str, Any]] = []
-                cur_limit = limit_steps[min(limit_step_idx, len(limit_steps) - 1)]
-                next_url: Optional[str] = f"{base_url}?limit={cur_limit}" if cur_limit is not None else base_url
+                next_url: Optional[str] = base_url
                 visited_urls: Set[str] = set()
                 ok_flag = True
                 last_status: Optional[int] = None
@@ -1192,13 +1189,9 @@ class ConfluenceClient:
 
                 if last_status:
                     self._last_views_error_status[database_id] = last_status
-                allowed_limit = max_attempts if last_status in (404, 413, 429) else retries
+                allowed_limit = max_attempts if last_status in (404, 429) else retries
                 if last_status in retryable_statuses and attempt < allowed_limit - 1:
-                    if last_status == 413:
-                        if limit_step_idx < len(limit_steps) - 1:
-                            limit_step_idx += 1
-                        wait_sec = min(delay * (2 ** attempt), 30.0)
-                    elif last_status == 404:
+                    if last_status == 404:
                         # 最初の2回は delay のまま待機し、3回目以降は指数バックオフでDB反映待ち（計約48秒）
                         wait_sec = delay if attempt < 2 else min(delay * (2 ** (attempt - 1)), 16.0)
                     elif last_status == 429:

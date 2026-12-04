@@ -466,20 +466,14 @@ class TestDatabaseViews(ClientTestCase):
         self.assertEqual(self.sleep.call_count, 3)
         self.assertEqual(self.sleep.call_args_list[0].args[0], 3.0)
 
-    def test_413_retries_with_smaller_limit(self):
-        self.req.get.side_effect = [R(413), R(413), R(200, {"results": [{"id": "v1"}]})]
-        self.assertEqual(self.client.get_database_views("d1", delay=0.5), [{"id": "v1"}])
-        self.assertEqual(self.req.get.call_count, 3)
-        self.assertIn("limit=25", self.req.get.call_args_list[1].args[0])
-        self.assertIn("limit=5", self.req.get.call_args_list[2].args[0])
-        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [0.5, 1.0])
-
-    def test_413_exhausted_records_status_and_verifier_warns_instead_of_fail(self):
+    def test_413_does_not_retry_and_verifier_warns_instead_of_fail(self):
         from src.extractor import PageNode
         from src.verifier import MigrationVerifier
 
         self.req.get.return_value = R(413)
-        self.assertEqual(self.client.get_database_views("d1", delay=0.1), [])
+        self.assertEqual(self.client.get_database_views("d1", delay=0.5), [])
+        self.assertEqual(self.req.get.call_count, 1)
+        self.assertEqual(self.sleep.call_count, 0)
         self.assertEqual(self.client._last_views_error_status.get("d1"), 413)
 
         db_node = PageNode(id="db-1", title="BigDB", node_type="database", properties={"title_column": "名前", "schema": {"名前": {"type": "title"}}}, children=[])
