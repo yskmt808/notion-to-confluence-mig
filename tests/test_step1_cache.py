@@ -160,6 +160,52 @@ class TestStep1Cache(unittest.TestCase):
                 self.assertEqual(calls["extract"], 1)
                 self.assertEqual(calls["enrich"], 1)
 
+    def test_plan_tree_shares_step1_cache_with_migrate(self):
+        import migrate
+        import plan_tree
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "shared.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            out_dir = Path(tmpdir) / "plan_out"
+
+            full_tree = PageNode(
+                id="00001111222233334444555566667777",
+                title="Top",
+                node_type="page",
+                children=[PageNode(id="aaaa1111222233334444555566667777", title="Sub A", node_type="page")],
+            )
+            calls = {"html": 0, "multi": 0}
+
+            class _FakeHtml:
+                def __init__(self, zp):
+                    pass
+
+                def extract_tree(self):
+                    calls["html"] += 1
+                    return full_tree
+
+            class _FakeMulti:
+                def __init__(self, zip_paths):
+                    pass
+
+                def extract_tree(self):
+                    calls["multi"] += 1
+                    return full_tree
+
+            with patch("src.tree_planner.HtmlZipExtractor", _FakeHtml), \
+                 patch("migrate.MultiZipExtractor", _FakeMulti):
+                # 1. plan_tree creates the Step 1 cache
+                rc = plan_tree.main(["--zip", str(zip_path), "--output-dir", str(out_dir)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(calls["html"], 1)
+
+                # 2. migrate.py reuses the exact same Step 1 cache!
+                with patch.object(sys, "argv", ["migrate.py", "--zip", str(zip_path), "--dry-run"]):
+                    migrate.main()
+                self.assertEqual(calls["multi"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

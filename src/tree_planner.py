@@ -21,6 +21,11 @@ import requests
 
 from src.extractor import PageNode, normalize_notion_id
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, extract_uuids
+from src.step1_cache import (
+    default_step1_cache_path,
+    load_step1_cache,
+    save_step1_cache,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -683,14 +688,30 @@ def _find_plan_node_by_id(roots: List[PlanTreeNode], target_id: str) -> Optional
 def scan_zips_to_plan_trees(
     zip_paths: List[str],
     root_page_id: Optional[str] = None,
+    step1_cache_path: Optional[str] = None,
+    use_step1_cache: bool = True,
+    refresh_step1_cache: bool = False,
 ) -> List[PlanTreeNode]:
     """エクスポートZIP（単一または複数）からAPIコールなしでPlanTreeNodeのルートリストを構築する。"""
     if not zip_paths:
         raise ValueError("No ZIP files provided.")
-    if len(zip_paths) == 1:
-        root_pnode = HtmlZipExtractor(zip_paths[0]).extract_tree()
-    else:
-        root_pnode = MultiZipExtractor(zip_paths=zip_paths).extract_tree()
+    cache_path = (
+        None
+        if not use_step1_cache
+        else (step1_cache_path or default_step1_cache_path(zip_paths, enriched=False))
+    )
+    root_pnode = None
+    if cache_path and not refresh_step1_cache:
+        root_pnode = load_step1_cache(cache_path, zip_paths)
+        if root_pnode is not None:
+            print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {cache_path}")
+    if root_pnode is None:
+        if len(zip_paths) == 1:
+            root_pnode = HtmlZipExtractor(zip_paths[0]).extract_tree()
+        else:
+            root_pnode = MultiZipExtractor(zip_paths=zip_paths).extract_tree()
+        if cache_path and save_step1_cache(cache_path, zip_paths, root_pnode):
+            print(f"💾 Step 1 解析結果をキャッシュに保存しました: {cache_path}")
     roots = [_page_node_to_plan_node(root_pnode)]
     if root_page_id:
         target = _find_plan_node_by_id(roots, root_page_id)
@@ -1038,7 +1059,7 @@ def _count_csv_data_rows_fast(raw_bytes: bytes) -> int:
     if not text.strip():
         return 0
     import io as _io
-    reader = csv.reader(_io.StringIO(text))
+    reader = csv.reader(_io.StringIO(text, newline=""))
     header = next(reader, None)
     if header is None:
         return 0

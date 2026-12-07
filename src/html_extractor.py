@@ -835,7 +835,7 @@ class HtmlZipExtractor:
     ):
         """CSVおよび同名ディレクトリ内の行レコードHTMLファイルを解析し、db_node.childrenに格納する。"""
         raw_csv = self._decode_csv_bytes(zf.read(csv_path))
-        reader = csv.DictReader(io.StringIO(raw_csv))
+        reader = csv.DictReader(io.StringIO(raw_csv, newline=""))
         rows = list(reader)
 
         # 同名ディレクトリ内の各行HTMLファイルをインデックス化
