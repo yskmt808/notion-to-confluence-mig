@@ -528,6 +528,90 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
             call_args = mock_imp_cls.return_value.import_tree.call_args
             self.assertEqual(call_args.kwargs.get("parent_id"), "999888")
 
+    def test_multiple_subtree_ids_cli_and_importer(self):
+        from src.extractor import (
+            normalize_subtree_queries,
+            extract_subtrees_container,
+            count_migratable_nodes,
+        )
+        from src.importer import ConfluenceImporter
+
+        self.assertEqual(
+            normalize_subtree_queries(["id1, id2", "id2", "id3", "id1"]),
+            ["id1", "id2", "id3"],
+        )
+
+        leaf_a1 = PageNode(id="aaaa1111111111111111111111111111", title="Leaf A1", node_type="page")
+        sub_a = PageNode(id="aaaa0000000000000000000000000000", title="Subtree A", node_type="page", children=[leaf_a1])
+        sub_b = PageNode(id="bbbb0000000000000000000000000000", title="Subtree B", node_type="page")
+        parent_a = PageNode(id="pppp1111111111111111111111111111", title="Parent A", node_type="page", children=[sub_a])
+        root = PageNode(id="root0000", title="Workspace", node_type="page", children=[parent_a, sub_b])
+
+        # Ancestor (sub_a) covers descendant (leaf_a1) -> collapses to single subtree (sub_a)
+        single_tree, single_parent = extract_subtrees_container(root, ["Subtree A", "Leaf A1"])
+        self.assertIs(single_tree, sub_a)
+        self.assertIs(single_parent, parent_a)
+
+        # Two disjoint subtrees -> virtual container
+        container, container_parent = extract_subtrees_container(root, ["Subtree A", "Subtree B"])
+        self.assertIsNone(container_parent)
+        self.assertTrue(getattr(container, "_is_virtual_container", False))
+        self.assertEqual([c.title for c in container.children], ["Subtree A", "Subtree B"])
+        self.assertEqual(count_migratable_nodes(container), 3)
+
+        # Importer skips creating virtual container page and uses per-subtree _resolved_parent_id
+        sub_a._resolved_parent_id = "conf-parent-a"
+        mock_client = MagicMock()
+        mock_client.auth = ("u", "t")
+        mock_client.get_space_id.return_value = "sp-1"
+        created_calls = []
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            cid = f"cid-{len(created_calls) + 1}"
+            created_calls.append((title, parent_id, cid))
+            return {"id": cid, "_links": {"webui": f"/pages/{cid}"}}
+
+        mock_client.create_page.side_effect = fake_create_page
+        mock_client.get_page_by_title.return_value = None
+        imp = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", space_key="TEST")
+        imp.client = mock_client
+        imp.import_tree(container, parent_id="default-parent", overwrite=False)
+
+        created_titles_and_parents = [(t, p) for t, p, _ in created_calls]
+        self.assertNotIn("(複数サブツリー統合)", [t for t, _ in created_titles_and_parents])
+        self.assertIn(("Subtree A", "conf-parent-a"), created_titles_and_parents)
+        self.assertIn(("Subtree B", "default-parent"), created_titles_and_parents)
+        self.assertIn(("Leaf A1", "cid-1"), created_titles_and_parents)
+
+    def test_migrate_main_multiple_subtree_ids_dry_run(self):
+        import io
+        import migrate
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "multi_sub.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("dummy.txt", "x")
+            sub_a = PageNode(id="aaaa0000000000000000000000000000", title="Sub A", node_type="page")
+            sub_b = PageNode(id="bbbb0000000000000000000000000000", title="Sub B", node_type="page")
+            sub_c = PageNode(id="cccc0000000000000000000000000000", title="Sub C", node_type="page")
+            root = PageNode(id="root0000", title="Root", node_type="page", children=[sub_a, sub_b, sub_c])
+            mock_extractor = MagicMock()
+            mock_extractor.extract_tree.return_value = root
+
+            buf = io.StringIO()
+            with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+                 patch("sys.stdout", buf), \
+                 patch.object(sys, "argv", [
+                     "migrate.py", "--zip", str(zip_path),
+                     "--subtree-id", "Sub A", "Sub B",
+                     "--no-step1-cache", "--dry-run", "--no-dashboard",
+                 ]):
+                migrate.main()
+            out = buf.getvalue()
+            self.assertIn("複数サブツリー抽出", out)
+            self.assertIn("[Sub A]", out)
+            self.assertIn("[Sub B]", out)
+            self.assertNotIn("[Sub C]", out)
+
 
 if __name__ == "__main__":
     unittest.main()

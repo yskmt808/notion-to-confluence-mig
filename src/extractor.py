@@ -1491,6 +1491,89 @@ def find_subtree_with_parent(root_node: Any, target_query: str) -> Tuple[Any, Op
     raise ValueError(f"指定されたサブツリー '{q}' がツリー内に見つかりません。")
 
 
+def normalize_subtree_queries(raw_queries: Any) -> List[str]:
+    """--subtree-id の入力（単一文字列 / リスト / カンマ区切り）を重複除去済みのクエリリストへ正規化する。"""
+    if not raw_queries:
+        return []
+    items = [raw_queries] if isinstance(raw_queries, str) else list(raw_queries)
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        for part in str(item).split(","):
+            q = part.strip()
+            if not q:
+                continue
+            norm = normalize_notion_id(q)
+            key = norm if len(norm) == 32 else q
+            if key not in seen:
+                seen.add(key)
+                out.append(q)
+    return out
+
+
+def _is_descendant_node(ancestor: Any, target: Any) -> bool:
+    """target が ancestor の配下（子孫）に含まれるかを返す。"""
+    target_id = normalize_notion_id(getattr(target, "id", "") or "")
+    for ch in (getattr(ancestor, "children", None) or []):
+        if ch is target:
+            return True
+        ch_id = normalize_notion_id(getattr(ch, "id", "") or "")
+        if target_id and ch_id == target_id:
+            return True
+        if _is_descendant_node(ch, target):
+            return True
+    return False
+
+
+def extract_subtrees_container(root_node: Any, queries: List[str]) -> Tuple[Any, Optional[Any]]:
+    """
+    1件または複数件のサブツリー指定から (対象ツリー, 単一指定時の親ノード) を返す。
+    複数サブツリーが抽出された場合は _is_virtual_container=True の仮想コンテナを返し、
+    各サブツリーのルートに _subtree_parent_node を付与する。
+    """
+    if not queries:
+        raise ValueError("Subtree query list is empty.")
+    matched: List[Tuple[Any, Optional[Any]]] = []
+    seen_ids: Set[str] = set()
+    for q in queries:
+        node, parent = find_subtree_with_parent(root_node, q)
+        nid = normalize_notion_id(getattr(node, "id", "") or "") or str(id(node))
+        if nid in seen_ids:
+            continue
+        seen_ids.add(nid)
+        matched.append((node, parent))
+
+    # 親子関係が重複している場合は親側のみを残す（子孫は親サブツリーに含まれるため）
+    filtered: List[Tuple[Any, Optional[Any]]] = []
+    for i, (n_i, p_i) in enumerate(matched):
+        covered = False
+        for j, (n_j, _) in enumerate(matched):
+            if i != j and _is_descendant_node(n_j, n_i):
+                covered = True
+                break
+        if not covered:
+            filtered.append((n_i, p_i))
+
+    if len(filtered) == 1:
+        return filtered[0]
+
+    sub_nodes: List[Any] = []
+    for n, p in filtered:
+        setattr(n, "_subtree_parent_node", p)
+        sub_nodes.append(n)
+
+    container = PageNode(
+        id="__virtual_subtree_container__",
+        title="(複数サブツリー統合)",
+        node_type="page",
+        children=sub_nodes,
+    )
+    setattr(container, "_is_virtual_container", True)
+    return container, None
+
+
 def find_subtree_node(root_node: Any, target_query: str) -> Any:
     """ツリー内から ID（または一意なタイトル）でサブツリーのルートノードを検索して返す。"""
     node, _parent = find_subtree_with_parent(root_node, target_query)
@@ -1552,6 +1635,8 @@ def count_migratable_nodes(
         return db_mode_overrides.get(nid) or db_mode_overrides.get(getattr(n, "id", "") or "")
 
     def _count(n: Any, under_row: bool = False) -> int:
+        if getattr(n, "_is_virtual_container", False):
+            return sum(_count(c, under_row=False) for c in (getattr(n, "children", None) or []))
         ntype = getattr(n, "node_type", "")
         nid_norm = normalize_notion_id(getattr(n, "id", "") or "")
         if norm_skip_ids and nid_norm and nid_norm in norm_skip_ids:

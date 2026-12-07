@@ -22,6 +22,7 @@ from src.tree_planner import (
     analyze_zips_lightweight,
     build_summary_markdown,
     build_zip_stats_markdown,
+    collect_zip_file_size_stats,
     count_unique_db_csvs,
     count_zip_source_files,
     export_pages_csv,
@@ -160,6 +161,7 @@ def main(argv: List[str] = None) -> int:
 
     t0 = time.monotonic()
     api_calls = 0
+    zip_file_stats = None
     include_db_rows = not args.exclude_db_rows
     exclude_ids = load_exclude_ids(args.exclude_ids, args.exclude_file or None)
     if exclude_ids:
@@ -285,6 +287,7 @@ def main(argv: List[str] = None) -> int:
                 refresh_step1_cache=args.refresh_step1_cache,
             )
             source_label = f"Export ZIP x {len(zip_files)} ({os.path.basename(zip_files[0])})"
+        zip_file_stats = collect_zip_file_size_stats(zip_files, exclude_ids=exclude_ids)
         if args.root_page_id:
             source_label += f" [root={args.root_page_id}]"
 
@@ -305,6 +308,7 @@ def main(argv: List[str] = None) -> int:
         source_label=source_label,
         api_calls=api_calls,
         elapsed_seconds=elapsed,
+        zip_file_stats=zip_file_stats,
     )
     export_summary_markdown(summary_md, md_path)
 

@@ -2694,7 +2694,8 @@ class ConfluenceImporter:
         # 全ノードのNotion ID -> Title マップを構築（リレーションのスマートリンク解決用）
         id_title_map = {}
         def collect_titles(n: PageNode):
-            id_title_map[n.id] = n.title
+            if not getattr(n, "_is_virtual_container", False):
+                id_title_map[n.id] = n.title
             for c in n.children:
                 collect_titles(c)
         collect_titles(root_node)
@@ -2751,9 +2752,17 @@ class ConfluenceImporter:
             self.dashboard.set_main_task(f"Pass 1: 事前マッピング・タイトル初期化中...")
 
         try:
-            if self.dashboard:
-                self.dashboard.set_main_task(f"Pass 1: ルートノード移行中 [{root_node.title}]")
-            self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True)
+            if getattr(root_node, "_is_virtual_container", False):
+                for sub_root in root_node.children:
+                    sub_root._is_root = True
+                    sub_parent_id = getattr(sub_root, "_resolved_parent_id", None) or parent_id
+                    if self.dashboard:
+                        self.dashboard.set_main_task(f"Pass 1: サブツリー移行中 [{sub_root.title}]")
+                    self._import_node_recursive(sub_root, parent_id=sub_parent_id, overwrite=overwrite, allow_sub_parallel=True)
+            else:
+                if self.dashboard:
+                    self.dashboard.set_main_task(f"Pass 1: ルートノード移行中 [{root_node.title}]")
+                self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True)
 
             # Pass 2: 全ページのリンク解決と更新 (データベースビュー・相互リンクの完全同期)
             logger.info("Executing Pass 2: Resolving embedded database views, pending row views and cross-page links...")

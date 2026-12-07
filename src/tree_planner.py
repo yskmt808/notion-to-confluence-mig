@@ -824,6 +824,7 @@ def build_summary_markdown(
     source_label: str,
     api_calls: int = 0,
     elapsed_seconds: float = 0.0,
+    zip_file_stats: Optional[Dict[str, Any]] = None,
 ) -> str:
     """サマリー情報をMarkdown形式で生成する。"""
     total = len(rows)
@@ -918,6 +919,18 @@ def build_summary_markdown(
         f"| DB行レコード (`database_row` 実数) | {total_db_rows_actual} |",
         f"| アーカイブ / ゴミ箱 (`archived`) | {archived_cnt} |",
         f"| 最大階層深さ (`depth`) | {max_depth} |",
+    ])
+    if zip_file_stats:
+        tot_b = int(zip_file_stats.get("total_uncompressed_bytes", 0) or 0)
+        att_cnt = int(zip_file_stats.get("attachment_count", 0) or 0)
+        att_b = int(zip_file_stats.get("attachment_bytes", 0) or 0)
+        tot_f = int(zip_file_stats.get("total_files", 0) or 0)
+        lines.extend([
+            f"| 全ファイル数 (ZIP内) | {tot_f:,} |",
+            f"| 全ファイル容量合計 (非圧縮) | {_format_bytes(tot_b)} ({tot_b:,} B) |",
+            f"| 添付ファイル数 / 容量合計 | {att_cnt:,} 件 ({_format_bytes(att_b)}) |",
+        ])
+    lines.extend([
         "",
         "## 2. 階層深さ別分布",
         "",
@@ -1028,6 +1041,21 @@ def build_summary_markdown(
         for title, nid, rc in sorted(db_list, key=lambda x: (-x[2], x[0]))[:20]:
             lines.append(f"| {title} | {rc} | `{nid}` |")
 
+    top_atts = (zip_file_stats or {}).get("top_attachments") or []
+    if top_atts:
+        lines.extend([
+            "",
+            "## 5. 添付ファイルサイズ Top 20",
+            "",
+            "| 順位 | ファイルパス | サイズ | ZIP |",
+            "| ---: | :--- | ---: | :--- |",
+        ])
+        for rank, att in enumerate(top_atts[:20], 1):
+            safe_path = str(att.get("path", "")).replace("|", "\\|")
+            b_val = int(att.get("bytes", 0) or 0)
+            z_nm = str(att.get("zip_name", "")).replace("|", "\\|")
+            lines.append(f"| {rank} | {safe_path} | {_format_bytes(b_val)} ({b_val:,} B) | {z_nm} |")
+
     lines.append("")
     return "\n".join(lines)
 
@@ -1043,6 +1071,80 @@ def export_summary_markdown(summary_md: str, output_path: str) -> str:
 
 _ZIP_UUID_SUFFIX_RE = re.compile(r"\s+([0-9a-fA-F]{32})$")
 _NOTION_DB_CSV_SUFFIX_RE = re.compile(r"\s+([0-9a-fA-F]{32})(?:_all)?$", re.IGNORECASE)
+
+
+def _format_bytes(b: int) -> str:
+    """バイト数を人間が読みやすい単位 (B / KB / MB / GB) に整形する。"""
+    if b < 1024:
+        return f"{b} B"
+    if b < 1024 * 1024:
+        return f"{b / 1024:.1f} KB"
+    if b < 1024 * 1024 * 1024:
+        return f"{b / (1024 * 1024):.2f} MB"
+    return f"{b / (1024 * 1024 * 1024):.2f} GB"
+
+
+def collect_zip_file_size_stats(
+    zip_paths: List[str],
+    exclude_ids: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """ZIP内の全ファイル容量合計および添付ファイルサイズTop20をZIPメタデータから高速集計する。"""
+    ex_ids = {normalize_notion_id(x) for x in (exclude_ids or set()) if normalize_notion_id(x)}
+    total_files = 0
+    total_uncompressed_bytes = 0
+    total_compressed_bytes = 0
+    attachment_count = 0
+    attachment_bytes = 0
+    attachments: List[Dict[str, Any]] = []
+
+    for z_path in zip_paths:
+        z_name = os.path.basename(z_path)
+        with zipfile.ZipFile(z_path, "r") as zf:
+            infos = [info for info in zf.infolist() if not info.is_dir()]
+            excluded_prefixes: List[str] = []
+            if ex_ids:
+                for info in infos:
+                    fn = info.filename
+                    if fn.lower().endswith(".html") or _is_notion_db_csv_filename(fn):
+                        base_no_ext = os.path.splitext(fn)[0]
+                        uids = extract_uuids(os.path.basename(base_no_ext))
+                        if uids and normalize_notion_id(uids[-1]) in ex_ids:
+                            uid_l = normalize_notion_id(uids[-1])
+                            clean_base = _ZIP_UUID_SUFFIX_RE.sub("", base_no_ext).rstrip("/")
+                            excluded_prefixes.append(clean_base + "/")
+                            excluded_prefixes.append(f"{clean_base} {uid_l[:4]}-{uid_l[-4:]}/")
+                            excluded_prefixes.append(f"{clean_base} {uid_l}/")
+
+            for info in infos:
+                fname = info.filename
+                if ex_ids:
+                    if any(fname.startswith(pref) for pref in excluded_prefixes):
+                        continue
+                    fn_uids = extract_uuids(os.path.basename(os.path.splitext(fname)[0]))
+                    if fn_uids and normalize_notion_id(fn_uids[-1]) in ex_ids:
+                        continue
+                total_files += 1
+                total_uncompressed_bytes += info.file_size
+                total_compressed_bytes += info.compress_size
+                lower = fname.lower()
+                if not lower.endswith(".html") and not _is_notion_db_csv_filename(fname):
+                    attachment_count += 1
+                    attachment_bytes += info.file_size
+                    attachments.append({
+                        "zip_name": z_name,
+                        "path": fname,
+                        "bytes": info.file_size,
+                    })
+
+    attachments.sort(key=lambda x: (-x["bytes"], x["path"]))
+    return {
+        "total_files": total_files,
+        "total_uncompressed_bytes": total_uncompressed_bytes,
+        "total_compressed_bytes": total_compressed_bytes,
+        "attachment_count": attachment_count,
+        "attachment_bytes": attachment_bytes,
+        "top_attachments": attachments[:20],
+    }
 
 
 def _is_notion_db_csv_filename(path: str) -> bool:
@@ -1084,6 +1186,8 @@ def analyze_zips_lightweight(
     folder_stats: Dict[str, Dict[str, Any]] = {}
     db_entries: List[Dict[str, Any]] = []
     largest_files: List[Dict[str, Any]] = []
+    largest_attachments: List[Dict[str, Any]] = []
+    attachment_bytes = 0
 
     for z_idx, zp in enumerate(zip_paths, start=1):
         z_name = os.path.basename(zp)
@@ -1167,6 +1271,8 @@ def analyze_zips_lightweight(
                 else:
                     total_other += 1
                     fst["other_count"] += 1
+                    attachment_bytes += info.file_size
+                    largest_attachments.append({"zip_name": z_name, "path": fname, "bytes": info.file_size})
 
             # 同じZIP内の各DBに対応する行HTMLディレクトリ配下のHTML件数を高速集計
             for db_e in db_entries:
@@ -1181,6 +1287,7 @@ def analyze_zips_lightweight(
                 db_e["row_html_count"] = row_html_cnt
 
     largest_files.sort(key=lambda x: -x["bytes"])
+    largest_attachments.sort(key=lambda x: (-x["bytes"], x["path"]))
     db_entries.sort(key=lambda x: (-x["row_count"], -x["csv_bytes"], x["db_title"]))
     folders_sorted = sorted(folder_stats.values(), key=lambda x: (-x["total_bytes"], -x["html_count"], x["folder"]))
 
@@ -1193,11 +1300,13 @@ def analyze_zips_lightweight(
         "total_csv_rows": total_csv_rows,
         "total_compressed_bytes": total_compressed_bytes,
         "total_uncompressed_bytes": total_uncompressed_bytes,
+        "attachment_bytes": attachment_bytes,
         "ext_counts": ext_counts,
         "ext_bytes": ext_bytes,
         "folders": folders_sorted,
         "databases": db_entries,
         "largest_files": largest_files[:20],
+        "largest_attachments": largest_attachments[:20],
     }
 
 
@@ -1223,6 +1332,7 @@ def build_zip_stats_markdown(stats: Dict[str, Any], elapsed_seconds: float = 0.0
         f"| DB CSVファイル数 | {stats['total_csv']} |",
         f"| DB CSV総レコード行数 | {stats['total_csv_rows']} |",
         f"| 添付・その他ファイル数 | {stats['total_other']} |",
+        f"| 添付・その他合計サイズ | {_format_bytes(int(stats.get('attachment_bytes', 0) or 0))} |",
         f"| 非圧縮合計サイズ | {_fmt_mb(stats['total_uncompressed_bytes'])} |",
         f"| ZIP圧縮合計サイズ | {_fmt_mb(stats['total_compressed_bytes'])} |",
         "",
@@ -1250,6 +1360,20 @@ def build_zip_stats_markdown(stats: Dict[str, Any], elapsed_seconds: float = 0.0
             lines.append(
                 f"| {db['db_title']} | {db['row_count']} | {db.get('row_html_count', 0)} | {db['csv_bytes']:,} B | `{db['db_id']}` |"
             )
+
+    if stats.get("largest_attachments"):
+        lines.extend([
+            "",
+            "## 4. 添付ファイルサイズ Top 20",
+            "",
+            "| 順位 | ファイルパス | サイズ | ZIP |",
+            "| ---: | :--- | ---: | :--- |",
+        ])
+        for rank, att in enumerate(stats["largest_attachments"][:20], 1):
+            safe_path = str(att.get("path", "")).replace("|", "\\|")
+            b_val = int(att.get("bytes", 0) or 0)
+            z_nm = str(att.get("zip_name", "")).replace("|", "\\|")
+            lines.append(f"| {rank} | {safe_path} | {_format_bytes(b_val)} ({b_val:,} B) | {z_nm} |")
 
     lines.append("")
     return "\n".join(lines)

@@ -26,6 +26,7 @@ from src.extractor import (
     PageNode,
     analyze_database_child_page_stats,
     count_migratable_nodes,
+    extract_subtrees_container,
     find_subtree_node,
     find_subtree_with_parent,
     get_node_external_synced_blocks,
@@ -34,6 +35,7 @@ from src.extractor import (
     get_node_unresolved_external_pages,
     get_node_unsupported_page_elements,
     is_aggregatable_row_subpage,
+    normalize_subtree_queries,
     subtree_contains_database,
 )
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
@@ -1737,9 +1739,11 @@ def main():
     )
     parser.add_argument(
         "--subtree-id",
+        action="extend",
+        nargs="+",
         type=str,
         default=None,
-        help="ZIPモードでエクスポートZIP内の特定ノード（Notionページ/DB IDまたは一意なタイトル）をルートとしてサブツリーのみを抽出・移行します",
+        help="ZIPモードでエクスポートZIP内の特定ノード（Notionページ/DB IDまたは一意なタイトル）をルートとしてサブツリーのみを抽出・移行します（複数指定可: スペース区切り・カンマ区切り・複数回指定に対応）",
     )
     parser.add_argument(
         "--exclude-child-subtrees", "--root-and-leaves",
@@ -2056,70 +2060,81 @@ def main():
                     tree = extractor.extract_tree()
                     if raw_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
                         print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
-            if getattr(args, "subtree_id", None):
-                tree, subtree_parent_node = find_subtree_with_parent(tree, args.subtree_id)
-                print(f"🌿 サブツリー抽出 (--subtree-id={args.subtree_id}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
+            subtree_queries = normalize_subtree_queries(getattr(args, "subtree_id", None))
+            if subtree_queries:
+                tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
+                if getattr(tree, "_is_virtual_container", False):
+                    roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
+                    print(f"🌿 複数サブツリー抽出 (--subtree-id={','.join(subtree_queries)}): {len(tree.children)}件 -> {roots_desc}")
+                else:
+                    print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
             if getattr(args, "exclude_child_subtrees", False):
-                pruned_ids = set()
-                def _collect_pruned(n: PageNode) -> None:
-                    nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
-                    if nid:
-                        pruned_ids.add(nid)
-                    for ch in (getattr(n, "children", None) or []):
-                        _collect_pruned(ch)
-                kept_children: List[PageNode] = []
-                pruned_count = 0
-                for ch in (getattr(tree, "children", None) or []):
-                    is_leaf_page = (
-                        getattr(ch, "node_type", "") == "page"
-                        and not getattr(ch, "children", None)
-                        and not subtree_contains_database(ch)
-                    )
-                    if is_leaf_page:
-                        kept_children.append(ch)
-                    else:
-                        pruned_count += 1
-                        _collect_pruned(ch)
-                tree.children = kept_children
-                def _mark_pruned_blocks(blks: List[Dict[str, Any]]) -> None:
-                    for b in blks or []:
-                        bt = b.get("type", "")
-                        if bt == "child_page":
-                            bid = str(b.get("id") or "").replace("-", "").lower()
-                            if bid in pruned_ids:
-                                b["_is_unresolved_external_page"] = True
-                        elif bt == "child_database":
-                            cands = [b.get("database_id"), b.get("id")] + [
-                                ds.get("id") for ds in (b.get("data_sources") or []) if isinstance(ds, dict)
-                            ]
-                            if any(str(c or "").replace("-", "").lower() in pruned_ids for c in cands if c):
-                                b["_is_unresolved_external_db"] = True
-                        elif bt == "link_to_page":
-                            lp = b.get("link_to_page") or {}
-                            if str(lp.get("database_id") or "").replace("-", "").lower() in pruned_ids:
-                                b["_is_unresolved_external_db"] = True
-                            elif str(lp.get("page_id") or "").replace("-", "").lower() in pruned_ids:
-                                b["_is_unresolved_external_page"] = True
-                        data = b.get(bt)
-                        if isinstance(data, dict) and isinstance(data.get("rich_text"), list):
-                            for rt in data["rich_text"]:
-                                if not isinstance(rt, dict):
-                                    continue
-                                pid = str(rt.get("page_id") or "").replace("-", "").lower()
-                                href = (rt.get("href") or ((rt.get("text") or {}).get("link") or {}).get("url") or "")
-                                if (pid and pid in pruned_ids) or any(
-                                    u.replace("-", "").lower() in pruned_ids
-                                    for u in re.findall(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(href))
-                                ):
-                                    rt["_is_unresolved_external_page"] = True
-                        if b.get("children_blocks"):
-                            _mark_pruned_blocks(b["children_blocks"])
-                _mark_pruned_blocks(getattr(tree, "blocks", []) or [])
-                for kept_ch in kept_children:
-                    _mark_pruned_blocks(getattr(kept_ch, "blocks", []) or [])
+                target_roots = list(tree.children) if getattr(tree, "_is_virtual_container", False) else [tree]
+                total_kept = 0
+                total_pruned = 0
+                for t_root in target_roots:
+                    pruned_ids = set()
+                    def _collect_pruned(n: PageNode) -> None:
+                        nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
+                        if nid:
+                            pruned_ids.add(nid)
+                        for ch in (getattr(n, "children", None) or []):
+                            _collect_pruned(ch)
+                    kept_children: List[PageNode] = []
+                    pruned_count = 0
+                    for ch in (getattr(t_root, "children", None) or []):
+                        is_leaf_page = (
+                            getattr(ch, "node_type", "") == "page"
+                            and not getattr(ch, "children", None)
+                            and not subtree_contains_database(ch)
+                        )
+                        if is_leaf_page:
+                            kept_children.append(ch)
+                        else:
+                            pruned_count += 1
+                            _collect_pruned(ch)
+                    t_root.children = kept_children
+                    def _mark_pruned_blocks(blks: List[Dict[str, Any]]) -> None:
+                        for b in blks or []:
+                            bt = b.get("type", "")
+                            if bt == "child_page":
+                                bid = str(b.get("id") or "").replace("-", "").lower()
+                                if bid in pruned_ids:
+                                    b["_is_unresolved_external_page"] = True
+                            elif bt == "child_database":
+                                cands = [b.get("database_id"), b.get("id")] + [
+                                    ds.get("id") for ds in (b.get("data_sources") or []) if isinstance(ds, dict)
+                                ]
+                                if any(str(c or "").replace("-", "").lower() in pruned_ids for c in cands if c):
+                                    b["_is_unresolved_external_db"] = True
+                            elif bt == "link_to_page":
+                                lp = b.get("link_to_page") or {}
+                                if str(lp.get("database_id") or "").replace("-", "").lower() in pruned_ids:
+                                    b["_is_unresolved_external_db"] = True
+                                elif str(lp.get("page_id") or "").replace("-", "").lower() in pruned_ids:
+                                    b["_is_unresolved_external_page"] = True
+                            data = b.get(bt)
+                            if isinstance(data, dict) and isinstance(data.get("rich_text"), list):
+                                for rt in data["rich_text"]:
+                                    if not isinstance(rt, dict):
+                                        continue
+                                    pid = str(rt.get("page_id") or "").replace("-", "").lower()
+                                    href = (rt.get("href") or ((rt.get("text") or {}).get("link") or {}).get("url") or "")
+                                    if (pid and pid in pruned_ids) or any(
+                                        u.replace("-", "").lower() in pruned_ids
+                                        for u in re.findall(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(href))
+                                    ):
+                                        rt["_is_unresolved_external_page"] = True
+                            if b.get("children_blocks"):
+                                _mark_pruned_blocks(b["children_blocks"])
+                    _mark_pruned_blocks(getattr(t_root, "blocks", []) or [])
+                    for kept_ch in kept_children:
+                        _mark_pruned_blocks(getattr(kept_ch, "blocks", []) or [])
+                    total_kept += len(kept_children)
+                    total_pruned += pruned_count
                 print(
                     f"🌿 ルート＋末端ページ抽出 (--exclude-child-subtrees): "
-                    f"直下の末端ページ {len(kept_children)} 件を含め、子サブツリー/DB {pruned_count} 件を除外しました"
+                    f"直下の末端ページ {total_kept} 件を含め、子サブツリー/DB {total_pruned} 件を除外しました"
                 )
         except Exception as e:
             logging.error(f"HTMLエクスポート解析エラー: {e}", exc_info=args.verbose)
@@ -2137,7 +2152,8 @@ def main():
     # タイトルプレフィックスの再帰的適用
     if title_prefix:
         def _apply_prefix(node: PageNode):
-            node.title = f"{title_prefix}{node.title}"
+            if not getattr(node, "_is_virtual_container", False):
+                node.title = f"{title_prefix}{node.title}"
             for child in node.children:
                 _apply_prefix(child)
         _apply_prefix(tree)
@@ -2287,7 +2303,8 @@ def main():
             sys.exit(1)
 
     # --subtree-id 指定時かつ --confluence-parent-id / --new-tree 未指定の場合、ZIP上の親ノードから親ページIDを自動解決
-    if subtree_parent_node is not None and not conf_parent_id and not getattr(args, "new_tree", False):
+    has_virtual_subtrees = getattr(tree, "_is_virtual_container", False)
+    if (subtree_parent_node is not None or has_virtual_subtrees) and not conf_parent_id and not getattr(args, "new_tree", False):
         from src.registry import load_external_registry_maps, normalize_notion_id as _norm_nid
         reg_candidates: List[str] = []
         if getattr(args, "registry", None):
@@ -2300,40 +2317,58 @@ def main():
                 reg_candidates.extend([p.strip() for p in ext_m.split(",") if p.strip()])
             elif isinstance(ext_m, list):
                 reg_candidates.extend(ext_m)
+        ext_map: Dict[str, Any] = {}
         if reg_candidates:
             ext_map, _ = load_external_registry_maps(reg_candidates, default_space_key=conf_space or "")
-            p_nid = _norm_nid(getattr(subtree_parent_node, "id", ""))
-            p_entry = ext_map.get(p_nid) or ext_map.get(getattr(subtree_parent_node, "id", ""))
-            if p_entry and p_entry.get("confluence_id"):
-                conf_parent_id = str(p_entry["confluence_id"])
-                print(
-                    f"🔗 親ページ自動設定 (レジストリ一致): [{subtree_parent_node.title}] "
-                    f"(ID: {subtree_parent_node.id}) -> Confluence 親ページ ID: {conf_parent_id}"
-                )
-        if not conf_parent_id and not args.dry_run and conf_url and conf_user and conf_token and conf_space:
-            try:
-                from src.importer import ConfluenceClient
-                parent_lookup_client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
-                found_parent = parent_lookup_client.get_page_by_title(
-                    conf_space,
-                    subtree_parent_node.title,
-                    title_prefix=title_prefix,
-                    cql_fallback=True,
-                    use_cache=True,
-                )
-                if found_parent and found_parent.get("id"):
-                    conf_parent_id = str(found_parent["id"])
+        parent_lookup_client = None
+        if not args.dry_run and conf_url and conf_user and conf_token and conf_space:
+            from src.importer import ConfluenceClient
+            parent_lookup_client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
+
+        def _resolve_zip_parent_id(p_node: Any, label_prefix: str = "") -> Optional[str]:
+            if p_node is None:
+                return None
+            if ext_map:
+                p_nid = _norm_nid(getattr(p_node, "id", ""))
+                p_entry = ext_map.get(p_nid) or ext_map.get(getattr(p_node, "id", ""))
+                if p_entry and p_entry.get("confluence_id"):
+                    resolved = str(p_entry["confluence_id"])
                     print(
-                        f"🔗 親ページ自動設定 (Confluenceタイトル一致): [{subtree_parent_node.title}] "
-                        f"(ID: {subtree_parent_node.id}) -> Confluence 親ページ ID: {conf_parent_id}"
+                        f"🔗 {label_prefix}親ページ自動設定 (レジストリ一致): [{p_node.title}] "
+                        f"(ID: {p_node.id}) -> Confluence 親ページ ID: {resolved}"
                     )
-            except Exception as e:
-                logger.debug(f"Auto parent lookup by title failed for [{subtree_parent_node.title}]: {e}")
-        if not conf_parent_id:
+                    return resolved
+            if parent_lookup_client is not None:
+                try:
+                    found_parent = parent_lookup_client.get_page_by_title(
+                        conf_space,
+                        p_node.title,
+                        title_prefix=title_prefix,
+                        cql_fallback=True,
+                        use_cache=True,
+                    )
+                    if found_parent and found_parent.get("id"):
+                        resolved = str(found_parent["id"])
+                        print(
+                            f"🔗 {label_prefix}親ページ自動設定 (Confluenceタイトル一致): [{p_node.title}] "
+                            f"(ID: {p_node.id}) -> Confluence 親ページ ID: {resolved}"
+                        )
+                        return resolved
+                except Exception as e:
+                    logger.debug(f"Auto parent lookup by title failed for [{p_node.title}]: {e}")
             print(
-                f"ℹ️ ZIP上の親ノード: [{subtree_parent_node.title}] (ID: {subtree_parent_node.id}) "
+                f"ℹ️ {label_prefix}ZIP上の親ノード: [{p_node.title}] (ID: {p_node.id}) "
                 f"— レジストリ/Confluence上に未検出のためルート配置となります"
             )
+            return None
+
+        if has_virtual_subtrees:
+            for sub_root in tree.children:
+                sub_p = getattr(sub_root, "_subtree_parent_node", None)
+                if sub_p is not None:
+                    sub_root._resolved_parent_id = _resolve_zip_parent_id(sub_p, label_prefix=f"[{sub_root.title}] ")
+        elif subtree_parent_node is not None:
+            conf_parent_id = _resolve_zip_parent_id(subtree_parent_node)
 
     # テレメトリとチェックポイントにツリー情報を記録
     telemetry.record_tree(tree)

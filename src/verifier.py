@@ -865,6 +865,11 @@ class MigrationVerifier:
                 apply_db_consolidations(node, self.db_consolidations)
             self._db_view_requirements = ConfluenceImporter._analyze_database_view_requirements(node)
         results = []
+        if getattr(node, "_is_virtual_container", False):
+            for child in (getattr(node, "children", None) or []):
+                child_parent = getattr(child, "_resolved_parent_id", None) or expected_parent_id
+                results.extend(self.verify_tree(child, page_id_map, child_parent, _analyze_root=False))
+            return results
         conf_id = page_id_map.get(node.id)
         skip_db_children = False
         db_override_mode = None
