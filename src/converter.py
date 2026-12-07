@@ -2959,8 +2959,74 @@ class NotionToConfluenceConverter:
             parts.append('<hr />')
             parts.append('<h2>📄 レコード詳細本文</h2>')
             parts.append(self.blocks_to_storage_format(row_node.blocks))
+        subpages_html = self._render_aggregated_row_subpages_html(row_node)
+        if subpages_html:
+            if not row_node.blocks:
+                parts.append('<hr />')
+            parts.append('<h3>📂 子ページまとめ</h3>')
+            parts.append(subpages_html)
 
         return "\n".join(parts)
+
+    def _render_aggregated_row_subpages_html(self, row_node: PageNode) -> str:
+        """レコード配下の集約対象小規模子ページ群をアンカー付き expand マクロとして描画する。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return ""
+        out: List[str] = []
+
+        def _render_sub_into(gp: PageNode, target_list: List[str]) -> None:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(gp, "id", None)
+                self.current_page_title = getattr(gp, "title", None)
+                g_anchor = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                target_list.append(
+                    f'<h4><ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(g_anchor)}</ac:parameter>'
+                    f'</ac:structured-macro>{html.escape(gp.title or "(無題)")}</h4>'
+                )
+                if gp.blocks:
+                    target_list.append(self.blocks_to_storage_format(gp.blocks))
+                for gg in (getattr(gp, "children", None) or []):
+                    if getattr(gg, "node_type", "") == "page":
+                        _render_sub_into(gg, target_list)
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
+
+        for sp in subpages:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(sp, "id", None)
+                self.current_page_title = getattr(sp, "title", None)
+                anchor_id = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                anchor_macro = (
+                    f'<ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(anchor_id)}</ac:parameter>'
+                    f'</ac:structured-macro>'
+                )
+                inner_parts: List[str] = [anchor_macro]
+                if sp.blocks:
+                    inner_parts.append(self.blocks_to_storage_format(sp.blocks))
+                for grand in (getattr(sp, "children", None) or []):
+                    if getattr(grand, "node_type", "") == "page":
+                        _render_sub_into(grand, inner_parts)
+                if len(inner_parts) == 1:
+                    inner_parts.append("<p>（本文なし）</p>")
+                sp_title = clean_parameter_text(f"📄 {sp.title or '(無題)'}")
+                out.append(
+                    f'<ac:structured-macro ac:name="expand">'
+                    f'<ac:parameter ac:name="title">{sp_title}</ac:parameter>'
+                    f'<ac:rich-text-body>{"".join(inner_parts)}</ac:rich-text-body>'
+                    f'</ac:structured-macro>'
+                )
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
+        return "\n".join(out)
 
     def generate_aggregated_database_details_html(
         self,
@@ -3003,5 +3069,8 @@ class NotionToConfluenceConverter:
                 )
             if row_node.blocks:
                 parts.append(self.blocks_to_storage_format(row_node.blocks))
+            subpages_html = self._render_aggregated_row_subpages_html(row_node)
+            if subpages_html:
+                parts.append(subpages_html)
             parts.append("<hr />")
         return "\n".join(parts)

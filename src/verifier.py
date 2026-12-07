@@ -19,6 +19,7 @@ from src.extractor import (
     get_node_missing_zip_attachments,
     get_node_unresolved_external_dbs,
     get_node_unresolved_external_pages,
+    is_aggregatable_row_subpage,
     is_empty_database_row,
     is_substanceless_unsupported_block,
     is_unsupported_page_element_block,
@@ -37,11 +38,15 @@ class MigrationVerifier:
         db_mode_overrides: Optional[Dict[str, str]] = None,
         individual_db_child_threshold: Optional[int] = None,
         db_consolidations: Optional[Dict[str, str]] = None,
+        aggregate_row_subpages: bool = False,
+        row_subpage_max_blocks: int = 50,
     ):
         self.client = confluence_client
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
         self.individual_db_child_threshold: Optional[int] = individual_db_child_threshold
         self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
+        self.aggregate_row_subpages: bool = bool(aggregate_row_subpages)
+        self.row_subpage_max_blocks: int = max(1, int(row_subpage_max_blocks or 50))
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
 
     def _resolve_db_mode(self, node: PageNode) -> str:
@@ -896,7 +901,18 @@ class MigrationVerifier:
                 if node.node_type == "database" and aggregated_mode:
                     agg_parent_id = agg_detail_id or this_parent_id
                     for sub in (getattr(child, "children", None) or []):
+                        if (
+                            self.aggregate_row_subpages
+                            and is_aggregatable_row_subpage(sub, max_blocks=self.row_subpage_max_blocks)
+                        ):
+                            continue
                         results.extend(self.verify_tree(sub, page_id_map, agg_parent_id, _analyze_root=False))
+                    continue
+                if (
+                    node.node_type == "database_row"
+                    and self.aggregate_row_subpages
+                    and is_aggregatable_row_subpage(child, max_blocks=self.row_subpage_max_blocks)
+                ):
                     continue
                 results.extend(self.verify_tree(child, page_id_map, this_parent_id, _analyze_root=False))
 

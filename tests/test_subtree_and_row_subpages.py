@@ -1,0 +1,344 @@
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from src.converter import NotionToConfluenceConverter
+from src.extractor import (
+    PageNode,
+    count_migratable_nodes,
+    find_subtree_node,
+    is_aggregatable_row_subpage,
+    subtree_contains_database,
+)
+from src.importer import ConfluenceImporter
+from src.verifier import MigrationVerifier
+
+
+def _pblock(text: str):
+    return {
+        "type": "paragraph",
+        "paragraph": {"rich_text": [{"type": "text", "plain_text": text, "annotations": {}}]},
+    }
+
+
+class TestFindSubtreeNode(unittest.TestCase):
+    def _sample_tree(self) -> PageNode:
+        target = PageNode(id="11111111-2222-3333-4444-555555555555", title="Target Subtree", node_type="page")
+        dup1 = PageNode(id="aaaa1111-2222-3333-4444-555555555555", title="Shared Name", node_type="page")
+        dup2 = PageNode(id="bbbb1111-2222-3333-4444-555555555555", title="Shared Name", node_type="page")
+        branch = PageNode(
+            id="cccc1111-2222-3333-4444-555555555555",
+            title="Parent Branch",
+            node_type="page",
+            children=[target, dup1],
+        )
+        return PageNode(
+            id="00000000-0000-0000-0000-000000000000",
+            title="Workspace Root",
+            node_type="page",
+            children=[branch, dup2],
+        )
+
+    def test_find_by_id_with_and_without_hyphens(self):
+        root = self._sample_tree()
+        found1 = find_subtree_node(root, "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(found1.title, "Target Subtree")
+        found2 = find_subtree_node(root, "11111111222233334444555555555555")
+        self.assertEqual(found2.id, found1.id)
+
+    def test_find_by_unique_title(self):
+        root = self._sample_tree()
+        found = find_subtree_node(root, "Target Subtree")
+        self.assertEqual(found.id, "11111111-2222-3333-4444-555555555555")
+
+    def test_ambiguous_title_and_missing_raise_value_error(self):
+        root = self._sample_tree()
+        with self.assertRaises(ValueError):
+            find_subtree_node(root, "Shared Name")
+        with self.assertRaises(ValueError):
+            find_subtree_node(root, "Does Not Exist")
+
+
+class TestRowSubpageAggregationRules(unittest.TestCase):
+    def test_small_leaf_and_small_nested_page_are_aggregatable(self):
+        grand = PageNode(id="g1", title="Grand", node_type="page", blocks=[_pblock("g")])
+        child = PageNode(id="c1", title="Small Child", node_type="page", blocks=[_pblock("c")], children=[grand])
+        self.assertFalse(subtree_contains_database(child))
+        self.assertTrue(is_aggregatable_row_subpage(child, max_blocks=50))
+
+    def test_child_containing_database_or_child_db_block_is_excluded(self):
+        nested_db = PageNode(id="db1", title="Nested DB", node_type="database")
+        page_with_db = PageNode(id="c_db", title="Has DB", node_type="page", blocks=[_pblock("intro")], children=[nested_db])
+        self.assertTrue(subtree_contains_database(page_with_db))
+        self.assertFalse(is_aggregatable_row_subpage(page_with_db, max_blocks=50))
+
+        page_with_child_db_block = PageNode(
+            id="c_cdb",
+            title="Has child_database block",
+            node_type="page",
+            blocks=[{"type": "child_database", "child_database": {"title": "Inline DB"}}],
+        )
+        self.assertTrue(subtree_contains_database(page_with_child_db_block))
+        self.assertFalse(is_aggregatable_row_subpage(page_with_child_db_block, max_blocks=50))
+
+    def test_large_child_exceeding_max_blocks_is_excluded(self):
+        large = PageNode(
+            id="c_big",
+            title="Large Child",
+            node_type="page",
+            blocks=[_pblock(f"line {i}") for i in range(12)],
+        )
+        self.assertFalse(is_aggregatable_row_subpage(large, max_blocks=10))
+        self.assertTrue(is_aggregatable_row_subpage(large, max_blocks=12))
+
+    def test_count_migratable_nodes_reflects_aggregation(self):
+        small_sub = PageNode(id="s1", title="Small", node_type="page", blocks=[_pblock("s")])
+        db_sub = PageNode(
+            id="s_db",
+            title="Sub With DB",
+            node_type="page",
+            blocks=[_pblock("intro")],
+            children=[PageNode(id="inner_db", title="Inner DB", node_type="database", properties={"Name": {"type": "title"}})],
+        )
+        row = PageNode(
+            id="r1",
+            title="Row 1",
+            node_type="database_row",
+            blocks=[_pblock("row body")],
+            children=[small_sub, db_sub],
+        )
+        db = PageNode(
+            id="db_top",
+            title="Top DB",
+            node_type="database",
+            properties={"Name": {"type": "title"}},
+            children=[row],
+        )
+        root = PageNode(id="root", title="Root", node_type="page", children=[db])
+
+        # individual mode without aggregation: root(1) + db(1) + row(1) + small_sub(1) + db_sub(1) + inner_db(1) = 6
+        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=10, aggregate_row_subpages=False), 6)
+        # individual mode with aggregation: small_sub is absorbed into row -> 5
+        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=10, aggregate_row_subpages=True), 5)
+        # aggregated mode with aggregation: root(1) + db(1) + __details(1) + db_sub(1) + inner_db(1) = 5
+        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=0, aggregate_row_subpages=True), 5)
+
+
+class TestConverterAggregatedRowSubpages(unittest.TestCase):
+    def test_converter_renders_expand_and_anchor_in_both_modes(self):
+        conv = NotionToConfluenceConverter()
+        sub = PageNode(id="sub-1234", title="Sub Memo", node_type="page", blocks=[_pblock("hello sub")])
+        row = PageNode(
+            id="row-5678",
+            title="Row A",
+            node_type="database_row",
+            blocks=[_pblock("row body")],
+            properties={"Name": {"type": "title", "title": [{"plain_text": "Row A"}]}},
+        )
+        row._aggregated_subpages = [sub]
+
+        row.parent_db_title = "Tasks"
+        row.parent_db_url = "https://example.atlassian.net/db"
+        header_html = conv.generate_page_content(row)
+        self.assertIn('ac:name="expand"', header_html)
+        self.assertIn("Sub Memo", header_html)
+        self.assertIn("hello sub", header_html)
+        self.assertIn('ac:name="anchor"', header_html)
+
+        db_node = PageNode(id="db-9999", title="Tasks", node_type="database")
+        details_html = conv.generate_aggregated_database_details_html(
+            db_node=db_node,
+            db_web_url="https://example.atlassian.net/db",
+            row_entries=[(row, "entry-1")],
+        )
+        self.assertIn('ac:name="expand"', details_html)
+        self.assertIn("Sub Memo", details_html)
+        self.assertIn("hello sub", details_html)
+
+
+class TestImporterAndVerifierRowSubpageAggregation(unittest.TestCase):
+    def _make_mock_importer(self, individual_threshold: int = 10) -> ConfluenceImporter:
+        with patch("src.importer.ConfluenceClient") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            counter = {"n": 100}
+
+            def _next_id():
+                counter["n"] += 1
+                return str(counter["n"])
+
+            mock_client.get_page_by_title.return_value = None
+            mock_client.get_database_by_title.return_value = None
+            mock_client.get_pages_by_title.return_value = []
+            mock_client.create_page.side_effect = lambda **kw: {
+                "id": _next_id(),
+                "title": kw.get("title", ""),
+                "_links": {"webui": f"/spaces/TEST/pages/{counter['n']}"},
+            }
+            mock_client.get_page_by_id.return_value = {"id": "101", "version": {"number": 1}}
+            mock_client.update_page.side_effect = lambda **kw: {
+                "id": kw["page_id"],
+                "title": kw.get("title", ""),
+                "_links": {"webui": f"/spaces/TEST/pages/{kw['page_id']}"},
+            }
+            mock_client.create_database.side_effect = lambda **kw: {
+                "id": _next_id(),
+                "title": kw.get("title", ""),
+                "_links": {"webui": f"/spaces/TEST/database/{counter['n']}"},
+            }
+            mock_client.create_database_entry.side_effect = lambda **kw: {"id": _next_id()}
+            mock_client.create_database_view.return_value = {"id": "view-1"}
+            mock_client.get_database_views.return_value = [{"id": "view-1", "name": "Table"}]
+            mock_client.get_database_columns.return_value = []
+            mock_client.get_database_entries.return_value = []
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="token",
+                space_key="TEST",
+                page_workers=1,
+                metadata_template="",
+                individual_db_child_threshold=individual_threshold,
+                aggregate_row_subpages=True,
+                row_subpage_max_blocks=50,
+                verify_resume_remote=False,
+            )
+            return imp
+
+    def test_individual_mode_aggregates_small_subpage_and_keeps_db_subpage(self):
+        small_sub = PageNode(id="sub-small", title="Small Note", node_type="page", blocks=[_pblock("small body")])
+        inner_db = PageNode(
+            id="inner-db",
+            title="Inner DB",
+            node_type="database",
+            properties={"Name": {"type": "title"}},
+            children=[],
+        )
+        db_sub = PageNode(
+            id="sub-with-db",
+            title="Sub With DB",
+            node_type="page",
+            blocks=[_pblock("parent of db")],
+            children=[inner_db],
+        )
+        row = PageNode(
+            id="row-1",
+            title="Row 1",
+            node_type="database_row",
+            blocks=[_pblock("row body")],
+            properties={"Name": {"type": "title", "title": [{"plain_text": "Row 1"}]}},
+            children=[small_sub, db_sub],
+        )
+        db = PageNode(
+            id="db-1",
+            title="Main DB",
+            node_type="database",
+            properties={"Name": {"type": "title"}},
+            children=[row],
+        )
+
+        imp = self._make_mock_importer(individual_threshold=10)
+        imp._import_node_recursive(db, parent_id="root-1", overwrite=False)
+
+        # Small Note was aggregated into Row 1 with an anchor URL, not created as a separate page
+        self.assertIn("sub-small", imp.migration_map)
+        self.assertEqual(imp.migration_map["sub-small"]["confluence_id"], imp.migration_map["row-1"]["confluence_id"])
+        self.assertIn("#", imp.migration_map["sub-small"]["url"])
+        # Sub With DB and Inner DB were created as separate nodes
+        self.assertIn("sub-with-db", imp.migration_map)
+        self.assertIn("inner-db", imp.migration_map)
+        self.assertNotEqual(
+            imp.migration_map["sub-with-db"]["confluence_id"],
+            imp.migration_map["row-1"]["confluence_id"],
+        )
+
+        # Verifier should not fail for sub-small
+        verifier = MigrationVerifier(imp.client, individual_db_child_threshold=10, aggregate_row_subpages=True)
+        imp.client.get_page_by_id.return_value = {
+            "id": "101",
+            "title": "Main DB",
+            "body": {"storage": {"value": "<p>ok</p>"}},
+            "ancestors": [{"id": "root-1"}],
+        }
+        # Only check that verify_tree skips sub-small (no "No Confluence page ID mapped" for sub-small)
+        page_id_map = {k: v["confluence_id"] for k, v in imp.migration_map.items()}
+        # Remove sub-small from page_id_map to simulate verify_tree checking absence
+        page_id_map.pop("sub-small", None)
+        with patch.object(verifier, "verify_database_node", return_value={"status": "PASS", "issues": [], "warnings": []}), \
+             patch.object(verifier, "verify_page_node", return_value={"status": "PASS", "issues": [], "warnings": []}):
+            res = verifier.verify_tree(db, page_id_map, expected_parent_id="root-1")
+        self.assertTrue(all("Small Note" not in (r.get("title") or "") for r in res))
+
+    def test_aggregated_mode_aggregates_small_subpage_even_on_bodyless_row(self):
+        small_sub = PageNode(id="sub-small", title="Small Note", node_type="page", blocks=[_pblock("small body")])
+        inner_db = PageNode(
+            id="inner-db",
+            title="Inner DB",
+            node_type="database",
+            properties={"Name": {"type": "title"}},
+            children=[],
+        )
+        db_sub = PageNode(
+            id="sub-with-db",
+            title="Sub With DB",
+            node_type="page",
+            blocks=[_pblock("parent of db")],
+            children=[inner_db],
+        )
+        row = PageNode(
+            id="row-1",
+            title="Row 1",
+            node_type="database_row",
+            blocks=[],
+            properties={"Name": {"type": "title", "title": [{"plain_text": "Row 1"}]}},
+            children=[small_sub, db_sub],
+        )
+        db = PageNode(
+            id="db-1",
+            title="Agg DB",
+            node_type="database",
+            properties={"Name": {"type": "title"}},
+            children=[row],
+        )
+
+        imp = self._make_mock_importer(individual_threshold=0)
+        imp._import_node_recursive(db, parent_id="root-1", overwrite=False)
+
+        agg_id = imp.migration_map["db-1__details"]["confluence_id"]
+        self.assertIn("sub-small", imp.migration_map)
+        self.assertEqual(imp.migration_map["sub-small"]["confluence_id"], agg_id)
+        self.assertIn("#", imp.migration_map["sub-small"]["url"])
+        self.assertIn("sub-with-db", imp.migration_map)
+        self.assertIn("inner-db", imp.migration_map)
+        self.assertNotEqual(imp.migration_map["sub-with-db"]["confluence_id"], agg_id)
+
+
+class TestMigrateCliSubtreeOption(unittest.TestCase):
+    def test_dry_run_with_subtree_id_and_aggregate_row_subpages(self):
+        import migrate
+
+        small_sub = PageNode(id="sub-1", title="Small Sub", node_type="page", blocks=[_pblock("sub")])
+        row = PageNode(id="row-1", title="Row 1", node_type="database_row", blocks=[_pblock("row")], children=[small_sub])
+        db = PageNode(id="db-1", title="Subtree DB", node_type="database", properties={"Name": {"type": "title"}}, children=[row])
+        root = PageNode(id="root-0", title="Full Root", node_type="page", children=[db])
+
+        mock_extractor = MagicMock()
+        mock_extractor.extract_tree.return_value = root
+
+        with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+             tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "dummy.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            with patch.object(sys, "argv", [
+                "migrate.py", "--zip", str(zip_path), "--dry-run",
+                "--subtree-id", "db-1", "--aggregate-row-subpages", "--row-subpage-max-blocks", "25",
+            ]):
+                migrate.main()
+
+
+if __name__ == "__main__":
+    unittest.main()

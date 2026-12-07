@@ -1452,10 +1452,80 @@ def is_individual_child_pages_database(
     )
 
 
+def find_subtree_node(root_node: Any, target_query: str) -> Any:
+    """ツリー内から ID（または一意なタイトル）でサブツリーのルートノードを検索して返す。"""
+    if not root_node:
+        raise ValueError("Root node is empty.")
+    q = (target_query or "").strip()
+    if not q:
+        raise ValueError("Subtree query is empty.")
+    norm_q = normalize_notion_id(q)
+
+    id_matches: List[Any] = []
+    title_matches: List[Any] = []
+
+    def _walk(n: Any) -> None:
+        nid = getattr(n, "id", "") or ""
+        norm_n = normalize_notion_id(nid)
+        if (norm_q and norm_n == norm_q) or nid == q:
+            id_matches.append(n)
+        elif (getattr(n, "title", "") or "").strip() == q:
+            title_matches.append(n)
+        for c in (getattr(n, "children", None) or []):
+            _walk(c)
+
+    _walk(root_node)
+    if id_matches:
+        return id_matches[0]
+    if len(title_matches) == 1:
+        return title_matches[0]
+    if len(title_matches) > 1:
+        ids = ", ".join(str(getattr(m, "id", "")) for m in title_matches[:5])
+        raise ValueError(f"サブツリー指定 '{q}' に複数ページが一致しました ({len(title_matches)} 件: {ids})。IDで指定してください。")
+    raise ValueError(f"指定されたサブツリー '{q}' がツリー内に見つかりません。")
+
+
+def subtree_contains_database(node: Any) -> bool:
+    """ノード自身または子孫に database ノード（または非リンク child_database）が含まれるかを返す。"""
+    if not node:
+        return False
+    if getattr(node, "node_type", "") == "database":
+        return True
+    for b in (getattr(node, "blocks", None) or []):
+        if isinstance(b, dict) and b.get("type") == "child_database" and not b.get("is_linked_database"):
+            return True
+    return any(subtree_contains_database(c) for c in (getattr(node, "children", None) or []))
+
+
+def count_subtree_blocks(node: Any) -> int:
+    """ノード自身および全子孫のブロック総数を返す。"""
+    if not node:
+        return 0
+    total = len(getattr(node, "blocks", None) or [])
+    for c in (getattr(node, "children", None) or []):
+        total += count_subtree_blocks(c)
+    return total
+
+
+def is_aggregatable_row_subpage(node: Any, max_blocks: int = 50) -> bool:
+    """
+    DBレコード配下の子ページが集約対象（小規模かつ配下にDB定義を含まない）かどうかを判定する。
+    """
+    if not node or getattr(node, "node_type", "") != "page":
+        return False
+    if subtree_contains_database(node):
+        return False
+    if max_blocks > 0 and count_subtree_blocks(node) > max_blocks:
+        return False
+    return True
+
+
 def count_migratable_nodes(
     root_node: Any,
     individual_db_child_threshold: int = 0,
     db_mode_overrides: Optional[Dict[str, str]] = None,
+    aggregate_row_subpages: bool = False,
+    row_subpage_max_blocks: int = 50,
 ) -> int:
     """Confluence上で実際に作成・移行されるノード数（ダッシュボード母数と一致）を算出する。"""
     if not root_node:
@@ -1467,9 +1537,11 @@ def count_migratable_nodes(
         nid = normalize_notion_id(getattr(n, "id", "") or "")
         return db_mode_overrides.get(nid) or db_mode_overrides.get(getattr(n, "id", "") or "")
 
-    def _count(n: Any) -> int:
+    def _count(n: Any, under_row: bool = False) -> int:
         ntype = getattr(n, "node_type", "")
         if ntype == "database_row" and is_empty_database_row(n):
+            return 0
+        if under_row and aggregate_row_subpages and is_aggregatable_row_subpage(n, max_blocks=row_subpage_max_blocks):
             return 0
         if ntype == "database":
             override_mode = _get_db_override(n)
@@ -1485,15 +1557,15 @@ def count_migratable_nodes(
                     individual_db_child_threshold=individual_db_child_threshold,
                 )
             ):
-                return 1 + sum(_count(c) for c in (getattr(n, "children", None) or []))
-            # aggregated: 本体1枚 + 集約詳細ページ(上限30件で分割) + レコード配下のネスト子ページ/DB
+                return 1 + sum(_count(c, under_row=(getattr(c, "node_type", "") == "database_row")) for c in (getattr(n, "children", None) or []))
+            # aggregated: 本体1枚 + 集約詳細ページ(上限30件で分割) + レコード配下のネスト子ページ/DB(集約対象外のみ)
             detail_page_count = max(1, math.ceil(db_stats["body_rows"] / AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE))
             nested_count = sum(
-                _count(sub)
+                _count(sub, under_row=True)
                 for c in (getattr(n, "children", None) or [])
                 for sub in (getattr(c, "children", None) or [])
             )
             return 1 + detail_page_count + nested_count
-        return 1 + sum(_count(c) for c in (getattr(n, "children", None) or []))
+        return 1 + sum(_count(c, under_row=under_row) for c in (getattr(n, "children", None) or []))
 
     return _count(root_node)

@@ -31,6 +31,7 @@ from src.extractor import (
     classify_external_app_url,
     count_migratable_nodes,
     database_row_has_substantive_body,
+    is_aggregatable_row_subpage,
     is_broken_or_placeholder_url,
     is_empty_database_row as _shared_is_empty_database_row,
     is_individual_child_pages_database,
@@ -1500,6 +1501,8 @@ class ConfluenceImporter:
         individual_db_child_threshold: int = 0,
         db_mode_overrides: Optional[Dict[str, str]] = None,
         db_consolidations: Optional[Dict[str, str]] = None,
+        aggregate_row_subpages: bool = False,
+        row_subpage_max_blocks: int = 50,
         verify_resume_remote: bool = True,
         api_url: Optional[str] = None,
         db_put_url: Optional[str] = None,
@@ -1520,6 +1523,8 @@ class ConfluenceImporter:
         self.individual_db_child_threshold = max(0, int(individual_db_child_threshold or 0))
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
         self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
+        self.aggregate_row_subpages: bool = bool(aggregate_row_subpages)
+        self.row_subpage_max_blocks: int = max(1, int(row_subpage_max_blocks or 50))
         self._resolved_consolidations: Dict[str, str] = {}
         self._consolidated_row_aliases: Dict[str, str] = {}
         self.verify_resume_remote = bool(verify_resume_remote)
@@ -2536,6 +2541,8 @@ class ConfluenceImporter:
             root_node,
             individual_db_child_threshold=self.individual_db_child_threshold,
             db_mode_overrides=self.db_mode_overrides,
+            aggregate_row_subpages=self.aggregate_row_subpages,
+            row_subpage_max_blocks=self.row_subpage_max_blocks,
         )
         if self.dashboard:
             self.dashboard.start(total_nodes)
@@ -3611,18 +3618,102 @@ class ConfluenceImporter:
                         "aggregated_page_title": pm["title"],
                         "aggregated_anchor": anchor_id,
                     }
+                    self._register_aggregated_subpages_in_map(
+                        child,
+                        pm["confluence_id"],
+                        pm["url"],
+                        pm["title"],
+                    )
 
         db_node._aggregated_detail_pages = public_pages_meta
         return public_pages_meta
+
+    def _prepare_row_subpage_aggregation(
+        self, row_node: PageNode
+    ) -> Tuple[List[PageNode], List[PageNode]]:
+        """database_row 直下の子ページを『親へ集約する小規模子ページ』と『独立ページのまま残す子ノード』に分割する。"""
+        children = list(getattr(row_node, "children", None) or [])
+        if not self.aggregate_row_subpages or not children:
+            row_node._aggregated_subpages = []
+            return [], children
+        aggregatable: List[PageNode] = []
+        remaining: List[PageNode] = []
+        for sub in children:
+            if is_aggregatable_row_subpage(sub, max_blocks=self.row_subpage_max_blocks):
+                aggregatable.append(sub)
+            else:
+                remaining.append(sub)
+        row_node._aggregated_subpages = aggregatable
+        return aggregatable, remaining
+
+    def _iter_aggregated_subpage_descendants(self, subpages: List[PageNode]) -> List[PageNode]:
+        """集約された子ページおよびその配下の小規模子孫ページを前順で列挙する。"""
+        collected: List[PageNode] = []
+
+        def _walk(sp: PageNode) -> None:
+            collected.append(sp)
+            for child in (getattr(sp, "children", None) or []):
+                if getattr(child, "node_type", "") == "page":
+                    _walk(child)
+
+        for sp in subpages:
+            _walk(sp)
+        return collected
+
+    def _register_aggregated_subpages_in_map(
+        self,
+        row_node: PageNode,
+        page_id: str,
+        page_url: str,
+        page_title: str,
+    ) -> None:
+        """レコードに集約された小規模子ページ群を migration_map にアンカーURL付きで登録する。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return
+        for sp in self._iter_aggregated_subpage_descendants(subpages):
+            anchor_id = make_aggregated_row_anchor_id(sp.id, sp.title)
+            sp_url = f"{page_url}#{anchor_id}" if anchor_id else page_url
+            self.migration_map[sp.id] = {
+                "confluence_id": page_id,
+                "title": sp.title,
+                "url": sp_url,
+                "node_type": sp.node_type,
+                "aggregated_page_title": page_title,
+                "aggregated_anchor": anchor_id,
+            }
+
+    def _upload_aggregated_subpages_attachments(
+        self,
+        row_node: PageNode,
+        page_id: str,
+        uploaded_filenames: Optional[Set[str]] = None,
+        row_idx: Optional[int] = None,
+    ) -> None:
+        """レコードに集約された小規模子ページ群の添付ファイル・画像を親/集約ページへアップロードする。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return
+        for sp in self._iter_aggregated_subpage_descendants(subpages):
+            if not getattr(sp, "blocks", None):
+                continue
+            if row_idx is not None and uploaded_filenames is not None:
+                self._disambiguate_row_attachment_filenames(sp.blocks, row_idx, uploaded_filenames)
+            self._process_attachments(sp.blocks, page_id, uploaded_filenames=uploaded_filenames)
 
     def _process_aggregated_attachments(self, body_children: List[PageNode], agg_page_id: str):
         """1ページ集約詳細ページ配下の全レコード本文に含まれる画像・添付ファイルを一括アップロードする。"""
         agg_uploaded_filenames: Set[str] = set()
         for idx, child in enumerate(body_children, start=1):
-            if not getattr(child, "blocks", None):
-                continue
-            self._disambiguate_row_attachment_filenames(child.blocks, idx, agg_uploaded_filenames)
-            self._process_attachments(child.blocks, agg_page_id, uploaded_filenames=agg_uploaded_filenames)
+            if getattr(child, "blocks", None):
+                self._disambiguate_row_attachment_filenames(child.blocks, idx, agg_uploaded_filenames)
+                self._process_attachments(child.blocks, agg_page_id, uploaded_filenames=agg_uploaded_filenames)
+            self._upload_aggregated_subpages_attachments(
+                child,
+                agg_page_id,
+                uploaded_filenames=agg_uploaded_filenames,
+                row_idx=idx,
+            )
 
     def _process_attachments(self, blocks: List[Dict[str, Any]], page_id: str, uploaded_filenames: Optional[Set[str]] = None):
         """ブロックツリー内の画像・添付ファイル・メディアをダウンロードし、Confluenceにアップロードする。"""
@@ -4030,10 +4121,15 @@ class ConfluenceImporter:
                 elif node.node_type == "database" and self._is_aggregated_db(node):
                     node._aggregated_mode = True
                     self._register_skipped_db_rows(node, confluence_url, skip_only_bodyless=True)
-                    body_children = [
-                        c for c in (node.children or [])
-                        if not self.is_empty_database_row(c) and database_row_has_substantive_body(c)
-                    ]
+                    body_children = []
+                    nested_children = []
+                    for c in (node.children or []):
+                        if self.is_empty_database_row(c):
+                            continue
+                        agg_subs, rem_subs = self._prepare_row_subpage_aggregation(c)
+                        if database_row_has_substantive_body(c) or agg_subs:
+                            body_children.append(c)
+                        nested_children.extend(rem_subs)
                     agg_pages_meta = self._provision_aggregated_detail_pages(
                         db_node=node,
                         body_children=body_children,
@@ -4047,11 +4143,6 @@ class ConfluenceImporter:
                         self.migration_map[node.id]["aggregated_detail_page_title"] = first_agg["title"]
                         self.migration_map[node.id]["aggregated_detail_page_url"] = first_agg["url"]
                         self.migration_map[node.id]["aggregated_detail_pages"] = agg_pages_meta
-                        nested_children = [
-                            sub
-                            for c in (node.children or [])
-                            for sub in (getattr(c, "children", None) or [])
-                        ]
                         if nested_children:
                             self._import_children_concurrently(
                                 parent_node=node,
@@ -4141,10 +4232,15 @@ class ConfluenceImporter:
                     f"(0/{db_stats['total_rows']} rows have substantive body -> title column uses 'text')."
                 )
             elif is_aggregated_mode:
-                body_children = [
-                    c for c in (node.children or [])
-                    if not self.is_empty_database_row(c) and database_row_has_substantive_body(c)
-                ]
+                body_children = []
+                nested_children = []
+                for c in (node.children or []):
+                    if self.is_empty_database_row(c):
+                        continue
+                    agg_subs, rem_subs = self._prepare_row_subpage_aggregation(c)
+                    if database_row_has_substantive_body(c) or agg_subs:
+                        body_children.append(c)
+                    nested_children.extend(rem_subs)
                 logger.info(
                     f"Aggregated mode DB [{node.title}] ({len(body_children)}/{db_stats['total_rows']} rows with body): "
                     f"creating detail page(s) with 'text' key column and hidden 'hyperlink' column."
@@ -4161,11 +4257,6 @@ class ConfluenceImporter:
                     agg_page_id = first_agg["confluence_id"]
                     agg_page_title = first_agg["title"]
                     agg_page_url = first_agg["url"]
-                nested_children = [
-                    sub
-                    for c in (node.children or [])
-                    for sub in (getattr(c, "children", None) or [])
-                ]
                 if nested_children:
                     self._import_children_concurrently(
                         parent_node=node,
@@ -4619,6 +4710,11 @@ class ConfluenceImporter:
         )
         node.title = target_title
 
+        if node.node_type == "database_row" and self.aggregate_row_subpages:
+            _, remaining_children = self._prepare_row_subpage_aggregation(node)
+        else:
+            remaining_children = node.children
+
         if existing_page and overwrite:
             confluence_page_id = existing_page["id"]
             # プライベート移行モード（既存ルート上書き前の即時ロック）
@@ -4627,6 +4723,8 @@ class ConfluenceImporter:
             self._process_cover(node, confluence_page_id)
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
+            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
+                self._upload_aggregated_subpages_attachments(node, confluence_page_id)
 
             # 本文生成
             body_xhtml = self.converter.generate_page_content(node)
@@ -4666,6 +4764,8 @@ class ConfluenceImporter:
             self._process_cover(node, confluence_page_id)
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
+            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
+                self._upload_aggregated_subpages_attachments(node, confluence_page_id)
 
             body_xhtml = self.converter.generate_page_content(node)
             if not body_xhtml.strip():
@@ -4706,6 +4806,13 @@ class ConfluenceImporter:
                 "url": confluence_url,
                 "node_type": node.node_type,
             }
+            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
+                self._register_aggregated_subpages_in_map(
+                    node,
+                    confluence_page_id,
+                    confluence_url,
+                    node.title,
+                )
             if self.checkpoint:
                 self.checkpoint.record_pass1(
                     node_id=node.id,
@@ -4762,10 +4869,10 @@ class ConfluenceImporter:
             node.comments = []
 
         # 6. 子ノードのインポート（今回作成したページを親として深さ優先・ブランチ並行実行）
-        if node.children:
+        if remaining_children:
             self._import_children_concurrently(
                 parent_node=node,
-                children=node.children,
+                children=remaining_children,
                 parent_id=confluence_page_id,
                 overwrite=overwrite,
                 allow_sub_parallel=allow_sub_parallel,

@@ -25,6 +25,7 @@ from src.extractor import (
     NotionExtractor,
     PageNode,
     count_migratable_nodes,
+    find_subtree_node,
     get_node_external_synced_blocks,
     get_node_missing_zip_attachments,
     get_node_unresolved_external_dbs,
@@ -111,6 +112,8 @@ def collect_tree_stats(
     node: PageNode,
     individual_db_child_threshold: int = 0,
     db_mode_overrides: Optional[Dict[str, str]] = None,
+    aggregate_row_subpages: bool = False,
+    row_subpage_max_blocks: int = 50,
 ) -> Dict[str, Any]:
     stats = {
         "total": 0,
@@ -138,6 +141,8 @@ def collect_tree_stats(
         node,
         individual_db_child_threshold=individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
+        aggregate_row_subpages=aggregate_row_subpages,
+        row_subpage_max_blocks=row_subpage_max_blocks,
     )
     return stats
 
@@ -148,6 +153,8 @@ def print_tree_summary(
     show_all: bool = False,
     individual_db_child_threshold: int = 0,
     db_mode_overrides: Optional[Dict[str, str]] = None,
+    aggregate_row_subpages: bool = False,
+    row_subpage_max_blocks: int = 50,
 ):
     """
     Notionツリー構造の標準出力を表示する。
@@ -158,6 +165,8 @@ def print_tree_summary(
         root,
         individual_db_child_threshold=individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
+        aggregate_row_subpages=aggregate_row_subpages,
+        row_subpage_max_blocks=row_subpage_max_blocks,
     )
     threshold = 25
 
@@ -1123,6 +1132,9 @@ _RESUMABLE_CLI_OPTIONS = (
     "repair_inpage_links",
     "individual_db_child_threshold",
     "import_db_triage",
+    "subtree_id",
+    "aggregate_row_subpages",
+    "row_subpage_max_blocks",
     "verbose",
 )
 
@@ -1581,6 +1593,23 @@ def main():
         help="編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (aggregated / individual / static_table / skip) を上書き適用する",
     )
     parser.add_argument(
+        "--subtree-id",
+        type=str,
+        default=None,
+        help="ZIPモードでエクスポートZIP内の特定ノード（Notionページ/DB IDまたは一意なタイトル）をルートとしてサブツリーのみを抽出・移行します",
+    )
+    parser.add_argument(
+        "--aggregate-row-subpages",
+        action="store_true",
+        help="DBレコード（database_row）直下の小規模な子ページを親レコード/集約詳細ページの折りたたみに集約し、ページ数を削減します（配下にDB定義を含む子ページは独立ページとして維持）",
+    )
+    parser.add_argument(
+        "--row-subpage-max-blocks",
+        type=int,
+        default=50,
+        help="--aggregate-row-subpages 有効時に親へ集約する子ページサブツリーの最大ブロック数（デフォルト: 50）",
+    )
+    parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="詳細ログを出力する",
@@ -1778,6 +1807,9 @@ def main():
         try:
             extractor = MultiZipExtractor(zip_paths=zip_files)
             tree = extractor.extract_tree()
+            if getattr(args, "subtree_id", None):
+                tree = find_subtree_node(tree, args.subtree_id)
+                print(f"🌿 サブツリー抽出 (--subtree-id={args.subtree_id}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
         except Exception as e:
             logging.error(f"HTMLエクスポート解析エラー: {e}", exc_info=args.verbose)
             print(f"❌ [ERROR] HTMLエクスポート解析エラー: {e}")
@@ -1933,6 +1965,8 @@ def main():
         show_all=args.show_all_pages,
         individual_db_child_threshold=args.individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
+        aggregate_row_subpages=bool(getattr(args, "aggregate_row_subpages", False)),
+        row_subpage_max_blocks=int(getattr(args, "row_subpage_max_blocks", 50) or 50),
     )
 
     if args.debug_create_db:
@@ -2021,6 +2055,9 @@ def main():
         }
         if db_consolidations:
             verifier_kwargs["db_consolidations"] = db_consolidations
+        if getattr(args, "aggregate_row_subpages", False):
+            verifier_kwargs["aggregate_row_subpages"] = True
+            verifier_kwargs["row_subpage_max_blocks"] = int(getattr(args, "row_subpage_max_blocks", 50) or 50)
         verifier = MigrationVerifier(
             confluence_client,
             **verifier_kwargs,
@@ -2108,6 +2145,14 @@ def main():
         verify_resume_remote=not (args.resume and args.no_verify),
         api_url=conf_api_url,
         **({"db_consolidations": db_consolidations} if db_consolidations else {}),
+        **(
+            {
+                "aggregate_row_subpages": True,
+                "row_subpage_max_blocks": int(getattr(args, "row_subpage_max_blocks", 50) or 50),
+            }
+            if getattr(args, "aggregate_row_subpages", False)
+            else {}
+        ),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
     )
 
