@@ -185,12 +185,15 @@ def is_broken_or_placeholder_url(url: Optional[str], allow_notion_page_url: bool
 
     try:
         parsed = urllib.parse.urlparse(s)
+        scheme = (parsed.scheme or "").lower()
+        if scheme in ("http", "https"):
+            host = (parsed.hostname or "").lower().rstrip(".")
+        else:
+            host = ""
     except Exception:
         return True
 
-    scheme = (parsed.scheme or "").lower()
     if scheme in ("http", "https"):
-        host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
             return True
         if host in ("undefined", "null", "none"):
@@ -613,13 +616,16 @@ def is_notion_page_link_target(href: Optional[str], page_id: Optional[str] = Non
         return False
     if not clean_href:
         return bool(page_id)
-    parsed = urllib.parse.urlparse(clean_href)
-    path_lower = urllib.parse.unquote(parsed.path or "").strip().lower()
+    try:
+        parsed = urllib.parse.urlparse(clean_href)
+        path_lower = urllib.parse.unquote(parsed.path or "").strip().lower()
+        is_http = parsed.scheme.lower() in ("http", "https")
+        host = (parsed.hostname or "").lower() if is_http else ""
+    except ValueError:
+        return False
     if path_lower.endswith(_ATTACHMENT_LINK_EXTENSIONS):
         return False
-    is_http = parsed.scheme.lower() in ("http", "https")
     if is_http:
-        host = (parsed.hostname or "").lower()
         if any(h in host for h in ("notion.so", "notion.site", "notion.com")):
             return bool(page_id) or bool(_INLINE_UUID_RE.search(clean_href))
         return False

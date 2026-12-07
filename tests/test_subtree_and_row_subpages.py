@@ -466,6 +466,13 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
         self.assertTrue(root.blocks[1].get("_is_unresolved_external_page"))
         self.assertTrue(root.blocks[2].get("_is_unresolved_external_db"))
 
+    def test_invalid_ipv6_url_does_not_crash_is_notion_page_link_target(self):
+        from src.extractor import is_broken_or_placeholder_url, is_notion_page_link_target
+
+        self.assertFalse(is_notion_page_link_target("https://[host]/path"))
+        self.assertFalse(is_notion_page_link_target("https://example.com/[id]"))
+        self.assertTrue(is_broken_or_placeholder_url("https://[host]/path"))
+
     def test_subtree_auto_resolves_parent_id_from_zip_and_registry(self):
         import migrate
         from src.registry import save_registry_file
