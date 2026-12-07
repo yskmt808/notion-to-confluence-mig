@@ -33,6 +33,7 @@ from src.extractor import (
     get_node_unresolved_external_pages,
     get_node_unsupported_page_elements,
     is_aggregatable_row_subpage,
+    subtree_contains_database,
 )
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
 from src.importer import ConfluenceImporter
@@ -1159,7 +1160,7 @@ _RESUMABLE_CLI_OPTIONS = (
     "individual_db_child_threshold",
     "import_db_triage",
     "subtree_id",
-    "subtree_root_only",
+    "exclude_child_subtrees",
     "step1_cache",
     "no_step1_cache",
     "refresh_step1_cache",
@@ -1651,10 +1652,10 @@ def main():
         help="ZIPモードでエクスポートZIP内の特定ノード（Notionページ/DB IDまたは一意なタイトル）をルートとしてサブツリーのみを抽出・移行します",
     )
     parser.add_argument(
-        "--subtree-root-only", "--no-subtree-children",
-        dest="subtree_root_only",
+        "--exclude-child-subtrees", "--root-and-leaves",
+        dest="exclude_child_subtrees",
         action="store_true",
-        help="ルートページ（--subtree-id 指定時はそのノード）本体のみを移行し、配下の子サブツリーを除外します（段階的分割移行の初回トップページ作成用）",
+        help="ルートノード本体と直下の末端ページ（子を持たずDBでもないページ）のみを移行し、配下の子サブツリーおよびDBを除外します（段階的分割移行の初回実行用）",
     )
     parser.add_argument(
         "--step1-cache",
@@ -1945,7 +1946,7 @@ def main():
             if getattr(args, "subtree_id", None):
                 tree, subtree_parent_node = find_subtree_with_parent(tree, args.subtree_id)
                 print(f"🌿 サブツリー抽出 (--subtree-id={args.subtree_id}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
-            if getattr(args, "subtree_root_only", False):
+            if getattr(args, "exclude_child_subtrees", False):
                 pruned_ids = set()
                 def _collect_pruned(n: PageNode) -> None:
                     nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
@@ -1953,10 +1954,20 @@ def main():
                         pruned_ids.add(nid)
                     for ch in (getattr(n, "children", None) or []):
                         _collect_pruned(ch)
+                kept_children: List[PageNode] = []
+                pruned_count = 0
                 for ch in (getattr(tree, "children", None) or []):
-                    _collect_pruned(ch)
-                pruned_count = len(getattr(tree, "children", None) or [])
-                tree.children = []
+                    is_leaf_page = (
+                        getattr(ch, "node_type", "") == "page"
+                        and not getattr(ch, "children", None)
+                        and not subtree_contains_database(ch)
+                    )
+                    if is_leaf_page:
+                        kept_children.append(ch)
+                    else:
+                        pruned_count += 1
+                        _collect_pruned(ch)
+                tree.children = kept_children
                 def _mark_pruned_blocks(blks: List[Dict[str, Any]]) -> None:
                     for b in blks or []:
                         bt = b.get("type", "")
@@ -1991,7 +2002,12 @@ def main():
                         if b.get("children_blocks"):
                             _mark_pruned_blocks(b["children_blocks"])
                 _mark_pruned_blocks(getattr(tree, "blocks", []) or [])
-                print(f"🌿 ルートページ単体抽出 (--subtree-root-only): 直下 {pruned_count} 個の子サブツリーを除外し [{tree.title}] のみを移行対象にします")
+                for kept_ch in kept_children:
+                    _mark_pruned_blocks(getattr(kept_ch, "blocks", []) or [])
+                print(
+                    f"🌿 ルート＋末端ページ抽出 (--exclude-child-subtrees): "
+                    f"直下の末端ページ {len(kept_children)} 件を含め、子サブツリー/DB {pruned_count} 件を除外しました"
+                )
         except Exception as e:
             logging.error(f"HTMLエクスポート解析エラー: {e}", exc_info=args.verbose)
             print(f"❌ [ERROR] HTMLエクスポート解析エラー: {e}")

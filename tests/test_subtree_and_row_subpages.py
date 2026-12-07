@@ -354,16 +354,37 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
         self.assertEqual(agg_stats["pages"], 1)
         self.assertEqual(agg_stats["aggregated_row_subpages"], 1)
 
-    def test_dry_run_with_subtree_root_only_prunes_children_and_marks_blocks(self):
+    def test_dry_run_with_exclude_child_subtrees_keeps_leaves_and_prunes_branches(self):
         import migrate
 
-        child_page = PageNode(id="aaaa1111222233334444555566667777", title="Child A", node_type="page", blocks=[_pblock("child")])
+        leaf_page = PageNode(
+            id="aaaa1111222233334444555566667777",
+            title="Leaf Page",
+            node_type="page",
+            blocks=[_pblock("leaf body")],
+        )
+        branch_child = PageNode(
+            id="bbbb1111222233334444555566667777",
+            title="Branch Subtree",
+            node_type="page",
+            children=[PageNode(id="cccc1111222233334444555566667777", title="Grandchild", node_type="page")],
+        )
+        db_child = PageNode(
+            id="dddd1111222233334444555566667777",
+            title="Child DB",
+            node_type="database",
+            properties={"Name": {"type": "title"}},
+        )
         root = PageNode(
             id="00001111222233334444555566667777",
             title="Top Page",
             node_type="page",
-            blocks=[{"id": "aaaa1111222233334444555566667777", "type": "child_page", "child_page": {"title": "Child A"}}],
-            children=[child_page],
+            blocks=[
+                {"id": "aaaa1111222233334444555566667777", "type": "child_page", "child_page": {"title": "Leaf Page"}},
+                {"id": "bbbb1111222233334444555566667777", "type": "child_page", "child_page": {"title": "Branch Subtree"}},
+                {"id": "dddd1111222233334444555566667777", "type": "child_database", "child_database": {"title": "Child DB"}},
+            ],
+            children=[leaf_page, branch_child, db_child],
         )
 
         mock_extractor = MagicMock()
@@ -376,12 +397,14 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
                 zf.writestr("index.html", "<html></html>")
             with patch.object(sys, "argv", [
                 "migrate.py", "--zip", str(zip_path), "--dry-run",
-                "--subtree-id", "00001111222233334444555566667777", "--subtree-root-only",
+                "--subtree-id", "00001111222233334444555566667777", "--exclude-child-subtrees",
             ]):
                 migrate.main()
 
-        self.assertEqual(root.children, [])
-        self.assertTrue(root.blocks[0].get("_is_unresolved_external_page"))
+        self.assertEqual([c.id for c in root.children], ["aaaa1111222233334444555566667777"])
+        self.assertFalse(root.blocks[0].get("_is_unresolved_external_page", False))
+        self.assertTrue(root.blocks[1].get("_is_unresolved_external_page"))
+        self.assertTrue(root.blocks[2].get("_is_unresolved_external_db"))
 
     def test_subtree_auto_resolves_parent_id_from_zip_and_registry(self):
         import migrate

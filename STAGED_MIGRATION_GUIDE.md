@@ -1,6 +1,6 @@
-# サブツリー分割・段階的移行ガイド（`--subtree-id` + `--subtree-root-only` + `--registry`）
+# サブツリー分割・段階的移行ガイド（`--subtree-id` + `--exclude-child-subtrees` + `--registry`）
 
-大規模な Notion エクスポート ZIP を一度に移行せず、**トップページ本体 → サブツリーA → サブツリーB → …** の順に複数回へ分けて安全に移行・検証するための手順書です。
+大規模な Notion エクスポート ZIP を一度に移行せず、**トップページ＋直下の末端ページ → 子サブツリーA → 子サブツリーB → …** の順に複数回へ分けて安全に移行・検証するための手順書です。
 
 ---
 
@@ -10,7 +10,7 @@
 | :--- | :--- |
 | `--zip <PATH>` / `--zip-dir <DIR>` | 移行対象の Notion HTML エクスポート ZIP（またはディレクトリ）を指定 |
 | `--subtree-id <ID_OR_TITLE>` | ZIP 内の特定ページ／DB（Notion UUID または一意なタイトル）をルートとしてサブツリーを抽出 |
-| `--subtree-root-only` | 指定したルートノード**本体のみ**を移行し、配下の子サブツリーを除外（初回トップページ作成用） |
+| `--exclude-child-subtrees` | 指定したルートノード本体と**直下の末端ページ（子を持たずDBでもないページ）**をまとめて移行し、配下の子サブツリーおよびDBのみを除外（初回実行用） |
 | `--confluence-parent-id <CONF_ID>` | Confluence 上の親ページ ID を指定（**省略時は ZIP 上の親ノードから `--registry` または Confluence タイトル一致で自動設定**） |
 | `--registry <PATH>` | 双方向移行レジストリ JSON（例: `reports/registry.json`）。移行済みノードと未解決参照を蓄積し、後続実行で過去ページを自動更新 |
 | `--aggregate-row-subpages` | DB レコード（`database_row`）直下の小規模な子ページを親レコード／詳細ページへ折りたたみ集約（DB 定義を含む子ページは独立維持） |
@@ -25,7 +25,7 @@
 
 ```mermaid
 flowchart LR
-    S0["事前確認<br/>plan_tree.py で ID 把握"] --> S1["Step 1: トップページ単体移行<br/>--subtree-id TOP_ID<br/>--subtree-root-only<br/>--registry reg.json"]
+    S0["事前確認<br/>plan_tree.py で ID 把握"] --> S1["Step 1: トップ＋末端ページ移行<br/>--subtree-id TOP_ID<br/>--exclude-child-subtrees<br/>--registry reg.json"]
     S1 --> S2["Step 2: サブツリー A 移行<br/>--subtree-id SUB_A_ID<br/>--confluence-parent-id TOP_CONF_ID<br/>--registry reg.json"]
     S2 --> S3["Step 3+: サブツリー B, C... 移行<br/>--subtree-id SUB_B_ID<br/>--confluence-parent-id TOP_CONF_ID<br/>--registry reg.json"]
     S3 --> Check["reg.json の<br/>unresolved_references を確認"]
@@ -49,24 +49,24 @@ flowchart LR
 
 ## 4. 段階的移行の実行手順
 
-### Step 1: トップページ本体のみを移行する
+### Step 1: トップページ本体＋直下の末端ページをまとめて移行する
 
-最初に `--subtree-id` にトップページ ID を指定し、`--subtree-root-only` で配下の子サブツリーを除外してトップページ本体だけを作成します。  
-同時に `--registry reports/registry.json` を指定することで、トップページ上の未移行子ページ／未移行DBへの参照が「未解決マーカー」と `unresolved_references` に記録されます。
+最初に `--subtree-id` にトップページ ID を指定し、`--exclude-child-subtrees` で配下の子サブツリー（子ページを持つブランチやDB）だけを除外して、**トップページ本体と直下の末端ページ**をまとめて移行します。  
+これにより、末端ページごとにサブツリー実行を繰り返す手間を省けます。同時に `--registry reports/registry.json` を指定することで、除外された子サブツリー／DBへの参照が「未解決マーカー」と `unresolved_references` に記録されます。
 
 ```bash
-# まず --dry-run で対象がトップページ 1 件のみであることを確認
+# まず --dry-run で対象（トップページ＋直下の末端ページのみ）を確認
 .venv/bin/python migrate.py \
   --zip export.zip \
   --subtree-id 00001111222233334444555566667777 \
-  --subtree-root-only \
+  --exclude-child-subtrees \
   --dry-run
 
 # 本実行（新しいツリーとして作成する場合は --new-tree を併用、既存親配下なら --confluence-parent-id を指定）
 .venv/bin/python migrate.py \
   --zip export.zip \
   --subtree-id 00001111222233334444555566667777 \
-  --subtree-root-only \
+  --exclude-child-subtrees \
   --registry reports/registry.json
 ```
 
