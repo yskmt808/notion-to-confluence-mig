@@ -26,6 +26,7 @@ from src.extractor import (
     PageNode,
     count_migratable_nodes,
     find_subtree_node,
+    find_subtree_with_parent,
     get_node_external_synced_blocks,
     get_node_missing_zip_attachments,
     get_node_unresolved_external_dbs,
@@ -1850,13 +1851,14 @@ def main():
 
     # Step 1: Notionデータ抽出 (ZIP or REST API)
     step1_start = datetime.now(resolved_tz)
+    subtree_parent_node = None
     if use_zip:
         print(f"📥 [Step 1/3] Notion HTMLエクスポートZIP（{len(zip_files)}ファイル）から並行解析中... (開始: {step1_start.strftime('%H:%M:%S')})")
         try:
             extractor = MultiZipExtractor(zip_paths=zip_files)
             tree = extractor.extract_tree()
             if getattr(args, "subtree_id", None):
-                tree = find_subtree_node(tree, args.subtree_id)
+                tree, subtree_parent_node = find_subtree_with_parent(tree, args.subtree_id)
                 print(f"🌿 サブツリー抽出 (--subtree-id={args.subtree_id}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
             if getattr(args, "subtree_root_only", False):
                 pruned_ids = set()
@@ -2026,6 +2028,55 @@ def main():
             logging.error(err_msg)
             print(f"❌ [ERROR] {err_msg}")
             sys.exit(1)
+
+    # --subtree-id 指定時かつ --confluence-parent-id / --new-tree 未指定の場合、ZIP上の親ノードから親ページIDを自動解決
+    if subtree_parent_node is not None and not conf_parent_id and not getattr(args, "new_tree", False):
+        from src.registry import load_external_registry_maps, normalize_notion_id as _norm_nid
+        reg_candidates: List[str] = []
+        if getattr(args, "registry", None):
+            reg_candidates.append(args.registry)
+        if getattr(args, "link_registry", None):
+            reg_candidates.extend(args.link_registry)
+        if getattr(args, "external_mapping", None):
+            ext_m = args.external_mapping
+            if isinstance(ext_m, str):
+                reg_candidates.extend([p.strip() for p in ext_m.split(",") if p.strip()])
+            elif isinstance(ext_m, list):
+                reg_candidates.extend(ext_m)
+        if reg_candidates:
+            ext_map, _ = load_external_registry_maps(reg_candidates, default_space_key=conf_space or "")
+            p_nid = _norm_nid(getattr(subtree_parent_node, "id", ""))
+            p_entry = ext_map.get(p_nid) or ext_map.get(getattr(subtree_parent_node, "id", ""))
+            if p_entry and p_entry.get("confluence_id"):
+                conf_parent_id = str(p_entry["confluence_id"])
+                print(
+                    f"🔗 親ページ自動設定 (レジストリ一致): [{subtree_parent_node.title}] "
+                    f"(ID: {subtree_parent_node.id}) -> Confluence 親ページ ID: {conf_parent_id}"
+                )
+        if not conf_parent_id and not args.dry_run and conf_url and conf_user and conf_token and conf_space:
+            try:
+                from src.importer import ConfluenceClient
+                parent_lookup_client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
+                found_parent = parent_lookup_client.get_page_by_title(
+                    conf_space,
+                    subtree_parent_node.title,
+                    title_prefix=title_prefix,
+                    cql_fallback=True,
+                    use_cache=True,
+                )
+                if found_parent and found_parent.get("id"):
+                    conf_parent_id = str(found_parent["id"])
+                    print(
+                        f"🔗 親ページ自動設定 (Confluenceタイトル一致): [{subtree_parent_node.title}] "
+                        f"(ID: {subtree_parent_node.id}) -> Confluence 親ページ ID: {conf_parent_id}"
+                    )
+            except Exception as e:
+                logger.debug(f"Auto parent lookup by title failed for [{subtree_parent_node.title}]: {e}")
+        if not conf_parent_id:
+            print(
+                f"ℹ️ ZIP上の親ノード: [{subtree_parent_node.title}] (ID: {subtree_parent_node.id}) "
+                f"— レジストリ/Confluence上に未検出のためルート配置となります"
+            )
 
     # テレメトリとチェックポイントにツリー情報を記録
     telemetry.record_tree(tree)

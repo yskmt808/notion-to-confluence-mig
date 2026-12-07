@@ -383,6 +383,61 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
         self.assertEqual(root.children, [])
         self.assertTrue(root.blocks[0].get("_is_unresolved_external_page"))
 
+    def test_subtree_auto_resolves_parent_id_from_zip_and_registry(self):
+        import migrate
+        from src.registry import save_registry_file
+
+        child = PageNode(id="aaaa1111222233334444555566667777", title="Subtree A", node_type="page", blocks=[])
+        root = PageNode(id="00001111222233334444555566667777", title="Top Page", node_type="page", children=[child])
+
+        mock_extractor = MagicMock()
+        mock_extractor.extract_tree.return_value = root
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "dummy.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            reg_path = Path(tmpdir) / "registry.json"
+            save_registry_file(
+                str(reg_path),
+                {
+                    "nodes": {
+                        "00001111222233334444555566667777": {
+                            "notion_id": "00001111222233334444555566667777",
+                            "raw_title": "Top Page",
+                            "title": "Top Page",
+                            "confluence_id": "999888",
+                            "space_key": "TEST",
+                            "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/999888",
+                            "node_type": "page",
+                        }
+                    },
+                    "unresolved_references": [],
+                    "resolved_references": [],
+                },
+            )
+            with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+                 patch("migrate.ConfluenceImporter") as mock_imp_cls, \
+                 patch("migrate.MigrationVerifier") as mock_ver_cls, \
+                 patch.dict("os.environ", {
+                     "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                     "CONFLUENCE_USERNAME": "u@example.com",
+                     "CONFLUENCE_API_TOKEN": "tok",
+                     "CONFLUENCE_SPACE_KEY": "TEST",
+                 }), \
+                 patch.object(sys, "argv", [
+                     "migrate.py", "--zip", str(zip_path),
+                     "--subtree-id", "Subtree A",
+                     "--registry", str(reg_path),
+                     "--no-dashboard", "--no-verify",
+                 ]):
+                mock_imp_cls.return_value.import_tree.return_value = {}
+                mock_imp_cls.return_value.get_unresolved_references.return_value = []
+                migrate.main()
+
+            call_args = mock_imp_cls.return_value.import_tree.call_args
+            self.assertEqual(call_args.kwargs.get("parent_id"), "999888")
+
 
 if __name__ == "__main__":
     unittest.main()

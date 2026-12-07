@@ -1452,8 +1452,8 @@ def is_individual_child_pages_database(
     )
 
 
-def find_subtree_node(root_node: Any, target_query: str) -> Any:
-    """ツリー内から ID（または一意なタイトル）でサブツリーのルートノードを検索して返す。"""
+def find_subtree_with_parent(root_node: Any, target_query: str) -> Tuple[Any, Optional[Any]]:
+    """ツリー内から ID（または一意なタイトル）でサブツリーのルートノードとZIP上の親ノードを検索して返す。"""
     if not root_node:
         raise ValueError("Root node is empty.")
     q = (target_query or "").strip()
@@ -1461,28 +1461,34 @@ def find_subtree_node(root_node: Any, target_query: str) -> Any:
         raise ValueError("Subtree query is empty.")
     norm_q = normalize_notion_id(q)
 
-    id_matches: List[Any] = []
-    title_matches: List[Any] = []
+    id_matches: List[Tuple[Any, Optional[Any]]] = []
+    title_matches: List[Tuple[Any, Optional[Any]]] = []
 
-    def _walk(n: Any) -> None:
+    def _walk(n: Any, parent: Optional[Any]) -> None:
         nid = getattr(n, "id", "") or ""
         norm_n = normalize_notion_id(nid)
         if (norm_q and norm_n == norm_q) or nid == q:
-            id_matches.append(n)
+            id_matches.append((n, parent))
         elif (getattr(n, "title", "") or "").strip() == q:
-            title_matches.append(n)
+            title_matches.append((n, parent))
         for c in (getattr(n, "children", None) or []):
-            _walk(c)
+            _walk(c, n)
 
-    _walk(root_node)
+    _walk(root_node, None)
     if id_matches:
         return id_matches[0]
     if len(title_matches) == 1:
         return title_matches[0]
     if len(title_matches) > 1:
-        ids = ", ".join(str(getattr(m, "id", "")) for m in title_matches[:5])
+        ids = ", ".join(str(getattr(m, "id", "")) for m, _ in title_matches[:5])
         raise ValueError(f"サブツリー指定 '{q}' に複数ページが一致しました ({len(title_matches)} 件: {ids})。IDで指定してください。")
     raise ValueError(f"指定されたサブツリー '{q}' がツリー内に見つかりません。")
+
+
+def find_subtree_node(root_node: Any, target_query: str) -> Any:
+    """ツリー内から ID（または一意なタイトル）でサブツリーのルートノードを検索して返す。"""
+    node, _parent = find_subtree_with_parent(root_node, target_query)
+    return node
 
 
 def subtree_contains_database(node: Any) -> bool:

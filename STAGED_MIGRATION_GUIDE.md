@@ -11,7 +11,7 @@
 | `--zip <PATH>` / `--zip-dir <DIR>` | 移行対象の Notion HTML エクスポート ZIP（またはディレクトリ）を指定 |
 | `--subtree-id <ID_OR_TITLE>` | ZIP 内の特定ページ／DB（Notion UUID または一意なタイトル）をルートとしてサブツリーを抽出 |
 | `--subtree-root-only` | 指定したルートノード**本体のみ**を移行し、配下の子サブツリーを除外（初回トップページ作成用） |
-| `--confluence-parent-id <CONF_ID>` | Confluence 上の親ページ ID を指定（第2回以降でトップページ配下に各サブツリーをぶら下げる） |
+| `--confluence-parent-id <CONF_ID>` | Confluence 上の親ページ ID を指定（**省略時は ZIP 上の親ノードから `--registry` または Confluence タイトル一致で自動設定**） |
 | `--registry <PATH>` | 双方向移行レジストリ JSON（例: `reports/registry.json`）。移行済みノードと未解決参照を蓄積し、後続実行で過去ページを自動更新 |
 | `--aggregate-row-subpages` | DB レコード（`database_row`）直下の小規模な子ページを親レコード／詳細ページへ折りたたみ集約（DB 定義を含む子ページは独立維持） |
 | `--row-subpage-max-blocks <N>` | 集約対象とするレコード子ページサブツリーの最大ブロック数（デフォルト: `50`） |
@@ -82,21 +82,21 @@ print(reg["nodes"]["00001111222233334444555566667777"]["confluence_id"])
 
 ### Step 2: 最初のサブツリー（サブツリー A）を移行する
 
-Step 1 で取得したトップページの Confluence ID（`123456789`）を `--confluence-parent-id` に指定し、同じ `--registry reports/registry.json` を使ってサブツリー A を移行します。
+同じ `--registry reports/registry.json` を指定してサブツリー A を移行します。`--confluence-parent-id` は省略しても **ZIP 上の親ノード（Step 1 で移行したトップページ）をレジストリまたは Confluence タイトル一致で自動検索してデフォルト設定**します（明示的に別親へ配置したい場合のみ `--confluence-parent-id` を指定してください）。
 
 ```bash
-# まず --dry-run で件数・集約内訳を確認
+# まず --dry-run で件数・集約内訳・自動設定される親ページを確認
 .venv/bin/python migrate.py \
   --zip export.zip \
   --subtree-id aaaa1111222233334444555566667777 \
+  --registry reports/registry.json \
   --aggregate-row-subpages \
   --dry-run
 
-# 本実行
+# 本実行（--confluence-parent-id 省略で自動的にトップページ配下へ配置）
 .venv/bin/python migrate.py \
   --zip export.zip \
   --subtree-id aaaa1111222233334444555566667777 \
-  --confluence-parent-id 123456789 \
   --aggregate-row-subpages \
   --registry reports/registry.json
 ```
@@ -109,13 +109,12 @@ Step 1 で取得したトップページの Confluence ID（`123456789`）を `-
 
 ### Step 3 以降: 残りのサブツリー（サブツリー B, C...）を順次移行する
 
-同様に、同じ `--confluence-parent-id 123456789` と `--registry reports/registry.json` を指定して残りのサブツリーを順次移行します。
+同様に、同じ `--registry reports/registry.json` を指定して残りのサブツリーを順次移行します（親ページは ZIP から自動設定されます）。
 
 ```bash
 .venv/bin/python migrate.py \
   --zip export.zip \
   --subtree-id bbbb1111222233334444555566667777 \
-  --confluence-parent-id 123456789 \
   --aggregate-row-subpages \
   --registry reports/registry.json
 ```
