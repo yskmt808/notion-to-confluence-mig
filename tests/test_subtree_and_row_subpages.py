@@ -339,6 +339,50 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
             ]):
                 migrate.main()
 
+    def test_collect_tree_stats_reflects_row_subpage_aggregation_in_breakdown(self):
+        import migrate
+
+        small_sub = PageNode(id="sub-1", title="Small Sub", node_type="page", blocks=[_pblock("sub")])
+        row = PageNode(id="row-1", title="Row 1", node_type="database_row", blocks=[_pblock("row")], children=[small_sub])
+        db = PageNode(id="db-1", title="DB", node_type="database", properties={"Name": {"type": "title"}}, children=[row])
+        root = PageNode(id="root-0", title="Root", node_type="page", children=[db])
+
+        raw_stats = migrate.collect_tree_stats(root, aggregate_row_subpages=False)
+        agg_stats = migrate.collect_tree_stats(root, aggregate_row_subpages=True)
+        self.assertEqual(raw_stats["pages"], 2)
+        self.assertEqual(raw_stats["aggregated_row_subpages"], 0)
+        self.assertEqual(agg_stats["pages"], 1)
+        self.assertEqual(agg_stats["aggregated_row_subpages"], 1)
+
+    def test_dry_run_with_subtree_root_only_prunes_children_and_marks_blocks(self):
+        import migrate
+
+        child_page = PageNode(id="aaaa1111222233334444555566667777", title="Child A", node_type="page", blocks=[_pblock("child")])
+        root = PageNode(
+            id="00001111222233334444555566667777",
+            title="Top Page",
+            node_type="page",
+            blocks=[{"id": "aaaa1111222233334444555566667777", "type": "child_page", "child_page": {"title": "Child A"}}],
+            children=[child_page],
+        )
+
+        mock_extractor = MagicMock()
+        mock_extractor.extract_tree.return_value = root
+
+        with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+             tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "dummy.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            with patch.object(sys, "argv", [
+                "migrate.py", "--zip", str(zip_path), "--dry-run",
+                "--subtree-id", "00001111222233334444555566667777", "--subtree-root-only",
+            ]):
+                migrate.main()
+
+        self.assertEqual(root.children, [])
+        self.assertTrue(root.blocks[0].get("_is_unresolved_external_page"))
+
 
 if __name__ == "__main__":
     unittest.main()

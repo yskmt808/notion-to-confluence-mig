@@ -2173,6 +2173,17 @@ class HtmlZipExtractor:
 
                 target_db_id = real_db_id or db_el_id
 
+                fallback_rows: List[List[str]] = []
+                table_el = collection_el.find("table") if isinstance(collection_el, Tag) else el.find("table")
+                if isinstance(table_el, Tag):
+                    for tr in table_el.find_all("tr"):
+                        cells = tr.find_all(["th", "td"], recursive=False)
+                        if not cells:
+                            cells = tr.find_all(["th", "td"])
+                        row_vals = [c.get_text(" ", strip=True) for c in cells]
+                        if any(row_vals):
+                            fallback_rows.append(row_vals)
+
                 db_block: Dict[str, Any] = {
                     "id": db_el_id,
                     "type": "child_database",
@@ -2181,6 +2192,8 @@ class HtmlZipExtractor:
                     "database_id": target_db_id,
                     "views": [view_info],
                 }
+                if fallback_rows:
+                    db_block["fallback_rows"] = fallback_rows
                 if via_synced_wrapper:
                     db_block["_via_synced_block"] = True
                 if len(el.find_all("tr")) <= 1:

@@ -1,0 +1,154 @@
+# サブツリー分割・段階的移行ガイド（`--subtree-id` + `--subtree-root-only` + `--registry`）
+
+大規模な Notion エクスポート ZIP を一度に移行せず、**トップページ本体 → サブツリーA → サブツリーB → …** の順に複数回へ分けて安全に移行・検証するための手順書です。
+
+---
+
+## 1. 使用する主要オプション
+
+| オプション | 役割 |
+| :--- | :--- |
+| `--zip <PATH>` / `--zip-dir <DIR>` | 移行対象の Notion HTML エクスポート ZIP（またはディレクトリ）を指定 |
+| `--subtree-id <ID_OR_TITLE>` | ZIP 内の特定ページ／DB（Notion UUID または一意なタイトル）をルートとしてサブツリーを抽出 |
+| `--subtree-root-only` | 指定したルートノード**本体のみ**を移行し、配下の子サブツリーを除外（初回トップページ作成用） |
+| `--confluence-parent-id <CONF_ID>` | Confluence 上の親ページ ID を指定（第2回以降でトップページ配下に各サブツリーをぶら下げる） |
+| `--registry <PATH>` | 双方向移行レジストリ JSON（例: `reports/registry.json`）。移行済みノードと未解決参照を蓄積し、後続実行で過去ページを自動更新 |
+| `--aggregate-row-subpages` | DB レコード（`database_row`）直下の小規模な子ページを親レコード／詳細ページへ折りたたみ集約（DB 定義を含む子ページは独立維持） |
+| `--row-subpage-max-blocks <N>` | 集約対象とするレコード子ページサブツリーの最大ブロック数（デフォルト: `50`） |
+| `--fallback-db-view-table` | （任意）未移行の外部 DB ビューをプレースホルダーではなく標準テーブルとして出力したい場合のみ指定（※指定時は事後リンク置換の対象外） |
+
+---
+
+## 2. 全体フロー
+
+```mermaid
+flowchart LR
+    S0["事前確認<br/>plan_tree.py で ID 把握"] --> S1["Step 1: トップページ単体移行<br/>--subtree-id TOP_ID<br/>--subtree-root-only<br/>--registry reg.json"]
+    S1 --> S2["Step 2: サブツリー A 移行<br/>--subtree-id SUB_A_ID<br/>--confluence-parent-id TOP_CONF_ID<br/>--registry reg.json"]
+    S2 --> S3["Step 3+: サブツリー B, C... 移行<br/>--subtree-id SUB_B_ID<br/>--confluence-parent-id TOP_CONF_ID<br/>--registry reg.json"]
+    S3 --> Check["reg.json の<br/>unresolved_references を確認"]
+```
+
+---
+
+## 3. 事前準備：移行対象 ID の確認
+
+`plan_tree.py` を `--fast-tree` 付きで実行し、トップページと第1階層の各サブツリーの Notion ID（`notion_id`）を一覧化します。
+
+```bash
+.venv/bin/python plan_tree.py --zip export.zip --fast-tree --output-dir reports/tree_plan
+```
+
+`reports/tree_plan/pages.csv` から以下を控えます：
+- **トップページの `notion_id`**（例: `00001111222233334444555566667777`）
+- **分割移行する各サブツリーの `notion_id`**（例: `aaaa...`, `bbbb...`, `cccc...`）
+
+---
+
+## 4. 段階的移行の実行手順
+
+### Step 1: トップページ本体のみを移行する
+
+最初に `--subtree-id` にトップページ ID を指定し、`--subtree-root-only` で配下の子サブツリーを除外してトップページ本体だけを作成します。  
+同時に `--registry reports/registry.json` を指定することで、トップページ上の未移行子ページ／未移行DBへの参照が「未解決マーカー」と `unresolved_references` に記録されます。
+
+```bash
+# まず --dry-run で対象がトップページ 1 件のみであることを確認
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --subtree-id 00001111222233334444555566667777 \
+  --subtree-root-only \
+  --dry-run
+
+# 本実行（新しいツリーとして作成する場合は --new-tree を併用、既存親配下なら --confluence-parent-id を指定）
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --subtree-id 00001111222233334444555566667777 \
+  --subtree-root-only \
+  --registry reports/registry.json
+```
+
+実行完了後、作成されたトップページの **Confluence ページ ID**（例: `123456789`）を確認します。
+
+```bash
+python3 -c '
+import json
+reg = json.load(open("reports/registry.json"))
+print(reg["nodes"]["00001111222233334444555566667777"]["confluence_id"])
+'
+```
+
+---
+
+### Step 2: 最初のサブツリー（サブツリー A）を移行する
+
+Step 1 で取得したトップページの Confluence ID（`123456789`）を `--confluence-parent-id` に指定し、同じ `--registry reports/registry.json` を使ってサブツリー A を移行します。
+
+```bash
+# まず --dry-run で件数・集約内訳を確認
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --subtree-id aaaa1111222233334444555566667777 \
+  --aggregate-row-subpages \
+  --dry-run
+
+# 本実行
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --subtree-id aaaa1111222233334444555566667777 \
+  --confluence-parent-id 123456789 \
+  --aggregate-row-subpages \
+  --registry reports/registry.json
+```
+
+この実行完了時に、ツールは自動的に以下を行います：
+1. **順方向解決**: サブツリー A からトップページ（既移行）へのリンクを、レジストリの情報を使って即座に `<ac:link>` として解決。
+2. **逆方向自動更新（方式A）**: Step 1 でトップページ側に出力されていた「サブツリー A への未解決マーカー」を検出し、Step 1 の ZIP を再指定することなく Confluence API 経由でトップページを自動更新して正規リンク／DBスマートリンクへ置換。
+
+---
+
+### Step 3 以降: 残りのサブツリー（サブツリー B, C...）を順次移行する
+
+同様に、同じ `--confluence-parent-id 123456789` と `--registry reports/registry.json` を指定して残りのサブツリーを順次移行します。
+
+```bash
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --subtree-id bbbb1111222233334444555566667777 \
+  --confluence-parent-id 123456789 \
+  --aggregate-row-subpages \
+  --registry reports/registry.json
+```
+
+- サブツリー B が **サブツリー A 内の DB のリンクドビュー（Board / Gallery / Group by など）** を参照している場合：
+  - レジストリ上のサブツリー A の DB（`confluence_id`）に対して不足ビューを動的作成し、`?savedViewId=...` 付きで埋め込みます。
+- サブツリー A が **サブツリー B 内のページや DB** を参照していて未解決だった場合：
+  - サブツリー B の移行完了時に、サブツリー A の該当 Confluence ページが自動的に事後更新されます。
+
+> [!TIP]
+> さらに細かい単位（第2階層の特定ページ配下など）に分割したい場合も、親となる Confluence ページの ID を `--confluence-parent-id` に指定すれば同じ手順で入れ子配置できます。
+
+---
+
+## 5. 完了確認とチェックポイント
+
+全サブツリーの移行が完了したら、`reports/registry.json` 内の未解決参照（`unresolved_references`）が残っていないか確認します。
+
+```bash
+python3 -c '
+import json
+reg = json.load(open("reports/registry.json"))
+print("移行済みノード数:", len(reg.get("nodes", {})))
+print("事後解決済み参照数:", len(reg.get("resolved_references", [])))
+print("未解決参照数:", len(reg.get("unresolved_references", [])))
+for ref in reg.get("unresolved_references", []):
+    print(" -", ref.get("ref_type"), ref.get("source_title"), "->", ref.get("target_raw_title") or ref.get("target_notion_id"))
+'
+```
+
+### 運用上の注意
+- **タイトル接頭辞（`--title-prefix`）やチェックポイント（`--checkpoint`）**:
+  - 各サブツリー実行ごとに処理対象が異なるため、`--checkpoint` を使う場合はサブツリーごとに別ファイル（例: `reports/cp_sub_a.json`, `reports/cp_sub_b.json`）を指定してください。
+  - `--registry` は全実行で**同一のファイルパス**（例: `reports/registry.json`）を指定し続けてください。
+- **事後更新を機能させるための設定**:
+  - デフォルト（`--fallback-db-view-table` なし）で実行してください。テーブルフォールバックを有効にした箇所は静的テーブルに変換されるため、後続実行での DB スマートリンク自動置換の対象になりません。
