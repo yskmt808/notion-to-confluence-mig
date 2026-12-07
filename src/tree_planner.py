@@ -613,7 +613,11 @@ def _page_node_to_plan_node(pnode: PageNode, parent_id: str = "") -> PlanTreeNod
     norm = normalize_notion_id(getattr(pnode, "id", "") or "")
     formatted_id = _format_uuid(pnode.id) if len(norm) == 32 else str(pnode.id)
     notion_url = f"https://www.notion.so/{norm}" if len(norm) == 32 else ""
-    children = [_page_node_to_plan_node(c, parent_id=formatted_id) for c in (getattr(pnode, "children", None) or [])]
+    children = [
+        _page_node_to_plan_node(c, parent_id=formatted_id)
+        for c in (getattr(pnode, "children", None) or [])
+        if not getattr(c, "_is_synthetic_csv_db", False)
+    ]
     db_row_count = None
     if pnode.node_type == "database":
         db_row_count = sum(1 for c in children if c.node_type == "database_row")
@@ -948,7 +952,7 @@ def build_summary_markdown(
                 continue
             st = _subtree_stats(nd)
             non_row_children = [c for c in (nd.children or []) if c.node_type != "database_row"]
-            if indent_level >= 1 and nd.node_type == "page" and not non_row_children:
+            if nd.node_type == "page" and not non_row_children:
                 leaf_pages.append((nd, st))
             else:
                 scored.append((nd, st, non_row_children))
@@ -959,7 +963,7 @@ def build_summary_markdown(
             if indent_level == 0:
                 prefix = ""
             else:
-                prefix = ("　" * (indent_level - 1)) + f"[L{indent_level + 1}] └─ "
+                prefix = ("  " * (indent_level - 1)) + f"[L{indent_level + 1}] └─ "
             lines.append(
                 f"| {prefix}{nd.title} | {st['total']} | {st['pages']} | {st['dbs']} | {st['rows']} | {latest_short} |"
             )
@@ -972,7 +976,7 @@ def build_summary_markdown(
             leaf_pages_cnt = sum(st["pages"] for _, st in leaf_pages)
             leaf_latest = max((st["latest"] for _, st in leaf_pages), default="")
             leaf_latest_short = leaf_latest[:10] if leaf_latest else "-"
-            leaf_prefix = ("　" * (indent_level - 1)) + f"[L{indent_level + 1}] └─ "
+            leaf_prefix = "" if indent_level == 0 else (("  " * (indent_level - 1)) + f"[L{indent_level + 1}] └─ ")
             lines.append(
                 f"| {leaf_prefix}(子ページ無しページ集約: {len(leaf_pages)}件) | {leaf_total} | {leaf_pages_cnt} | 0 | 0 | {leaf_latest_short} |"
             )

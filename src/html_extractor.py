@@ -720,10 +720,12 @@ class HtmlZipExtractor:
         # 親HTML内で添付リンクとして参照されている .csv ファイル名を収集（UUID無し添付CSVをDBと誤認しないため）
         attached_csv_names: Set[str] = set()
         try:
+            import html as _html
+            import unicodedata as _ud
             parent_raw = zf.read(parent_html_file).decode("utf-8", errors="replace")
             for m_href in re.finditer(r'(?:href|src)=["\']([^"\']+\.csv(?:\?[^"\']*)?)["\']', parent_raw, re.IGNORECASE):
-                href_clean = urllib.parse.unquote(m_href.group(1).split("?", 1)[0].split("#", 1)[0])
-                b_csv = os.path.basename(href_clean)
+                href_clean = _html.unescape(urllib.parse.unquote(m_href.group(1).split("?", 1)[0].split("#", 1)[0]))
+                b_csv = _ud.normalize("NFC", os.path.basename(href_clean))
                 if b_csv:
                     attached_csv_names.add(b_csv)
         except Exception:
@@ -749,7 +751,8 @@ class HtmlZipExtractor:
                         processed_uuids.add(normalize_id(child_node.id))
                 elif f.endswith(".csv"):
                     # 親HTMLから添付リンクとして参照されており、かつNotion DB用の32桁UUIDを持たないCSVは添付ファイル扱い
-                    csv_basename = os.path.basename(urllib.parse.unquote(f))
+                    import unicodedata as _ud
+                    csv_basename = _ud.normalize("NFC", os.path.basename(urllib.parse.unquote(f)))
                     has_space_uuid = bool(re.search(r"\s+[0-9a-fA-F]{32}(?:_all)?\.csv$", csv_basename, re.IGNORECASE))
                     if not has_space_uuid and csv_basename in attached_csv_names:
                         continue
@@ -778,10 +781,12 @@ class HtmlZipExtractor:
 
         # タイトルとIDの抽出
         uid_matches = UUID_PATTERN.findall(filename)
+        is_synthetic_csv_db = False
         if uid_matches:
             db_id = normalize_id(uid_matches[-1])
             title = re.sub(r"\s+[0-9a-fA-F]{32}$", "", base_name).strip()
         else:
+            is_synthetic_csv_db = True
             db_id = str(uuid.uuid5(uuid.NAMESPACE_URL, csv_file))
             title = base_name.strip()
 
@@ -797,6 +802,7 @@ class HtmlZipExtractor:
             blocks=[],
             children=[],
         )
+        db_node._is_synthetic_csv_db = is_synthetic_csv_db
 
         # レコードの読み込み（仮想的なHTMLパスを渡して同名フォルダ内の行HTMLも探す）
         fake_html_path = os.path.splitext(csv_file)[0] + ".html"

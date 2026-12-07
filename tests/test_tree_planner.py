@@ -572,6 +572,7 @@ class TestTreePlanner(unittest.TestCase):
                     f'</div></article></body></html>',
                 )
                 zf.writestr("Root/添付データ.csv", "a,b\n1,2\n")
+                zf.writestr("Root/未リンク添付.csv", "c,d\n5,6\n")
                 zf.writestr(f"Root/export_{att_hash}.csv", "x,y\n3,4\n")
                 zf.writestr(f"Root/案件DB {real_db_id}.csv", "名前\nRow1\n")
 
@@ -611,16 +612,21 @@ class TestTreePlanner(unittest.TestCase):
             PlanTreeNode(node_id=f"b-{i}", parent_id="d2", node_type="page", title=f"資料{i}")
             for i in range(1, 4)
         ]
-        root.children = [dept_big, dept_small]
+        leaf_top1 = PlanTreeNode(node_id="lt1", parent_id="r", node_type="page", title="単体ページ1")
+        leaf_top2 = PlanTreeNode(node_id="lt2", parent_id="r", node_type="page", title="単体ページ2")
+        root.children = [dept_big, dept_small, leaf_top1, leaf_top2]
 
         rows = flatten_plan_trees([root], include_db_rows=False)
         md = build_summary_markdown([root], rows, source_label="Test")
         sec3 = md.split("## 3. 移行単位候補")[1].split("## 4.")[0] if "## 4." in md else md.split("## 3. 移行単位候補")[1]
 
-        # 部署A (子ページ18 > 10) -> 大型PJ [L2] (子ページ11 > 10) -> 配下11件は子無しページ集約 [L3]
+        # 第1階層の末端ページも集約されること
+        self.assertIn("| (子ページ無しページ集約: 2件) | 2 | 2 |", sec3)
+        self.assertNotIn("単体ページ1", sec3)
+        # 部署A (子ページ18 > 10) -> 大型PJ [L2] (子ページ11 > 10) -> 配下11件は子無しページ集約 (半角スペース2つ + [L3])
         self.assertIn("| 部署A |", sec3)
         self.assertIn("| [L2] └─ 大型PJ |", sec3)
-        self.assertIn("| 　[L3] └─ (子ページ無しページ集約: 11件) | 11 | 11 |", sec3)
+        self.assertIn("|   [L3] └─ (子ページ無しページ集約: 11件) | 11 | 11 |", sec3)
         self.assertNotIn("仕様1", sec3)
         # 議事録 (子ページ5 <= 10) と 部署B (子ページ3 <= 10) はそれ以上展開されない
         self.assertIn("| [L2] └─ 議事録 |", sec3)
