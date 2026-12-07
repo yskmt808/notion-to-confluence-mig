@@ -1,0 +1,165 @@
+import os
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from src.extractor import PageNode
+from src.step1_cache import (
+    default_step1_cache_path,
+    load_step1_cache,
+    save_step1_cache,
+)
+
+
+class TestStep1Cache(unittest.TestCase):
+    def test_save_and_load_cache_and_invalidate_on_zip_change(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = os.path.join(tmpdir, "export.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html><title>Root</title></html>")
+
+            cache_path = default_step1_cache_path([zip_path])
+            tree = PageNode(id="root-1", title="Root", node_type="page", children=[
+                PageNode(id="child-1", title="Child 1", node_type="page"),
+            ])
+
+            self.assertTrue(save_step1_cache(cache_path, [zip_path], tree))
+            loaded = load_step1_cache(cache_path, [zip_path])
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.title, "Root")
+            self.assertEqual(loaded.children[0].id, "child-1")
+
+            # Modify ZIP -> cache must invalidate
+            time.sleep(0.01)
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html><title>Root Modified</title><body>updated</body></html>")
+            self.assertIsNone(load_step1_cache(cache_path, [zip_path]))
+
+    def test_migrate_cli_reuses_step1_cache_across_runs_and_respects_flags(self):
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "sample.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            cache_path = Path(tmpdir) / "custom_step1.pkl"
+
+            full_tree = PageNode(
+                id="root-000",
+                title="Workspace Root",
+                node_type="page",
+                children=[
+                    PageNode(id="sub-a", title="Subtree A", node_type="page"),
+                    PageNode(id="sub-b", title="Subtree B", node_type="page"),
+                ],
+            )
+
+            extract_calls = {"count": 0}
+
+            class _FakeExtractor:
+                def __init__(self, zip_paths):
+                    self.zip_paths = zip_paths
+
+                def extract_tree(self):
+                    extract_calls["count"] += 1
+                    return full_tree
+
+            with patch("migrate.MultiZipExtractor", _FakeExtractor):
+                # Run 1: extracts ZIP and writes cache
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--subtree-id", "sub-a", "--step1-cache", str(cache_path),
+                ]):
+                    migrate.main()
+                self.assertEqual(extract_calls["count"], 1)
+                self.assertTrue(cache_path.exists())
+
+                # Run 2: hits cache -> extract_tree NOT called!
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--subtree-id", "sub-b", "--step1-cache", str(cache_path),
+                ]):
+                    migrate.main()
+                self.assertEqual(extract_calls["count"], 1)
+
+                # Run 3: --refresh-step1-cache forces re-extraction
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--subtree-id", "sub-a", "--step1-cache", str(cache_path), "--refresh-step1-cache",
+                ]):
+                    migrate.main()
+                self.assertEqual(extract_calls["count"], 2)
+
+                # Run 4: --no-step1-cache bypasses cache
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--subtree-id", "sub-a", "--no-step1-cache",
+                ]):
+                    migrate.main()
+                self.assertEqual(extract_calls["count"], 3)
+
+    def test_migrate_cli_caches_enrich_via_api_across_runs(self):
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "sample.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+
+            full_tree = PageNode(
+                id="root-000",
+                title="Workspace Root",
+                node_type="page",
+                children=[
+                    PageNode(id="sub-a", title="Subtree A", node_type="page"),
+                    PageNode(id="sub-b", title="Subtree B", node_type="page"),
+                ],
+            )
+            calls = {"extract": 0, "enrich": 0}
+
+            class _FakeExtractor:
+                def __init__(self, zip_paths):
+                    self.zip_paths = zip_paths
+
+                def extract_tree(self):
+                    calls["extract"] += 1
+                    return full_tree
+
+            class _FakeEnricher:
+                def __init__(self, token):
+                    self.workspace_users = [{"id": "u1", "name": "Alice"}]
+
+                def enrich_tree(self, tree, dump_path=None):
+                    calls["enrich"] += 1
+                    return {"databases_enriched": 2, "properties_mapped": 5, "users_fetched": 1, "users_enriched": 3}
+
+            ok_resp = type("Resp", (), {"ok": True, "status_code": 200, "text": "{}"})()
+            with patch("migrate.MultiZipExtractor", _FakeExtractor), \
+                 patch("migrate.NotionApiEnricher", _FakeEnricher), \
+                 patch("requests.get", return_value=ok_resp), \
+                 patch.dict("os.environ", {"NOTION_TOKEN": "secret_tok"}):
+                # Run 1: extracts ZIP and runs enrich_tree once
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-a",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 1)
+
+                # Run 2: hits enriched cache -> neither extract_tree nor enrich_tree is called!
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-b",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

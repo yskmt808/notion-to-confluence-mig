@@ -51,6 +51,12 @@ from src.telemetry import SanitizedTelemetry
 from src.api_enricher import NotionApiEnricher
 from src.worksheet import WorksheetManager
 from src.dashboard import MigrationDashboard
+from src.step1_cache import (
+    default_step1_cache_path,
+    load_step1_cache,
+    load_step1_cache_payload,
+    save_step1_cache,
+)
 from src.user_mapper import UserMappingManager
 from src.logger_util import setup_notice_log_level, setup_uncaught_exception_handler
 from src.timezone_util import get_local_timezone
@@ -1154,6 +1160,9 @@ _RESUMABLE_CLI_OPTIONS = (
     "import_db_triage",
     "subtree_id",
     "subtree_root_only",
+    "step1_cache",
+    "no_step1_cache",
+    "refresh_step1_cache",
     "aggregate_row_subpages",
     "row_subpage_max_blocks",
     "registry",
@@ -1648,6 +1657,22 @@ def main():
         help="ルートページ（--subtree-id 指定時はそのノード）本体のみを移行し、配下の子サブツリーを除外します（段階的分割移行の初回トップページ作成用）",
     )
     parser.add_argument(
+        "--step1-cache",
+        type=str,
+        default=None,
+        help="Step 1（ZIP解析結果）のキャッシュファイルパス。未指定時はZIPと同じディレクトリに自動保存して次回以降再利用します",
+    )
+    parser.add_argument(
+        "--no-step1-cache",
+        action="store_true",
+        help="Step 1（ZIP解析結果）のキャッシュ読込・保存を無効化し、毎回ZIPから再解析します",
+    )
+    parser.add_argument(
+        "--refresh-step1-cache",
+        action="store_true",
+        help="既存のStep 1キャッシュを無視してZIPを再解析し、キャッシュを上書き更新します",
+    )
+    parser.add_argument(
         "--aggregate-row-subpages",
         action="store_true",
         help="DBレコード（database_row）直下の小規模な子ページを親レコード/集約詳細ページの折りたたみに集約し、ページ数を削減します（配下にDB定義を含む子ページは独立ページとして維持）",
@@ -1852,11 +1877,71 @@ def main():
     # Step 1: Notionデータ抽出 (ZIP or REST API)
     step1_start = datetime.now(resolved_tz)
     subtree_parent_node = None
+    workspace_users: Optional[List[Dict[str, Any]]] = None
+    api_enriched_done = False
+    api_enriched_from_cache = False
+    cached_enrich_summary: Optional[Dict[str, Any]] = None
     if use_zip:
         print(f"📥 [Step 1/3] Notion HTMLエクスポートZIP（{len(zip_files)}ファイル）から並行解析中... (開始: {step1_start.strftime('%H:%M:%S')})")
         try:
-            extractor = MultiZipExtractor(zip_paths=zip_files)
-            tree = extractor.extract_tree()
+            use_cache = not getattr(args, "no_step1_cache", False)
+            refresh_cache = bool(getattr(args, "refresh_step1_cache", False))
+            explicit_cache = getattr(args, "step1_cache", None)
+            raw_cache_path = (explicit_cache or default_step1_cache_path(zip_files, enriched=False)) if use_cache else None
+            enriched_cache_path = (explicit_cache or default_step1_cache_path(zip_files, enriched=True)) if use_cache else None
+            tree = None
+
+            if args.enrich_via_api:
+                if enriched_cache_path and not refresh_cache:
+                    payload = load_step1_cache_payload(enriched_cache_path, zip_files)
+                    if payload and payload.get("enriched"):
+                        tree = payload["tree"]
+                        cached_enrich_summary = payload.get("enrich_summary")
+                        ws_u = payload.get("workspace_users")
+                        if isinstance(ws_u, list):
+                            workspace_users = ws_u
+                        api_enriched_done = True
+                        api_enriched_from_cache = True
+                        print(f"⚡ Step 1 + API補完キャッシュから高速復元しました: {enriched_cache_path}")
+                if tree is None:
+                    if raw_cache_path and raw_cache_path != enriched_cache_path and not refresh_cache:
+                        tree = load_step1_cache(raw_cache_path, zip_files)
+                        if tree is not None:
+                            print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
+                    if tree is None:
+                        extractor = MultiZipExtractor(zip_paths=zip_files)
+                        tree = extractor.extract_tree()
+                        if raw_cache_path and raw_cache_path != enriched_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
+                            print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
+                    print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
+                    enricher = NotionApiEnricher(token=notion_token)
+                    if args.dump_api_enrichment:
+                        cached_enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+                    else:
+                        cached_enrich_summary = enricher.enrich_tree(tree)
+                    ws_u = getattr(enricher, "workspace_users", None)
+                    if isinstance(ws_u, list):
+                        workspace_users = ws_u
+                    api_enriched_done = True
+                    if enriched_cache_path and save_step1_cache(
+                        enriched_cache_path,
+                        zip_files,
+                        tree,
+                        enriched=True,
+                        enrich_summary=cached_enrich_summary,
+                        workspace_users=workspace_users,
+                    ):
+                        print(f"💾 Step 1 + API補完結果をキャッシュに保存しました: {enriched_cache_path}")
+            else:
+                if raw_cache_path and not refresh_cache:
+                    tree = load_step1_cache(raw_cache_path, zip_files)
+                    if tree is not None:
+                        print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
+                if tree is None:
+                    extractor = MultiZipExtractor(zip_paths=zip_files)
+                    tree = extractor.extract_tree()
+                    if raw_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
+                        print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
             if getattr(args, "subtree_id", None):
                 tree, subtree_parent_node = find_subtree_with_parent(tree, args.subtree_id)
                 print(f"🌿 サブツリー抽出 (--subtree-id={args.subtree_id}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
@@ -1933,22 +2018,26 @@ def main():
     print(f"✓ Step 1 完了: 所要時間 {step1_elapsed:.2f} 秒\n")
 
     # Task B.3: Notion APIによるハイブリッド補完モード
-    workspace_users: Optional[List[Dict[str, Any]]] = None
     if args.enrich_via_api:
-        print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
-        enricher = NotionApiEnricher(token=notion_token)
-        if args.dump_api_enrichment:
-            enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+        if api_enriched_done:
+            enrich_summary = cached_enrich_summary or {"databases_enriched": 0, "properties_mapped": 0}
+            cache_note = " (キャッシュ利用)" if api_enriched_from_cache else ""
         else:
-            enrich_summary = enricher.enrich_tree(tree)
-        ws_u = getattr(enricher, "workspace_users", None)
-        if isinstance(ws_u, list):
-            workspace_users = ws_u
+            print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
+            enricher = NotionApiEnricher(token=notion_token)
+            if args.dump_api_enrichment:
+                enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+            else:
+                enrich_summary = enricher.enrich_tree(tree)
+            ws_u = getattr(enricher, "workspace_users", None)
+            if isinstance(ws_u, list):
+                workspace_users = ws_u
+            cache_note = ""
         user_msg = ""
         if enrich_summary.get("users_fetched") or enrich_summary.get("users_enriched"):
             user_msg = f", {enrich_summary.get('users_fetched', 0)} 名のユーザーキャッシュ ({enrich_summary.get('users_enriched', 0)} 箇所補完)"
-        print(f"✓ API補完完了: {enrich_summary['databases_enriched']} 件のデータベース, {enrich_summary['properties_mapped']} 件の正確なカラム型をマージしました{user_msg}")
-        if args.dump_api_enrichment:
+        print(f"✓ API補完完了{cache_note}: {enrich_summary['databases_enriched']} 件のデータベース, {enrich_summary['properties_mapped']} 件の正確なカラム型をマージしました{user_msg}")
+        if args.dump_api_enrichment and not api_enriched_from_cache:
             print(f"📝 API補完詳細ダンプを出力しました: {args.dump_api_enrichment}")
         print()
     elif args.dump_api_enrichment:

@@ -15,6 +15,8 @@
 | `--registry <PATH>` | 双方向移行レジストリ JSON（例: `reports/registry.json`）。移行済みノードと未解決参照を蓄積し、後続実行で過去ページを自動更新 |
 | `--aggregate-row-subpages` | DB レコード（`database_row`）直下の小規模な子ページを親レコード／詳細ページへ折りたたみ集約（DB 定義を含む子ページは独立維持） |
 | `--row-subpage-max-blocks <N>` | 集約対象とするレコード子ページサブツリーの最大ブロック数（デフォルト: `50`） |
+| `--step1-cache <PATH>` | Step 1（ZIP 解析結果）のキャッシュ保存先（未指定時は ZIP と同じフォルダに自動保存・次回以降再利用） |
+| `--refresh-step1-cache` / `--no-step1-cache` | Step 1 キャッシュの再構築、またはキャッシュの無効化 |
 | `--fallback-db-view-table` | （任意）未移行の外部 DB ビューをプレースホルダーではなく標準テーブルとして出力したい場合のみ指定（※指定時は事後リンク置換の対象外） |
 
 ---
