@@ -27,18 +27,18 @@ def _collect_rollback_targets(
     target_node: Any,
     registry_nodes: Dict[str, Dict[str, Any]],
 ) -> Tuple[Set[str], List[Dict[str, Any]]]:
-    """対象サブツリー配下の全 Notion ID と、削除対象 Confluence リソース一覧（ボトムアップ順）を返す。"""
-    ordered_nodes: List[Any] = []
+    """対象サブツリー配下の全 Notion ID と、削除対象 Confluence リソース一覧（末端ノード優先のボトムアップ順）を返す。"""
+    ordered_nodes: List[Tuple[Any, int]] = []
 
-    def _postorder(n: Any) -> None:
+    def _postorder(n: Any, depth: int) -> None:
         for ch in (getattr(n, "children", None) or []):
-            _postorder(ch)
-        ordered_nodes.append(n)
+            _postorder(ch, depth + 1)
+        ordered_nodes.append((n, depth))
 
-    _postorder(target_node)
+    _postorder(target_node, 0)
 
     rollback_nids: Set[str] = set()
-    for n in ordered_nodes:
+    for n, _depth in ordered_nodes:
         raw_id = str(getattr(n, "id", "") or "")
         norm_id = normalize_notion_id(raw_id)
         if norm_id:
@@ -55,7 +55,7 @@ def _collect_rollback_targets(
     seen_conf: Set[Tuple[str, str]] = set()
     delete_targets: List[Dict[str, Any]] = []
 
-    def _maybe_add(key: str) -> None:
+    def _maybe_add(key: str, depth: int, sub_rank: int) -> None:
         info = registry_nodes.get(key) or registry_nodes.get(normalize_notion_id(key))
         if not isinstance(info, dict):
             return
@@ -75,18 +75,24 @@ def _collect_rollback_targets(
             "is_database": is_db,
             "title": info.get("title") or info.get("raw_title") or key,
             "url": info.get("url") or "",
+            "_depth": depth,
+            "_sub_rank": sub_rank,
         })
 
-    # ボトムアップ順で __subpages -> 本体 -> __details の順に削除対象を並べる
-    for n in ordered_nodes:
+    # 末端優先順: 深い階層から、同一階層内では __subpages(0) -> 本体(1) -> __details(2) -> database(3)
+    for n, depth in ordered_nodes:
         nid = str(getattr(n, "id", "") or "")
         norm = normalize_notion_id(nid)
-        for cand in (f"{nid}__subpages", f"{norm}__subpages", nid, norm):
-            _maybe_add(cand)
+        is_db_node = getattr(n, "node_type", "") == "database"
+        for cand in (f"{nid}__subpages", f"{norm}__subpages"):
+            _maybe_add(cand, depth, 0)
+        for cand in (nid, norm):
+            _maybe_add(cand, depth, 3 if is_db_node else 1)
         for key in list(registry_nodes.keys()):
             if key.startswith(f"{nid}__details") or key.startswith(f"{norm}__details"):
-                _maybe_add(key)
+                _maybe_add(key, depth, 2)
 
+    delete_targets.sort(key=lambda t: (-t["_depth"], t["_sub_rank"]))
     return rollback_nids, delete_targets
 
 

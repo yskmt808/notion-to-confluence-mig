@@ -127,15 +127,18 @@ class TestRollbackSubtree(unittest.TestCase):
                     self.web_url = web_url
                     self.deleted_pages = []
                     self.deleted_dbs = []
+                    self.delete_order = []
                     self.updated_pages = []
                     created_clients.append(self)
 
                 def delete_page(self, pid):
                     self.deleted_pages.append(pid)
+                    self.delete_order.append(pid)
                     return True
 
                 def delete_database(self, did):
                     self.deleted_dbs.append(did)
+                    self.delete_order.append(did)
                     return True
 
                 def get_page_by_id(self, pid, expand=None):
@@ -179,8 +182,9 @@ class TestRollbackSubtree(unittest.TestCase):
             self.assertEqual(dc.token, "nonscope-token")
             self.assertEqual(dc.url, "https://example.atlassian.net/wiki")
 
-            self.assertCountEqual(dc.deleted_pages, ["2001", "3002"])
+            self.assertEqual(dc.deleted_pages, ["3002", "2001"])
             self.assertEqual(dc.deleted_dbs, ["3001"])
+            self.assertEqual(dc.delete_order, ["3002", "3001", "2001"])
 
             # Top Page (1001) should have both resolved blocks reverted to unresolved markers
             self.assertEqual(len(dc.updated_pages), 1)
