@@ -1561,6 +1561,7 @@ class ConfluenceImporter:
         self._node_to_title: Dict[str, str] = {}
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
+        self._row_subpage_agg_nodes: List[PageNode] = []
         self.pass2_errors: List[Dict[str, str]] = []
         db_put_auth = (db_put_user, db_put_token) if (db_put_user and db_put_token) else None
         self.client = ConfluenceClient(
@@ -3338,7 +3339,9 @@ class ConfluenceImporter:
         db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{db_conf_id}"
         body_children = [
             c for c in (db_node.children or [])
-            if not self.is_empty_database_row(c) and database_row_has_substantive_body(c)
+            if not self.is_empty_database_row(c) and (
+                database_row_has_substantive_body(c) or bool(getattr(c, "_aggregated_subpages", None))
+            )
         ]
         if not body_children:
             return
@@ -3534,12 +3537,23 @@ class ConfluenceImporter:
         """パス2: 全データベースおよびページの作成完了後、相互リンクおよび埋め込みDBビューを完全に解決して更新する（並行実行）。"""
         all_nodes: List[PageNode] = []
         aggregated_dbs: List[PageNode] = []
+        seen_conf_ids: Set[str] = set()
+
+        def _append_unique_node(n: PageNode) -> None:
+            info = self.migration_map.get(n.id)
+            cid = str(info.get("confluence_id")) if info and info.get("confluence_id") else ""
+            if cid:
+                if cid in seen_conf_ids:
+                    return
+                seen_conf_ids.add(cid)
+            all_nodes.append(n)
+
         def _collect(n: PageNode):
             if n.node_type == "database_row" and self.is_empty_database_row(n):
                 return
             if n.node_type == "database" and self._get_db_migration_mode(n) in ("skip", "consolidate"):
                 return
-            all_nodes.append(n)
+            _append_unique_node(n)
             if n.node_type == "database":
                 if (
                     getattr(n, "_skipped_row_child_pages", False)
@@ -3548,12 +3562,18 @@ class ConfluenceImporter:
                     return
                 if getattr(n, "_aggregated_mode", False) or self._is_aggregated_db(n):
                     aggregated_dbs.append(n)
-                    # 1ページ集約方式: 行個別のupdateは行わず、レコード配下のネスト子ページ/DBのみ収集
+                    # 1ページ集約方式: 行個別のupdateは行わず、レコード配下の集約対象外ネスト子ページ/DBのみ収集
                     for c in n.children:
+                        agg_sub_obj_ids = {id(x) for x in (getattr(c, "_aggregated_subpages", None) or [])}
                         for sub in (getattr(c, "children", None) or []):
+                            if id(sub) in agg_sub_obj_ids:
+                                continue
                             _collect(sub)
                     return
+            agg_sub_obj_ids = {id(x) for x in (getattr(n, "_aggregated_subpages", None) or [])}
             for c in n.children:
+                if id(c) in agg_sub_obj_ids:
+                    continue
                 _collect(c)
         _collect(root_node)
 
@@ -3574,6 +3594,8 @@ class ConfluenceImporter:
 
         for db_n in aggregated_dbs:
             self._update_aggregated_detail_page_pass2(db_n)
+
+        self._update_row_subpage_agg_pages_pass2()
 
     @staticmethod
     def _build_text_key_to_entry_map(entries: Optional[List[Dict[str, Any]]]) -> Dict[str, str]:
@@ -4020,6 +4042,19 @@ class ConfluenceImporter:
             if not pass2_already_done:
                 self._process_aggregated_attachments(chunk, agg_page_id)
 
+            for child in chunk:
+                if getattr(child, "_aggregated_subpages", None):
+                    row_anchor = make_aggregated_row_anchor_id(child.id, child.title)
+                    row_anchor_url = f"{agg_page_url}#{row_anchor}" if row_anchor else agg_page_url
+                    self._provision_row_subpage_agg_page(
+                        row_node=child,
+                        parent_id=agg_page_id,
+                        parent_title=child.title,
+                        parent_url=row_anchor_url,
+                        overwrite=overwrite,
+                        is_resume=is_resume,
+                    )
+
             return {
                 "node_id": agg_node_id,
                 "confluence_id": agg_page_id,
@@ -4081,12 +4116,6 @@ class ConfluenceImporter:
                         "aggregated_page_title": pm["title"],
                         "aggregated_anchor": anchor_id,
                     }
-                    self._register_aggregated_subpages_in_map(
-                        child,
-                        pm["confluence_id"],
-                        pm["url"],
-                        pm["title"],
-                    )
 
         db_node._aggregated_detail_pages = public_pages_meta
         return public_pages_meta
@@ -4171,12 +4200,147 @@ class ConfluenceImporter:
             if getattr(child, "blocks", None):
                 self._disambiguate_row_attachment_filenames(child.blocks, idx, agg_uploaded_filenames)
                 self._process_attachments(child.blocks, agg_page_id, uploaded_filenames=agg_uploaded_filenames)
-            self._upload_aggregated_subpages_attachments(
-                child,
-                agg_page_id,
-                uploaded_filenames=agg_uploaded_filenames,
-                row_idx=idx,
+
+    def _provision_row_subpage_agg_page(
+        self,
+        row_node: PageNode,
+        parent_id: str,
+        parent_title: Optional[str] = None,
+        parent_url: Optional[str] = None,
+        overwrite: bool = True,
+        is_resume: bool = False,
+    ) -> Optional[str]:
+        """DBレコード単位で独立した子ページ集約ページを作成・添付アップロード・migration_map登録する。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return None
+
+        sub_agg_node_id = f"{row_node.id}__subpages"
+        base_title = f"{row_node.title} - 子ページ集約"
+        cached = self.checkpoint.get_node_info(sub_agg_node_id) if self.checkpoint else None
+        if self.checkpoint and self.checkpoint.is_pass1_done(sub_agg_node_id) and cached and cached.get("confluence_id"):
+            sub_agg_id = str(cached["confluence_id"])
+            sub_agg_title = cached.get("title") or base_title
+            sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
+        elif is_resume:
+            if not (cached and cached.get("confluence_id")):
+                return None
+            sub_agg_id = str(cached["confluence_id"])
+            sub_agg_title = cached.get("title") or base_title
+            sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
+        else:
+            sub_agg_title, existing = self._resolve_unique_page_title(
+                base_title=base_title,
+                notion_node_id=sub_agg_node_id,
+                allow_existing_overwrite=overwrite,
             )
+            if existing and overwrite:
+                sub_agg_id = str(existing["id"])
+                sub_webui = existing.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
+            else:
+                with self._get_parent_lock(parent_id):
+                    created = self.client.create_page(
+                        space_key=self.space_key,
+                        title=sub_agg_title,
+                        body="<p>子ページ集約ページを生成中...</p>",
+                        parent_id=parent_id,
+                    )
+                sub_agg_id = str(created["id"])
+                sub_webui = created.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
+            sub_agg_url = f"{self._web_base_url()}{sub_webui}"
+
+            uploaded_fn: Set[str] = set()
+            self._upload_aggregated_subpages_attachments(row_node, sub_agg_id, uploaded_filenames=uploaded_fn, row_idx=1)
+            body_html = self.converter.generate_row_subpage_aggregation_html(
+                row_node,
+                parent_title=parent_title or row_node.title,
+                parent_url=parent_url,
+            )
+            if body_html.strip():
+                latest = self.client.get_page_by_id(sub_agg_id, expand="version")
+                cur_ver = latest.get("version", {}).get("number", 1) if latest else 1
+                self.client.update_page(
+                    page_id=sub_agg_id,
+                    space_key=self.space_key,
+                    title=sub_agg_title,
+                    body=body_html,
+                    current_version=cur_ver,
+                    parent_id=parent_id,
+                )
+            if self.checkpoint:
+                self.checkpoint.record_pass1(
+                    node_id=sub_agg_node_id,
+                    confluence_id=sub_agg_id,
+                    title=sub_agg_title,
+                    url=sub_agg_url,
+                    node_type="page",
+                )
+            if self.dashboard:
+                self.dashboard.record_pass1_done(sub_agg_title, node_type="page")
+
+        row_node._subpages_agg_page_id = sub_agg_id
+        row_node._subpages_agg_page_title = sub_agg_title
+        row_node._subpages_agg_page_url = sub_agg_url
+        row_node._subpages_agg_parent_title = parent_title or row_node.title
+        row_node._subpages_agg_parent_url = parent_url
+
+        with self._lock:
+            self.migration_map[sub_agg_node_id] = {
+                "confluence_id": sub_agg_id,
+                "title": sub_agg_title,
+                "url": sub_agg_url,
+                "node_type": "page",
+            }
+            self._register_aggregated_subpages_in_map(row_node, sub_agg_id, sub_agg_url, sub_agg_title)
+            self._row_subpage_agg_nodes.append(row_node)
+        return sub_agg_id
+
+    def _update_row_subpage_agg_pages_pass2(self) -> None:
+        """Pass 2: DBレコード単位の独立した子ページ集約ページを相互リンク解決済みHTMLで1回ずつ更新する。"""
+        with self._lock:
+            nodes_snapshot = list(self._row_subpage_agg_nodes)
+        seen_row_ids: Set[str] = set()
+        for row_node in nodes_snapshot:
+            if row_node.id in seen_row_ids:
+                continue
+            seen_row_ids.add(row_node.id)
+            sub_agg_node_id = f"{row_node.id}__subpages"
+            sub_agg_id = getattr(row_node, "_subpages_agg_page_id", None)
+            sub_agg_title = getattr(row_node, "_subpages_agg_page_title", None)
+            if not sub_agg_id or not sub_agg_title:
+                continue
+            if self.checkpoint and self.checkpoint.is_pass2_done(sub_agg_node_id):
+                if self.dashboard:
+                    self.dashboard.record_pass2_skip(sub_agg_title)
+                continue
+            try:
+                body_html = self.converter.generate_row_subpage_aggregation_html(
+                    row_node,
+                    parent_title=getattr(row_node, "_subpages_agg_parent_title", row_node.title),
+                    parent_url=getattr(row_node, "_subpages_agg_parent_url", None),
+                )
+                latest = self.client.get_page_by_id(sub_agg_id, expand="version")
+                if latest:
+                    cur_ver = latest.get("version", {}).get("number", 1)
+                    self.client.update_page(
+                        page_id=sub_agg_id,
+                        space_key=self.space_key,
+                        title=sub_agg_title,
+                        body=body_html,
+                        current_version=cur_ver,
+                    )
+                    if self.checkpoint:
+                        self.checkpoint.record_pass2(sub_agg_node_id)
+                    if self.dashboard:
+                        self.dashboard.record_pass2_done(sub_agg_title)
+            except Exception as e:
+                logger.error(f"Pass 2 update error for row subpage aggregation [{sub_agg_title}] ({sub_agg_id}): {e}")
+                with self._lock:
+                    self.pass2_errors.append({
+                        "title": sub_agg_title,
+                        "page_id": str(sub_agg_id),
+                        "error": str(e),
+                    })
 
     def _process_attachments(self, blocks: List[Dict[str, Any]], page_id: str, uploaded_filenames: Optional[Set[str]] = None):
         """ブロックツリー内の画像・添付ファイル・メディアをダウンロードし、Confluenceにアップロードする。"""
@@ -5190,7 +5354,13 @@ class ConfluenceImporter:
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
             if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
-                self._upload_aggregated_subpages_attachments(node, confluence_page_id)
+                self._provision_row_subpage_agg_page(
+                    row_node=node,
+                    parent_id=confluence_page_id,
+                    parent_title=target_title,
+                    parent_url=f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}",
+                    overwrite=overwrite,
+                )
 
             # 本文生成
             body_xhtml = self.converter.generate_page_content(node)
@@ -5231,7 +5401,13 @@ class ConfluenceImporter:
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
             if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
-                self._upload_aggregated_subpages_attachments(node, confluence_page_id)
+                self._provision_row_subpage_agg_page(
+                    row_node=node,
+                    parent_id=confluence_page_id,
+                    parent_title=target_title,
+                    parent_url=confluence_url,
+                    overwrite=overwrite,
+                )
 
             body_xhtml = self.converter.generate_page_content(node)
             if not body_xhtml.strip():
@@ -5272,13 +5448,6 @@ class ConfluenceImporter:
                 "url": confluence_url,
                 "node_type": node.node_type,
             }
-            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
-                self._register_aggregated_subpages_in_map(
-                    node,
-                    confluence_page_id,
-                    confluence_url,
-                    node.title,
-                )
             if self.checkpoint:
                 self.checkpoint.record_pass1(
                     node_id=node.id,

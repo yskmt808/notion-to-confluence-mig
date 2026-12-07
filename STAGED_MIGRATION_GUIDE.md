@@ -153,3 +153,29 @@ for ref in reg.get("unresolved_references", []):
   - `--registry` は全実行で**同一のファイルパス**（例: `reports/registry.json`）を指定し続けてください。
 - **事後更新を機能させるための設定**:
   - デフォルト（`--fallback-db-view-table` なし）で実行してください。テーブルフォールバックを有効にした箇所は静的テーブルに変換されるため、後続実行での DB スマートリンク自動置換の対象になりません。
+
+---
+
+## 6. サブツリーの移行取り消し（ロールバック：`--rollback-subtree`）
+
+特定のサブツリーだけを削除してやり直したい場合は、`--rollback-subtree <ID_OR_TITLE>` と `--registry` を指定します。
+
+```bash
+# まず --dry-run で削除対象ページ/DBと復元対象ページを確認
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --rollback-subtree aaaa1111222233334444555566667777 \
+  --registry reports/registry.json \
+  --dry-run
+
+# 本実行（削除には nonscope トークン CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN を使用）
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --rollback-subtree aaaa1111222233334444555566667777 \
+  --registry reports/registry.json
+```
+
+実行すると以下が自動で行われます：
+1. `nonscope` トークン（`CONFLUENCE_USERNAME` / `CONFLUENCE_API_TOKEN`）を使って、対象サブツリー配下の作成済みページ・データベース・`__details`・`__subpages` を Confluence 上から削除します。
+2. 他の残存ページ（トップページ等）上で対象サブツリーへ解決済みだったリンク／DBビューを、**未展開ブロック（`unresolved-start:...`〜`unresolved-end:...` マーカー付き）へ復元**します。
+3. `reports/registry.json` から削除済みノードを除外し、復元した参照を `unresolved_references` へ戻すため、後から同じサブツリーを再移行すれば再び自動連結されます。

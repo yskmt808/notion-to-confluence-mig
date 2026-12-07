@@ -3114,12 +3114,25 @@ class NotionToConfluenceConverter:
             parts.append('<hr />')
             parts.append('<h2>📄 レコード詳細本文</h2>')
             parts.append(self.blocks_to_storage_format(row_node.blocks))
-        subpages_html = self._render_aggregated_row_subpages_html(row_node)
-        if subpages_html:
+        subpages_link_title = getattr(row_node, "_subpages_agg_page_title", None)
+        if subpages_link_title:
             if not row_node.blocks:
                 parts.append('<hr />')
-            parts.append('<h3>📂 子ページまとめ</h3>')
-            parts.append(subpages_html)
+            escaped_st = html.escape(subpages_link_title)
+            parts.append(
+                f'<h3>📂 子ページまとめ</h3>'
+                f'<p><ac:link ac:card-appearance="inline">'
+                f'<ri:page ri:content-title="{escaped_st}" />'
+                f'<ac:link-body>{escaped_st}</ac:link-body>'
+                f'</ac:link></p>'
+            )
+        else:
+            subpages_html = self._render_aggregated_row_subpages_html(row_node)
+            if subpages_html:
+                if not row_node.blocks:
+                    parts.append('<hr />')
+                parts.append('<h3>📂 子ページまとめ</h3>')
+                parts.append(subpages_html)
 
         return "\n".join(parts)
 
@@ -3183,6 +3196,84 @@ class NotionToConfluenceConverter:
                 self.current_page_title = saved_title
         return "\n".join(out)
 
+    def generate_row_subpage_aggregation_html(
+        self,
+        row_node: PageNode,
+        parent_title: Optional[str] = None,
+        parent_url: Optional[str] = None,
+    ) -> str:
+        """DBレコード単位の独立した子ページ集約ページHTML（TOC＋各子ページ見出し＋アンカー＋本文）を生成する。"""
+        parts: List[str] = []
+        if parent_url:
+            parts.append(
+                f'<p>📋 <strong>親レコード</strong>: '
+                f'<a href="{html.escape(parent_url)}">{html.escape(parent_title or row_node.title or "(無題)")}</a></p>'
+            )
+        elif parent_title:
+            esc_pt = html.escape(parent_title)
+            parts.append(
+                f'<p>📋 <strong>親ページ</strong>: '
+                f'<ac:link ac:card-appearance="inline">'
+                f'<ri:page ri:content-title="{esc_pt}" />'
+                f'<ac:link-body>{esc_pt}</ac:link-body>'
+                f'</ac:link></p>'
+            )
+        parts.append('<ac:structured-macro ac:name="toc" />')
+        parts.append("<hr />")
+
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+
+        def _render_desc(gp: PageNode, target_list: List[str], level: int = 3) -> None:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(gp, "id", None)
+                self.current_page_title = getattr(gp, "title", None)
+                g_anchor = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                h_tag = f"h{min(6, level)}"
+                target_list.append(
+                    f'<{h_tag}><ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(g_anchor)}</ac:parameter>'
+                    f'</ac:structured-macro>📄 {html.escape(gp.title or "(無題)")}</{h_tag}>'
+                )
+                if gp.blocks:
+                    target_list.append(self.blocks_to_storage_format(gp.blocks))
+                for gg in (getattr(gp, "children", None) or []):
+                    if getattr(gg, "node_type", "") == "page":
+                        _render_desc(gg, target_list, level=level + 1)
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
+
+        for sp in subpages:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(sp, "id", None)
+                self.current_page_title = getattr(sp, "title", None)
+                anchor_id = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                anchor_macro = (
+                    f'<ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(anchor_id)}</ac:parameter>'
+                    f'</ac:structured-macro>'
+                )
+                parts.append(f"<h2>{anchor_macro}📄 {html.escape(sp.title or '(無題)')}</h2>")
+                has_body = False
+                if sp.blocks:
+                    parts.append(self.blocks_to_storage_format(sp.blocks))
+                    has_body = True
+                for grand in (getattr(sp, "children", None) or []):
+                    if getattr(grand, "node_type", "") == "page":
+                        _render_desc(grand, parts, level=3)
+                        has_body = True
+                if not has_body:
+                    parts.append("<p>（本文なし）</p>")
+                parts.append("<hr />")
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
+        return "\n".join(parts)
+
     def generate_aggregated_database_details_html(
         self,
         db_node: PageNode,
@@ -3224,8 +3315,19 @@ class NotionToConfluenceConverter:
                 )
             if row_node.blocks:
                 parts.append(self.blocks_to_storage_format(row_node.blocks))
-            subpages_html = self._render_aggregated_row_subpages_html(row_node)
-            if subpages_html:
-                parts.append(subpages_html)
+            subpages_link_title = getattr(row_node, "_subpages_agg_page_title", None)
+            if subpages_link_title:
+                escaped_st = html.escape(subpages_link_title)
+                parts.append(
+                    f'<p>📂 <strong>子ページまとめ</strong>: '
+                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ri:page ri:content-title="{escaped_st}" />'
+                    f'<ac:link-body>{escaped_st}</ac:link-body>'
+                    f'</ac:link></p>'
+                )
+            else:
+                subpages_html = self._render_aggregated_row_subpages_html(row_node)
+                if subpages_html:
+                    parts.append(subpages_html)
             parts.append("<hr />")
         return "\n".join(parts)

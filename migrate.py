@@ -130,6 +130,7 @@ def collect_tree_stats(
         "databases": 0,
         "database_rows": 0,
         "aggregated_row_subpages": 0,
+        "row_subpage_agg_pages": 0,
         "max_depth": 0,
     }
 
@@ -148,6 +149,7 @@ def collect_tree_stats(
             stats["pages"] += 1
         if depth > stats["max_depth"]:
             stats["max_depth"] = depth
+        has_row_agg = False
         for child in n.children:
             if (
                 aggregate_row_subpages
@@ -155,8 +157,11 @@ def collect_tree_stats(
                 and is_aggregatable_row_subpage(child, max_blocks=row_subpage_max_blocks)
             ):
                 stats["aggregated_row_subpages"] += _count_subtree_pages(child)
+                has_row_agg = True
                 continue
             _traverse(child, depth + 1)
+        if has_row_agg:
+            stats["row_subpage_agg_pages"] += 1
 
     _traverse(node, 1)
     # total は実際に作成・移行されるページ数（ダッシュボード母数と完全一致）
@@ -202,7 +207,10 @@ def print_tree_summary(
     print(f"🌲 抽出されたNotionツリー概要 (合計: {stats['total']} ノード):")
     print(f"  • 📄 通常ページ      : {stats['pages']} 件")
     if stats.get("aggregated_row_subpages"):
-        print(f"  • 📦 レコード内集約  : {stats['aggregated_row_subpages']} 件 (独立ページ作成せず親レコード/詳細へ統合)")
+        print(
+            f"  • 📦 レコード子集約  : {stats['aggregated_row_subpages']} 件 "
+            f"-> {stats.get('row_subpage_agg_pages', 0)} ページ (DBレコード単位の集約ページへ統合)"
+        )
     if stats["databases"]:
         print(f"  • 📊 データベース    : {stats['databases']} 件")
     if stats["database_rows"]:
@@ -1658,6 +1666,12 @@ def main():
         help="ルートノード本体と直下の末端ページ（子を持たずDBでもないページ）のみを移行し、配下の子サブツリーおよびDBを除外します（段階的分割移行の初回実行用）",
     )
     parser.add_argument(
+        "--rollback-subtree",
+        type=str,
+        default=None,
+        help="指定したサブツリー（Notion IDまたは一意なタイトル）の移行を取り消し、nonscopeトークンでConfluence上の作成済みページ/DBを削除して残存ページの参照を未展開ブロックへ戻します（--registry必須）",
+    )
+    parser.add_argument(
         "--step1-cache",
         type=str,
         default=None,
@@ -1833,6 +1847,17 @@ def main():
     if not args.dry_run and (not conf_api_url or not conf_user or not conf_token or not conf_space):
         print("エラー: Confluence の設定 (.env) が不足しています。")
         sys.exit(1)
+
+    if getattr(args, "rollback_subtree", None):
+        if not use_zip:
+            print("❌ エラー: --rollback-subtree は ZIP モード (--zip / --zip-dir) でのみ利用できます。")
+            sys.exit(1)
+        if not getattr(args, "registry", None):
+            print("❌ エラー: --rollback-subtree には --registry <PATH> の指定が必要です。")
+            sys.exit(1)
+        if not args.dry_run and (not non_scoped_user or not non_scoped_token or not conf_url):
+            print("❌ エラー: --rollback-subtree の削除実行には nonscope トークン (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) と CONFLUENCE_URL が必要です。")
+            sys.exit(1)
 
     need_notion_check = (not use_zip) or bool(args.enrich_via_api) or bool(args.repair_inpage_links and notion_token)
     need_conf_check = not args.dry_run
@@ -2102,6 +2127,45 @@ def main():
         print(f"     2. 編集完了後、以下のコマンドでマッピングを適用して移行を実行してください:")
         print(f"        python migrate.py --user-mapping {args.export_user_mapping} ...")
         print("==================================================")
+        return
+
+    # サブツリー移行取り消し (--rollback-subtree)
+    if getattr(args, "rollback_subtree", None):
+        from src.importer import ConfluenceClient
+        from src.rollback import rollback_subtree_migration
+
+        try:
+            rb_target, rb_parent = find_subtree_with_parent(tree, args.rollback_subtree)
+        except Exception as e:
+            print(f"❌ [ERROR] ロールバック対象サブツリーの特定に失敗しました: {e}")
+            sys.exit(1)
+
+        delete_client = (
+            None
+            if args.dry_run
+            else ConfluenceClient(conf_url, non_scoped_user, non_scoped_token, web_url=conf_url)
+        )
+        rb_res = rollback_subtree_migration(
+            target_node=rb_target,
+            registry_path=args.registry,
+            delete_client=delete_client,
+            space_key=conf_space or "",
+            parent_node=rb_parent,
+            dry_run=args.dry_run,
+        )
+        mode_lbl = "DRY RUN" if args.dry_run else "完了"
+        print(f"🧹 サブツリー移行取り消し ({mode_lbl}): [{rb_target.title}] (ID: {rb_target.id})")
+        print(f"  • 削除対象ページ/DB : {len(rb_res['delete_targets'])} 件 (実行済: {rb_res['deleted_count']} 件)")
+        for dt in rb_res["delete_targets"][:10]:
+            print(f"     - [{'DB' if dt['is_database'] else 'Page'}] {dt['title']} (ID: {dt['confluence_id']})")
+        if len(rb_res["delete_targets"]) > 10:
+            print(f"     ... 他 {len(rb_res['delete_targets']) - 10} 件")
+        print(f"  • 未展開ブロックへ戻した参照: {rb_res['reverted_refs_count']} 件 (対象残存ページ: {rb_res['revert_pages_count']} 件)")
+        if rb_res["failed_deletes"]:
+            print(f"  ⚠️ 削除失敗: {len(rb_res['failed_deletes'])} 件")
+            for fd in rb_res["failed_deletes"]:
+                print(f"     - {fd['title']} ({fd['confluence_id']}): {fd['reason']}")
+            sys.exit(1)
         return
 
     # Task B.11: ユーザーマッピングの適用

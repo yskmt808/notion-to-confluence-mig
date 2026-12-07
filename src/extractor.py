@@ -1564,14 +1564,31 @@ def count_migratable_nodes(
                 )
             ):
                 return 1 + sum(_count(c, under_row=(getattr(c, "node_type", "") == "database_row")) for c in (getattr(n, "children", None) or []))
-            # aggregated: 本体1枚 + 集約詳細ページ(上限30件で分割) + レコード配下のネスト子ページ/DB(集約対象外のみ)
+            # aggregated: 本体1枚 + 集約詳細ページ(上限で分割) + レコードごとの子ページ集約ページ(+1) + 集約対象外ネスト子ページ/DB
             detail_page_count = max(1, math.ceil(db_stats["body_rows"] / AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE))
-            nested_count = sum(
-                _count(sub, under_row=True)
-                for c in (getattr(n, "children", None) or [])
-                for sub in (getattr(c, "children", None) or [])
-            )
+            nested_count = 0
+            for c in (getattr(n, "children", None) or []):
+                if is_empty_database_row(c):
+                    continue
+                row_children = getattr(c, "children", None) or []
+                has_agg_sub = False
+                for sub in row_children:
+                    if aggregate_row_subpages and is_aggregatable_row_subpage(sub, max_blocks=row_subpage_max_blocks):
+                        has_agg_sub = True
+                    else:
+                        nested_count += _count(sub, under_row=False)
+                if has_agg_sub:
+                    nested_count += 1
             return 1 + detail_page_count + nested_count
+        if ntype == "database_row" and aggregate_row_subpages:
+            has_agg_sub = False
+            rem_count = 0
+            for c in (getattr(n, "children", None) or []):
+                if is_aggregatable_row_subpage(c, max_blocks=row_subpage_max_blocks):
+                    has_agg_sub = True
+                else:
+                    rem_count += _count(c, under_row=False)
+            return 1 + (1 if has_agg_sub else 0) + rem_count
         return 1 + sum(_count(c, under_row=under_row) for c in (getattr(n, "children", None) or []))
 
     return _count(root_node)

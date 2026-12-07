@@ -95,7 +95,8 @@ class TestRowSubpageAggregationRules(unittest.TestCase):
         self.assertTrue(is_aggregatable_row_subpage(large, max_blocks=12))
 
     def test_count_migratable_nodes_reflects_aggregation(self):
-        small_sub = PageNode(id="s1", title="Small", node_type="page", blocks=[_pblock("s")])
+        small_grand = PageNode(id="s1_g", title="Small Grand", node_type="page", blocks=[_pblock("sg")])
+        small_sub = PageNode(id="s1", title="Small", node_type="page", blocks=[_pblock("s")], children=[small_grand])
         db_sub = PageNode(
             id="s_db",
             title="Sub With DB",
@@ -119,12 +120,12 @@ class TestRowSubpageAggregationRules(unittest.TestCase):
         )
         root = PageNode(id="root", title="Root", node_type="page", children=[db])
 
-        # individual mode without aggregation: root(1) + db(1) + row(1) + small_sub(1) + db_sub(1) + inner_db(1) = 6
-        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=10, aggregate_row_subpages=False), 6)
-        # individual mode with aggregation: small_sub is absorbed into row -> 5
-        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=10, aggregate_row_subpages=True), 5)
-        # aggregated mode with aggregation: root(1) + db(1) + __details(1) + db_sub(1) + inner_db(1) = 5
-        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=0, aggregate_row_subpages=True), 5)
+        # individual mode without aggregation: root(1) + db(1) + row(1) + small_sub(1) + small_grand(1) + db_sub(1) + inner_db(1) = 7
+        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=10, aggregate_row_subpages=False), 7)
+        # individual mode with aggregation: small_sub + small_grand -> 1 per-row aggregated page -> 6
+        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=10, aggregate_row_subpages=True), 6)
+        # aggregated mode with aggregation: root(1) + db(1) + __details(1) + r1__subpages(1) + db_sub(1) + inner_db(1) = 6
+        self.assertEqual(count_migratable_nodes(root, individual_db_child_threshold=0, aggregate_row_subpages=True), 6)
 
 
 class TestConverterAggregatedRowSubpages(unittest.TestCase):
@@ -243,9 +244,12 @@ class TestImporterAndVerifierRowSubpageAggregation(unittest.TestCase):
         imp = self._make_mock_importer(individual_threshold=10)
         imp._import_node_recursive(db, parent_id="root-1", overwrite=False)
 
-        # Small Note was aggregated into Row 1 with an anchor URL, not created as a separate page
+        # Small Note was aggregated into Row 1's independent subpage aggregation page (row-1__subpages)
+        self.assertIn("row-1__subpages", imp.migration_map)
+        row_sub_agg_id = imp.migration_map["row-1__subpages"]["confluence_id"]
+        self.assertNotEqual(row_sub_agg_id, imp.migration_map["row-1"]["confluence_id"])
         self.assertIn("sub-small", imp.migration_map)
-        self.assertEqual(imp.migration_map["sub-small"]["confluence_id"], imp.migration_map["row-1"]["confluence_id"])
+        self.assertEqual(imp.migration_map["sub-small"]["confluence_id"], row_sub_agg_id)
         self.assertIn("#", imp.migration_map["sub-small"]["url"])
         # Sub With DB and Inner DB were created as separate nodes
         self.assertIn("sub-with-db", imp.migration_map)
@@ -305,15 +309,30 @@ class TestImporterAndVerifierRowSubpageAggregation(unittest.TestCase):
         )
 
         imp = self._make_mock_importer(individual_threshold=0)
+        imp.page_workers = 4
         imp._import_node_recursive(db, parent_id="root-1", overwrite=False)
 
         agg_id = imp.migration_map["db-1__details"]["confluence_id"]
+        self.assertIn("row-1__subpages", imp.migration_map)
+        row_sub_agg_id = imp.migration_map["row-1__subpages"]["confluence_id"]
+        self.assertNotEqual(row_sub_agg_id, agg_id)
         self.assertIn("sub-small", imp.migration_map)
-        self.assertEqual(imp.migration_map["sub-small"]["confluence_id"], agg_id)
+        self.assertEqual(imp.migration_map["sub-small"]["confluence_id"], row_sub_agg_id)
         self.assertIn("#", imp.migration_map["sub-small"]["url"])
         self.assertIn("sub-with-db", imp.migration_map)
         self.assertIn("inner-db", imp.migration_map)
         self.assertNotEqual(imp.migration_map["sub-with-db"]["confluence_id"], agg_id)
+
+        # Pass 2 must update each page at most once (no concurrent duplicate updates on __details or __subpages)
+        imp.client.update_page.reset_mock()
+        imp._resolve_and_update_page_links(db)
+        updated_pids = [
+            (call.kwargs.get("page_id") or call.args[0])
+            for call in imp.client.update_page.call_args_list
+        ]
+        self.assertEqual(len(updated_pids), len(set(updated_pids)))
+        self.assertIn(agg_id, updated_pids)
+        self.assertIn(row_sub_agg_id, updated_pids)
 
 
 class TestMigrateCliSubtreeOption(unittest.TestCase):
