@@ -1514,6 +1514,7 @@ class ConfluenceImporter:
         registry_path: Optional[str] = None,
         link_registry_paths: Optional[Union[str, List[str]]] = None,
         fallback_db_view_table: bool = False,
+        only_unmigrated: bool = False,
         verify_resume_remote: bool = True,
         api_url: Optional[str] = None,
         db_put_url: Optional[str] = None,
@@ -1542,6 +1543,8 @@ class ConfluenceImporter:
         else:
             self.link_registry_paths = list(link_registry_paths) if link_registry_paths else []
         self.fallback_db_view_table: bool = bool(fallback_db_view_table)
+        self.only_unmigrated: bool = bool(only_unmigrated)
+        self._skipped_existing_ids: Set[str] = set()
         self.external_migration_map: Dict[str, Dict[str, Any]] = {}
         self._external_db_updates: Dict[str, Dict[str, Any]] = {}
         self._registry_data: Dict[str, Any] = empty_registry()
@@ -2741,6 +2744,7 @@ class ConfluenceImporter:
             db_mode_overrides=self.db_mode_overrides,
             aggregate_row_subpages=self.aggregate_row_subpages,
             row_subpage_max_blocks=self.row_subpage_max_blocks,
+            skip_notion_ids=(set(self.external_migration_map.keys()) if self.only_unmigrated else None),
         )
         if self.dashboard:
             self.dashboard.start(total_nodes)
@@ -3549,6 +3553,10 @@ class ConfluenceImporter:
             all_nodes.append(n)
 
         def _collect(n: PageNode):
+            if self.only_unmigrated and normalize_notion_id(n.id) in self._skipped_existing_ids:
+                for c in n.children:
+                    _collect(c)
+                return
             if n.node_type == "database_row" and self.is_empty_database_row(n):
                 return
             if n.node_type == "database" and self._get_db_migration_mode(n) in ("skip", "consolidate"):
@@ -4049,8 +4057,9 @@ class ConfluenceImporter:
                     self._provision_row_subpage_agg_page(
                         row_node=child,
                         parent_id=agg_page_id,
-                        parent_title=child.title,
+                        parent_title=agg_page_title,
                         parent_url=row_anchor_url,
+                        parent_anchor=row_anchor,
                         overwrite=overwrite,
                         is_resume=is_resume,
                     )
@@ -4207,6 +4216,7 @@ class ConfluenceImporter:
         parent_id: str,
         parent_title: Optional[str] = None,
         parent_url: Optional[str] = None,
+        parent_anchor: Optional[str] = None,
         overwrite: bool = True,
         is_resume: bool = False,
     ) -> Optional[str]:
@@ -4255,6 +4265,7 @@ class ConfluenceImporter:
                 row_node,
                 parent_title=parent_title or row_node.title,
                 parent_url=parent_url,
+                parent_anchor=parent_anchor,
             )
             if body_html.strip():
                 latest = self.client.get_page_by_id(sub_agg_id, expand="version")
@@ -4283,6 +4294,7 @@ class ConfluenceImporter:
         row_node._subpages_agg_page_url = sub_agg_url
         row_node._subpages_agg_parent_title = parent_title or row_node.title
         row_node._subpages_agg_parent_url = parent_url
+        row_node._subpages_agg_parent_anchor = parent_anchor
 
         with self._lock:
             self.migration_map[sub_agg_node_id] = {
@@ -4318,6 +4330,7 @@ class ConfluenceImporter:
                     row_node,
                     parent_title=getattr(row_node, "_subpages_agg_parent_title", row_node.title),
                     parent_url=getattr(row_node, "_subpages_agg_parent_url", None),
+                    parent_anchor=getattr(row_node, "_subpages_agg_parent_anchor", None),
                 )
                 latest = self.client.get_page_by_id(sub_agg_id, expand="version")
                 if latest:
@@ -4693,6 +4706,58 @@ class ConfluenceImporter:
         if self.is_empty_database_row(node):
             logger.info(f"Skipping empty database row page creation: [{node.title}] (ID: {node.id})")
             return None
+
+        # --only-unmigrated: レジストリに既に存在する移行済みノードはスキップし、配下の未移行子ノードのみ処理
+        if self.only_unmigrated:
+            ext_existing = self._lookup_external_entry(
+                [node.id],
+                allowed_types=("page", "database", "database_row"),
+            )
+            if ext_existing and ext_existing.get("confluence_id"):
+                existing_conf_id = str(ext_existing["confluence_id"])
+                with self._lock:
+                    self._skipped_existing_ids.add(normalize_notion_id(node.id))
+                logger.info(
+                    f"[Only-Unmigrated] Skipping already-migrated {node.node_type} [{node.title}] "
+                    f"(ID: {node.id}, Confluence ID: {existing_conf_id})"
+                )
+                next_parent_id = existing_conf_id
+                if node.node_type == "database":
+                    details_ext = self._lookup_external_entry(
+                        [f"{node.id}__details", f"{node.id}__details__1"],
+                        allowed_types=("page",),
+                    )
+                    if details_ext and details_ext.get("confluence_id"):
+                        next_parent_id = str(details_ext["confluence_id"])
+                    unmigrated_nested = []
+                    for row_c in (node.children or []):
+                        if self.is_empty_database_row(row_c):
+                            continue
+                        row_ext = self._lookup_external_entry([row_c.id], allowed_types=("database_row", "page"))
+                        if not row_ext:
+                            unmigrated_nested.append(row_c)
+                        else:
+                            for sub in (getattr(row_c, "children", None) or []):
+                                if not self._lookup_external_entry([sub.id], allowed_types=("page", "database")):
+                                    unmigrated_nested.append(sub)
+                    if unmigrated_nested:
+                        self._import_children_concurrently(
+                            parent_node=node,
+                            children=unmigrated_nested,
+                            parent_id=next_parent_id,
+                            overwrite=overwrite,
+                            allow_sub_parallel=allow_sub_parallel,
+                        )
+                    return existing_conf_id
+                if node.children:
+                    self._import_children_concurrently(
+                        parent_node=node,
+                        children=node.children,
+                        parent_id=next_parent_id,
+                        overwrite=overwrite,
+                        allow_sub_parallel=allow_sub_parallel,
+                    )
+                return existing_conf_id
 
         # レジューム判定: 既にPass 1完了済みノードの場合はConfluence作成をスキップ
         if self.checkpoint and self.checkpoint.is_pass1_done(node.id):

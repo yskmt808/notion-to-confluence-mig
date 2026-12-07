@@ -15,7 +15,7 @@ from notion_client import Client
 
 logger = logging.getLogger(__name__)
 
-AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE = 30
+AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE = 15
 
 
 def normalize_notion_id(raw_id: Optional[str]) -> str:
@@ -1532,10 +1532,12 @@ def count_migratable_nodes(
     db_mode_overrides: Optional[Dict[str, str]] = None,
     aggregate_row_subpages: bool = False,
     row_subpage_max_blocks: int = 50,
+    skip_notion_ids: Optional[Set[str]] = None,
 ) -> int:
     """Confluence上で実際に作成・移行されるノード数（ダッシュボード母数と一致）を算出する。"""
     if not root_node:
         return 0
+    norm_skip_ids = {normalize_notion_id(x) for x in (skip_notion_ids or ()) if x}
 
     def _get_db_override(n: Any) -> Optional[str]:
         if not db_mode_overrides:
@@ -1545,6 +1547,9 @@ def count_migratable_nodes(
 
     def _count(n: Any, under_row: bool = False) -> int:
         ntype = getattr(n, "node_type", "")
+        nid_norm = normalize_notion_id(getattr(n, "id", "") or "")
+        if norm_skip_ids and nid_norm and nid_norm in norm_skip_ids:
+            return sum(_count(c, under_row=(ntype == "database_row")) for c in (getattr(n, "children", None) or []))
         if ntype == "database_row" and is_empty_database_row(n):
             return 0
         if under_row and aggregate_row_subpages and is_aggregatable_row_subpage(n, max_blocks=row_subpage_max_blocks):

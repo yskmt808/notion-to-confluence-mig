@@ -595,10 +595,11 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         def make_rows(n):
             return [PageNode(id=f"r-{i}", title=f"Row {i}", node_type="database_row") for i in range(n)]
 
-        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(30))], [30])
-        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(45))], [23, 22])
-        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(65))], [22, 22, 21])
-        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(90))], [30, 30, 30])
+        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(15))], [15])
+        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(23))], [12, 11])
+        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(35))], [12, 12, 11])
+        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(45))], [15, 15, 15])
+        self.assertEqual([len(c) for c in split_aggregated_rows_evenly(make_rows(65))], [13, 13, 13, 13, 13])
 
         from src.extractor import count_migratable_nodes
         body_rows = [
@@ -612,11 +613,11 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         ]
         db = PageNode(id="db-cnt", title="DB", node_type="database", children=body_rows)
         root = PageNode(id="root-cnt", title="Root", node_type="page", children=[db])
-        # Root(1) + DB本体(1) + 分割された集約子ページ(3) = 5
-        self.assertEqual(count_migratable_nodes(root), 5)
+        # Root(1) + DB本体(1) + 分割された集約子ページ(5) = 7
+        self.assertEqual(count_migratable_nodes(root), 7)
 
     def test_aggregated_detail_pages_split_and_update_concurrently(self):
-        """65件の本文ありDB行が3分割(22/22/21)されて並行作成・Pass 2更新され、各行が正しい分割ページを指すこと。"""
+        """65件の本文ありDB行が5分割(13x5)されて並行作成・Pass 2更新され、各行が正しい分割ページを指すこと。"""
         rows = [
             PageNode(
                 id=f"r-sp-{i}",
@@ -680,13 +681,19 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         detail_pages = [t for _, t in created_pages if "詳細ページ一覧" in t]
         self.assertEqual(
             sorted(detail_pages),
-            ["分割DB - 詳細ページ一覧 (1/3)", "分割DB - 詳細ページ一覧 (2/3)", "分割DB - 詳細ページ一覧 (3/3)"],
+            [
+                "分割DB - 詳細ページ一覧 (1/5)",
+                "分割DB - 詳細ページ一覧 (2/5)",
+                "分割DB - 詳細ページ一覧 (3/5)",
+                "分割DB - 詳細ページ一覧 (4/5)",
+                "分割DB - 詳細ページ一覧 (5/5)",
+            ],
         )
         detail_updates = [(pid, title, body) for pid, title, body in updated_pages if "詳細ページ一覧" in title]
-        self.assertEqual(len(detail_updates), 3)
-        # 1件目(Row0)は(1/3)、23件目(Row22)は(2/3)、45件目(Row44)は(3/3)へ紐付くこと
-        self.assertNotEqual(mapping["r-sp-0"]["confluence_id"], mapping["r-sp-22"]["confluence_id"])
-        self.assertNotEqual(mapping["r-sp-22"]["confluence_id"], mapping["r-sp-44"]["confluence_id"])
+        self.assertEqual(len(detail_updates), 5)
+        # 1件目(Row0)は(1/5)、14件目(Row13)は(2/5)、27件目(Row26)は(3/5)へ紐付くこと
+        self.assertNotEqual(mapping["r-sp-0"]["confluence_id"], mapping["r-sp-13"]["confluence_id"])
+        self.assertNotEqual(mapping["r-sp-13"]["confluence_id"], mapping["r-sp-26"]["confluence_id"])
         self.assertIn("#row-r-sp-0", mapping["r-sp-0"]["url"])
         self.assertIn("#row-r-sp-44", mapping["r-sp-44"]["url"])
 

@@ -158,6 +158,44 @@ class TestConverterAggregatedRowSubpages(unittest.TestCase):
         self.assertIn('ac:name="expand"', details_html)
         self.assertIn("Sub Memo", details_html)
         self.assertIn("hello sub", details_html)
+        self.assertNotIn('ac:name="toc"', details_html)
+        self.assertIn("目次（集約レコード一覧）", details_html)
+        self.assertIn('<ac:link ac:anchor="row-row-5678"><ac:link-body>Row A</ac:link-body></ac:link>', details_html)
+
+    def test_row_subpage_aggregation_html_has_manual_toc_and_record_backlink(self):
+        conv = NotionToConfluenceConverter()
+        sub1 = PageNode(
+            id="sub-1",
+            title="Sub One",
+            node_type="page",
+            blocks=[
+                {"type": "heading_2", "heading_2": {"rich_text": [{"type": "text", "plain_text": "Inner Heading", "annotations": {}}]}},
+                _pblock("body 1"),
+            ],
+        )
+        row = PageNode(
+            id="row-5678",
+            title="Row A",
+            node_type="database_row",
+            blocks=[],
+        )
+        row._aggregated_subpages = [sub1]
+        row.parent_db_url = "https://example.atlassian.net/db"
+        row.entry_id = "entry-99"
+
+        agg_html = conv.generate_row_subpage_aggregation_html(
+            row_node=row,
+            parent_title="Tasks - 詳細ページ一覧",
+            parent_anchor="row-row-5678",
+        )
+        self.assertNotIn('ac:name="toc"', agg_html)
+        self.assertIn("目次（集約子ページ一覧）", agg_html)
+        self.assertIn('<ac:link ac:anchor="row-sub-1"><ac:link-body>📄 Sub One</ac:link-body></ac:link>', agg_html)
+        self.assertNotIn('<ac:link-body>Inner Heading</ac:link-body>', agg_html)
+        self.assertIn("レコードページへ戻る", agg_html)
+        self.assertIn('ri:content-title="Tasks - 詳細ページ一覧"', agg_html)
+        self.assertIn('ac:anchor="row-row-5678"', agg_html)
+        self.assertIn("?entryId=entry-99", agg_html)
 
 
 class TestImporterAndVerifierRowSubpageAggregation(unittest.TestCase):

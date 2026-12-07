@@ -11,6 +11,7 @@
 | `--zip <PATH>` / `--zip-dir <DIR>` | 移行対象の Notion HTML エクスポート ZIP（またはディレクトリ）を指定 |
 | `--subtree-id <ID_OR_TITLE>` | ZIP 内の特定ページ／DB（Notion UUID または一意なタイトル）をルートとしてサブツリーを抽出 |
 | `--exclude-child-subtrees` | 指定したルートノード本体と**直下の末端ページ（子を持たずDBでもないページ）**をまとめて移行し、配下の子サブツリーおよびDBのみを除外（初回実行用） |
+| `--only-unmigrated` | `--registry` 等に記録済みの移行済みノードをスキップし、**未移行の残り要素のみを一括移行** |
 | `--confluence-parent-id <CONF_ID>` | Confluence 上の親ページ ID を指定（**省略時は ZIP 上の親ノードから `--registry` または Confluence タイトル一致で自動設定**） |
 | `--registry <PATH>` | 双方向移行レジストリ JSON（例: `reports/registry.json`）。移行済みノードと未解決参照を蓄積し、後続実行で過去ページを自動更新 |
 | `--aggregate-row-subpages` | DB レコード（`database_row`）直下の小規模な子ページを親レコード／詳細ページへ折りたたみ集約（DB 定義を含む子ページは独立維持） |
@@ -128,6 +129,29 @@ print(reg["nodes"]["00001111222233334444555566667777"]["confluence_id"])
 
 > [!TIP]
 > さらに細かい単位（第2階層の特定ページ配下など）に分割したい場合も、親となる Confluence ページの ID を `--confluence-parent-id` に指定すれば同じ手順で入れ子配置できます。
+
+### 残りの未移行要素をすべて一括移行したい場合（`--only-unmigrated`）
+
+個別に `--subtree-id` を指定する代わりに、**まだ移行されていない残りのサブツリー／ページを 1 回のコマンドでまとめて移行**することも可能です：
+
+```bash
+# まず --dry-run で「未移行の残り件数」だけが表示されることを確認
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --registry reports/registry.json \
+  --only-unmigrated \
+  --aggregate-row-subpages \
+  --dry-run
+
+# 本実行（移行済みノードはスキップし、未移行要素のみを既存親ページ配下へ作成＋過去ページの未解決リンクも自動解決）
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --registry reports/registry.json \
+  --only-unmigrated \
+  --aggregate-row-subpages
+```
+
+※ 特定のサブツリー配下だけに絞って未移行分を補完したい場合は `--subtree-id <ID>` と併用することもできます。
 
 ---
 

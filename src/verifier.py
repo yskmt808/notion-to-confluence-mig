@@ -40,6 +40,7 @@ class MigrationVerifier:
         db_consolidations: Optional[Dict[str, str]] = None,
         aggregate_row_subpages: bool = False,
         row_subpage_max_blocks: int = 50,
+        skip_notion_ids: Optional[Dict[str, str]] = None,
     ):
         self.client = confluence_client
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
@@ -47,6 +48,15 @@ class MigrationVerifier:
         self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
         self.aggregate_row_subpages: bool = bool(aggregate_row_subpages)
         self.row_subpage_max_blocks: int = max(1, int(row_subpage_max_blocks or 50))
+        self.skip_notion_ids: Dict[str, str] = {
+            str(k).replace("-", "").lower(): str(v)
+            for k, v in (skip_notion_ids or {}).items()
+            if k
+        } if isinstance(skip_notion_ids, dict) else {
+            str(k).replace("-", "").lower(): ""
+            for k in (skip_notion_ids or ())
+            if k
+        }
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
 
     def _resolve_db_mode(self, node: PageNode) -> str:
@@ -873,6 +883,9 @@ class MigrationVerifier:
                 res = self.verify_page_node(node, conf_id, expected_parent_id)
             results.append(res)
             this_parent_id = conf_id
+        elif self.skip_notion_ids and str(node.id).replace("-", "").lower() in self.skip_notion_ids:
+            norm_nid = str(node.id).replace("-", "").lower()
+            this_parent_id = self.skip_notion_ids.get(norm_nid) or expected_parent_id
         else:
             results.append({
                 "page_id": None,

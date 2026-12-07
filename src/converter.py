@@ -3201,27 +3201,62 @@ class NotionToConfluenceConverter:
         row_node: PageNode,
         parent_title: Optional[str] = None,
         parent_url: Optional[str] = None,
+        parent_anchor: Optional[str] = None,
     ) -> str:
-        """DBレコード単位の独立した子ページ集約ページHTML（TOC＋各子ページ見出し＋アンカー＋本文）を生成する。"""
+        """DBレコード単位の独立した子ページ集約ページHTML（集約子ページ専用目次＋レコード戻りリンク＋各子ページ本文）を生成する。"""
         parts: List[str] = []
-        if parent_url:
-            parts.append(
-                f'<p>📋 <strong>親レコード</strong>: '
-                f'<a href="{html.escape(parent_url)}">{html.escape(parent_title or row_node.title or "(無題)")}</a></p>'
-            )
-        elif parent_title:
+        row_label = row_node.title or "(無題)"
+        back_links: List[str] = []
+        if parent_title:
             esc_pt = html.escape(parent_title)
-            parts.append(
-                f'<p>📋 <strong>親ページ</strong>: '
-                f'<ac:link ac:card-appearance="inline">'
-                f'<ri:page ri:content-title="{esc_pt}" />'
-                f'<ac:link-body>{esc_pt}</ac:link-body>'
-                f'</ac:link></p>'
+            esc_lbl = html.escape(row_label)
+            if parent_anchor:
+                anchor_attr = f' ac:anchor="{html.escape(parent_anchor)}"'
+                back_links.append(
+                    f'⬅️ <strong>レコードページへ戻る</strong>: '
+                    f'<ac:link{anchor_attr}>'
+                    f'<ri:page ri:content-title="{esc_pt}" />'
+                    f'<ac:link-body>{esc_lbl}</ac:link-body>'
+                    f'</ac:link>'
+                )
+            else:
+                back_links.append(
+                    f'⬅️ <strong>レコードページへ戻る</strong>: '
+                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ri:page ri:content-title="{esc_pt}" />'
+                    f'<ac:link-body>{esc_lbl}</ac:link-body>'
+                    f'</ac:link>'
+                )
+        elif parent_url:
+            back_links.append(
+                f'⬅️ <strong>レコードページへ戻る</strong>: '
+                f'<a href="{html.escape(parent_url)}">{html.escape(row_label)}</a>'
             )
-        parts.append('<ac:structured-macro ac:name="toc" />')
-        parts.append("<hr />")
+
+        db_url = getattr(row_node, "parent_db_url", None)
+        entry_id = getattr(row_node, "entry_id", None)
+        if db_url and entry_id:
+            pin_url = html.escape(f"{db_url}?entryId={entry_id}")
+            back_links.append(f'📌 <a href="{pin_url}">DBの該当レコードを直接開く</a>')
+        elif db_url:
+            back_links.append(f'📊 <a href="{html.escape(db_url)}">DBトップを開く</a>')
+
+        if back_links:
+            parts.append(f'<p>{" ／ ".join(back_links)}</p>')
 
         subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if subpages:
+            toc_items: List[str] = []
+            for sp in subpages:
+                sp_anchor = make_aggregated_row_anchor_id(getattr(sp, "id", None), getattr(sp, "title", None))
+                sp_lbl = html.escape(sp.title or "(無題)")
+                toc_items.append(
+                    f'<li><ac:link ac:anchor="{html.escape(sp_anchor)}">'
+                    f'<ac:link-body>📄 {sp_lbl}</ac:link-body></ac:link></li>'
+                )
+            parts.append('<p><strong>📑 目次（集約子ページ一覧）</strong></p>')
+            parts.append(f'<ul>{"".join(toc_items)}</ul>')
+        parts.append("<hr />")
 
         def _render_desc(gp: PageNode, target_list: List[str], level: int = 3) -> None:
             saved_id = self.current_node_id
@@ -3285,9 +3320,19 @@ class NotionToConfluenceConverter:
         escaped_db_url = html.escape(db_web_url)
         parts: List[str] = [
             f'<p>📊 <strong>親データベース</strong>: <a href="{escaped_db_url}">{escaped_db_title}</a></p>',
-            '<ac:structured-macro ac:name="toc" />',
-            "<hr />",
         ]
+        if row_entries:
+            toc_items: List[str] = []
+            for r_node, _eid in row_entries:
+                r_anchor = make_aggregated_row_anchor_id(getattr(r_node, "id", None), getattr(r_node, "title", None))
+                r_lbl = html.escape(r_node.title or "(無題)")
+                toc_items.append(
+                    f'<li><ac:link ac:anchor="{html.escape(r_anchor)}">'
+                    f'<ac:link-body>{r_lbl}</ac:link-body></ac:link></li>'
+                )
+            parts.append('<p><strong>📑 目次（集約レコード一覧）</strong></p>')
+            parts.append(f'<ul>{"".join(toc_items)}</ul>')
+        parts.append("<hr />")
         for row_node, entry_id in row_entries:
             self.current_node_id = getattr(row_node, "id", None)
             self.current_page_title = getattr(row_node, "title", None)

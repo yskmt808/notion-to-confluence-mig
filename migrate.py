@@ -123,6 +123,7 @@ def collect_tree_stats(
     db_mode_overrides: Optional[Dict[str, str]] = None,
     aggregate_row_subpages: bool = False,
     row_subpage_max_blocks: int = 50,
+    skip_notion_ids: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     stats = {
         "total": 0,
@@ -140,19 +141,25 @@ def collect_tree_stats(
             cnt += _count_subtree_pages(gc)
         return cnt
 
+    norm_skip_ids = {str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x}
+
     def _traverse(n: PageNode, depth: int):
-        if n.node_type == "database":
-            stats["databases"] += 1
-        elif n.node_type == "database_row":
-            stats["database_rows"] += 1
-        else:
-            stats["pages"] += 1
-        if depth > stats["max_depth"]:
-            stats["max_depth"] = depth
+        nid_norm = str(getattr(n, "id", "") or "").replace("-", "").lower()
+        is_skipped = bool(norm_skip_ids and nid_norm and nid_norm in norm_skip_ids)
+        if not is_skipped:
+            if n.node_type == "database":
+                stats["databases"] += 1
+            elif n.node_type == "database_row":
+                stats["database_rows"] += 1
+            else:
+                stats["pages"] += 1
+            if depth > stats["max_depth"]:
+                stats["max_depth"] = depth
         has_row_agg = False
         for child in n.children:
             if (
-                aggregate_row_subpages
+                not is_skipped
+                and aggregate_row_subpages
                 and n.node_type == "database_row"
                 and is_aggregatable_row_subpage(child, max_blocks=row_subpage_max_blocks)
             ):
@@ -171,6 +178,7 @@ def collect_tree_stats(
         db_mode_overrides=db_mode_overrides,
         aggregate_row_subpages=aggregate_row_subpages,
         row_subpage_max_blocks=row_subpage_max_blocks,
+        skip_notion_ids=norm_skip_ids or None,
     )
     return stats
 
@@ -183,6 +191,7 @@ def print_tree_summary(
     db_mode_overrides: Optional[Dict[str, str]] = None,
     aggregate_row_subpages: bool = False,
     row_subpage_max_blocks: int = 50,
+    skip_notion_ids: Optional[Set[str]] = None,
 ):
     """
     Notionツリー構造の標準出力を表示する。
@@ -195,6 +204,7 @@ def print_tree_summary(
         db_mode_overrides=db_mode_overrides,
         aggregate_row_subpages=aggregate_row_subpages,
         row_subpage_max_blocks=row_subpage_max_blocks,
+        skip_notion_ids=skip_notion_ids,
     )
     threshold = 25
 
@@ -1169,6 +1179,7 @@ _RESUMABLE_CLI_OPTIONS = (
     "import_db_triage",
     "subtree_id",
     "exclude_child_subtrees",
+    "only_unmigrated",
     "step1_cache",
     "no_step1_cache",
     "refresh_step1_cache",
@@ -1670,6 +1681,12 @@ def main():
         type=str,
         default=None,
         help="指定したサブツリー（Notion IDまたは一意なタイトル）の移行を取り消し、nonscopeトークンでConfluence上の作成済みページ/DBを削除して残存ページの参照を未展開ブロックへ戻します（--registry必須）",
+    )
+    parser.add_argument(
+        "--only-unmigrated", "--skip-migrated",
+        dest="only_unmigrated",
+        action="store_true",
+        help="--registry 等に既に登録されている移行済みノードをスキップし、未移行の残りノード／サブツリーのみを一括移行します",
     )
     parser.add_argument(
         "--step1-cache",
@@ -2274,6 +2291,29 @@ def main():
                 telemetry.save_reports(json_path=json_p, md_path=md_p)
             sys.exit(1)
 
+    skip_notion_id_map: Dict[str, str] = {}
+    if getattr(args, "only_unmigrated", False):
+        from src.registry import load_external_registry_maps, normalize_notion_id as _norm_nid_skip
+        skip_reg_paths: List[str] = []
+        if getattr(args, "registry", None):
+            skip_reg_paths.append(args.registry)
+        if getattr(args, "link_registry", None):
+            skip_reg_paths.extend(args.link_registry)
+        if getattr(args, "external_mapping", None):
+            ext_m = args.external_mapping
+            if isinstance(ext_m, str):
+                skip_reg_paths.extend([p.strip() for p in ext_m.split(",") if p.strip()])
+            elif isinstance(ext_m, list):
+                skip_reg_paths.extend(ext_m)
+        if not skip_reg_paths:
+            print("❌ エラー: --only-unmigrated には --registry（または --link-registry / --external-mapping）の指定が必要です。")
+            sys.exit(1)
+        loaded_skip_map, _ = load_external_registry_maps(skip_reg_paths, default_space_key=conf_space or "")
+        for k, v in loaded_skip_map.items():
+            if isinstance(v, dict) and v.get("confluence_id"):
+                skip_notion_id_map[_norm_nid_skip(k)] = str(v["confluence_id"])
+        print(f"⏭️ 未移行ノードのみ移行モード (--only-unmigrated): レジストリ上の既存 {len(skip_notion_id_map)} ノードをスキップします")
+
     print_tree_summary(
         tree,
         verbose=args.verbose,
@@ -2282,6 +2322,7 @@ def main():
         db_mode_overrides=db_mode_overrides,
         aggregate_row_subpages=bool(getattr(args, "aggregate_row_subpages", False)),
         row_subpage_max_blocks=int(getattr(args, "row_subpage_max_blocks", 50) or 50),
+        skip_notion_ids=(set(skip_notion_id_map.keys()) if getattr(args, "only_unmigrated", False) else None),
     )
 
     if args.debug_create_db:
@@ -2373,6 +2414,8 @@ def main():
         if getattr(args, "aggregate_row_subpages", False):
             verifier_kwargs["aggregate_row_subpages"] = True
             verifier_kwargs["row_subpage_max_blocks"] = int(getattr(args, "row_subpage_max_blocks", 50) or 50)
+        if getattr(args, "only_unmigrated", False) and skip_notion_id_map:
+            verifier_kwargs["skip_notion_ids"] = skip_notion_id_map
         verifier = MigrationVerifier(
             confluence_client,
             **verifier_kwargs,
@@ -2471,6 +2514,7 @@ def main():
         **({"registry_path": args.registry} if getattr(args, "registry", None) else {}),
         **({"link_registry_paths": args.link_registry} if getattr(args, "link_registry", None) else {}),
         **({"fallback_db_view_table": True} if getattr(args, "fallback_db_view_table", False) else {}),
+        **({"only_unmigrated": True} if getattr(args, "only_unmigrated", False) else {}),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
     )
 
