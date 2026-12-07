@@ -4717,7 +4717,7 @@ class ConfluenceImporter:
                 existing_conf_id = str(ext_existing["confluence_id"])
                 with self._lock:
                     self._skipped_existing_ids.add(normalize_notion_id(node.id))
-                logger.info(
+                logger.debug(
                     f"[Only-Unmigrated] Skipping already-migrated {node.node_type} [{node.title}] "
                     f"(ID: {node.id}, Confluence ID: {existing_conf_id})"
                 )

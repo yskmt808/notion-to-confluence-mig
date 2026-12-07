@@ -112,13 +112,34 @@ def setup_logger(verbose: bool = False, dashboard_mode: bool = False, log_file: 
 
 
 def print_tree(node: PageNode, depth: int = 0, skip_notion_ids: Optional[Set[str]] = None):
-    indent = "  " * depth
-    type_emoji = "📊" if node.node_type == "database" else ("📋" if node.node_type == "database_row" else "📄")
-    norm_id = str(getattr(node, "id", "") or "").replace("-", "").lower()
-    skip_mark = " [移行済スキップ]" if (skip_notion_ids and norm_id in skip_notion_ids) else ""
-    print(f"{indent}{type_emoji} [{node.node_type}] {node.title} (Blocks: {len(node.blocks)}){skip_mark}")
-    for child in node.children:
-        print_tree(child, depth + 1, skip_notion_ids=skip_notion_ids)
+    norm_skip = {str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x}
+    skipped_counter = [0]
+
+    def _has_unmigrated(n: PageNode) -> bool:
+        nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
+        if not norm_skip or nid not in norm_skip:
+            return True
+        if getattr(n, "node_type", "") == "database":
+            # aggregated/skip DB配下のdatabase_row自体は未移行とみなさない
+            return any(_has_unmigrated(sub) for c in (n.children or []) for sub in (getattr(c, "children", None) or []))
+        return any(_has_unmigrated(c) for c in (n.children or []))
+
+    def _walk_print(n: PageNode, d: int) -> None:
+        nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
+        is_skipped = bool(norm_skip and nid in norm_skip)
+        if is_skipped and not _has_unmigrated(n):
+            skipped_counter[0] += 1
+            return
+        indent = "  " * d
+        type_emoji = "📊" if n.node_type == "database" else ("📋" if n.node_type == "database_row" else "📄")
+        skip_mark = " [親のみ移行済]" if is_skipped else ""
+        print(f"{indent}{type_emoji} [{n.node_type}] {n.title} (Blocks: {len(n.blocks)}){skip_mark}")
+        for child in n.children:
+            _walk_print(child, d + 1)
+
+    _walk_print(node, depth)
+    if skipped_counter[0] > 0:
+        print(f"  ⏭️ 移行済みのためスキップ・非表示: {skipped_counter[0]} 件のノード/サブツリー")
 
 
 def collect_tree_stats(
@@ -265,12 +286,10 @@ def print_tree_summary(
     print(f"{type_emoji} [{root.node_type}] {root.title}")
 
     max_children_preview = 8
-    children_to_show = root.children[:max_children_preview]
-    for idx, child in enumerate(children_to_show):
-        is_last = (idx == len(root.children) - 1)
-        prefix = "└── " if is_last else "├── "
-        c_type_emoji = "📊" if child.node_type == "database" else ("📋" if child.node_type == "database_row" else "📄")
-
+    norm_skip_set = {str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x}
+    visible_sections = []
+    skipped_sections_count = 0
+    for child in root.children:
         c_stats = collect_tree_stats(
             child,
             individual_db_child_threshold=individual_db_child_threshold,
@@ -280,10 +299,20 @@ def print_tree_summary(
             skip_notion_ids=skip_notion_ids,
         )
         norm_cid = str(getattr(child, "id", "") or "").replace("-", "").lower()
-        is_c_skipped = bool(skip_notion_ids and norm_cid in {str(x).replace("-", "").lower() for x in skip_notion_ids})
+        is_c_skipped = bool(norm_skip_set and norm_cid in norm_skip_set)
         if c_stats["total"] == 0 and is_c_skipped:
-            detail_str = " (移行済スキップ)"
-        elif c_stats["total"] > 1 or (is_c_skipped and c_stats["total"] >= 1):
+            skipped_sections_count += 1
+            continue
+        visible_sections.append((child, c_stats, is_c_skipped))
+
+    children_to_show = visible_sections[:max_children_preview]
+    has_trailing = len(visible_sections) > max_children_preview or skipped_sections_count > 0
+    for idx, (child, c_stats, is_c_skipped) in enumerate(children_to_show):
+        is_last = (idx == len(children_to_show) - 1) and not has_trailing
+        prefix = "└── " if is_last else "├── "
+        c_type_emoji = "📊" if child.node_type == "database" else ("📋" if child.node_type == "database_row" else "📄")
+
+        if c_stats["total"] > 1 or (is_c_skipped and c_stats["total"] >= 1):
             detail_parts = []
             if c_stats["pages"]:
                 detail_parts.append(f"ページ: {c_stats['pages']}件")
@@ -304,11 +333,16 @@ def print_tree_summary(
         sub_dbs = [sc for sc in child.children if sc.node_type == "database"]
         sub_prefix = "      " if is_last else "  │   "
         for sdb in sub_dbs:
+            sdb_norm = str(getattr(sdb, "id", "") or "").replace("-", "").lower()
+            if norm_skip_set and sdb_norm in norm_skip_set:
+                continue
             print(f"{sub_prefix}📊 [database] {sdb.title} ({len(sdb.children)} 行)")
 
-    if len(root.children) > max_children_preview:
-        remaining_children = len(root.children) - max_children_preview
-        print(f"  └── ... 他 {remaining_children} 件の主要ページ・セクション")
+    if len(visible_sections) > max_children_preview:
+        remaining_children = len(visible_sections) - max_children_preview
+        print(f"  {'├──' if skipped_sections_count > 0 else '└──'} ... 他 {remaining_children} 件の主要ページ・セクション")
+    if skipped_sections_count > 0:
+        print(f"  └── ⏭️ 移行済みセクション（スキップ）: {skipped_sections_count} 件")
 
     print("")
     print(f"💡 ページ総数が多いため概要のみ表示しています。全 {stats['total']} 件の全階層ツリーを展開表示するには `--show-all-pages` または `--verbose` を指定してください。")
