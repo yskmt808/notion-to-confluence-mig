@@ -109,12 +109,14 @@ def setup_logger(verbose: bool = False, dashboard_mode: bool = False, log_file: 
         root_logger.addHandler(console_handler)
 
 
-def print_tree(node: PageNode, depth: int = 0):
+def print_tree(node: PageNode, depth: int = 0, skip_notion_ids: Optional[Set[str]] = None):
     indent = "  " * depth
     type_emoji = "📊" if node.node_type == "database" else ("📋" if node.node_type == "database_row" else "📄")
-    print(f"{indent}{type_emoji} [{node.node_type}] {node.title} (Blocks: {len(node.blocks)})")
+    norm_id = str(getattr(node, "id", "") or "").replace("-", "").lower()
+    skip_mark = " [移行済スキップ]" if (skip_notion_ids and norm_id in skip_notion_ids) else ""
+    print(f"{indent}{type_emoji} [{node.node_type}] {node.title} (Blocks: {len(node.blocks)}){skip_mark}")
     for child in node.children:
-        print_tree(child, depth + 1)
+        print_tree(child, depth + 1, skip_notion_ids=skip_notion_ids)
 
 
 def collect_tree_stats(
@@ -210,7 +212,7 @@ def print_tree_summary(
 
     if stats["total"] <= threshold or verbose or show_all:
         print("🌲 抽出されたNotionツリー構造:")
-        print_tree(root)
+        print_tree(root, skip_notion_ids={str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x} or None)
         print("")
         return
 
@@ -246,8 +248,13 @@ def print_tree_summary(
             db_mode_overrides=db_mode_overrides,
             aggregate_row_subpages=aggregate_row_subpages,
             row_subpage_max_blocks=row_subpage_max_blocks,
+            skip_notion_ids=skip_notion_ids,
         )
-        if c_stats["total"] > 1:
+        norm_cid = str(getattr(child, "id", "") or "").replace("-", "").lower()
+        is_c_skipped = bool(skip_notion_ids and norm_cid in {str(x).replace("-", "").lower() for x in skip_notion_ids})
+        if c_stats["total"] == 0 and is_c_skipped:
+            detail_str = " (移行済スキップ)"
+        elif c_stats["total"] > 1 or (is_c_skipped and c_stats["total"] >= 1):
             detail_parts = []
             if c_stats["pages"]:
                 detail_parts.append(f"ページ: {c_stats['pages']}件")
@@ -255,7 +262,8 @@ def print_tree_summary(
                 detail_parts.append(f"DB: {c_stats['databases']}件")
             if c_stats["database_rows"]:
                 detail_parts.append(f"DB行: {c_stats['database_rows']}件")
-            detail_str = f" ({', '.join(detail_parts)})"
+            prefix_skip = "本体移行済・残: " if is_c_skipped else ""
+            detail_str = f" ({prefix_skip}{', '.join(detail_parts)})" if detail_parts else ""
         elif child.node_type == "database" and child.children:
             detail_str = f" ({len(child.children)} 行)"
         else:
