@@ -1549,6 +1549,51 @@ def count_migratable_nodes(
         ntype = getattr(n, "node_type", "")
         nid_norm = normalize_notion_id(getattr(n, "id", "") or "")
         if norm_skip_ids and nid_norm and nid_norm in norm_skip_ids:
+            if ntype == "database":
+                override_mode = _get_db_override(n)
+                if override_mode in ("skip", "consolidate"):
+                    return 0
+                db_stats = analyze_database_child_page_stats(n)
+                if db_stats["skip_child_pages"]:
+                    return 0
+                if override_mode == "individual" or (
+                    override_mode is None
+                    and is_individual_child_pages_database(
+                        n,
+                        individual_db_child_threshold=individual_db_child_threshold,
+                    )
+                ):
+                    return sum(_count(c, under_row=True) for c in (getattr(n, "children", None) or []))
+                # 既に移行済みの aggregated DB: 本文なしを含む database_row 自体はページ化されないためスキップし、配下の未移行子ノードのみ集計
+                nested_unmigrated = 0
+                for c in (getattr(n, "children", None) or []):
+                    if is_empty_database_row(c):
+                        continue
+                    c_norm = normalize_notion_id(getattr(c, "id", "") or "")
+                    subpages_done = f"{c_norm}__subpages" in norm_skip_ids
+                    has_unmigrated_agg_sub = False
+                    for sub in (getattr(c, "children", None) or []):
+                        if aggregate_row_subpages and is_aggregatable_row_subpage(sub, max_blocks=row_subpage_max_blocks):
+                            sub_norm = normalize_notion_id(getattr(sub, "id", "") or "")
+                            if not subpages_done and sub_norm not in norm_skip_ids:
+                                has_unmigrated_agg_sub = True
+                        else:
+                            nested_unmigrated += _count(sub, under_row=False)
+                    if has_unmigrated_agg_sub:
+                        nested_unmigrated += 1
+                return nested_unmigrated
+            if ntype == "database_row" and aggregate_row_subpages:
+                subpages_done = f"{nid_norm}__subpages" in norm_skip_ids
+                has_unmigrated_agg_sub = False
+                rem_count = 0
+                for c in (getattr(n, "children", None) or []):
+                    if is_aggregatable_row_subpage(c, max_blocks=row_subpage_max_blocks):
+                        c_norm = normalize_notion_id(getattr(c, "id", "") or "")
+                        if not subpages_done and c_norm not in norm_skip_ids:
+                            has_unmigrated_agg_sub = True
+                    else:
+                        rem_count += _count(c, under_row=False)
+                return (1 if has_unmigrated_agg_sub else 0) + rem_count
             return sum(_count(c, under_row=(ntype == "database_row")) for c in (getattr(n, "children", None) or []))
         if ntype == "database_row" and is_empty_database_row(n):
             return 0

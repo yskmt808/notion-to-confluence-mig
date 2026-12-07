@@ -4723,27 +4723,76 @@ class ConfluenceImporter:
                 )
                 next_parent_id = existing_conf_id
                 if node.node_type == "database":
-                    details_ext = self._lookup_external_entry(
-                        [f"{node.id}__details", f"{node.id}__details__1"],
-                        allowed_types=("page",),
-                    )
-                    if details_ext and details_ext.get("confluence_id"):
-                        next_parent_id = str(details_ext["confluence_id"])
-                    unmigrated_nested = []
-                    for row_c in (node.children or []):
-                        if self.is_empty_database_row(row_c):
-                            continue
-                        row_ext = self._lookup_external_entry([row_c.id], allowed_types=("database_row", "page"))
-                        if not row_ext:
-                            unmigrated_nested.append(row_c)
-                        else:
-                            for sub in (getattr(row_c, "children", None) or []):
-                                if not self._lookup_external_entry([sub.id], allowed_types=("page", "database")):
-                                    unmigrated_nested.append(sub)
-                    if unmigrated_nested:
+                    db_mode = self._get_db_migration_mode(node)
+                    db_stats = analyze_database_child_page_stats(node)
+                    if db_mode in ("skip", "consolidate") or db_stats["skip_child_pages"]:
+                        return existing_conf_id
+                    if db_mode == "aggregated":
+                        details_ext = self._lookup_external_entry(
+                            [f"{node.id}__details", f"{node.id}__details__1"],
+                            allowed_types=("page",),
+                        )
+                        if details_ext and details_ext.get("confluence_id"):
+                            next_parent_id = str(details_ext["confluence_id"])
+                        unmigrated_nested = []
+                        for row_c in (node.children or []):
+                            if self.is_empty_database_row(row_c):
+                                continue
+                            if self.aggregate_row_subpages:
+                                agg_subs, rem_subs = self._prepare_row_subpage_aggregation(row_c)
+                                if agg_subs:
+                                    subpages_ext = self._lookup_external_entry([f"{row_c.id}__subpages"], allowed_types=("page",))
+                                    if not subpages_ext and any(
+                                        not self._lookup_external_entry([s.id], allowed_types=("page", "database"))
+                                        for s in agg_subs
+                                    ):
+                                        self._provision_row_subpage_agg_page(
+                                            row_node=row_c,
+                                            parent_id=next_parent_id,
+                                            parent_title=(details_ext.get("title") if details_ext else None) or row_c.title,
+                                            overwrite=overwrite,
+                                        )
+                                unmigrated_nested.extend(rem_subs)
+                            else:
+                                unmigrated_nested.extend(getattr(row_c, "children", None) or [])
+                        if unmigrated_nested:
+                            self._import_children_concurrently(
+                                parent_node=node,
+                                children=unmigrated_nested,
+                                parent_id=next_parent_id,
+                                overwrite=overwrite,
+                                allow_sub_parallel=allow_sub_parallel,
+                            )
+                        return existing_conf_id
+                    # individual mode: 個別レコード行ごとに未移行判定を継続
+                    if node.children:
                         self._import_children_concurrently(
                             parent_node=node,
-                            children=unmigrated_nested,
+                            children=node.children,
+                            parent_id=next_parent_id,
+                            overwrite=overwrite,
+                            allow_sub_parallel=allow_sub_parallel,
+                        )
+                    return existing_conf_id
+                if node.node_type == "database_row" and self.aggregate_row_subpages:
+                    agg_subs, rem_subs = self._prepare_row_subpage_aggregation(node)
+                    if agg_subs:
+                        subpages_ext = self._lookup_external_entry([f"{node.id}__subpages"], allowed_types=("page",))
+                        if not subpages_ext and any(
+                            not self._lookup_external_entry([s.id], allowed_types=("page", "database"))
+                            for s in agg_subs
+                        ):
+                            self._provision_row_subpage_agg_page(
+                                row_node=node,
+                                parent_id=existing_conf_id,
+                                parent_title=ext_existing.get("title") or node.title,
+                                parent_url=ext_existing.get("url"),
+                                overwrite=overwrite,
+                            )
+                    if rem_subs:
+                        self._import_children_concurrently(
+                            parent_node=node,
+                            children=rem_subs,
                             parent_id=next_parent_id,
                             overwrite=overwrite,
                             allow_sub_parallel=allow_sub_parallel,

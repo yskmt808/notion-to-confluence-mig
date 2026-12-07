@@ -191,6 +191,119 @@ class TestOnlyUnmigrated(unittest.TestCase):
             self.assertEqual(mock_vp.call_count, 2)
             self.assertTrue(all(r["status"] == "PASS" for r in res))
 
+    def test_only_unmigrated_skips_bodyless_rows_of_already_migrated_aggregated_db(self):
+        import migrate
+
+        db_id = "dddd1111222233334444555566667777"
+        details_id = f"{db_id}__details"
+        row_body_id = "r1111111222233334444555566667777"
+        row_bodyless_id = "r2221111222233334444555566667777"
+        sub_done_id = "s1111111222233334444555566667777"
+        sub_new_id = "s2221111222233334444555566667777"
+
+        row_with_body = PageNode(
+            id=row_body_id,
+            title="Row Body",
+            node_type="database_row",
+            properties={"Name": {"type": "title", "title": [{"plain_text": "Row Body"}]}},
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "hello"}]}}],
+            children=[
+                PageNode(id=sub_done_id, title="Done Sub", node_type="page"),
+                PageNode(
+                    id=sub_new_id,
+                    title="Unmigrated Sub With DB",
+                    node_type="page",
+                    children=[PageNode(id="inner111222233334444555566667777", title="Inner DB", node_type="database")],
+                ),
+            ],
+        )
+        # Bodyless row has properties (so not empty), but no body blocks -> never in registry.json in aggregated mode
+        row_bodyless = PageNode(
+            id=row_bodyless_id,
+            title="Row Bodyless",
+            node_type="database_row",
+            properties={"Name": {"type": "title", "title": [{"plain_text": "Row Bodyless"}]}},
+            blocks=[],
+        )
+        db = PageNode(
+            id=db_id,
+            title="Agg DB",
+            node_type="database",
+            properties={"Name": {"type": "title"}},
+            children=[row_with_body, row_bodyless],
+        )
+
+        skip_ids = {db_id, details_id, row_body_id, f"{row_body_id}__subpages", sub_done_id}
+        # Only Unmigrated Sub With DB + Inner DB = 2 (NOT row_bodyless!)
+        self.assertEqual(
+            count_migratable_nodes(db, individual_db_child_threshold=0, aggregate_row_subpages=True, skip_notion_ids=skip_ids),
+            2,
+        )
+        stats = migrate.collect_tree_stats(
+            db, individual_db_child_threshold=0, aggregate_row_subpages=True, skip_notion_ids=skip_ids
+        )
+        self.assertEqual(stats["total"], 2)
+        self.assertEqual(stats["database_rows"], 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "nodes": {
+                        db_id: {"notion_id": db_id, "title": "Agg DB", "confluence_id": "4001", "node_type": "database", "url": "https://x/db/4001"},
+                        details_id: {"notion_id": details_id, "title": "Agg DB - 詳細ページ一覧", "confluence_id": "4002", "node_type": "page", "url": "https://x/pages/4002"},
+                        row_body_id: {"notion_id": row_body_id, "title": "Row Body", "confluence_id": "4002", "node_type": "database_row", "url": "https://x/pages/4002#row"},
+                        f"{row_body_id}__subpages": {"notion_id": f"{row_body_id}__subpages", "title": "Row Body - 子ページ集約", "confluence_id": "4003", "node_type": "page", "url": "https://x/pages/4003"},
+                        sub_done_id: {"notion_id": sub_done_id, "title": "Done Sub", "confluence_id": "4003", "node_type": "page", "url": "https://x/pages/4003#sub"},
+                    },
+                    "unresolved_references": [],
+                    "resolved_references": [],
+                },
+            )
+            created_titles = []
+            with patch("src.importer.ConfluenceClient") as mock_cls:
+                client = mock_cls.return_value
+                client.base_url = "https://example.atlassian.net/wiki"
+                client.web_url = "https://example.atlassian.net/wiki"
+                client.get_page_by_title.return_value = None
+                client.get_database_by_title.return_value = None
+                client.get_pages_by_title.return_value = []
+                client.get_database_views.return_value = [{"id": "v1", "name": "Table", "type": "table"}]
+                client.get_database_columns.return_value = []
+                client.get_database_entries.return_value = []
+                counter = {"n": 5000}
+
+                def _cp(**kw):
+                    counter["n"] += 1
+                    pid = str(counter["n"])
+                    created_titles.append((kw.get("title"), kw.get("parent_id")))
+                    return {"id": pid, "title": kw.get("title", ""), "_links": {"webui": f"/spaces/TEST/pages/{pid}"}}
+
+                client.create_page.side_effect = _cp
+                client.create_database.side_effect = lambda **kw: {"id": "5099", "title": kw.get("title", ""), "_links": {"webui": "/spaces/TEST/database/5099"}}
+                client.get_page_by_id.return_value = {"id": "5001", "version": {"number": 1}}
+                client.update_page.side_effect = lambda **kw: {"id": kw["page_id"], "title": kw.get("title", ""), "_links": {"webui": f"/spaces/TEST/pages/{kw['page_id']}"}}
+
+                imp = ConfluenceImporter(
+                    url="https://example.atlassian.net/wiki",
+                    username="u@example.com",
+                    token="tok",
+                    space_key="TEST",
+                    page_workers=1,
+                    metadata_template="",
+                    individual_db_child_threshold=0,
+                    aggregate_row_subpages=True,
+                    registry_path=reg_path,
+                    only_unmigrated=True,
+                )
+                mapping = imp.import_tree(db)
+
+            # Row Bodyless was NOT created! Only Unmigrated Sub With DB (under details 4002) and Inner DB were created.
+            self.assertEqual(created_titles, [("Unmigrated Sub With DB", "4002")])
+            self.assertNotIn(row_bodyless_id, mapping)
+            self.assertIn(sub_new_id, mapping)
+
 
 if __name__ == "__main__":
     unittest.main()

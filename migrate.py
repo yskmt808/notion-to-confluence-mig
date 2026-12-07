@@ -24,6 +24,7 @@ import zipfile
 from src.extractor import (
     NotionExtractor,
     PageNode,
+    analyze_database_child_page_stats,
     count_migratable_nodes,
     find_subtree_node,
     find_subtree_with_parent,
@@ -46,6 +47,7 @@ from src.db_triage import (
     format_db_triage_table,
     load_db_triage_consolidations,
     load_db_triage_overrides,
+    resolve_db_migration_mode,
 )
 from src.cancellation import CancellationManager, MigrationCancelledException
 from src.telemetry import SanitizedTelemetry
@@ -158,15 +160,42 @@ def collect_tree_stats(
             if depth > stats["max_depth"]:
                 stats["max_depth"] = depth
         has_row_agg = False
+        if is_skipped and n.node_type == "database":
+            db_mode = resolve_db_migration_mode(
+                n,
+                individual_db_child_threshold=individual_db_child_threshold,
+                mode_overrides=db_mode_overrides,
+            )
+            db_stats = analyze_database_child_page_stats(n)
+            if db_mode in ("skip", "consolidate") or db_stats["skip_child_pages"]:
+                return
+            if db_mode == "aggregated":
+                for row_c in (n.children or []):
+                    r_norm = str(getattr(row_c, "id", "") or "").replace("-", "").lower()
+                    subpages_done = f"{r_norm}__subpages" in norm_skip_ids
+                    row_has_unmigrated_agg = False
+                    for sub in (getattr(row_c, "children", None) or []):
+                        if aggregate_row_subpages and is_aggregatable_row_subpage(sub, max_blocks=row_subpage_max_blocks):
+                            s_norm = str(getattr(sub, "id", "") or "").replace("-", "").lower()
+                            if not subpages_done and s_norm not in norm_skip_ids:
+                                stats["aggregated_row_subpages"] += _count_subtree_pages(sub)
+                                row_has_unmigrated_agg = True
+                        else:
+                            _traverse(sub, depth + 2)
+                    if row_has_unmigrated_agg:
+                        stats["row_subpage_agg_pages"] += 1
+                return
         for child in n.children:
             if (
-                not is_skipped
-                and aggregate_row_subpages
+                aggregate_row_subpages
                 and n.node_type == "database_row"
                 and is_aggregatable_row_subpage(child, max_blocks=row_subpage_max_blocks)
             ):
-                stats["aggregated_row_subpages"] += _count_subtree_pages(child)
-                has_row_agg = True
+                c_norm = str(getattr(child, "id", "") or "").replace("-", "").lower()
+                subpages_done = f"{nid_norm}__subpages" in norm_skip_ids
+                if not is_skipped or (not subpages_done and c_norm not in norm_skip_ids):
+                    stats["aggregated_row_subpages"] += _count_subtree_pages(child)
+                    has_row_agg = True
                 continue
             _traverse(child, depth + 1)
         if has_row_agg:
