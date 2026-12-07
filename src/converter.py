@@ -3244,6 +3244,13 @@ class NotionToConfluenceConverter:
         if back_links:
             parts.append(f'<p>{" ／ ".join(back_links)}</p>')
 
+        top_anchor_id = "row-subpages-top"
+        top_anchor_macro = (
+            f'<ac:structured-macro ac:name="anchor">'
+            f'<ac:parameter ac:name="">{top_anchor_id}</ac:parameter>'
+            f'</ac:structured-macro>'
+        )
+
         subpages = getattr(row_node, "_aggregated_subpages", None) or []
         if subpages:
             toc_items: List[str] = []
@@ -3254,9 +3261,18 @@ class NotionToConfluenceConverter:
                     f'<li><ac:link ac:anchor="{html.escape(sp_anchor)}">'
                     f'<ac:link-body>📄 {sp_lbl}</ac:link-body></ac:link></li>'
                 )
-            parts.append('<p><strong>📑 目次（集約子ページ一覧）</strong></p>')
+            parts.append(f'<p>{top_anchor_macro}<strong>📑 目次（集約子ページ一覧）</strong></p>')
             parts.append(f'<ul>{"".join(toc_items)}</ul>')
+        else:
+            parts.append(top_anchor_macro)
         parts.append("<hr />")
+
+        section_nav_items = [
+            f'⬆️ <ac:link ac:anchor="{top_anchor_id}"><ac:link-body>目次に戻る</ac:link-body></ac:link>'
+        ]
+        if back_links:
+            section_nav_items.append(back_links[0])
+        section_nav_html = f'<p style="color: #42526E; font-size: 13px;">{" ／ ".join(section_nav_items)}</p>'
 
         def _render_desc(gp: PageNode, target_list: List[str], level: int = 3) -> None:
             saved_id = self.current_node_id
@@ -3293,6 +3309,7 @@ class NotionToConfluenceConverter:
                     f'</ac:structured-macro>'
                 )
                 parts.append(f"<h2>{anchor_macro}📄 {html.escape(sp.title or '(無題)')}</h2>")
+                parts.append(section_nav_html)
                 has_body = False
                 if sp.blocks:
                     parts.append(self.blocks_to_storage_format(sp.blocks))

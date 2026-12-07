@@ -196,6 +196,9 @@ class TestConverterAggregatedRowSubpages(unittest.TestCase):
         self.assertIn('ri:content-title="Tasks - 詳細ページ一覧"', agg_html)
         self.assertIn('ac:anchor="row-row-5678"', agg_html)
         self.assertIn("?entryId=entry-99", agg_html)
+        self.assertIn('ac:anchor="row-subpages-top"', agg_html)
+        self.assertIn("目次に戻る", agg_html)
+        self.assertEqual(agg_html.count("レコードページへ戻る"), 2)
 
 
 class TestImporterAndVerifierRowSubpageAggregation(unittest.TestCase):
