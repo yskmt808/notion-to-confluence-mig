@@ -129,12 +129,15 @@ class TestStep1Cache(unittest.TestCase):
                     calls["extract"] += 1
                     return full_tree
 
+            enriched_targets = []
+
             class _FakeEnricher:
                 def __init__(self, token):
                     self.workspace_users = [{"id": "u1", "name": "Alice"}]
 
                 def enrich_tree(self, tree, dump_path=None):
                     calls["enrich"] += 1
+                    enriched_targets.append(tree.id)
                     return {"databases_enriched": 2, "properties_mapped": 5, "users_fetched": 1, "users_enriched": 3}
 
             ok_resp = type("Resp", (), {"ok": True, "status_code": 200, "text": "{}"})()
@@ -142,7 +145,17 @@ class TestStep1Cache(unittest.TestCase):
                  patch("migrate.NotionApiEnricher", _FakeEnricher), \
                  patch("requests.get", return_value=ok_resp), \
                  patch.dict("os.environ", {"NOTION_TOKEN": "secret_tok"}):
-                # Run 1: extracts ZIP and runs enrich_tree once
+                # Run 1: extracts ZIP, filters to sub-a, and enriches ONLY sub-a
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-a",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 1)
+                self.assertEqual(enriched_targets, ["sub-a"])
+
+                # Run 2: same --subtree-id sub-a hits scoped enriched cache -> neither extract_tree nor enrich_tree is called!
                 with patch.object(sys, "argv", [
                     "migrate.py", "--zip", str(zip_path), "--dry-run",
                     "--enrich-via-api", "--subtree-id", "sub-a",
@@ -151,14 +164,42 @@ class TestStep1Cache(unittest.TestCase):
                 self.assertEqual(calls["extract"], 1)
                 self.assertEqual(calls["enrich"], 1)
 
-                # Run 2: hits enriched cache -> neither extract_tree nor enrich_tree is called!
+                # Run 3: different --subtree-id sub-b reuses raw Step 1 cache (extract stays 1) and enriches ONLY sub-b
                 with patch.object(sys, "argv", [
                     "migrate.py", "--zip", str(zip_path), "--dry-run",
                     "--enrich-via-api", "--subtree-id", "sub-b",
                 ]):
                     migrate.main()
                 self.assertEqual(calls["extract"], 1)
-                self.assertEqual(calls["enrich"], 1)
+                self.assertEqual(calls["enrich"], 2)
+                self.assertEqual(enriched_targets, ["sub-a", "sub-b"])
+
+                # Run 4: same --subtree-id sub-b hits sub-b's scoped enriched cache
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-b",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 2)
+
+                # Run 5: full-workspace --enrich-via-api enriches full tree and satisfies any subsequent --subtree-id
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 3)
+                self.assertEqual(enriched_targets[-1], "root-000")
+
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-a",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 3)
 
     def test_plan_tree_shares_step1_cache_with_migrate(self):
         import migrate
