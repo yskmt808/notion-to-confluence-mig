@@ -617,12 +617,13 @@ class TestTreePlanner(unittest.TestCase):
         md = build_summary_markdown([root], rows, source_label="Test")
         sec3 = md.split("## 3. 移行単位候補")[1].split("## 4.")[0] if "## 4." in md else md.split("## 3. 移行単位候補")[1]
 
-        # 部署A (子ページ18 > 10) -> 大型PJ (子ページ11 > 10) -> 仕様1..11 までブレイクダウンされる
+        # 部署A (子ページ18 > 10) -> 大型PJ [L2] (子ページ11 > 10) -> 配下11件は子無しページ集約 [L3]
         self.assertIn("| 部署A |", sec3)
-        self.assertIn("| └─ 大型PJ |", sec3)
-        self.assertIn("| 　└─ 仕様1 |", sec3)
+        self.assertIn("| [L2] └─ 大型PJ |", sec3)
+        self.assertIn("| 　[L3] └─ (子ページ無しページ集約: 11件) | 11 | 11 |", sec3)
+        self.assertNotIn("仕様1", sec3)
         # 議事録 (子ページ5 <= 10) と 部署B (子ページ3 <= 10) はそれ以上展開されない
-        self.assertIn("| └─ 議事録 |", sec3)
+        self.assertIn("| [L2] └─ 議事録 |", sec3)
         self.assertNotIn("会議1", sec3)
         self.assertIn("| 部署B |", sec3)
         self.assertNotIn("資料1", sec3)

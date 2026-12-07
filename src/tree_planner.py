@@ -942,22 +942,40 @@ def build_summary_markdown(
 
     def _append_breakdown_rows(nodes_to_show: List[PlanTreeNode], indent_level: int = 0) -> None:
         scored = []
+        leaf_pages: List[Tuple[PlanTreeNode, Dict[str, Any]]] = []
         for nd in nodes_to_show:
             if nd.node_type == "database_row":
                 continue
             st = _subtree_stats(nd)
-            scored.append((nd, st))
+            non_row_children = [c for c in (nd.children or []) if c.node_type != "database_row"]
+            if indent_level >= 1 and nd.node_type == "page" and not non_row_children:
+                leaf_pages.append((nd, st))
+            else:
+                scored.append((nd, st, non_row_children))
+
         scored.sort(key=lambda x: (-x[1]["total"], x[0].title))
-        for nd, st in scored:
+        for nd, st, non_row_children in scored:
             latest_short = st["latest"][:10] if st["latest"] else "-"
-            prefix = "" if indent_level == 0 else ("　" * (indent_level - 1) + "└─ ")
+            if indent_level == 0:
+                prefix = ""
+            else:
+                prefix = ("　" * (indent_level - 1)) + f"[L{indent_level + 1}] └─ "
             lines.append(
                 f"| {prefix}{nd.title} | {st['total']} | {st['pages']} | {st['dbs']} | {st['rows']} | {latest_short} |"
             )
             child_pages_count = st["pages"] - (1 if nd.node_type == "page" else 0)
-            non_row_children = [c for c in (nd.children or []) if c.node_type != "database_row"]
             if child_pages_count > 10 and non_row_children:
                 _append_breakdown_rows(non_row_children, indent_level + 1)
+
+        if leaf_pages:
+            leaf_total = sum(st["total"] for _, st in leaf_pages)
+            leaf_pages_cnt = sum(st["pages"] for _, st in leaf_pages)
+            leaf_latest = max((st["latest"] for _, st in leaf_pages), default="")
+            leaf_latest_short = leaf_latest[:10] if leaf_latest else "-"
+            leaf_prefix = ("　" * (indent_level - 1)) + f"[L{indent_level + 1}] └─ "
+            lines.append(
+                f"| {leaf_prefix}(子ページ無しページ集約: {len(leaf_pages)}件) | {leaf_total} | {leaf_pages_cnt} | 0 | 0 | {leaf_latest_short} |"
+            )
 
     if roots:
         if len(roots) == 1:
