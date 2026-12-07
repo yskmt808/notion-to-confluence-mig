@@ -553,6 +553,80 @@ class TestTreePlanner(unittest.TestCase):
                 csv_rows = list(csv.DictReader(f))
             self.assertEqual([r["title"] for r in csv_rows], ["グローバルDB"])
 
+    def test_csv_attachment_in_html_and_underscore_uuid_csv_are_not_treated_as_db(self):
+        """HTML内で添付リンクとして参照されたCSVや、アンダースコア+32桁ハッシュのCSV添付ファイルがDB定義と判定されないこと"""
+        root_id = "11111111111111111111111111111111"
+        real_db_id = "22222222222222222222222222222222"
+        att_hash = "33333333333333333333333333333333"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = os.path.join(tmpdir, "att_csv_distinction.zip")
+            out_default = os.path.join(tmpdir, "out_default")
+            out_fast = os.path.join(tmpdir, "out_fast")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr(
+                    f"Root {root_id}.html",
+                    f'<html><head><title>Root</title></head><body><article><div class="page-body">'
+                    f'<figure><a href="Root/%E6%B7%BB%E4%BB%98%E3%83%87%E3%83%BC%E3%82%BF.csv">添付データ.csv</a></figure>'
+                    f'<figure><a href="Root/export_{att_hash}.csv">export_{att_hash}.csv</a></figure>'
+                    f'</div></article></body></html>',
+                )
+                zf.writestr("Root/添付データ.csv", "a,b\n1,2\n")
+                zf.writestr(f"Root/export_{att_hash}.csv", "x,y\n3,4\n")
+                zf.writestr(f"Root/案件DB {real_db_id}.csv", "名前\nRow1\n")
+
+            self.assertEqual(plan_tree.main(["--zip", zip_path, "--output-dir", out_default]), 0)
+            with open(os.path.join(out_default, "pages.csv"), "r", encoding="utf-8-sig") as f:
+                default_rows = list(csv.DictReader(f))
+            db_titles_default = [r["title"] for r in default_rows if r["node_type"] == "database"]
+            self.assertEqual(db_titles_default, ["案件DB"])
+
+            self.assertEqual(plan_tree.main(["--zip", zip_path, "--fast-tree", "--output-dir", out_fast]), 0)
+            with open(os.path.join(out_fast, "pages.csv"), "r", encoding="utf-8-sig") as f:
+                fast_rows = list(csv.DictReader(f))
+            db_titles_fast = [r["title"] for r in fast_rows if r["node_type"] == "database"]
+            self.assertEqual(db_titles_fast, ["案件DB"])
+
+    def test_summary_markdown_breaks_down_hierarchy_until_child_pages_10_or_less(self):
+        """移行単位候補一覧が子ページ数10以下になるまで階層ブレイクダウンされること"""
+        from src.tree_planner import PlanTreeNode
+        root = PlanTreeNode(node_id="r", parent_id="", node_type="page", title="WorkspaceRoot")
+        dept_big = PlanTreeNode(node_id="d1", parent_id="r", node_type="page", title="部署A")
+        proj_big = PlanTreeNode(node_id="p1", parent_id="d1", node_type="page", title="大型PJ")
+        # 大型PJ配下に11ページ (10超なのでブレイクダウンされる)
+        proj_big.children = [
+            PlanTreeNode(node_id=f"leaf-{i}", parent_id="p1", node_type="page", title=f"仕様{i}")
+            for i in range(1, 12)
+        ]
+        # 部署A直下のもう1つの子ページ (子ページ5件 <= 10 なのでその配下は展開されない)
+        minutes = PlanTreeNode(node_id="m1", parent_id="d1", node_type="page", title="議事録")
+        minutes.children = [
+            PlanTreeNode(node_id=f"min-{i}", parent_id="m1", node_type="page", title=f"会議{i}")
+            for i in range(1, 6)
+        ]
+        dept_big.children = [proj_big, minutes]
+
+        dept_small = PlanTreeNode(node_id="d2", parent_id="r", node_type="page", title="部署B")
+        dept_small.children = [
+            PlanTreeNode(node_id=f"b-{i}", parent_id="d2", node_type="page", title=f"資料{i}")
+            for i in range(1, 4)
+        ]
+        root.children = [dept_big, dept_small]
+
+        rows = flatten_plan_trees([root], include_db_rows=False)
+        md = build_summary_markdown([root], rows, source_label="Test")
+        sec3 = md.split("## 3. 移行単位候補")[1].split("## 4.")[0] if "## 4." in md else md.split("## 3. 移行単位候補")[1]
+
+        # 部署A (子ページ18 > 10) -> 大型PJ (子ページ11 > 10) -> 仕様1..11 までブレイクダウンされる
+        self.assertIn("| 部署A |", sec3)
+        self.assertIn("| └─ 大型PJ |", sec3)
+        self.assertIn("| 　└─ 仕様1 |", sec3)
+        # 議事録 (子ページ5 <= 10) と 部署B (子ページ3 <= 10) はそれ以上展開されない
+        self.assertIn("| └─ 議事録 |", sec3)
+        self.assertNotIn("会議1", sec3)
+        self.assertIn("| 部署B |", sec3)
+        self.assertNotIn("資料1", sec3)
+
 
 if __name__ == "__main__":
     unittest.main()

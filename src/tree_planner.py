@@ -904,16 +904,75 @@ def build_summary_markdown(
 
     lines.extend([
         "",
-        "## 3. 移行単位候補（第1階層 `level_1` 別）",
+        "## 3. 移行単位候補（第1階層 `level_1` 別・子ページ数10以下まで階層ブレイクダウン）",
         "",
-        "| level_1 | 総ノード数 | ページ | DB | DB行 | 最終更新 |",
+        "| level_1 / 内訳階層 | 総ノード数 | ページ | DB | DB行 | 最終更新 |",
         "| :--- | ---: | ---: | ---: | ---: | :--- |",
     ])
-    for l1, st in sorted(level1_stats.items(), key=lambda x: (-x[1]["total"], x[0])):
-        latest_short = st["latest"][:10] if st["latest"] else "-"
-        lines.append(
-            f"| {l1} | {st['total']} | {st['pages']} | {st['dbs']} | {st['rows']} | {latest_short} |"
-        )
+
+    def _subtree_stats(n: PlanTreeNode) -> Dict[str, Any]:
+        st = {"total": 1, "pages": 0, "dbs": 0, "rows": 0, "latest": n.last_edited_time or ""}
+        if n.node_type == "page":
+            st["pages"] += 1
+        elif n.node_type == "database":
+            st["dbs"] += 1
+            st["rows"] += int(n.db_row_count or 0)
+        elif n.node_type == "database_row":
+            st["rows"] += 1
+        for c in (n.children or []):
+            if n.node_type == "database" and c.node_type == "database_row":
+                # database_row の集計は総ノード数・ページ・DBには含め、DB行実数は db_row_count 優先（既に加算済みでなければ）
+                cst = _subtree_stats(c)
+                st["total"] += cst["total"]
+                st["pages"] += cst["pages"]
+                st["dbs"] += cst["dbs"]
+                if not n.db_row_count:
+                    st["rows"] += cst["rows"]
+                if cst["latest"] > st["latest"]:
+                    st["latest"] = cst["latest"]
+            else:
+                cst = _subtree_stats(c)
+                st["total"] += cst["total"]
+                st["pages"] += cst["pages"]
+                st["dbs"] += cst["dbs"]
+                st["rows"] += cst["rows"]
+                if cst["latest"] > st["latest"]:
+                    st["latest"] = cst["latest"]
+        return st
+
+    def _append_breakdown_rows(nodes_to_show: List[PlanTreeNode], indent_level: int = 0) -> None:
+        scored = []
+        for nd in nodes_to_show:
+            if nd.node_type == "database_row":
+                continue
+            st = _subtree_stats(nd)
+            scored.append((nd, st))
+        scored.sort(key=lambda x: (-x[1]["total"], x[0].title))
+        for nd, st in scored:
+            latest_short = st["latest"][:10] if st["latest"] else "-"
+            prefix = "" if indent_level == 0 else ("　" * (indent_level - 1) + "└─ ")
+            lines.append(
+                f"| {prefix}{nd.title} | {st['total']} | {st['pages']} | {st['dbs']} | {st['rows']} | {latest_short} |"
+            )
+            child_pages_count = st["pages"] - (1 if nd.node_type == "page" else 0)
+            non_row_children = [c for c in (nd.children or []) if c.node_type != "database_row"]
+            if child_pages_count > 10 and non_row_children:
+                _append_breakdown_rows(non_row_children, indent_level + 1)
+
+    if roots:
+        if len(roots) == 1:
+            top_nodes = [c for c in (roots[0].children or []) if c.node_type != "database_row"]
+            if not top_nodes:
+                top_nodes = roots
+        else:
+            top_nodes = roots
+        _append_breakdown_rows(top_nodes, indent_level=0)
+    else:
+        for l1, st in sorted(level1_stats.items(), key=lambda x: (-x[1]["total"], x[0])):
+            latest_short = st["latest"][:10] if st["latest"] else "-"
+            lines.append(
+                f"| {l1} | {st['total']} | {st['pages']} | {st['dbs']} | {st['rows']} | {latest_short} |"
+            )
 
     if db_list:
         lines.extend([
@@ -940,7 +999,7 @@ def export_summary_markdown(summary_md: str, output_path: str) -> str:
 
 
 _ZIP_UUID_SUFFIX_RE = re.compile(r"\s+([0-9a-fA-F]{32})$")
-_NOTION_DB_CSV_SUFFIX_RE = re.compile(r"(?:^|[\s_-])([0-9a-fA-F]{32})(?:_all)?$", re.IGNORECASE)
+_NOTION_DB_CSV_SUFFIX_RE = re.compile(r"\s+([0-9a-fA-F]{32})(?:_all)?$", re.IGNORECASE)
 
 
 def _is_notion_db_csv_filename(path: str) -> bool:

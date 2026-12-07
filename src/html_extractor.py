@@ -717,6 +717,18 @@ class HtmlZipExtractor:
                 if f.startswith(sub_dir) and f != parent_html_file and len(f[len(sub_dir):].split("/")) == 1
             ]
 
+        # 親HTML内で添付リンクとして参照されている .csv ファイル名を収集（UUID無し添付CSVをDBと誤認しないため）
+        attached_csv_names: Set[str] = set()
+        try:
+            parent_raw = zf.read(parent_html_file).decode("utf-8", errors="replace")
+            for m_href in re.finditer(r'(?:href|src)=["\']([^"\']+\.csv(?:\?[^"\']*)?)["\']', parent_raw, re.IGNORECASE):
+                href_clean = urllib.parse.unquote(m_href.group(1).split("?", 1)[0].split("#", 1)[0])
+                b_csv = os.path.basename(href_clean)
+                if b_csv:
+                    attached_csv_names.add(b_csv)
+        except Exception:
+            pass
+
         # .html ファイルを優先して処理し、同一DBに対する単独CSVノードの重複生成を防止する
         sorted_dir_children = sorted(dir_children, key=lambda x: (0 if x.endswith(".html") else 1, x))
         processed_bases = set()
@@ -736,6 +748,11 @@ class HtmlZipExtractor:
                     if getattr(child_node, "id", None):
                         processed_uuids.add(normalize_id(child_node.id))
                 elif f.endswith(".csv"):
+                    # 親HTMLから添付リンクとして参照されており、かつNotion DB用の32桁UUIDを持たないCSVは添付ファイル扱い
+                    csv_basename = os.path.basename(urllib.parse.unquote(f))
+                    has_space_uuid = bool(re.search(r"\s+[0-9a-fA-F]{32}(?:_all)?\.csv$", csv_basename, re.IGNORECASE))
+                    if not has_space_uuid and csv_basename in attached_csv_names:
+                        continue
                     # 対応するHTMLが存在しない単独CSVデータベースの場合
                     already_processed = base_f in processed_bases or (f_norm_id and f_norm_id in processed_uuids)
                     if not already_processed:
