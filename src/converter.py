@@ -2435,6 +2435,33 @@ class NotionToConfluenceConverter:
         parsed_d = _parse_date_string(s_val)
         return parsed_d if parsed_d else s_val.split("T")[0]
 
+    def _split_csv_users(self, prop: Any) -> Tuple[str, str]:
+        """people/created_by/last_edited_by プロパティから (解決済みaccountIdパイプ結合, 未解決ユーザー表示名カンマ結合) を返す。"""
+        if not isinstance(prop, dict):
+            return "", ""
+        p_type = prop.get("type", "")
+        if p_type not in ("people", "created_by", "last_edited_by"):
+            return "", ""
+        users = prop.get("users") or ([prop[p_type]] if isinstance(prop.get(p_type), dict) and prop[p_type] else [])
+        acc_ids: List[str] = []
+        unresolved_names: List[str] = []
+        has_mapper = bool(self.user_mapper and getattr(self.user_mapper, "mappings", None))
+        for u in users:
+            if not isinstance(u, dict):
+                continue
+            u_id = u.get("id")
+            u_name = u.get("name")
+            u_email = u.get("person", {}).get("email") if isinstance(u.get("person"), dict) else None
+            if has_mapper:
+                m = self.user_mapper.resolve_user(user_id=u_id, email=u_email, name=u_name)
+                if m and m.is_resolved():
+                    acc_ids.append(m.confluence_account_id)
+                    continue
+            label = (u_name or u_email or u_id or "").strip()
+            if label:
+                unresolved_names.append(label)
+        return "|".join(acc_ids), ", ".join(unresolved_names)
+
     def _format_prop_for_csv(
         self,
         prop: Any,
@@ -2523,20 +2550,10 @@ class NotionToConfluenceConverter:
             val = prop.get("value") if prop.get("value") is not None else prop.get("number")
             return self._normalize_number_for_csv(val)
         elif p_type in ("people", "created_by", "last_edited_by"):
-            users = prop.get("users") or ([prop[p_type]] if isinstance(prop.get(p_type), dict) and prop[p_type] else [])
-            if self.user_mapper and self.user_mapper.mappings:
-                acc_ids = []
-                for u in users:
-                    u_id = u.get("id")
-                    u_name = u.get("name")
-                    u_email = u.get("person", {}).get("email") if isinstance(u.get("person"), dict) else None
-                    m = self.user_mapper.resolve_user(user_id=u_id, email=u_email, name=u_name)
-                    if m and m.is_resolved():
-                        acc_ids.append(m.confluence_account_id)
-                if acc_ids:
-                    return "|".join(acc_ids)
-            names = [u.get("name") for u in users if u.get("name")]
-            return ", ".join(names) if names else ""
+            resolved_str, unresolved_str = self._split_csv_users(prop)
+            if self.user_mapper and getattr(self.user_mapper, "mappings", None):
+                return resolved_str
+            return unresolved_str
         elif p_type == "relation":
             relations = prop.get("relations") or prop.get("relation") or []
             titles = []
@@ -2752,6 +2769,37 @@ class NotionToConfluenceConverter:
                 fields.append((clean_p_name, conf_type, cfg))
                 prop_pairs.append((clean_p_name, p_name))
 
+        # user型カラムに未解決ユーザーが含まれる場合、元のカラム名をprefixにした退避用text列を追加
+        expanded_fields: List[Tuple[str, str, str]] = [fields[0]]
+        prop_entries: List[Tuple[str, str, str]] = []
+        for (clean_p_name, conf_type, cfg), (_, raw_p_name) in zip(fields[1:], prop_pairs):
+            if conf_type == "user":
+                expanded_fields.append((clean_p_name, conf_type, cfg))
+                prop_entries.append((clean_p_name, raw_p_name, "user"))
+                has_unresolved = False
+                for child in getattr(db_node, "children", []) or []:
+                    prop = child.properties.get(raw_p_name)
+                    if prop is None and clean_p_name != raw_p_name:
+                        prop = child.properties.get(clean_p_name)
+                    _, unresolved_str = self._split_csv_users(prop)
+                    if unresolved_str:
+                        has_unresolved = True
+                        break
+                if has_unresolved:
+                    fb_base = f"{clean_p_name} (未解決ユーザー)"
+                    fb_col_name = fb_base
+                    suffix_idx = 2
+                    while fb_col_name.lower() in seen_field_names:
+                        fb_col_name = f"{fb_base}_{suffix_idx}"
+                        suffix_idx += 1
+                    seen_field_names.add(fb_col_name.lower())
+                    expanded_fields.append((fb_col_name, "text", ""))
+                    prop_entries.append((fb_col_name, raw_p_name, "user_unresolved"))
+            else:
+                expanded_fields.append((clean_p_name, conf_type, cfg))
+                prop_entries.append((clean_p_name, raw_p_name, "normal"))
+        fields = expanded_fields
+
         field_type_map = {f_name: f_type for f_name, f_type, _ in fields}
 
         hidden_link_col_name: Optional[str] = None
@@ -2842,12 +2890,17 @@ class NotionToConfluenceConverter:
             if hidden_link_col_name:
                 row_cells.append(self._escape_csv_cell(safe_link_val))
 
-            for clean_p_name, raw_p_name in prop_pairs:
+            for clean_p_name, raw_p_name, col_role in prop_entries:
                 prop = child.properties.get(raw_p_name)
                 if prop is None and clean_p_name != raw_p_name:
                     prop = child.properties.get(clean_p_name)
-                preserve_time = field_type_map.get(clean_p_name) == "text"
-                val_str = self._format_prop_for_csv(prop, clean_p_name, child.title, preserve_time=preserve_time)
+                if col_role == "user":
+                    val_str, _ = self._split_csv_users(prop)
+                elif col_role == "user_unresolved":
+                    _, val_str = self._split_csv_users(prop)
+                else:
+                    preserve_time = field_type_map.get(clean_p_name) == "text"
+                    val_str = self._format_prop_for_csv(prop, clean_p_name, child.title, preserve_time=preserve_time)
                 row_cells.append(self._escape_csv_cell(val_str))
 
             data_lines.append(",".join(row_cells))
