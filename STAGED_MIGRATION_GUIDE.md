@@ -9,7 +9,7 @@
 | オプション | 役割 |
 | :--- | :--- |
 | `--zip <PATH>` / `--zip-dir <DIR>` | 移行対象の Notion HTML エクスポート ZIP（またはディレクトリ）を指定 |
-| `--subtree-id <ID_OR_TITLE>` | ZIP 内の特定ページ／DB（Notion UUID または一意なタイトル）をルートとしてサブツリーを抽出 |
+| `--subtree-id <ID_OR_TITLE ...>` | ZIP 内の特定ページ／DB（Notion UUID または一意なタイトル）をルートとしてサブツリーを抽出（**複数指定可**：スペース区切り・カンマ区切り・複数回指定に対応） |
 | `--exclude-child-subtrees` | 指定したルートノード本体と**直下の末端ページ（子を持たずDBでもないページ）**をまとめて移行し、配下の子サブツリーおよびDBのみを除外（初回実行用） |
 | `--only-unmigrated` | `--registry` 等に記録済みの移行済みノードをスキップし、**未移行の残り要素のみを一括移行** |
 | `--confluence-parent-id <CONF_ID>` | Confluence 上の親ページ ID を指定（**省略時は ZIP 上の親ノードから `--registry` または Confluence タイトル一致で自動設定**） |
@@ -129,6 +129,30 @@ print(reg["nodes"]["00001111222233334444555566667777"]["confluence_id"])
 
 > [!TIP]
 > さらに細かい単位（第2階層の特定ページ配下など）に分割したい場合も、親となる Confluence ページの ID を `--confluence-parent-id` に指定すれば同じ手順で入れ子配置できます。
+
+### 複数のサブツリーを 1 回のコマンドでまとめて移行する
+
+`--subtree-id` には複数の ID／タイトルを同時に指定できます（スペース区切り・カンマ区切り・オプションの複数回指定のいずれにも対応）。
+
+```bash
+# スペース区切りで複数指定
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --subtree-id aaaa1111222233334444555566667777 bbbb1111222233334444555566667777 \
+  --aggregate-row-subpages \
+  --registry reports/registry.json
+
+# カンマ区切りや複数回指定も可能
+.venv/bin/python migrate.py \
+  --zip export.zip \
+  --subtree-id aaaa1111222233334444555566667777,bbbb1111222233334444555566667777 \
+  --registry reports/registry.json
+```
+
+- 仮想コンテナページは Confluence 上に作成されず、各サブツリーのルートがそれぞれの ZIP 上の親ノード（または `--confluence-parent-id`）配下へ直接作成されます。
+- 指定した ID 同士に親子関係（片方がもう片方の配下）がある場合は自動で親側へ統合され、重複移行を防ぎます。
+- 複数サブツリー間の相互リンク・リレーションも同一の Pass 2 で一括解決されます。
+- `--enrich-via-api` を併用した場合、API 補完対象も `--subtree-id`（および `--exclude-child-subtrees`）で絞られた範囲のみに限定され、スコープ別の API 補完キャッシュ（`.notion_mig_step1_enriched_cache_*.pkl`）も自動で再利用されます。
 
 ### 残りの未移行要素をすべて一括移行したい場合（`--only-unmigrated`）
 

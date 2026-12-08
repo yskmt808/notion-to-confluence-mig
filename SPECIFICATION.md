@@ -240,6 +240,10 @@ Notionのブロック構造とConfluence Storage Format（XHTML）の完全対�
 * **DBレコード子ページ配下のDB・子ページ抽出とDBタイトル正規化**:
   - DB行子ページ配下のサブフォルダに定義されたインラインDB（`.csv`）や子ページも再帰抽出し、`db_csv_map` を伝播して参照解決。
   - Notionエクスポート時のファイル名置換に合わせて、OS禁止文字に加えてピリオド（`.` / `．`）も空白に正規化してDB名を照合（`normalize_db_title`）。
+* **DBレコード子ページの折りたたみ集約 (`--aggregate-row-subpages`)**:
+  - レコード直下の小規模な子ページサブツリー（`--row-subpage-max-blocks` 以下、かつ配下に DB 定義を含まないもの）を独立ページ化せず、親レコード本文／集約詳細ページセクション内へ折りたたみ表示（`expand` マクロ）として統合可能。
+* **DB `user` 型カラムにおける未解決ユーザーの退避仕様**:
+  - `--user-mapping` が有効な状態で `people` / `created_by` / `last_edited_by` 列に Confluence 上のアカウント ID が解決できないユーザーが含まれる場合、`user` 型カラム本体には解決済み `accountId` のみ（全員未解決の行は空文字）を出力し、直後に `<元のカラム名> (未解決ユーザー)` の `text` 型カラムを自動追加して未解決ユーザーの表示名を保持する。
 
 ### 3.5 プラットフォーム差分の近似対応と制限事項 (Parity Limitations)
 
@@ -306,6 +310,10 @@ flowchart LR
 
 ### 4.6 DB属性・ビュー補完仕様
 * **API Enrichment モード (`--enrich-via-api`)**: HTMLエクスポートから高速解析したツリーに対し、Notion API (`databases.retrieve`, `Views API`) をピンポイントで呼び出してDBプロパティ型スキーマとビュー属性を完全補完。
+  - `--subtree-id` や `--exclude-child-subtrees` が併用された場合は、先に該当範囲の抽出・枝刈りを行ってから `NotionApiEnricher.enrich_tree()` を実行し、対象外ブランチ・DB への Notion API コールをスキップする。また処理ログ行頭には `[index/total]` の進捗を付与する。
+* **Step 1 解析キャッシュ / API 補完キャッシュ (`src/step1_cache.py`)**:
+  - ZIP の絶対パス・サイズ・更新時刻（ns）を指紋として生ツリー（`.notion_mig_step1_cache_<hash>.pkl`、`plan_tree.py` フルパースモードと共用）および API 補完済みツリー（`.notion_mig_step1_enriched_cache_<hash>[_<scope>].pkl`）を自動キャッシュする。
+  - `--subtree-id` および `--exclude-child-subtrees` 指定時はスコープ別キーで補完キャッシュを管理し、全体キャッシュがある場合はそのまま流用、枝刈り済みキャッシュは未枝刈り実行では再利用しない。
 * **Worksheet モード (`--export-worksheet`, `--import-worksheet`)**: 完全オフライン閉域環境向けに、推測された全DBカラム・ビュー定義をExcel編集可能なCSV/JSONシートとして出力・人間が修正・再読込して反映。
 
 ---
@@ -377,7 +385,19 @@ python migrate.py --zip export.zip --show-all-pages
 | `--show-external-warnings` | なし | `False` | `--dry-run` 時に外部参照（ZIP未収録ページリンク）警告のページ別詳細を表示（デフォルトは件数のみ）。 |
 | `--no-verify` | なし | `False` | 移行後のテキストベース自動整合性検証（Step 3）をスキップ。 |
 | `--verify-only` | なし | `False` | 移行処理（Step 2）を実行せず、チェックポイントに基づいてStep 3の整合性検証のみを実行。 |
-| `--enrich-via-api` | なし | `False` | Notion APIを併用してDBプロパティスキーマ・ビュー設定を高精度補完。 |
+| `--enrich-via-api` | なし | `False` | Notion APIを併用してDBプロパティスキーマ・ビュー設定を高精度補完（`--subtree-id` / `--exclude-child-subtrees` 指定時は対象範囲のみ補完）。 |
+| `--subtree-id` | `<id_or_title ...>` | `None` | ZIPモードで特定ノード（Notion IDまたは一意なタイトル）をルートとしてサブツリーを抽出・移行（スペース区切り・カンマ区切り・複数回指定に対応）。 |
+| `--exclude-child-subtrees`, `--root-and-leaves` | なし | `False` | ルート本体と直下の末端ページのみを移行し、配下の子サブツリーおよびDBを除外（段階的移行の初回用）。 |
+| `--only-unmigrated`, `--skip-migrated` | なし | `False` | `--registry` 等に記録済みの移行済みノードをスキップし、未移行の残りノード／サブツリーのみを一括移行。 |
+| `--rollback-subtree` | `<id_or_title>` | `None` | 指定サブツリーの移行を取り消し、Confluence上の作成済みページ/DBを削除して残存ページの参照を未展開ブロックへ戻す（`--registry` 必須）。 |
+| `--aggregate-row-subpages` | なし | `False` | DBレコード配下の小規模子ページ（DB定義なし）を親レコード／集約詳細ページ内へ折りたたみ集約。 |
+| `--row-subpage-max-blocks` | `<int>` | `50` | `--aggregate-row-subpages` で集約対象とするレコード子ページサブツリーの最大ブロック数。 |
+| `--registry` | `<path>` | `None` | 双方向移行レジストリJSONの読込・追記保存パス（分割移行間の相互リンク・過去ページ事後更新・進捗管理）。 |
+| `--link-registry` | `<path ...>` | `None` | 参照専用の過去移行結果JSON（複数指定可）。 |
+| `--fallback-db-view-table` | なし | `False` | 未移行の外部DBビューをプレースホルダーではなく標準テーブルとして出力。 |
+| `--step1-cache` | `<path>` | 自動 | Step 1（ZIP解析／API補完）キャッシュの読み書き先パス。 |
+| `--no-step1-cache` | なし | `False` | Step 1 キャッシュの読み書きを無効化。 |
+| `--refresh-step1-cache` | なし | `False` | 既存の Step 1 キャッシュを無視して再解析し上書き更新。 |
 | `--export-worksheet` | `[path]` | `None` | DBカラム型・ビュー設定の人間確認用ワークシート（CSV/JSON）を出力。 |
 | `--import-worksheet` | `<path>` | `None` | 人間が承認・修正したワークシートを読み込んでConfluenceへ反映。 |
 | `--external-mapping`, `--import-mapping` | `<path...>` | `None` | 先行移行の結果ファイル（`migration_result.json` 等）を読み込み、分割移行を跨ぐ参照を事前解決。 |
@@ -403,7 +423,7 @@ python migrate.py --zip export.zip --show-all-pages
 ### 7.1 10,000行超の大規模DB実用性検証とフォールバック（未実装）
 - Confluence Databasesのブラウザ描画性能・検索インデックス負荷の限界値を実測し、閾値を超える場合の自動分割DBプロビジョニング仕様の策定。
 
-### 7.2 複数回実行（分割移行）を跨ぐリンク・DBビュー連結および未解決参照の事後自動更新仕様（順方向 `--external-mapping` 実装済 / 双方向レジストリ未実装）
+### 7.2 複数回実行（分割移行）を跨ぐリンク・DBビュー連結および未解決参照の事後自動更新仕様（`--external-mapping` / 双方向 `--registry` 実装済）
 
 複数のHTMLエクスポートZIPや異なるページツリーを別々のスクリプト実行で段階的に移行する場合に、実行を跨いでページ間リンク・DBリレーション・DBビュー（リンクドデータベース）を相互連結するための仕様です。
 

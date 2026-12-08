@@ -98,6 +98,9 @@ Notion ワークスペース（または特定のルートページ配下）の�
 | `--fast-tree` | `False` | (`--zip` / `--zip-dir` 時) HTML 本文パースをスキップし、ZIP パス階層・`<title>`・CSV 行数のみから高速に `pages.csv` / `summary.md` を生成 |
 | `--exclude-ids <UUID ...>` | `[]` | 分析・ツリー出力から除外するページ/DB の Notion UUID（配下サブツリーも除外） |
 | `--exclude-file <PATH>` | なし | 除外対象の Notion UUID を 1 行 1 件で記載したファイルパス（`#` コメント可） |
+| `--step1-cache <PATH>` | 自動（ZIP同ディレクトリ） | (`--zip` / `--zip-dir` フルパース時) `migrate.py` と共通の Step 1 解析キャッシュの読み書き先 |
+| `--no-step1-cache` | `False` | Step 1 解析キャッシュの読み書きを無効化 |
+| `--refresh-step1-cache` | `False` | 既存の Step 1 解析キャッシュを無視し、ZIP から再解析して上書き更新 |
 | `-v`, `--verbose` | `False` | デバッグ用の詳細ログを出力する |
 
 ---
@@ -133,10 +136,11 @@ Excel や Google スプレッドシートのオートフィルタ・ピボット
 
 コンソールにも同じ内容が出力されます。
 
-1. **全体統計**: 出力ノード総数、種別ごとの件数（`page` / `database` / `database_row` 実数）、アーカイブ数、最大階層深さ
+1. **全体統計**: 出力ノード総数、種別ごとの件数（`page` / `database` / `database_row` 実数）、アーカイブ数、最大階層深さ（ZIP モード時は全ファイル数・全ファイル容量合計・添付ファイル数/容量合計も出力）
 2. **階層深さ別分布**: `depth` ごとのノード数
 3. **移行単位候補（第1階層 `level_1` 別）**: 総ノード数降順での `level_1` 配下の内訳（ページ数・DB数・DB行数・最終更新日）
 4. **データベース一覧（行数降順 Top 20）**: 行数が多い大規模 DB のリスト（`db_triage` 検討用）
+5. **添付ファイルサイズ Top 20**（ZIP モード時）: `.html` と Notion DB `.csv` を除いた添付・その他ファイルのサイズ降順上位 20 件（`--stats-only` の `zip_stats.md` にも同様の Top 20 と添付合計サイズを出力）
 
 ---
 
