@@ -2319,6 +2319,7 @@ def main():
             space_key=conf_space or "",
             parent_node=rb_parent,
             dry_run=args.dry_run,
+            checkpoint_path=getattr(args, "checkpoint", None),
         )
         mode_lbl = "DRY RUN" if args.dry_run else "完了"
         print(f"🧹 サブツリー移行取り消し ({mode_lbl}): [{rb_target.title}] (ID: {rb_target.id})")

@@ -9,8 +9,11 @@ from __future__ import annotations
 import datetime
 import hashlib
 import html
+import json
 import logging
+import os
 import re
+import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.converter import NotionToConfluenceConverter
@@ -63,7 +66,8 @@ def _collect_rollback_targets(
         if not cid:
             return
         ntype = str(info.get("node_type") or "page")
-        is_db = ntype == "database"
+        url_str = str(info.get("url") or "")
+        is_db = ntype == "database" and not ("/pages/" in url_str and "/database/" not in url_str)
         dedup_key = ("database" if is_db else "page", cid)
         if dedup_key in seen_conf:
             return
@@ -199,23 +203,55 @@ def rollback_subtree_migration(
     space_key: str,
     parent_node: Optional[Any] = None,
     dry_run: bool = False,
+    checkpoint_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     指定サブツリーの移行を取り消す:
     1) delete_client (nonscope トークン) で Confluence 上の対象ページ/DBを削除
     2) 残存ページ上の解決済みリンク/DBビューを未展開マーカー付きプレースホルダーへ戻す
     3) registry.json から削除ノードを除き、resolved_references を unresolved_references へ戻す
+       （中断等で registry 未反映の Pass 1 完了ノードがある場合は checkpoint_path からも補完する）
     """
     reg_data = load_registry_file(registry_path, default_space_key=space_key)
     reg_nodes = reg_data.get("nodes", {})
+    lookup_nodes = dict(reg_nodes)
 
-    rollback_nids, delete_targets = _collect_rollback_targets(target_node, reg_nodes)
+    cp_data: Optional[Dict[str, Any]] = None
+    if checkpoint_path and os.path.exists(checkpoint_path):
+        try:
+            with open(checkpoint_path, "r", encoding="utf-8") as cf:
+                loaded_cp = json.load(cf)
+            if isinstance(loaded_cp, dict) and isinstance(loaded_cp.get("nodes"), dict):
+                cp_data = loaded_cp
+                cp_space = str(cp_data.get("space_key") or space_key or "")
+                cp_added = 0
+                for nid, item in cp_data["nodes"].items():
+                    if not isinstance(item, dict) or not (item.get("pass1_done") and item.get("confluence_id")):
+                        continue
+                    norm_nid = normalize_notion_id(nid) or nid
+                    if norm_nid not in lookup_nodes and nid not in lookup_nodes:
+                        lookup_nodes[norm_nid] = {
+                            "notion_id": norm_nid,
+                            "raw_title": item.get("title", ""),
+                            "title": item.get("title", ""),
+                            "confluence_id": str(item["confluence_id"]),
+                            "space_key": cp_space,
+                            "url": item.get("url", ""),
+                            "node_type": item.get("node_type", "page"),
+                        }
+                        cp_added += 1
+                if cp_added:
+                    logger.info(f"[Rollback] Loaded {cp_added} Pass 1 node(s) from checkpoint [{checkpoint_path}]")
+        except Exception as e:
+            logger.warning(f"[Rollback] Failed to read checkpoint [{checkpoint_path}]: {e}")
+
+    rollback_nids, delete_targets = _collect_rollback_targets(target_node, lookup_nodes)
     deleted_conf_ids = {t["confluence_id"] for t in delete_targets}
     deleted_titles = {t["title"] for t in delete_targets if t.get("title")}
     deleted_urls = {t["url"] for t in delete_targets if t.get("url")}
 
     for nid in rollback_nids:
-        info = reg_nodes.get(nid) or reg_nodes.get(normalize_notion_id(nid))
+        info = lookup_nodes.get(nid) or lookup_nodes.get(normalize_notion_id(nid))
         if isinstance(info, dict):
             if info.get("raw_title"):
                 deleted_titles.add(str(info["raw_title"]))
@@ -347,6 +383,35 @@ def rollback_subtree_migration(
         reg_data["resolved_references"] = remaining_resolved
         reg_data["unresolved_references"] = cleaned_unresolved
         save_registry_file(registry_path, reg_data)
+
+        if cp_data is not None and checkpoint_path:
+            orig_cp_nodes = cp_data.get("nodes") or {}
+            cleaned_cp_nodes = {
+                k: v
+                for k, v in orig_cp_nodes.items()
+                if normalize_notion_id(k) not in rollback_nids
+                and k not in rollback_nids
+                and str((v or {}).get("confluence_id") or "") not in deleted_conf_ids
+            }
+            if len(cleaned_cp_nodes) != len(orig_cp_nodes):
+                cp_data["nodes"] = cleaned_cp_nodes
+                if isinstance(cp_data.get("stats"), dict):
+                    cp_data["stats"]["total_recorded_nodes"] = len(cleaned_cp_nodes)
+                    cp_data["stats"]["pass1_completed"] = sum(1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass1_done"))
+                    cp_data["stats"]["pass2_completed"] = sum(1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass2_done"))
+                cp_dir = os.path.dirname(os.path.abspath(checkpoint_path)) or "."
+                fd, tmp_cp = tempfile.mkstemp(prefix=".cp_rb_", suffix=".tmp", dir=cp_dir)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                        json.dump(cp_data, cf, ensure_ascii=False, indent=2)
+                    os.replace(tmp_cp, checkpoint_path)
+                except Exception:
+                    if os.path.exists(tmp_cp):
+                        try:
+                            os.remove(tmp_cp)
+                        except Exception:
+                            pass
+                    raise
 
     return {
         "delete_targets": delete_targets,
