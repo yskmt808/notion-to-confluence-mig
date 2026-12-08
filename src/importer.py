@@ -4002,7 +4002,7 @@ class ConfluenceImporter:
 
         if num_chunks > 1:
             logger.info(
-                f"Splitting aggregated detail pages for [{db_node.title}]: "
+                f"Splitting aggregated detail pages for [{db_node.title}] (ID: {db_node.id}): "
                 f"{len(body_children)} rows -> {num_chunks} pages ({[len(c) for c in chunks]})"
             )
 
@@ -4019,12 +4019,18 @@ class ConfluenceImporter:
                 agg_page_id = str(cached_agg["confluence_id"])
                 agg_page_title = cached_agg.get("title") or base_title
                 agg_page_url = cached_agg.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{agg_page_id}"
+                with self._lock:
+                    self._reserved_titles.add(agg_page_title)
+                    self._node_to_title[agg_node_id] = agg_page_title
             elif is_resume:
                 if not (cached_agg and cached_agg.get("confluence_id")):
                     return None
                 agg_page_id = str(cached_agg["confluence_id"])
                 agg_page_title = cached_agg.get("title") or base_title
                 agg_page_url = cached_agg.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{agg_page_id}"
+                with self._lock:
+                    self._reserved_titles.add(agg_page_title)
+                    self._node_to_title[agg_node_id] = agg_page_title
             else:
                 agg_page_title, existing_agg = self._resolve_unique_page_title(
                     base_title=base_title,
@@ -4035,13 +4041,34 @@ class ConfluenceImporter:
                     agg_page_id = str(existing_agg["id"])
                     agg_webui = existing_agg.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{agg_page_id}")
                 else:
-                    with self._get_parent_lock(parent_id):
-                        agg_res = self.client.create_page(
-                            space_key=self.space_key,
-                            title=agg_page_title,
-                            body="<p>詳細ページを生成中...</p>",
-                            parent_id=parent_id,
-                        )
+                    agg_res = None
+                    for _dup_attempt in range(5):
+                        try:
+                            with self._get_parent_lock(parent_id):
+                                agg_res = self.client.create_page(
+                                    space_key=self.space_key,
+                                    title=agg_page_title,
+                                    body="<p>詳細ページを生成中...</p>",
+                                    parent_id=parent_id,
+                                )
+                            break
+                        except Exception as dup_err:
+                            err_l = str(dup_err).lower()
+                            if ("already exists" in err_l or "duplicate" in err_l) and _dup_attempt < 4:
+                                logger.warning(
+                                    f"Duplicate title detected while creating aggregated detail page [{agg_page_title}] "
+                                    f"for DB [{db_node.title}] (ID: {db_node.id}); re-resolving unique title."
+                                )
+                                with self._lock:
+                                    self._reserved_titles.add(agg_page_title)
+                                    self._node_to_title.pop(agg_node_id, None)
+                                agg_page_title, existing_agg = self._resolve_unique_page_title(
+                                    base_title=base_title,
+                                    notion_node_id=agg_node_id,
+                                    allow_existing_overwrite=False,
+                                )
+                                continue
+                            raise
                     agg_page_id = str(agg_res["id"])
                     agg_webui = agg_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{agg_page_id}")
                 agg_page_url = f"{self._web_base_url()}{agg_webui}"
@@ -4580,13 +4607,16 @@ class ConfluenceImporter:
             # 異種コンテンツの既存オブジェクト（コンフリクト対象: DBならPage、PageならDB）
             target_diff_type_existing = existing_page if is_database else existing_db
 
-            # 既存同種オブジェクトが migration_map で既に別の notion_node_id にマッピングされているか判定
+            # 既存同種オブジェクトが migration_map / external_migration_map で既に別の notion_node_id にマッピングされているか判定
             claimed_by_other = False
             if target_same_type_existing:
                 eid = str(target_same_type_existing.get("id"))
-                for mid, minfo in self.migration_map.items():
-                    if mid != notion_node_id and str(minfo.get("confluence_id")) == eid:
-                        claimed_by_other = True
+                for map_dict in (self.migration_map, getattr(self, "external_migration_map", {}) or {}):
+                    for mid, minfo in map_dict.items():
+                        if mid != notion_node_id and str(minfo.get("confluence_id")) == eid:
+                            claimed_by_other = True
+                            break
+                    if claimed_by_other:
                         break
 
             # 上書き可能かの判定:
@@ -4633,7 +4663,8 @@ class ConfluenceImporter:
                                 cand_eid = str(cand_same.get("id"))
                                 cand_claimed = any(
                                     mid != notion_node_id and str(minfo.get("confluence_id")) == cand_eid
-                                    for mid, minfo in self.migration_map.items()
+                                    for map_dict in (self.migration_map, getattr(self, "external_migration_map", {}) or {})
+                                    for mid, minfo in map_dict.items()
                                 )
                                 if not cand_claimed:
                                     target_title = candidate
@@ -4982,7 +5013,7 @@ class ConfluenceImporter:
             agg_page_url: Optional[str] = None
             if skip_row_pages:
                 logger.info(
-                    f"Skipping row child page creation for database [{node.title}] "
+                    f"Skipping row child page creation for database [{node.title}] (ID: {node.id}) "
                     f"(0/{db_stats['total_rows']} rows have substantive body -> title column uses 'text')."
                 )
             elif is_aggregated_mode:
@@ -4996,7 +5027,7 @@ class ConfluenceImporter:
                         body_children.append(c)
                     nested_children.extend(rem_subs)
                 logger.info(
-                    f"Aggregated mode DB [{node.title}] ({len(body_children)}/{db_stats['total_rows']} rows with body): "
+                    f"Aggregated mode DB [{node.title}] (ID: {node.id}) ({len(body_children)}/{db_stats['total_rows']} rows with body): "
                     f"creating detail page(s) with 'text' key column and hidden 'hyperlink' column."
                 )
                 agg_pages_meta = self._provision_aggregated_detail_pages(
@@ -5142,7 +5173,7 @@ class ConfluenceImporter:
                         f"Database [{node.title}] has {total_data_rows} rows (> {MAX_CONFLUENCE_DB_CREATE_ROWS}). "
                         f"Creating DB with first {MAX_CONFLUENCE_DB_CREATE_ROWS} rows and attaching remaining {remaining_data_rows} rows CSV."
                     )
-                logger.info(f"Creating native Confluence Database: [{node.title}] under parent {parent_id}")
+                logger.info(f"Creating native Confluence Database: [{node.title}] (ID: {node.id}) under parent {parent_id}")
                 try:
                     with self._get_parent_lock(parent_id):
                         db_res = self.client.create_database(
@@ -5203,7 +5234,7 @@ class ConfluenceImporter:
                         if self.telemetry:
                             self.telemetry.record_warning(msg)
                 except Exception as e:
-                    logger.warning(f"Failed to create native Confluence Database for [{node.title}] ({e}). Falling back to standard Confluence page with overview table.")
+                    logger.warning(f"Failed to create native Confluence Database for [{node.title}] (ID: {node.id}) ({e}). Falling back to standard Confluence page with overview table.")
                     fallback_body = self.converter.generate_page_content(node)
                     res = self.client.create_page(
                         space_key=self.space_key,

@@ -180,6 +180,63 @@ class TestPageDbTitleConflict(unittest.TestCase):
         self.assertIn("https://example.atlassian.net/wiki/spaces/TEST/database/222", db_html)
         self.assertIn('data-card-appearance="inline"', db_html)
 
+    def test_aggregated_detail_page_retries_on_duplicate_title_and_respects_external_map(self):
+        """external_migration_map 占有タイトルの上書き防止と、create_page 重複エラー時の自動リトライ採番を検証"""
+        from src.extractor import PageNode
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+        )
+        importer.client = self.mock_client
+        importer.external_migration_map = {
+            "other-db__details": {"confluence_id": "9001", "title": "Tasks - 詳細ページ一覧"},
+            "other-db2__details": {"confluence_id": "9002", "title": "Tasks - 詳細ページ一覧 (2)"},
+        }
+
+        def fake_get_page(space_key, title, **kwargs):
+            if title == "Tasks - 詳細ページ一覧":
+                return {"id": "9001", "title": title}
+            if title == "Tasks - 詳細ページ一覧 (2)":
+                return {"id": "9002", "title": title}
+            return None
+
+        self.mock_client.get_page_by_title.side_effect = fake_get_page
+        self.mock_client.get_database_by_title.return_value = None
+
+        create_attempts = []
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            create_attempts.append(title)
+            if title == "Tasks - 詳細ページ一覧 (3)":
+                raise RuntimeError("Failed to create page: 400 - A page with this title already exists")
+            return {"id": "9004", "_links": {"webui": "/pages/9004"}}
+
+        self.mock_client.create_page.side_effect = fake_create_page
+
+        row = PageNode(
+            id="row-1",
+            title="Row 1",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "body"}]}}],
+        )
+        db_node = PageNode(id="db-3", title="Tasks", node_type="database", children=[row])
+        child_link_map = {}
+        pages_meta = importer._provision_aggregated_detail_pages(
+            db_node=db_node,
+            body_children=[row],
+            parent_id="parent-1",
+            overwrite=False,
+            child_link_map=child_link_map,
+        )
+
+        # (1), (2) は external_migration_map が占有しているためスキップし、(3) が重複エラーなら (4) へ自動リトライすること
+        self.assertEqual(create_attempts, ["Tasks - 詳細ページ一覧 (3)", "Tasks - 詳細ページ一覧 (4)"])
+        self.assertEqual(len(pages_meta), 1)
+        self.assertEqual(pages_meta[0]["title"], "Tasks - 詳細ページ一覧 (4)")
+
 
 if __name__ == "__main__":
     unittest.main()
