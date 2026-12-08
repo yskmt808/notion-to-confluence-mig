@@ -697,6 +697,86 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         self.assertIn("#row-r-sp-0", mapping["r-sp-0"]["url"])
         self.assertIn("#row-r-sp-44", mapping["r-sp-44"]["url"])
 
+    def test_aggregated_detail_pages_parented_under_db_and_nested_children_per_chunk(self):
+        """分割された集約ページはDB配下に配置され、各行の子要素もそれぞれ該当する分割集約ページ配下に配置されること。"""
+        # 20件の本文ありDB行（15件/ページ上限により 10件 x 2ページ に分割される）
+        rows = []
+        for i in range(20):
+            sub_child = PageNode(
+                id=f"sub-{i}",
+                title=f"SubPage-{i}",
+                node_type="page",
+                # DB定義を含めると非集約(rem_subs)扱いになり nested_children として独立ページ化される
+                children=[PageNode(id=f"inner-db-{i}", title=f"InnerDB-{i}", node_type="database")],
+            ) if i in (0, 15) else None
+            rows.append(PageNode(
+                id=f"r-ch-{i}",
+                title=f"Row-{i}",
+                node_type="database_row",
+                properties={"名前": {"type": "title", "value": f"Row-{i}"}},
+                blocks=[{"id": f"b-{i}", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": f"body {i}"}]}}],
+                children=[sub_child] if sub_child else [],
+            ))
+        db = PageNode(
+            id="db-chunk-parent",
+            title="分割親DB",
+            node_type="database",
+            properties={"schema": {"名前": {"type": "title"}}},
+            children=rows,
+        )
+        root = PageNode(id="root-cp", title="Root", node_type="page", children=[db])
+
+        created_pages = {}
+        updated_parents = {}
+        next_id = [300]
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "space-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.get_database_views.return_value = [{"id": "v-1", "name": "すべてのデータ", "type": "table"}]
+        mock_client.get_database_entries.return_value = []
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            next_id[0] += 1
+            pid = str(next_id[0])
+            created_pages[title] = (pid, parent_id)
+            return {"id": pid, "_links": {"webui": f"/spaces/TEST/pages/{pid}"}}
+
+        mock_client.create_page.side_effect = fake_create_page
+        mock_client.create_database.return_value = {"id": "db-conf-999", "_links": {"webui": "/spaces/TEST/database/db-conf-999"}}
+        mock_client.get_page_by_id.return_value = {"id": "301", "version": {"number": 1}}
+
+        def fake_update(page_id, space_key, title, body, current_version, parent_id=None):
+            if "詳細ページ一覧" in title:
+                updated_parents[title] = parent_id
+            return {"id": page_id}
+
+        mock_client.update_page.side_effect = fake_update
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="tok",
+            space_key="TEST",
+            page_workers=1,
+            aggregate_row_subpages=True,
+        )
+        importer.client = mock_client
+        importer.import_tree(root, overwrite=False)
+
+        agg1_id = created_pages["分割親DB - 詳細ページ一覧 (1/2)"][0]
+        agg2_id = created_pages["分割親DB - 詳細ページ一覧 (2/2)"][0]
+
+        # 1. 各集約ページは Pass 2 で DB (db-conf-999) の子要素に再配置されること
+        self.assertEqual(updated_parents["分割親DB - 詳細ページ一覧 (1/2)"], "db-conf-999")
+        self.assertEqual(updated_parents["分割親DB - 詳細ページ一覧 (2/2)"], "db-conf-999")
+
+        # 2. Row-0 配下の子ページは (1/2)、Row-15 配下の子ページは (2/2) の配下に作成されること
+        self.assertEqual(created_pages["SubPage-0"][1], agg1_id)
+        self.assertEqual(created_pages["SubPage-15"][1], agg2_id)
+
     def test_pass2_timeout_records_error_and_leaves_checkpoint_resumable(self):
         """Pass 2 の集約子ページ更新でタイムアウト等が起きた場合、エラー記録されチェックポイントが完了にならず再開可能であること。"""
         import tempfile

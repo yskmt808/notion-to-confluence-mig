@@ -3430,8 +3430,9 @@ class ConfluenceImporter:
                         title=p_title,
                         body=agg_body,
                         current_version=current_ver,
+                        parent_id=db_conf_id,
                     )
-                    logger.info(f"Pass 2 updated aggregated detail page [{p_title}] (ID: {p_conf_id}, v{current_ver + 1})")
+                    logger.info(f"Pass 2 updated aggregated detail page [{p_title}] (ID: {p_conf_id}, parent={db_conf_id}, v{current_ver + 1})")
                     if self.checkpoint:
                         self.checkpoint.record_pass2(p_node_id)
                     if self.dashboard:
@@ -5018,14 +5019,15 @@ class ConfluenceImporter:
                 )
             elif is_aggregated_mode:
                 body_children = []
-                nested_children = []
+                nested_children_by_row: List[Tuple[PageNode, List[PageNode]]] = []
                 for c in (node.children or []):
                     if self.is_empty_database_row(c):
                         continue
                     agg_subs, rem_subs = self._prepare_row_subpage_aggregation(c)
                     if database_row_has_substantive_body(c) or agg_subs:
                         body_children.append(c)
-                    nested_children.extend(rem_subs)
+                    if rem_subs:
+                        nested_children_by_row.append((c, rem_subs))
                 logger.info(
                     f"Aggregated mode DB [{node.title}] (ID: {node.id}) ({len(body_children)}/{db_stats['total_rows']} rows with body): "
                     f"creating detail page(s) with 'text' key column and hidden 'hyperlink' column."
@@ -5037,19 +5039,32 @@ class ConfluenceImporter:
                     overwrite=overwrite,
                     child_link_map=child_link_map,
                 )
+                row_to_agg_page_id: Dict[str, str] = {}
                 if agg_pages_meta:
                     first_agg = agg_pages_meta[0]
                     agg_page_id = first_agg["confluence_id"]
                     agg_page_title = first_agg["title"]
                     agg_page_url = first_agg["url"]
-                if nested_children:
-                    self._import_children_concurrently(
-                        parent_node=node,
-                        children=nested_children,
-                        parent_id=agg_page_id or parent_id,
-                        overwrite=overwrite,
-                        allow_sub_parallel=allow_sub_parallel,
-                    )
+                    for pm in agg_pages_meta:
+                        pm_cid = str(pm.get("confluence_id") or "")
+                        for rid in (pm.get("row_ids") or []):
+                            if pm_cid:
+                                row_to_agg_page_id[rid] = pm_cid
+                if nested_children_by_row:
+                    grouped_nested: Dict[Optional[str], List[PageNode]] = {}
+                    for row_c, rem_subs in nested_children_by_row:
+                        target_pid = row_to_agg_page_id.get(row_c.id) or agg_page_id or parent_id
+                        if row_to_agg_page_id.get(row_c.id):
+                            setattr(row_c, "_aggregated_detail_page_id", row_to_agg_page_id[row_c.id])
+                        grouped_nested.setdefault(target_pid, []).extend(rem_subs)
+                    for target_pid, group_children in grouped_nested.items():
+                        self._import_children_concurrently(
+                            parent_node=node,
+                            children=group_children,
+                            parent_id=target_pid,
+                            overwrite=overwrite,
+                            allow_sub_parallel=allow_sub_parallel,
+                        )
             else:
                 logger.info(
                     f"Individual child-page mode DB [{node.title}] ({db_stats['body_rows']}/{db_stats['total_rows']} rows with body <= {self.individual_db_child_threshold})"

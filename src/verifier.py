@@ -917,7 +917,7 @@ class MigrationVerifier:
                 if node.node_type == "database" and is_empty_database_row(child):
                     continue
                 if node.node_type == "database" and aggregated_mode:
-                    agg_parent_id = agg_detail_id or this_parent_id
+                    agg_parent_id = getattr(child, "_aggregated_detail_page_id", None) or agg_detail_id or this_parent_id
                     for sub in (getattr(child, "children", None) or []):
                         if (
                             self.aggregate_row_subpages
