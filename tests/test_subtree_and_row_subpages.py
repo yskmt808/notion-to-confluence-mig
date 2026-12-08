@@ -507,6 +507,7 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
                 },
             )
             with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+                 patch("migrate.validate_api_credentials"), \
                  patch("migrate.ConfluenceImporter") as mock_imp_cls, \
                  patch("migrate.MigrationVerifier") as mock_ver_cls, \
                  patch.dict("os.environ", {
@@ -514,7 +515,7 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
                      "CONFLUENCE_USERNAME": "u@example.com",
                      "CONFLUENCE_API_TOKEN": "tok",
                      "CONFLUENCE_SPACE_KEY": "TEST",
-                 }), \
+                 }, clear=True), \
                  patch.object(sys, "argv", [
                      "migrate.py", "--zip", str(zip_path),
                      "--subtree-id", "Subtree A",
