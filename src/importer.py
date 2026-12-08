@@ -75,6 +75,7 @@ def split_aggregated_rows_evenly(
 
 
 MAX_CONFLUENCE_DB_CREATE_ROWS = 500
+MAX_CONFLUENCE_DB_CREATE_VIEWS = 10
 
 
 def _split_database_csv_for_row_limit(
@@ -5077,6 +5078,8 @@ class ConfluenceImporter:
                     chid, cid = _migrate_child_task(c)
                     child_link_map[chid] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
 
+            overflow_extra_views: List[Dict[str, Any]] = []
+            created_as_fallback_page = False
             if existing_db:
                 logger.info(f"Reusing existing Confluence Database: [{node.title}] (ID: {existing_db['id']})")
                 confluence_page_id = existing_db["id"]
@@ -5094,12 +5097,31 @@ class ConfluenceImporter:
                     if isinstance(ev, dict) and ev.get("name"):
                         extra_views_for_create.append(ev)
 
+                dedup_extra_views: List[Dict[str, Any]] = []
+                seen_ev_names = {"すべてのデータ"}
+                for ev in extra_views_for_create:
+                    ev_name = str(ev.get("name") or "").strip()
+                    if not ev_name or ev_name in seen_ev_names:
+                        continue
+                    seen_ev_names.add(ev_name)
+                    dedup_extra_views.append(ev)
+
+                max_extra_on_create = max(0, MAX_CONFLUENCE_DB_CREATE_VIEWS - 1)
+                post_extra_views = dedup_extra_views[:max_extra_on_create]
+                overflow_extra_views = dedup_extra_views[max_extra_on_create:]
+                if overflow_extra_views:
+                    logger.info(
+                        f"Database [{node.title}] has {1 + len(dedup_extra_views)} views "
+                        f"(> {MAX_CONFLUENCE_DB_CREATE_VIEWS} create limit); "
+                        f"creating first {MAX_CONFLUENCE_DB_CREATE_VIEWS} at POST and {len(overflow_extra_views)} via PUT API."
+                    )
+
                 csv_kwargs: Dict[str, Any] = {
                     "use_text_title": use_text_title,
                     "add_hidden_link_col": is_aggregated_mode,
                 }
-                if extra_views_for_create:
-                    csv_kwargs["extra_views"] = extra_views_for_create
+                if post_extra_views:
+                    csv_kwargs["extra_views"] = post_extra_views
                 csv_body = self.converter.generate_database_csv(
                     node,
                     child_link_map,
@@ -5192,6 +5214,7 @@ class ConfluenceImporter:
                     confluence_page_id = res["id"]
                     webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
                     confluence_url = f"{self._web_base_url()}{webui}"
+                    created_as_fallback_page = True
 
             if skip_row_pages:
                 self._register_skipped_db_rows(node, confluence_url)
@@ -5202,8 +5225,8 @@ class ConfluenceImporter:
             self._apply_root_private_restriction(node, confluence_page_id)
 
             # 3.5. 単一選択・複数選択プロパティの設定を反映（ステータス等はsingle-select、カテゴリ等はmulti-select）
-            single_props, multi_props = self.converter.get_select_field_configurations(node)
-            if single_props or multi_props:
+            single_props, multi_props = ([], []) if created_as_fallback_page else self.converter.get_select_field_configurations(node)
+            if not created_as_fallback_page and (single_props or multi_props):
                 logger.info(f"Applying select/multi-select field options for [{node.title}]: single={single_props}, multi={multi_props}")
                 if self.dashboard:
                     self.dashboard.set_worker_busy(f"{node.title} (列設定)", node_type="db_fields")
@@ -5217,6 +5240,8 @@ class ConfluenceImporter:
             view_id_map = {}
             views_info_list = []
             try:
+                if created_as_fallback_page:
+                    raise StopIteration()
                 if getattr(self.client, "_database_put_unsupported", False) is True:
                     logger.info(
                         f"Skipping post-create view provisioning/refresh for [{node.title}] "
@@ -5228,6 +5253,29 @@ class ConfluenceImporter:
                 existing_views = self.client.get_database_views(confluence_page_id)
                 existing_board_names = {v.get("name") for v in existing_views if v.get("type") == "board"}
                 has_gallery_view = any(v.get("type") == "gallery" or "ギャラリー" in v.get("name", "") for v in existing_views)
+
+                if overflow_extra_views:
+                    existing_view_names = {(v.get("name") or "").strip() for v in existing_views if v.get("name")}
+                    for ov in overflow_extra_views:
+                        ov_name = str(ov.get("name") or "").strip()
+                        if not ov_name or ov_name in existing_view_names:
+                            continue
+                        ov_layout = str(ov.get("layout") or "table").strip().lower()
+                        if ov_layout not in ("table", "gallery", "card"):
+                            ov_layout = "table"
+                        ov_hidden = ov.get("hidden_fields") if isinstance(ov.get("hidden_fields"), list) else None
+                        if self.dashboard:
+                            self.dashboard.set_worker_busy(f"{node.title}: {ov_name}", node_type="db_view")
+                        self.client.create_database_view(
+                            confluence_page_id,
+                            view_name=ov_name,
+                            layout=ov_layout,
+                            hidden_fields=ov_hidden,
+                            return_pending_on_put_ok=True,
+                        )
+                        existing_view_names.add(ov_name)
+                        if ov_layout == "gallery" or "ギャラリー" in ov_name:
+                            has_gallery_view = True
 
                 confirmed_views = node.properties.get("confirmed_views")
                 if confirmed_views:
@@ -5384,52 +5432,54 @@ class ConfluenceImporter:
                 logger.warning(f"Error provisioning additional database views for [{node.title}]: {e}")
 
             # 4. データベースのエントリ一覧を取得し、各子ページに対応する entryId をマッピング
-            expected = len(node.children)
-            logger.info(f"Checking database [{node.title}] entries index (expecting {expected} entries, non-blocking check)...")
-            entries = self.client.get_database_entries(confluence_page_id, expected_count=expected, timeout_sec=3)
-            logger.info(f"Retrieved {len(entries)} indexed entries from database [{node.title}] (ID: {confluence_page_id})")
-            page_to_entry_map = self._build_page_to_entry_map(entries)
-            text_to_entry_map = self._build_text_key_to_entry_map(entries) if is_aggregated_mode else {}
-
-            db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"
-
-            indexed_children = []
-            pending_children = []
             pending_child_ids = []
-            for child in node.children:
-                child.parent_db_title = node.title
-                child.parent_db_url = db_web_url
-                if child.id not in child_link_map:
-                    continue
-                if is_aggregated_mode:
-                    eid = text_to_entry_map.get((child.title or "").strip())
-                    if eid:
-                        child.entry_id = eid
-                    continue
-                with self._lock:
-                    c_info = self.migration_map.get(child.id)
-                if c_info:
-                    c_id = str(c_info["confluence_id"])
-                    if c_id in page_to_entry_map:
-                        indexed_children.append((child, page_to_entry_map[c_id]))
-                    else:
-                        pending_children.append(child)
-                        pending_child_ids.append(child.id)
+            if not created_as_fallback_page:
+                expected = len(node.children)
+                logger.info(f"Checking database [{node.title}] entries index (expecting {expected} entries, non-blocking check)...")
+                entries = self.client.get_database_entries(confluence_page_id, expected_count=expected, timeout_sec=3)
+                logger.info(f"Retrieved {len(entries)} indexed entries from database [{node.title}] (ID: {confluence_page_id})")
+                page_to_entry_map = self._build_page_to_entry_map(entries)
+                text_to_entry_map = self._build_text_key_to_entry_map(entries) if is_aggregated_mode else {}
 
-            if indexed_children:
-                self._embed_row_views_concurrently(indexed_children, db_web_url, confluence_page_id)
+                db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"
 
-            if pending_children:
-                # 親階層の不一致（Parent hierarchy mismatch）を防ぐため、インデックス待ちの子ページも即座に親をDBに移動
-                self._reparent_pending_children_concurrently(pending_children, db_web_url, confluence_page_id)
-                logger.info(f"[Approach B] Deferred {len(pending_child_ids)} row views for database [{node.title}] (reparented; index resolve via --resume)")
+                indexed_children = []
+                pending_children = []
+                for child in node.children:
+                    child.parent_db_title = node.title
+                    child.parent_db_url = db_web_url
+                    if child.id not in child_link_map:
+                        continue
+                    if is_aggregated_mode:
+                        eid = text_to_entry_map.get((child.title or "").strip())
+                        if eid:
+                            child.entry_id = eid
+                        continue
+                    with self._lock:
+                        c_info = self.migration_map.get(child.id)
+                    if c_info:
+                        c_id = str(c_info["confluence_id"])
+                        if c_id in page_to_entry_map:
+                            indexed_children.append((child, page_to_entry_map[c_id]))
+                        else:
+                            pending_children.append(child)
+                            pending_child_ids.append(child.id)
 
+                if indexed_children:
+                    self._embed_row_views_concurrently(indexed_children, db_web_url, confluence_page_id)
+
+                if pending_children:
+                    # 親階層の不一致（Parent hierarchy mismatch）を防ぐため、インデックス待ちの子ページも即座に親をDBに移動
+                    self._reparent_pending_children_concurrently(pending_children, db_web_url, confluence_page_id)
+                    logger.info(f"[Approach B] Deferred {len(pending_child_ids)} row views for database [{node.title}] (reparented; index resolve via --resume)")
+
+            recorded_node_type = "page" if created_as_fallback_page else "database"
             with self._lock:
                 db_map_entry = {
                     "confluence_id": confluence_page_id,
                     "title": node.title,
                     "url": confluence_url,
-                    "node_type": "database",
+                    "node_type": recorded_node_type,
                     "views": view_id_map,
                     "views_info": views_info_list,
                     "pending_row_views": pending_child_ids,
@@ -5447,7 +5497,7 @@ class ConfluenceImporter:
                         confluence_id=confluence_page_id,
                         title=node.title,
                         url=confluence_url,
-                        node_type="database",
+                        node_type=recorded_node_type,
                         views=view_id_map,
                         views_info=views_info_list,
                         pending_row_views=pending_child_ids,

@@ -2843,7 +2843,10 @@ class NotionToConfluenceConverter:
             f'すべてのデータ,table,"","",{hidden_fields_cell}',
         ]
         seen_view_names = {"すべてのデータ"}
+        max_total_create_views = 10
         for ev in (extra_views or []):
+            if len(seen_view_names) >= max_total_create_views:
+                break
             if not isinstance(ev, dict):
                 continue
             ev_name = str(ev.get("name") or "").strip()

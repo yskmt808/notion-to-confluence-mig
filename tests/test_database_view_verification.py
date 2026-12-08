@@ -161,6 +161,101 @@ class TestDatabaseViewVerification(unittest.TestCase):
         self.assertIn("Board view layout not found in Confluence database.", db_res["warnings"])
         self.assertIn("Gallery view layout not found in Confluence database.", db_res["warnings"])
 
+    def test_create_database_caps_views_at_10_and_creates_overflow_via_put(self):
+        """DB作成時(POST)のビュー上限10件を超えた11件目以降のビューは create_database_view (PUT) で作成されること"""
+        from src.importer import ConfluenceImporter
+
+        db_id = "cccc3333-3333-3333-3333-333333333333"
+        db_node = self._build_db_node(
+            db_id,
+            "多ビューDB",
+            schema={"名前": {"type": "title"}, "メモ": {"type": "rich_text"}},
+            rows_props=[{"メモ": {"type": "text", "value": "x"}}],
+        )
+        # 12個の埋め込みビュー（デフォルト「すべてのデータ」と合わせて計13ビュー）
+        embedded_views = [{"name": f"View {i:02d}", "type": "table"} for i in range(1, 13)]
+        root_page = PageNode(
+            id="aaaa1111-1111-1111-1111-111111111111",
+            title="Hub",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "ldb-1",
+                    "type": "child_database",
+                    "is_linked_database": True,
+                    "database_id": db_id,
+                    "data_sources": [{"id": db_id, "name": "多ビューDB"}],
+                    "views": embedded_views,
+                }
+            ],
+            children=[db_node],
+        )
+
+        mock_client = MagicMock()
+        mock_client.auth = ("u", "t")
+        mock_client._db_put_auth = ("u", "t")
+        mock_client._db_put_base_url = "https://example.atlassian.net/wiki"
+        mock_client._database_put_unsupported = False
+        mock_client.get_space_id.return_value = "sp-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.create_page.return_value = {"id": "5001", "_links": {"webui": "/pages/5001"}}
+        mock_client.create_database.return_value = {"id": "5002", "_links": {"webui": "/database/5002"}}
+        mock_client.get_database_views.return_value = [
+            {"id": "v-0", "name": "すべてのデータ", "type": "table"},
+            *[{"id": f"v-{i}", "name": f"View {i:02d}", "type": "table"} for i in range(1, 10)],
+        ]
+
+        imp = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", space_key="TEST")
+        imp.client = mock_client
+        imp.import_tree(root_page, overwrite=False)
+
+        # POST create_database に渡された <views> は合計10件（「すべてのデータ」+ View 01..09）
+        csv_body = mock_client.create_database.call_args.kwargs["csv_body"]
+        views_block = csv_body.split("<views>\n", 1)[1].split("\n</views>", 1)[0].splitlines()
+        # ヘッダ1行 + ビュー10行 = 11行
+        self.assertEqual(len(views_block), 11)
+        self.assertIn("View 09", views_block[-1])
+        self.assertNotIn("View 10", "\n".join(views_block))
+
+        # 11個目以降 (View 10, View 11, View 12) は create_database_view で作成される
+        put_created_names = [c.kwargs["view_name"] for c in mock_client.create_database_view.call_args_list]
+        self.assertEqual(put_created_names, ["View 10", "View 11", "View 12"])
+
+    def test_create_database_400_fallback_page_skips_view_and_entry_apis(self):
+        """create_database が 400 等で失敗し通常ページへフォールバックした場合、get_database_views 等を呼ばないこと"""
+        from src.importer import ConfluenceImporter
+
+        db_id = "dddd4444-4444-4444-4444-444444444444"
+        db_node = self._build_db_node(
+            db_id,
+            "失敗DB",
+            schema={"名前": {"type": "title"}, "ステータス": {"type": "select"}},
+            rows_props=[{"ステータス": {"type": "select", "value": "進行中"}}],
+        )
+        mock_client = MagicMock()
+        mock_client.auth = ("u", "t")
+        mock_client._db_put_auth = ("u", "t")
+        mock_client._db_put_base_url = "https://example.atlassian.net/wiki"
+        mock_client._database_put_unsupported = False
+        mock_client.get_space_id.return_value = "sp-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.create_database.side_effect = RuntimeError("Failed to create Confluence database [失敗DB]: 400 - bad csv")
+        mock_client.create_page.return_value = {"id": "fallback-page-99", "_links": {"webui": "/pages/fallback-page-99"}}
+
+        imp = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", space_key="TEST")
+        imp.client = mock_client
+        mapping = imp.import_tree(db_node, overwrite=False)
+
+        mock_client.create_page.assert_called_once()
+        mock_client.update_database_field_options.assert_not_called()
+        mock_client.get_database_views.assert_not_called()
+        mock_client.create_database_view.assert_not_called()
+        mock_client.get_database_entries.assert_not_called()
+        self.assertEqual(mapping[db_id]["confluence_id"], "fallback-page-99")
+        self.assertEqual(mapping[db_id]["node_type"], "page")
+
 
 if __name__ == "__main__":
     unittest.main()
