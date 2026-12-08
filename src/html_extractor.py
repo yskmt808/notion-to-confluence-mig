@@ -697,32 +697,139 @@ class HtmlZipExtractor:
         db_csv_map: Dict[str, str],
     ) -> List[PageNode]:
         """親HTMLファイルと同名のサブフォルダ内にある子ページ(.html)および単独DB(.csv)を再帰構築する。"""
-        # Notionエクスポートでは `{タイトル} {ID}.html` に対して `{タイトル}/` というフォルダ内に配下の子ファイルが格納される
-        sub_dir = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", parent_html_file)
-        if sub_dir == parent_html_file:
-            sub_dir = os.path.splitext(parent_html_file)[0]
-        sub_dir = sub_dir + "/"
+        import html as _html
+        import unicodedata as _ud
 
-        dir_children = getattr(self, "_dir_direct_children", {}).get(sub_dir)
-        if not dir_children:
-            alt_sub_dir = os.path.splitext(parent_html_file)[0] + "/"
-            alt_children = getattr(self, "_dir_direct_children", {}).get(alt_sub_dir)
-            if alt_children:
-                sub_dir = alt_sub_dir
-                dir_children = alt_children
+        # Notionエクスポートでは `{タイトル} {ID}.html` に対して `{タイトル}/` または
+        # 同名フォルダ衝突時の `{タイトル} {UUID先頭4桁}-{UUID末尾4桁}/` 等に配下の子ファイルが格納される
+        stripped_base = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", parent_html_file)
+        if stripped_base == parent_html_file:
+            stripped_base = os.path.splitext(parent_html_file)[0]
+
+        parent_base_uids = UUID_PATTERN.findall(os.path.basename(parent_html_file))
+        raw_uid = re.sub(r"[^0-9a-fA-F]", "", parent_base_uids[-1]).lower() if parent_base_uids else ""
+
+        dir_candidates: List[str] = []
+        if len(raw_uid) == 32:
+            for cand in (
+                f"{stripped_base} {raw_uid[:4]}-{raw_uid[-4:]}/",
+                f"{stripped_base} {raw_uid}/",
+                os.path.splitext(parent_html_file)[0] + "/",
+            ):
+                if cand not in dir_candidates:
+                    dir_candidates.append(cand)
+        unsuffixed_sub_dir = f"{stripped_base}/"
+        if unsuffixed_sub_dir not in dir_candidates:
+            dir_candidates.append(unsuffixed_sub_dir)
+
+        dir_map = getattr(self, "_dir_direct_children", {})
+        sub_dir = unsuffixed_sub_dir
+        dir_children = None
+        for cand in dir_candidates:
+            cand_children = dir_map.get(cand)
+            if cand_children:
+                sub_dir = cand
+                dir_children = list(cand_children)
+                break
 
         if dir_children is None:
-            dir_children = [
-                f for f in zf.namelist()
-                if f.startswith(sub_dir) and f != parent_html_file and len(f[len(sub_dir):].split("/")) == 1
-            ]
+            namelist = zf.namelist()
+            for cand in dir_candidates:
+                matched = [
+                    f for f in namelist
+                    if f.startswith(cand) and f != parent_html_file and len(f[len(cand):].split("/")) == 1
+                ]
+                if matched:
+                    sub_dir = cand
+                    dir_children = matched
+                    break
+
+        if dir_children is None:
+            dir_children = []
+
+        def _extract_html_link_refs(raw_html: str) -> Tuple[Set[str], Set[str]]:
+            ref_uuids: Set[str] = set()
+            ref_basenames: Set[str] = set()
+            for m_href in re.finditer(r'(?:href|src)=["\']([^"\']+)["\']', raw_html, re.IGNORECASE):
+                href_clean = _html.unescape(urllib.parse.unquote(m_href.group(1).split("?", 1)[0].split("#", 1)[0]))
+                b_name = _ud.normalize("NFC", os.path.basename(href_clean))
+                if b_name:
+                    ref_basenames.add(b_name)
+                for u in UUID_PATTERN.findall(href_clean):
+                    ref_uuids.add(normalize_id(u))
+            return ref_uuids, ref_basenames
+
+        parent_raw = ""
+        try:
+            parent_raw = zf.read(parent_html_file).decode("utf-8", errors="replace")
+        except Exception:
+            parent_raw = ""
+
+        # 同一親ディレクトリ内に同名HTML（同じ stripped_base に帰着する兄弟）が複数あり、
+        # かつ共有の無印フォルダ `{タイトル}/` を参照している場合は、各親HTML内のリンク有無で所属先を切り分ける
+        if sub_dir == unsuffixed_sub_dir and dir_children:
+            parent_dir_path = os.path.dirname(parent_html_file.replace("\\", "/"))
+            parent_dir_key = (parent_dir_path.rstrip("/") + "/") if parent_dir_path else ""
+            sibling_entries = dir_map.get(parent_dir_key)
+            if sibling_entries is None:
+                sibling_entries = [
+                    f for f in zf.namelist()
+                    if ((os.path.dirname(f.replace("\\", "/")).rstrip("/") + "/") if os.path.dirname(f.replace("\\", "/")) else "") == parent_dir_key
+                ]
+            competing_siblings: List[str] = []
+            for sib in sibling_entries:
+                if not sib.endswith(".html") or sib == parent_html_file:
+                    continue
+                sib_stripped = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", sib)
+                if sib_stripped == sib:
+                    sib_stripped = os.path.splitext(sib)[0]
+                if sib_stripped != stripped_base:
+                    continue
+                sib_uids = UUID_PATTERN.findall(os.path.basename(sib))
+                sib_uid = re.sub(r"[^0-9a-fA-F]", "", sib_uids[-1]).lower() if sib_uids else ""
+                has_own_suffixed_dir = False
+                if len(sib_uid) == 32:
+                    for own_cand in (
+                        f"{stripped_base} {sib_uid[:4]}-{sib_uid[-4:]}/",
+                        f"{stripped_base} {sib_uid}/",
+                        os.path.splitext(sib)[0] + "/",
+                    ):
+                        if dir_map.get(own_cand):
+                            has_own_suffixed_dir = True
+                            break
+                if not has_own_suffixed_dir:
+                    competing_siblings.append(sib)
+
+            if competing_siblings:
+                self_uuids, self_basenames = _extract_html_link_refs(parent_raw)
+                other_uuids: Set[str] = set()
+                other_basenames: Set[str] = set()
+                for sib in competing_siblings:
+                    try:
+                        sib_raw = zf.read(sib).decode("utf-8", errors="replace")
+                        s_u, s_b = _extract_html_link_refs(sib_raw)
+                        other_uuids.update(s_u)
+                        other_basenames.update(s_b)
+                    except Exception:
+                        continue
+
+                filtered_children: List[str] = []
+                for f in dir_children:
+                    if not (f.endswith(".html") or f.endswith(".csv")):
+                        filtered_children.append(f)
+                        continue
+                    f_base_norm = _ud.normalize("NFC", os.path.basename(urllib.parse.unquote(f)))
+                    f_uids = UUID_PATTERN.findall(os.path.basename(f))
+                    f_norm_id = normalize_id(f_uids[-1]) if f_uids else ""
+                    in_self = (bool(f_norm_id) and f_norm_id in self_uuids) or (f_base_norm in self_basenames)
+                    in_other = (bool(f_norm_id) and f_norm_id in other_uuids) or (f_base_norm in other_basenames)
+                    if in_self or not in_other:
+                        filtered_children.append(f)
+                dir_children = filtered_children
 
         # 親HTML内で添付リンクとして参照されている .csv ファイル名を収集（UUID無し添付CSVをDBと誤認しないため）
         attached_csv_names: Set[str] = set()
         try:
-            import html as _html
-            import unicodedata as _ud
-            parent_raw = zf.read(parent_html_file).decode("utf-8", errors="replace")
             for m_href in re.finditer(r'(?:href|src)=["\']([^"\']+\.csv(?:\?[^"\']*)?)["\']', parent_raw, re.IGNORECASE):
                 href_clean = _html.unescape(urllib.parse.unquote(m_href.group(1).split("?", 1)[0].split("#", 1)[0]))
                 b_csv = _ud.normalize("NFC", os.path.basename(href_clean))
