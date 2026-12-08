@@ -230,6 +230,34 @@ class TestRollbackSubtree(unittest.TestCase):
             self.assertIn("aaaa1111222233334444555566667777", reg_after["nodes"])
             self.assertEqual(len(reg_after["resolved_references"]), 2)
 
+    def test_rollback_subtree_skips_enrich_via_api(self):
+        """--rollback-subtree 指定時は --enrich-via-api が付いていても NotionApiEnricher や NOTION_TOKEN 検証を実行しないこと"""
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "export.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            reg_path = Path(tmpdir) / "registry.json"
+            top_node = self._build_tree_and_registry(str(reg_path))
+
+            mock_extractor = MagicMock()
+            mock_extractor.extract_tree.return_value = top_node
+
+            with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+                 patch("migrate.NotionApiEnricher") as mock_enricher_cls, \
+                 patch.dict("os.environ", {}, clear=True), \
+                 patch.object(sys, "argv", [
+                     "migrate.py", "--zip", str(zip_path),
+                     "--rollback-subtree", "Subtree A",
+                     "--registry", str(reg_path),
+                     "--enrich-via-api",
+                     "--dry-run",
+                 ]):
+                migrate.main()
+
+            mock_enricher_cls.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

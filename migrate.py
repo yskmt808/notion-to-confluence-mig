@@ -1882,11 +1882,12 @@ def main():
     use_zip = zip_mode_requested
 
     # 1. Notion設定の確認 (ZIP利用時はNOTION_TOKEN不要、ただし--enrich-via-api指定時は必要)
+    is_rollback_mode = bool(getattr(args, "rollback_subtree", None))
     notion_token = os.getenv("NOTION_TOKEN")
     if not use_zip and not notion_token:
         print("エラー: NOTION_TOKEN が設定されていません。")
         sys.exit(1)
-    if args.enrich_via_api and not notion_token:
+    if args.enrich_via_api and not is_rollback_mode and not notion_token:
         print("エラー: --enrich-via-api を使用するには NOTION_TOKEN が設定されている必要があります。")
         sys.exit(1)
 
@@ -1952,7 +1953,7 @@ def main():
             print("❌ エラー: --rollback-subtree の削除実行には nonscope トークン (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) と CONFLUENCE_URL が必要です。")
             sys.exit(1)
 
-    need_notion_check = (not use_zip) or bool(args.enrich_via_api) or bool(args.repair_inpage_links and notion_token)
+    need_notion_check = (not is_rollback_mode) and ((not use_zip) or bool(args.enrich_via_api) or bool(args.repair_inpage_links and notion_token))
     need_conf_check = not args.dry_run
     validate_api_credentials(
         notion_token=notion_token if need_notion_check else None,
@@ -2103,7 +2104,7 @@ def main():
                     f"直下の末端ページ {total_kept} 件を含め、子サブツリー/DB {total_pruned} 件を除外しました"
                 )
 
-            if args.enrich_via_api:
+            if args.enrich_via_api and not is_rollback_mode:
                 if use_cache and not refresh_cache:
                     cache_candidates = []
                     for cp in (full_enriched_cache_path, unpruned_scoped_enriched_cache_path, enriched_cache_path):
@@ -2222,7 +2223,7 @@ def main():
     print(f"✓ Step 1 完了: 所要時間 {step1_elapsed:.2f} 秒\n")
 
     # Task B.3: Notion APIによるハイブリッド補完モード
-    if args.enrich_via_api:
+    if args.enrich_via_api and not is_rollback_mode:
         if api_enriched_done:
             enrich_summary = cached_enrich_summary or {"databases_enriched": 0, "properties_mapped": 0}
             cache_note = " (キャッシュ利用)" if api_enriched_from_cache else ""
@@ -2244,6 +2245,9 @@ def main():
         if args.dump_api_enrichment and not api_enriched_from_cache:
             print(f"📝 API補完詳細ダンプを出力しました: {args.dump_api_enrichment}")
         print()
+    elif is_rollback_mode:
+        if args.enrich_via_api:
+            print("ℹ️ --rollback-subtree 指定時は Notion API 補完 (--enrich-via-api) をスキップします。\n")
     elif args.dump_api_enrichment:
         print("ℹ️ --dump-api-enrichment は --enrich-via-api 指定時のみ出力されます。")
     elif use_zip and notion_token and collect_external_synced_pages(tree)[0] > 0:
