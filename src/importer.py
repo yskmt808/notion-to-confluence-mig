@@ -53,25 +53,73 @@ from src.registry import (
 logger = logging.getLogger(__name__)
 
 
+AGGREGATED_DETAIL_MAX_ATTACHMENTS_PER_PAGE = 80
+
+
+def _count_blocks_attachments(blocks: Any) -> int:
+    """ブロック群（ネスト含む）に含まれる添付・画像メディア件数をカウントする。"""
+    total = 0
+    for b in blocks or []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("_attachment_filename") or b.get("_attachment_bytes") or b.get("type") in ("image", "file", "pdf", "video", "audio"):
+            total += 1
+        if b.get("children_blocks"):
+            total += _count_blocks_attachments(b["children_blocks"])
+    return total
+
+
+def _count_row_attachments(row_node: Any) -> int:
+    """DB行および集約対象子ページ内の添付件数をカウントする。"""
+    cnt = _count_blocks_attachments(getattr(row_node, "blocks", None))
+    for sub in getattr(row_node, "_aggregated_subpages", None) or []:
+        cnt += _count_row_attachments(sub)
+    return cnt
+
+
 def split_aggregated_rows_evenly(
     rows: List[PageNode],
     max_per_page: int = AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE,
+    max_attachments_per_page: int = AGGREGATED_DETAIL_MAX_ATTACHMENTS_PER_PAGE,
 ) -> List[List[PageNode]]:
-    """本文ありDB行リストを、1ページあたり max_per_page 件以下で均等分割する。"""
+    """本文ありDB行リストを、1ページあたり max_per_page 件以下かつ添付数上限以下で分割する。"""
     total = len(rows)
     if total == 0:
         return []
     if max_per_page <= 0 or total <= max_per_page:
-        return [list(rows)]
-    num_chunks = math.ceil(total / max_per_page)
-    base_size, remainder = divmod(total, num_chunks)
-    chunks: List[List[PageNode]] = []
-    idx = 0
-    for i in range(num_chunks):
-        size = base_size + (1 if i < remainder else 0)
-        chunks.append(list(rows[idx : idx + size]))
-        idx += size
-    return chunks
+        initial_chunks = [list(rows)]
+    else:
+        num_chunks = math.ceil(total / max_per_page)
+        base_size, remainder = divmod(total, num_chunks)
+        initial_chunks = []
+        idx = 0
+        for i in range(num_chunks):
+            size = base_size + (1 if i < remainder else 0)
+            initial_chunks.append(list(rows[idx : idx + size]))
+            idx += size
+
+    if max_attachments_per_page <= 0:
+        return initial_chunks
+
+    final_chunks: List[List[PageNode]] = []
+    for chunk in initial_chunks:
+        if len(chunk) <= 1:
+            final_chunks.append(chunk)
+            continue
+        cur_sub: List[PageNode] = []
+        cur_att = 0
+        for r in chunk:
+            r_att = _count_row_attachments(r)
+            if cur_sub and (cur_att + r_att) > max_attachments_per_page:
+                final_chunks.append(cur_sub)
+                cur_sub = [r]
+                cur_att = r_att
+            else:
+                cur_sub.append(r)
+                cur_att += r_att
+        if cur_sub:
+            final_chunks.append(cur_sub)
+    return final_chunks
 
 
 MAX_CONFLUENCE_DB_CREATE_ROWS = 500
@@ -602,7 +650,9 @@ class ConfluenceClient:
         if parent_id:
             payload["ancestors"] = [{"id": str(parent_id)}]
 
-        max_retries = 3
+        attachment_count = (body or "").count("<ri:attachment")
+        put_timeout = max(120, min(300, 90 + (len(body or "") // 8192) + (attachment_count // 3)))
+        max_retries = 5
         for attempt in range(max_retries):
             if attempt > 0:
                 try:
@@ -614,13 +664,13 @@ class ConfluenceClient:
                     logger.warning(f"Could not fetch latest page version for [{title}] ({page_id}): {ve}")
 
             try:
-                res = requests.put(url, json=payload, auth=self.auth, headers=self.headers, timeout=60)
+                res = requests.put(url, json=payload, auth=self.auth, headers=self.headers, timeout=put_timeout)
             except requests.exceptions.RequestException as req_err:
                 if attempt < max_retries - 1:
-                    backoff = (2 ** attempt) + random.uniform(0.5, 1.5)
+                    backoff = min(15.0, (2 ** attempt) + random.uniform(1.0, 2.5))
                     logger.warning(
                         f"[Network/Timeout] Retrying update_page for [{title}] ({page_id}) "
-                        f"(attempt {attempt + 1}/{max_retries}) after {backoff:.2f}s: {req_err}"
+                        f"(attempt {attempt + 1}/{max_retries}, timeout={put_timeout}s) after {backoff:.2f}s: {req_err}"
                     )
                     time.sleep(backoff)
                     continue
@@ -631,7 +681,7 @@ class ConfluenceClient:
             if res.status_code == 200:
                 return res.json()
             elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
-                backoff = (2 ** attempt) + random.uniform(0.5, 1.5)
+                backoff = min(15.0, (2 ** attempt) + random.uniform(1.0, 2.5))
                 tag = "409 Conflict" if res.status_code == 409 else str(res.status_code)
                 logger.warning(
                     f"[{tag}] Retrying update_page for [{title}] ({page_id}) "

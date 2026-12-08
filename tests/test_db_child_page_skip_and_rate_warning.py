@@ -1139,6 +1139,56 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         for r in results:
             self.assertEqual(r["status"], "PASS", f"Unexpected non-PASS for {r['title']}: {r}")
 
+    def test_split_aggregated_rows_evenly_splits_when_attachments_exceed_limit(self):
+        """行数が15件以下でも添付画像が多い場合は添付数上限(80件)で集約ページを自動分割すること。"""
+        from src.importer import split_aggregated_rows_evenly
+
+        rows = [
+            PageNode(
+                id=f"r-att-{i}",
+                title=f"RowAtt{i}",
+                node_type="database_row",
+                blocks=[{"type": "image", "_attachment_filename": f"img_{i}_{j}.png"} for j in range(40)],
+            )
+            for i in range(5)
+        ]
+        chunks = split_aggregated_rows_evenly(rows)
+        self.assertEqual([len(c) for c in chunks], [2, 2, 1])
+
+    def test_update_page_scales_timeout_for_many_attachments_and_retries_409_after_timeout(self):
+        """添付多数のページ更新ではタイムアウトが延長され、タイムアウト後の409でも最新version再取得で成功すること。"""
+        import requests as req_lib
+        from src.importer import ConfluenceClient
+
+        client = ConfluenceClient("https://example.atlassian.net/wiki", "u", "t")
+        heavy_body = "".join(f'<ac:image><ri:attachment ri:filename="a{i}.png" /></ac:image>' for i in range(400))
+
+        put_timeouts = []
+        put_versions = []
+        attempt_counter = [0]
+
+        def fake_put(url, json=None, auth=None, headers=None, timeout=None):
+            attempt_counter[0] += 1
+            put_timeouts.append(timeout)
+            put_versions.append(json["version"]["number"])
+            if attempt_counter[0] == 1:
+                raise req_lib.exceptions.ReadTimeout("timed out")
+            if attempt_counter[0] == 2:
+                r409 = MagicMock(status_code=409, text="version conflict")
+                return r409
+            r200 = MagicMock(status_code=200)
+            r200.json.return_value = {"id": "p-heavy", "version": {"number": json["version"]["number"]}}
+            return r200
+
+        with patch("src.importer.requests.put", side_effect=fake_put), \
+             patch.object(client, "get_page_by_id", side_effect=[{"id": "p-heavy", "version": {"number": 2}}, {"id": "p-heavy", "version": {"number": 3}}]), \
+             patch("src.importer.time.sleep"):
+            res = client.update_page("p-heavy", "TEST", "Heavy Page", heavy_body, current_version=1)
+
+        self.assertEqual(res["id"], "p-heavy")
+        self.assertTrue(all(t >= 200 for t in put_timeouts))
+        self.assertEqual(put_versions, [2, 3, 4])
+
 
 if __name__ == "__main__":
     unittest.main()

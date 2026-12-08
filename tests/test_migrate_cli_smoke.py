@@ -725,8 +725,8 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
                 {"status": "WARN", "title": "WarnP", "page_id": "11", "issues": [], "warnings": ["ext link warn"]},
             ],
             mapping={
-                "n1": {"node_type": "page", "confluence_id": "9", "url": "https://example.atlassian.net/wiki/spaces/S/pages/9"},
-                "n2": {"node_type": "database", "confluence_id": "10", "url": "https://example.atlassian.net/wiki/spaces/S/database/10"},
+                "n1": {"node_type": "page", "title": "OkP", "confluence_id": "9", "url": "https://example.atlassian.net/wiki/spaces/S/pages/9"},
+                "n2": {"node_type": "database", "title": "FailDB", "confluence_id": "10", "url": "https://example.atlassian.net/wiki/spaces/S/database/10"},
             },
             total_elapsed=12.5,
             step1_elapsed=2.0,
@@ -735,6 +735,10 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
             output_dir=out_dir,
             confluence_base_url="https://example.atlassian.net",
             space_key="S",
+            migrated_roots=[("Subtree A", "sub-a-id", "page")],
+            subtree_ids=["sub-a-id"],
+            exclude_child_subtrees=True,
+            only_unmigrated=True,
         )
         p2 = migrate.write_failures_and_warnings_report(
             finished_at=dt,
@@ -762,6 +766,12 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         self.assertIn("[10](https://example.atlassian.net/wiki/spaces/S/database/10)", content)
         self.assertIn("[11](https://example.atlassian.net/wiki/spaces/S/pages/11)", content)
         self.assertIn("[c6](https://example.atlassian.net/wiki/spaces/S/pages/c6)", content)
+        self.assertIn("移行対象ルート**: [Subtree A] (`page` / Notion ID: `sub-a-id`)", content)
+        self.assertIn("サブツリー指定 (`--subtree-id`)**: `sub-a-id`", content)
+        self.assertIn("`--exclude-child-subtrees`, `--only-unmigrated`", content)
+        self.assertIn("## 5. 移行済みページ・DB 一覧 (2 件)", content)
+        self.assertIn("| 1 | `page` | OkP | `n1` | [9](https://example.atlassian.net/wiki/spaces/S/pages/9) |", content)
+        self.assertIn("| 2 | `database` | FailDB | `n2` | [10](https://example.atlassian.net/wiki/spaces/S/database/10) |", content)
 
     def test_debug_create_db_dry_run_and_live_mock(self):
         """--debug-create-db で対象DBのみCSV生成・API単発実行でき、チェックポイントを作成しないこと"""

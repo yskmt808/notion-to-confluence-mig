@@ -537,6 +537,10 @@ def write_failures_and_warnings_report(
     output_dir: str = "reports",
     confluence_base_url: Optional[str] = None,
     space_key: Optional[str] = None,
+    migrated_roots: Optional[List[Tuple[str, str, str]]] = None,
+    subtree_ids: Optional[List[str]] = None,
+    exclude_child_subtrees: bool = False,
+    only_unmigrated: bool = False,
 ) -> str:
     """移行・検証の成功サマリーと全件の失敗・警告リストを日時付きファイル名で出力する（上書き防止）。"""
     os.makedirs(output_dir, exist_ok=True)
@@ -609,6 +613,20 @@ def write_failures_and_warnings_report(
         "# 移行サマリー・失敗/警告レポート",
         "",
         f"- **生成日時**: {finished_at.isoformat()}",
+    ]
+    if migrated_roots:
+        roots_str = ", ".join(f"[{r_title}] (`{r_type}` / Notion ID: `{r_id}`)" for r_title, r_id, r_type in migrated_roots)
+        lines.append(f"- **移行対象ルート**: {roots_str}")
+    if subtree_ids:
+        lines.append(f"- **サブツリー指定 (`--subtree-id`)**: {', '.join(f'`{s}`' for s in subtree_ids)}")
+    scope_flags: List[str] = []
+    if exclude_child_subtrees:
+        scope_flags.append("`--exclude-child-subtrees`")
+    if only_unmigrated:
+        scope_flags.append("`--only-unmigrated`")
+    if scope_flags:
+        lines.append(f"- **範囲オプション**: {', '.join(scope_flags)}")
+    lines.extend([
         f"- **移行済み総数**: {len(map_items)} 件（{type_breakdown}）",
         f"- **整合性検証サマリー**: 合計 {len(v_results)} ページ | 正常(PASS): {v_pass} | 警告(WARN): {v_warn} | 失敗(FAIL): {v_fail}",
         f"- **所要時間**: {' / '.join(timing_parts) if timing_parts else '-'}",
@@ -616,7 +634,7 @@ def write_failures_and_warnings_report(
         f"- **テレメトリ エラー**: {len(tel_errs)} 件",
         f"- **移行中の警告**: {len(tel_warns)} 件",
         "",
-    ]
+    ])
 
     lines.append(f"## 1. Step 2 失敗一覧 ({len(p2_errs) + len(tel_errs)} 件)")
     if p2_errs or tel_errs:
@@ -657,6 +675,28 @@ def write_failures_and_warnings_report(
             lines.append(f"### ⚠️ [{r.get('status')}] {r.get('title')} {_format_conf_id_link(r.get('page_id'))}")
             for w in r.get("warnings", []):
                 lines.append(f"- ⚠️ {w}")
+    else:
+        lines.append("- なし")
+    lines.append("")
+
+    mapping_entries = list((mapping or {}).items())
+    lines.append(f"## 5. 移行済みページ・DB 一覧 ({len(mapping_entries)} 件)")
+    if mapping_entries:
+        lines.extend([
+            "",
+            "| No. | 種別 | タイトル | Notion ID | Confluence |",
+            "| ---: | :--- | :--- | :--- | :--- |",
+        ])
+        for idx, (nid, item) in enumerate(mapping_entries, 1):
+            nt = str(item.get("node_type") or "page")
+            t_str = str(item.get("title") or "").replace("|", "\\|").replace("\n", " ")
+            cid = str(item.get("confluence_id") or "").strip()
+            curl = str(item.get("url") or "").strip()
+            if not curl and cid and norm_base and norm_space:
+                path_seg = "database" if nt == "database" else "pages"
+                curl = f"{norm_base}/spaces/{norm_space}/{path_seg}/{cid}"
+            conf_cell = f"[{cid}]({curl})" if (cid and curl) else (cid or "-")
+            lines.append(f"| {idx} | `{nt}` | {t_str} | `{nid}` | {conf_cell} |")
     else:
         lines.append("- なし")
     lines.append("")
@@ -2610,6 +2650,11 @@ def main():
         telemetry.record_timing("step1_extract_seconds", step1_elapsed)
         telemetry.record_timing("step3_verify_seconds", step3_elapsed)
         telemetry.record_timing("total_seconds", total_elapsed)
+        _report_roots = (
+            [(str(c.title or ""), str(c.id or ""), str(c.node_type or "page")) for c in (getattr(tree, "children", None) or [])]
+            if getattr(tree, "_is_virtual_container", False)
+            else [(str(getattr(tree, "title", "") or ""), str(getattr(tree, "id", "") or ""), str(getattr(tree, "node_type", "") or "page"))]
+        )
         issues_report_path = write_failures_and_warnings_report(
             finished_at=end_time,
             telemetry_errors=getattr(telemetry, "errors", None),
@@ -2622,6 +2667,10 @@ def main():
             output_dir=args.debug_report_dir,
             confluence_base_url=conf_url,
             space_key=conf_space,
+            migrated_roots=_report_roots,
+            subtree_ids=normalize_subtree_queries(getattr(args, "subtree_id", None)) or None,
+            exclude_child_subtrees=bool(getattr(args, "exclude_child_subtrees", False)),
+            only_unmigrated=bool(getattr(args, "only_unmigrated", False)),
         )
         print(f"📝 失敗・警告レポートを出力しました: {issues_report_path}")
         if args.generate_debug_report:
@@ -2867,6 +2916,11 @@ def main():
     tel_warnings = raw_tel_warnings if isinstance(raw_tel_warnings, list) else []
     has_import_errors = bool(pass2_errors or telemetry_errors)
 
+    _report_roots = (
+        [(str(c.title or ""), str(c.id or ""), str(c.node_type or "page")) for c in (getattr(tree, "children", None) or [])]
+        if getattr(tree, "_is_virtual_container", False)
+        else [(str(getattr(tree, "title", "") or ""), str(getattr(tree, "id", "") or ""), str(getattr(tree, "node_type", "") or "page"))]
+    )
     issues_report_path = write_failures_and_warnings_report(
         finished_at=end_time,
         pass2_errors=pass2_errors,
@@ -2881,6 +2935,10 @@ def main():
         output_dir=args.debug_report_dir,
         confluence_base_url=conf_url,
         space_key=conf_space,
+        migrated_roots=_report_roots,
+        subtree_ids=normalize_subtree_queries(getattr(args, "subtree_id", None)) or None,
+        exclude_child_subtrees=bool(getattr(args, "exclude_child_subtrees", False)),
+        only_unmigrated=bool(getattr(args, "only_unmigrated", False)),
     )
 
     print("\n==================================================")
