@@ -277,6 +277,34 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
         self.assertIn("ページ 'Root Page' の本文メンション", warnings[0]["affected_locations"])
         self.assertIn("DB行 'Row B' の '担当者' 列", warnings[0]["affected_locations"])
 
+    @patch("src.api_enricher.requests.get")
+    def test_enrich_tree_logs_total_and_index_prefix(self, mock_get):
+        """enrich_tree のログ行頭に [idx/total] が付与されること"""
+        def fake_get(url, headers=None, timeout=15, **kwargs):
+            m = MagicMock()
+            if url.endswith("/v1/users"):
+                m.status_code = 200
+                m.json.return_value = {"results": [], "has_more": False}
+            elif "/v1/databases/" in url:
+                m.status_code = 200
+                m.json.return_value = {"properties": {"Name": {"type": "title"}}}
+            else:
+                m.status_code = 404
+                m.ok = False
+            return m
+
+        mock_get.side_effect = fake_get
+        db_node = PageNode(id="11111111111111111111111111111111", title="Tasks", node_type="database")
+        root = PageNode(id="00000000000000000000000000000000", title="Root", node_type="page", children=[db_node])
+
+        with self.assertLogs("src.api_enricher", level="INFO") as cm:
+            self.enricher.enrich_tree(root)
+
+        logs_joined = "\n".join(cm.output)
+        self.assertIn("[0/2] [API-ENRICH] Starting enrichment for 2 node(s) (1 database(s))", logs_joined)
+        self.assertIn("[2/2] [API-ENRICH] Fetching exact schema for database [Tasks]", logs_joined)
+        self.assertIn("[2/2] [API-ENRICH] Mapped 1 exact properties for [Tasks]", logs_joined)
+
 
 class TestTaskB4WorksheetManager(unittest.TestCase):
     """Task B.4: 人間確認用チェックシート出力＆再読込テスト"""

@@ -15,7 +15,7 @@ from notion_client import Client
 
 logger = logging.getLogger(__name__)
 
-AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE = 30
+AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE = 15
 
 
 def normalize_notion_id(raw_id: Optional[str]) -> str:
@@ -185,12 +185,15 @@ def is_broken_or_placeholder_url(url: Optional[str], allow_notion_page_url: bool
 
     try:
         parsed = urllib.parse.urlparse(s)
+        scheme = (parsed.scheme or "").lower()
+        if scheme in ("http", "https"):
+            host = (parsed.hostname or "").lower().rstrip(".")
+        else:
+            host = ""
     except Exception:
         return True
 
-    scheme = (parsed.scheme or "").lower()
     if scheme in ("http", "https"):
-        host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
             return True
         if host in ("undefined", "null", "none"):
@@ -613,13 +616,16 @@ def is_notion_page_link_target(href: Optional[str], page_id: Optional[str] = Non
         return False
     if not clean_href:
         return bool(page_id)
-    parsed = urllib.parse.urlparse(clean_href)
-    path_lower = urllib.parse.unquote(parsed.path or "").strip().lower()
+    try:
+        parsed = urllib.parse.urlparse(clean_href)
+        path_lower = urllib.parse.unquote(parsed.path or "").strip().lower()
+        is_http = parsed.scheme.lower() in ("http", "https")
+        host = (parsed.hostname or "").lower() if is_http else ""
+    except ValueError:
+        return False
     if path_lower.endswith(_ATTACHMENT_LINK_EXTENSIONS):
         return False
-    is_http = parsed.scheme.lower() in ("http", "https")
     if is_http:
-        host = (parsed.hostname or "").lower()
         if any(h in host for h in ("notion.so", "notion.site", "notion.com")):
             return bool(page_id) or bool(_INLINE_UUID_RE.search(clean_href))
         return False
@@ -1452,14 +1458,175 @@ def is_individual_child_pages_database(
     )
 
 
+def find_subtree_with_parent(root_node: Any, target_query: str) -> Tuple[Any, Optional[Any]]:
+    """ツリー内から ID（または一意なタイトル）でサブツリーのルートノードとZIP上の親ノードを検索して返す。"""
+    if not root_node:
+        raise ValueError("Root node is empty.")
+    q = (target_query or "").strip()
+    if not q:
+        raise ValueError("Subtree query is empty.")
+    norm_q = normalize_notion_id(q)
+
+    id_matches: List[Tuple[Any, Optional[Any]]] = []
+    title_matches: List[Tuple[Any, Optional[Any]]] = []
+
+    def _walk(n: Any, parent: Optional[Any]) -> None:
+        nid = getattr(n, "id", "") or ""
+        norm_n = normalize_notion_id(nid)
+        if (norm_q and norm_n == norm_q) or nid == q:
+            id_matches.append((n, parent))
+        elif (getattr(n, "title", "") or "").strip() == q:
+            title_matches.append((n, parent))
+        for c in (getattr(n, "children", None) or []):
+            _walk(c, n)
+
+    _walk(root_node, None)
+    if id_matches:
+        return id_matches[0]
+    if len(title_matches) == 1:
+        return title_matches[0]
+    if len(title_matches) > 1:
+        ids = ", ".join(str(getattr(m, "id", "")) for m, _ in title_matches[:5])
+        raise ValueError(f"サブツリー指定 '{q}' に複数ページが一致しました ({len(title_matches)} 件: {ids})。IDで指定してください。")
+    raise ValueError(f"指定されたサブツリー '{q}' がツリー内に見つかりません。")
+
+
+def normalize_subtree_queries(raw_queries: Any) -> List[str]:
+    """--subtree-id の入力（単一文字列 / リスト / カンマ区切り）を重複除去済みのクエリリストへ正規化する。"""
+    if not raw_queries:
+        return []
+    items = [raw_queries] if isinstance(raw_queries, str) else list(raw_queries)
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        for part in str(item).split(","):
+            q = part.strip()
+            if not q:
+                continue
+            norm = normalize_notion_id(q)
+            key = norm if len(norm) == 32 else q
+            if key not in seen:
+                seen.add(key)
+                out.append(q)
+    return out
+
+
+def _is_descendant_node(ancestor: Any, target: Any) -> bool:
+    """target が ancestor の配下（子孫）に含まれるかを返す。"""
+    target_id = normalize_notion_id(getattr(target, "id", "") or "")
+    for ch in (getattr(ancestor, "children", None) or []):
+        if ch is target:
+            return True
+        ch_id = normalize_notion_id(getattr(ch, "id", "") or "")
+        if target_id and ch_id == target_id:
+            return True
+        if _is_descendant_node(ch, target):
+            return True
+    return False
+
+
+def extract_subtrees_container(root_node: Any, queries: List[str]) -> Tuple[Any, Optional[Any]]:
+    """
+    1件または複数件のサブツリー指定から (対象ツリー, 単一指定時の親ノード) を返す。
+    複数サブツリーが抽出された場合は _is_virtual_container=True の仮想コンテナを返し、
+    各サブツリーのルートに _subtree_parent_node を付与する。
+    """
+    if not queries:
+        raise ValueError("Subtree query list is empty.")
+    matched: List[Tuple[Any, Optional[Any]]] = []
+    seen_ids: Set[str] = set()
+    for q in queries:
+        node, parent = find_subtree_with_parent(root_node, q)
+        nid = normalize_notion_id(getattr(node, "id", "") or "") or str(id(node))
+        if nid in seen_ids:
+            continue
+        seen_ids.add(nid)
+        matched.append((node, parent))
+
+    # 親子関係が重複している場合は親側のみを残す（子孫は親サブツリーに含まれるため）
+    filtered: List[Tuple[Any, Optional[Any]]] = []
+    for i, (n_i, p_i) in enumerate(matched):
+        covered = False
+        for j, (n_j, _) in enumerate(matched):
+            if i != j and _is_descendant_node(n_j, n_i):
+                covered = True
+                break
+        if not covered:
+            filtered.append((n_i, p_i))
+
+    if len(filtered) == 1:
+        return filtered[0]
+
+    sub_nodes: List[Any] = []
+    for n, p in filtered:
+        setattr(n, "_subtree_parent_node", p)
+        sub_nodes.append(n)
+
+    container = PageNode(
+        id="__virtual_subtree_container__",
+        title="(複数サブツリー統合)",
+        node_type="page",
+        children=sub_nodes,
+    )
+    setattr(container, "_is_virtual_container", True)
+    return container, None
+
+
+def find_subtree_node(root_node: Any, target_query: str) -> Any:
+    """ツリー内から ID（または一意なタイトル）でサブツリーのルートノードを検索して返す。"""
+    node, _parent = find_subtree_with_parent(root_node, target_query)
+    return node
+
+
+def subtree_contains_database(node: Any) -> bool:
+    """ノード自身または子孫に database ノード（または非リンク child_database）が含まれるかを返す。"""
+    if not node:
+        return False
+    if getattr(node, "node_type", "") == "database":
+        return True
+    for b in (getattr(node, "blocks", None) or []):
+        if isinstance(b, dict) and b.get("type") == "child_database" and not b.get("is_linked_database"):
+            return True
+    return any(subtree_contains_database(c) for c in (getattr(node, "children", None) or []))
+
+
+def count_subtree_blocks(node: Any) -> int:
+    """ノード自身および全子孫のブロック総数を返す。"""
+    if not node:
+        return 0
+    total = len(getattr(node, "blocks", None) or [])
+    for c in (getattr(node, "children", None) or []):
+        total += count_subtree_blocks(c)
+    return total
+
+
+def is_aggregatable_row_subpage(node: Any, max_blocks: int = 50) -> bool:
+    """
+    DBレコード配下の子ページが集約対象（小規模かつ配下にDB定義を含まない）かどうかを判定する。
+    """
+    if not node or getattr(node, "node_type", "") != "page":
+        return False
+    if subtree_contains_database(node):
+        return False
+    if max_blocks > 0 and count_subtree_blocks(node) > max_blocks:
+        return False
+    return True
+
+
 def count_migratable_nodes(
     root_node: Any,
     individual_db_child_threshold: int = 0,
     db_mode_overrides: Optional[Dict[str, str]] = None,
+    aggregate_row_subpages: bool = False,
+    row_subpage_max_blocks: int = 50,
+    skip_notion_ids: Optional[Set[str]] = None,
 ) -> int:
     """Confluence上で実際に作成・移行されるノード数（ダッシュボード母数と一致）を算出する。"""
     if not root_node:
         return 0
+    norm_skip_ids = {normalize_notion_id(x) for x in (skip_notion_ids or ()) if x}
 
     def _get_db_override(n: Any) -> Optional[str]:
         if not db_mode_overrides:
@@ -1467,9 +1634,61 @@ def count_migratable_nodes(
         nid = normalize_notion_id(getattr(n, "id", "") or "")
         return db_mode_overrides.get(nid) or db_mode_overrides.get(getattr(n, "id", "") or "")
 
-    def _count(n: Any) -> int:
+    def _count(n: Any, under_row: bool = False) -> int:
+        if getattr(n, "_is_virtual_container", False):
+            return sum(_count(c, under_row=False) for c in (getattr(n, "children", None) or []))
         ntype = getattr(n, "node_type", "")
+        nid_norm = normalize_notion_id(getattr(n, "id", "") or "")
+        if norm_skip_ids and nid_norm and nid_norm in norm_skip_ids:
+            if ntype == "database":
+                override_mode = _get_db_override(n)
+                if override_mode in ("skip", "consolidate"):
+                    return 0
+                db_stats = analyze_database_child_page_stats(n)
+                if db_stats["skip_child_pages"]:
+                    return 0
+                if override_mode == "individual" or (
+                    override_mode is None
+                    and is_individual_child_pages_database(
+                        n,
+                        individual_db_child_threshold=individual_db_child_threshold,
+                    )
+                ):
+                    return sum(_count(c, under_row=True) for c in (getattr(n, "children", None) or []))
+                # 既に移行済みの aggregated DB: 本文なしを含む database_row 自体はページ化されないためスキップし、配下の未移行子ノードのみ集計
+                nested_unmigrated = 0
+                for c in (getattr(n, "children", None) or []):
+                    if is_empty_database_row(c):
+                        continue
+                    c_norm = normalize_notion_id(getattr(c, "id", "") or "")
+                    subpages_done = f"{c_norm}__subpages" in norm_skip_ids
+                    has_unmigrated_agg_sub = False
+                    for sub in (getattr(c, "children", None) or []):
+                        if aggregate_row_subpages and is_aggregatable_row_subpage(sub, max_blocks=row_subpage_max_blocks):
+                            sub_norm = normalize_notion_id(getattr(sub, "id", "") or "")
+                            if not subpages_done and sub_norm not in norm_skip_ids:
+                                has_unmigrated_agg_sub = True
+                        else:
+                            nested_unmigrated += _count(sub, under_row=False)
+                    if has_unmigrated_agg_sub:
+                        nested_unmigrated += 1
+                return nested_unmigrated
+            if ntype == "database_row" and aggregate_row_subpages:
+                subpages_done = f"{nid_norm}__subpages" in norm_skip_ids
+                has_unmigrated_agg_sub = False
+                rem_count = 0
+                for c in (getattr(n, "children", None) or []):
+                    if is_aggregatable_row_subpage(c, max_blocks=row_subpage_max_blocks):
+                        c_norm = normalize_notion_id(getattr(c, "id", "") or "")
+                        if not subpages_done and c_norm not in norm_skip_ids:
+                            has_unmigrated_agg_sub = True
+                    else:
+                        rem_count += _count(c, under_row=False)
+                return (1 if has_unmigrated_agg_sub else 0) + rem_count
+            return sum(_count(c, under_row=(ntype == "database_row")) for c in (getattr(n, "children", None) or []))
         if ntype == "database_row" and is_empty_database_row(n):
+            return 0
+        if under_row and aggregate_row_subpages and is_aggregatable_row_subpage(n, max_blocks=row_subpage_max_blocks):
             return 0
         if ntype == "database":
             override_mode = _get_db_override(n)
@@ -1485,15 +1704,32 @@ def count_migratable_nodes(
                     individual_db_child_threshold=individual_db_child_threshold,
                 )
             ):
-                return 1 + sum(_count(c) for c in (getattr(n, "children", None) or []))
-            # aggregated: 本体1枚 + 集約詳細ページ(上限30件で分割) + レコード配下のネスト子ページ/DB
+                return 1 + sum(_count(c, under_row=(getattr(c, "node_type", "") == "database_row")) for c in (getattr(n, "children", None) or []))
+            # aggregated: 本体1枚 + 集約詳細ページ(上限で分割) + レコードごとの子ページ集約ページ(+1) + 集約対象外ネスト子ページ/DB
             detail_page_count = max(1, math.ceil(db_stats["body_rows"] / AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE))
-            nested_count = sum(
-                _count(sub)
-                for c in (getattr(n, "children", None) or [])
-                for sub in (getattr(c, "children", None) or [])
-            )
+            nested_count = 0
+            for c in (getattr(n, "children", None) or []):
+                if is_empty_database_row(c):
+                    continue
+                row_children = getattr(c, "children", None) or []
+                has_agg_sub = False
+                for sub in row_children:
+                    if aggregate_row_subpages and is_aggregatable_row_subpage(sub, max_blocks=row_subpage_max_blocks):
+                        has_agg_sub = True
+                    else:
+                        nested_count += _count(sub, under_row=False)
+                if has_agg_sub:
+                    nested_count += 1
             return 1 + detail_page_count + nested_count
-        return 1 + sum(_count(c) for c in (getattr(n, "children", None) or []))
+        if ntype == "database_row" and aggregate_row_subpages:
+            has_agg_sub = False
+            rem_count = 0
+            for c in (getattr(n, "children", None) or []):
+                if is_aggregatable_row_subpage(c, max_blocks=row_subpage_max_blocks):
+                    has_agg_sub = True
+                else:
+                    rem_count += _count(c, under_row=False)
+            return 1 + (1 if has_agg_sub else 0) + rem_count
+        return 1 + sum(_count(c, under_row=under_row) for c in (getattr(n, "children", None) or []))
 
     return _count(root_node)

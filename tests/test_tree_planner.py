@@ -634,6 +634,48 @@ class TestTreePlanner(unittest.TestCase):
         self.assertIn("| 部署B |", sec3)
         self.assertNotIn("資料1", sec3)
 
+    def test_plan_tree_reports_attachment_top20_and_total_file_size(self):
+        """summary.md と zip_stats.md の両方に添付ファイルサイズTOP20と全ファイル容量合計が出力される"""
+        import zipfile
+        import plan_tree
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = os.path.join(tmpdir, "sample_attachments.zip")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "Home 11111111111111111111111111111111.html",
+                    "<html><head><title>Home</title></head><body><h1 class='page-title'>Home</h1></body></html>",
+                )
+                zf.writestr(
+                    "Tasks 22222222222222222222222222222222.csv",
+                    "Name\nTask1\n",
+                )
+                # 25個の添付ファイルを作成（サイズ順でTop20が選ばれることを検証）
+                for idx in range(1, 26):
+                    zf.writestr(f"Home/att_{idx:02d}.bin", b"x" * (idx * 100))
+
+            out_fast = os.path.join(tmpdir, "out_fast")
+            rc = plan_tree.main(["--zip", zip_path, "--fast-tree", "--output-dir", out_fast])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(out_fast, "summary.md"), "r", encoding="utf-8") as f:
+                summary_md = f.read()
+            self.assertIn("全ファイル容量合計 (非圧縮)", summary_md)
+            self.assertIn("添付ファイル数 / 容量合計", summary_md)
+            self.assertIn("## 5. 添付ファイルサイズ Top 20", summary_md)
+            self.assertIn("| 1 | Home/att_25.bin |", summary_md)
+            self.assertIn("| 20 | Home/att_06.bin |", summary_md)
+            self.assertNotIn("Home/att_05.bin", summary_md)
+
+            out_stats = os.path.join(tmpdir, "out_stats")
+            rc_stats = plan_tree.main(["--zip", zip_path, "--stats-only", "--output-dir", out_stats])
+            self.assertEqual(rc_stats, 0)
+            with open(os.path.join(out_stats, "zip_stats.md"), "r", encoding="utf-8") as f:
+                stats_md = f.read()
+            self.assertIn("添付・その他合計サイズ", stats_md)
+            self.assertIn("## 4. 添付ファイルサイズ Top 20", stats_md)
+            self.assertIn("| 1 | Home/att_25.bin |", stats_md)
+            self.assertNotIn("Home/att_05.bin", stats_md)
+
 
 if __name__ == "__main__":
     unittest.main()

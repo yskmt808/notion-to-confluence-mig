@@ -31,6 +31,7 @@ from src.extractor import (
     classify_external_app_url,
     count_migratable_nodes,
     database_row_has_substantive_body,
+    is_aggregatable_row_subpage,
     is_broken_or_placeholder_url,
     is_empty_database_row as _shared_is_empty_database_row,
     is_individual_child_pages_database,
@@ -40,6 +41,14 @@ from src.extractor import (
 from src.converter import NotionToConfluenceConverter, make_aggregated_row_anchor_id
 from src.checkpoint import CheckpointWriteError
 from src.db_triage import apply_db_consolidations, resolve_db_migration_mode
+from src.registry import (
+    empty_registry,
+    load_external_registry_maps,
+    load_registry_file,
+    merge_nodes_into_registry,
+    normalize_notion_id,
+    save_registry_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1500,6 +1509,12 @@ class ConfluenceImporter:
         individual_db_child_threshold: int = 0,
         db_mode_overrides: Optional[Dict[str, str]] = None,
         db_consolidations: Optional[Dict[str, str]] = None,
+        aggregate_row_subpages: bool = False,
+        row_subpage_max_blocks: int = 50,
+        registry_path: Optional[str] = None,
+        link_registry_paths: Optional[Union[str, List[str]]] = None,
+        fallback_db_view_table: bool = False,
+        only_unmigrated: bool = False,
         verify_resume_remote: bool = True,
         api_url: Optional[str] = None,
         db_put_url: Optional[str] = None,
@@ -1520,6 +1535,21 @@ class ConfluenceImporter:
         self.individual_db_child_threshold = max(0, int(individual_db_child_threshold or 0))
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
         self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
+        self.aggregate_row_subpages: bool = bool(aggregate_row_subpages)
+        self.row_subpage_max_blocks: int = max(1, int(row_subpage_max_blocks or 50))
+        self.registry_path: Optional[str] = registry_path
+        if isinstance(link_registry_paths, str):
+            self.link_registry_paths: List[str] = [p.strip() for p in link_registry_paths.split(",") if p.strip()]
+        else:
+            self.link_registry_paths = list(link_registry_paths) if link_registry_paths else []
+        self.fallback_db_view_table: bool = bool(fallback_db_view_table)
+        self.only_unmigrated: bool = bool(only_unmigrated)
+        self._skipped_existing_ids: Set[str] = set()
+        self.external_migration_map: Dict[str, Dict[str, Any]] = {}
+        self._external_db_updates: Dict[str, Dict[str, Any]] = {}
+        self._registry_data: Dict[str, Any] = empty_registry()
+        self._raw_titles_by_id: Dict[str, str] = {}
+        self._resolved_references_log: List[Dict[str, Any]] = []
         self._resolved_consolidations: Dict[str, str] = {}
         self._consolidated_row_aliases: Dict[str, str] = {}
         self.verify_resume_remote = bool(verify_resume_remote)
@@ -1534,6 +1564,7 @@ class ConfluenceImporter:
         self._node_to_title: Dict[str, str] = {}
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
+        self._row_subpage_agg_nodes: List[PageNode] = []
         self.pass2_errors: List[Dict[str, str]] = []
         db_put_auth = (db_put_user, db_put_token) if (db_put_user and db_put_token) else None
         self.client = ConfluenceClient(
@@ -1561,6 +1592,9 @@ class ConfluenceImporter:
         self.converter = NotionToConfluenceConverter(**conv_kwargs)
         self.converter.confluence_base_url = self.client.web_url
         self.converter.space_key = self.space_key
+        self.converter.external_migration_map = self.external_migration_map
+        self.converter.fallback_db_view_table = self.fallback_db_view_table
+        self.converter.emit_unresolved_markers = bool(self.registry_path)
         self.migration_map: Dict[str, Dict[str, Any]] = {}
 
         if self.checkpoint:
@@ -1577,10 +1611,164 @@ class ConfluenceImporter:
         if external_mapping:
             self._preload_external_mapping(external_mapping)
 
+        if self.registry_path or self.link_registry_paths:
+            self._preload_registries(self.registry_path, self.link_registry_paths)
+
     def _web_base_url(self) -> str:
         """ブラウザ表示・リンク生成用の Confluence ベース URL を返す。"""
         w = getattr(self.client, "web_url", None)
         return w if isinstance(w, str) and w else self.client.base_url
+
+    def _preload_registries(
+        self, registry_path: Optional[str], link_registry_paths: List[str]
+    ) -> int:
+        """双方向レジストリ(--registry)および参照用レジストリ(--link-registry)を external_migration_map へ読み込む。"""
+        if registry_path and os.path.exists(registry_path):
+            try:
+                self._registry_data = load_registry_file(registry_path, default_space_key=self.space_key)
+            except Exception as e:
+                logger.warning(f"Failed to load registry file {registry_path}: {e}")
+                self._registry_data = empty_registry()
+
+        all_paths: List[str] = []
+        if registry_path and os.path.exists(registry_path):
+            all_paths.append(registry_path)
+        for p in link_registry_paths or []:
+            if p and p not in all_paths:
+                all_paths.append(p)
+
+        ext_map, extra_unresolved = load_external_registry_maps(all_paths, default_space_key=self.space_key)
+        for k, entry in ext_map.items():
+            ext_entry = dict(entry)
+            ext_entry["_is_external_registry"] = True
+            self.external_migration_map[k] = ext_entry
+            if hasattr(self, "converter") and ext_entry.get("title"):
+                if not hasattr(self.converter, "id_to_title_map") or self.converter.id_to_title_map is None:
+                    self.converter.id_to_title_map = {}
+                self.converter.id_to_title_map.setdefault(k, ext_entry["title"])
+
+        if not self._registry_data.get("unresolved_references") and extra_unresolved:
+            self._registry_data["unresolved_references"] = extra_unresolved
+
+        if hasattr(self, "converter"):
+            self.converter.external_migration_map = self.external_migration_map
+        return len(self.external_migration_map)
+
+    def _lookup_external_entry(
+        self,
+        candidate_ids: Optional[List[str]] = None,
+        candidate_title: Optional[str] = None,
+        allowed_types: Tuple[str, ...] = ("database", "page"),
+    ) -> Optional[Dict[str, Any]]:
+        """external_migration_map から ID またはタイトル(title/raw_title)一致でエントリを検索する。"""
+        if not self.external_migration_map:
+            return None
+        for cid in candidate_ids or []:
+            if not cid:
+                continue
+            norm = normalize_notion_id(cid)
+            entry = self.external_migration_map.get(cid) or self.external_migration_map.get(norm)
+            if entry and entry.get("node_type") in allowed_types:
+                return entry
+        if candidate_title:
+            clean_t = candidate_title.strip()
+            norm_t = normalize_db_title(clean_t)
+            for entry in self.external_migration_map.values():
+                if entry.get("node_type") not in allowed_types:
+                    continue
+                for cand in (entry.get("title", ""), entry.get("raw_title", "")):
+                    if not cand:
+                        continue
+                    norm_m = normalize_db_title(cand)
+                    if cand == clean_t or (norm_t and norm_m == norm_t):
+                        return entry
+        return None
+
+    def _ensure_external_db_views(
+        self, db_entry: Dict[str, Any], requested_views: List[Dict[str, Any]]
+    ) -> None:
+        """過去実行で移行済みの外部DBに対し、今回要求されたビュー(Board/Gallery/Group by等)が未作成なら動的に作成する。"""
+        if not db_entry or not db_entry.get("confluence_id") or not requested_views:
+            return
+        db_conf_id = str(db_entry["confluence_id"])
+        conf_views = db_entry.setdefault("views", {})
+        views_info = db_entry.setdefault("views_info", [])
+
+        # リモートの最新ビュー一覧を一度取得して重複作成を回避
+        if not views_info and hasattr(self.client, "get_database_views"):
+            try:
+                remote_views = self.client.get_database_views(db_conf_id) or []
+                for rv in remote_views:
+                    if isinstance(rv, dict) and rv.get("name") and rv.get("id"):
+                        conf_views[rv["name"]] = rv["id"]
+                        if rv not in views_info:
+                            views_info.append(rv)
+            except Exception as e:
+                logger.debug(f"Could not fetch remote views for external DB {db_conf_id}: {e}")
+
+        changed = False
+        for req in requested_views:
+            if not isinstance(req, dict):
+                continue
+            v_type = (req.get("type") or "table").lower()
+            v_name = (req.get("name") or "").strip()
+            v_cfg = req.get("configuration") or {}
+            group_by = v_cfg.get("group_by") if isinstance(v_cfg, dict) else None
+            prop_name = group_by.get("property_name") if isinstance(group_by, dict) else None
+
+            if v_type == "board" or "ボード" in v_name:
+                has_board = any(v.get("type") == "board" for v in views_info if isinstance(v, dict)) or any(
+                    "ボード" in k or "board" in k.lower() for k in conf_views
+                )
+                if not has_board and hasattr(self.client, "create_database_view"):
+                    target_name = v_name or (f"ボード ({prop_name})" if prop_name else "ボード")
+                    created = self.client.create_database_view(
+                        db_conf_id,
+                        view_name=target_name,
+                        layout="board",
+                        return_pending_on_put_ok=True,
+                    )
+                    if created and isinstance(created, dict) and created.get("id"):
+                        conf_views[target_name] = created["id"]
+                        views_info.append({"id": created["id"], "name": target_name, "type": "board"})
+                        changed = True
+
+            elif v_type == "gallery" or "ギャラリー" in v_name:
+                has_gallery = any(v.get("type") == "gallery" for v in views_info if isinstance(v, dict)) or any(
+                    "ギャラリー" in k or "gallery" in k.lower() for k in conf_views
+                )
+                if not has_gallery and hasattr(self.client, "create_database_view"):
+                    target_name = v_name or "ギャラリー"
+                    created = self.client.create_database_view(
+                        db_conf_id,
+                        view_name=target_name,
+                        layout="gallery",
+                        return_pending_on_put_ok=True,
+                    )
+                    if created and isinstance(created, dict) and created.get("id"):
+                        conf_views[target_name] = created["id"]
+                        views_info.append({"id": created["id"], "name": target_name, "type": "gallery"})
+                        changed = True
+
+            elif prop_name:
+                has_grouped = any(k.startswith(f"{prop_name}: ") for k in conf_views)
+                if not has_grouped and hasattr(self.client, "create_database_view"):
+                    for gval in ("未着手", "進行中", "完了"):
+                        g_view_name = f"{prop_name}: {gval}"
+                        created = self.client.create_database_view(
+                            db_conf_id,
+                            view_name=g_view_name,
+                            layout="table",
+                            return_pending_on_put_ok=True,
+                        )
+                        if created and isinstance(created, dict) and created.get("id"):
+                            conf_views[g_view_name] = created["id"]
+                            views_info.append({"id": created["id"], "name": g_view_name, "type": "table"})
+                            changed = True
+
+        if changed:
+            nid = normalize_notion_id(db_entry.get("notion_id")) or db_conf_id
+            self._external_db_updates[nid] = db_entry
 
     def _preload_external_mapping(self, external_mapping_paths: Union[str, List[str]]) -> int:
         """先行移行の実行結果マッピングファイル (migration_result.json 等) を読み込み、初期マップへ反映する。"""
@@ -1668,6 +1856,14 @@ class ConfluenceImporter:
                         if m_title == clean_t or (norm_t and norm_m == norm_t):
                             return minfo
 
+            ext_db = self._lookup_external_entry(
+                candidate_ids=candidate_ids,
+                candidate_title=candidate_title,
+                allowed_types=("database",),
+            )
+            if ext_db:
+                return ext_db
+
             # Confluence API による検索
             found_db = None
             if candidate_title:
@@ -1748,6 +1944,14 @@ class ConfluenceImporter:
                         norm_m = normalize_db_title(m_title)
                         if m_title == clean_t or (norm_t and norm_m == norm_t):
                             return minfo
+
+            ext_page = self._lookup_external_entry(
+                candidate_ids=candidate_ids,
+                candidate_title=candidate_title,
+                allowed_types=("page",),
+            )
+            if ext_page:
+                return ext_page
 
             found_p = None
             if candidate_title:
@@ -1880,6 +2084,8 @@ class ConfluenceImporter:
                     resolved = self._resolve_remote_database(candidate_ids=c_ids, candidate_title=src_name)
                     if resolved:
                         b.pop("_is_unresolved_external_db", None)
+                        if resolved.get("_is_external_registry") and b.get("views"):
+                            self._ensure_external_db_views(resolved, b.get("views", []))
 
                 elif b_type == "child_page":
                     c_title = (b.get("child_page") or {}).get("title")
@@ -2488,7 +2694,8 @@ class ConfluenceImporter:
         # 全ノードのNotion ID -> Title マップを構築（リレーションのスマートリンク解決用）
         id_title_map = {}
         def collect_titles(n: PageNode):
-            id_title_map[n.id] = n.title
+            if not getattr(n, "_is_virtual_container", False):
+                id_title_map[n.id] = n.title
             for c in n.children:
                 collect_titles(c)
         collect_titles(root_node)
@@ -2536,15 +2743,26 @@ class ConfluenceImporter:
             root_node,
             individual_db_child_threshold=self.individual_db_child_threshold,
             db_mode_overrides=self.db_mode_overrides,
+            aggregate_row_subpages=self.aggregate_row_subpages,
+            row_subpage_max_blocks=self.row_subpage_max_blocks,
+            skip_notion_ids=(set(self.external_migration_map.keys()) if self.only_unmigrated else None),
         )
         if self.dashboard:
             self.dashboard.start(total_nodes)
             self.dashboard.set_main_task(f"Pass 1: 事前マッピング・タイトル初期化中...")
 
         try:
-            if self.dashboard:
-                self.dashboard.set_main_task(f"Pass 1: ルートノード移行中 [{root_node.title}]")
-            self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True)
+            if getattr(root_node, "_is_virtual_container", False):
+                for sub_root in root_node.children:
+                    sub_root._is_root = True
+                    sub_parent_id = getattr(sub_root, "_resolved_parent_id", None) or parent_id
+                    if self.dashboard:
+                        self.dashboard.set_main_task(f"Pass 1: サブツリー移行中 [{sub_root.title}]")
+                    self._import_node_recursive(sub_root, parent_id=sub_parent_id, overwrite=overwrite, allow_sub_parallel=True)
+            else:
+                if self.dashboard:
+                    self.dashboard.set_main_task(f"Pass 1: ルートノード移行中 [{root_node.title}]")
+                self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True)
 
             # Pass 2: 全ページのリンク解決と更新 (データベースビュー・相互リンクの完全同期)
             logger.info("Executing Pass 2: Resolving embedded database views, pending row views and cross-page links...")
@@ -2583,6 +2801,10 @@ class ConfluenceImporter:
             self._flush_pending_db_csv_notices()
             self.save_inpage_repair_candidates()
 
+            # 7.2 逆方向の自動更新（過去未解決参照の事後リンク解決）およびレジストリ保存
+            self.resolve_pending_external_references()
+            self.save_registry()
+
             if self.dashboard:
                 self.dashboard.set_main_task("全ノードの移行完了")
                 self.dashboard.finish()
@@ -2595,6 +2817,268 @@ class ConfluenceImporter:
                 except Exception:
                     pass
             raise
+
+    def get_unresolved_references(self) -> List[Dict[str, Any]]:
+        """今回実行中に未解決マークとして出力された参照リスト（source_confluence_id 付与済み）を返す。"""
+        emitted = getattr(self.converter, "unresolved_references_emitted", None) or {}
+        out: List[Dict[str, Any]] = []
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        for marker_id, meta in emitted.items():
+            rec = dict(meta)
+            src_nid = rec.get("source_notion_id") or ""
+            src_info = self.migration_map.get(src_nid)
+            if not src_info and src_nid:
+                for mid, minfo in self.migration_map.items():
+                    if normalize_notion_id(mid) == normalize_notion_id(src_nid):
+                        src_info = minfo
+                        break
+            if src_info and src_info.get("confluence_id"):
+                rec["source_confluence_id"] = str(src_info["confluence_id"])
+                rec["source_title"] = rec.get("source_title") or src_info.get("title", "")
+            rec.setdefault("created_at", now_iso)
+            out.append(rec)
+        return out
+
+    def _match_registry_target(self, ref: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """未解決参照エントリに対し、今回の migration_map および external_migration_map から解決先ノードを検索する。"""
+        target_nid = normalize_notion_id(ref.get("target_notion_id"))
+        target_raw = (ref.get("target_raw_title") or "").strip()
+        ref_type = ref.get("ref_type") or ""
+        is_db_ref = ref_type in ("db_view", "link_to_page_db")
+
+        for store in (self.migration_map, self.external_migration_map):
+            if not store:
+                continue
+            if target_nid:
+                direct = store.get(target_nid)
+                if direct and direct.get("confluence_id"):
+                    return direct
+                for mid, minfo in store.items():
+                    if normalize_notion_id(mid) == target_nid and minfo.get("confluence_id"):
+                        return minfo
+
+        if is_db_ref and target_raw:
+            norm_raw = normalize_db_title(target_raw)
+            for store in (self.migration_map, self.external_migration_map):
+                if not store:
+                    continue
+                for minfo in store.values():
+                    if minfo.get("node_type") != "database" or not minfo.get("confluence_id"):
+                        continue
+                    for cand in (minfo.get("raw_title", ""), minfo.get("title", "")):
+                        if not cand:
+                            continue
+                        norm_c = normalize_db_title(cand)
+                        if cand == target_raw or (
+                            norm_raw and (norm_c == norm_raw or norm_c.endswith(norm_raw) or norm_raw.endswith(norm_c))
+                        ):
+                            return minfo
+        return None
+
+    def _render_resolved_reference_html(
+        self, ref: Dict[str, Any], target_info: Dict[str, Any]
+    ) -> str:
+        """解決済みターゲット情報から、未解決マーカーを置換する Confluence Storage Format HTML を生成する。"""
+        ref_type = ref.get("ref_type") or ""
+        if ref_type == "db_view":
+            db_url = target_info.get("url") or (
+                f"{self._web_base_url()}/spaces/{self.space_key}/database/{target_info['confluence_id']}"
+            )
+            view_spec = ref.get("view_spec") or {}
+            v_type = (view_spec.get("type") or "").lower()
+            v_name = view_spec.get("name") or ""
+            gb = view_spec.get("group_by") or ""
+            if v_type or v_name or gb:
+                req_view = {
+                    "name": v_name,
+                    "type": v_type or "table",
+                    "configuration": {"group_by": {"property_name": gb}} if gb else {},
+                }
+                self._ensure_external_db_views(target_info, [req_view])
+
+            conf_views = target_info.get("views", {}) or {}
+            views_info = target_info.get("views_info", []) or []
+            if gb:
+                open_groups = []
+                collapsed_groups = []
+                for cv_name, cv_id in conf_views.items():
+                    if cv_name.startswith(f"{gb}: "):
+                        gval = cv_name[len(f"{gb}: "):]
+                        if any(dw in gval for dw in ("完了", "Done", "Closed", "アーカイブ")):
+                            collapsed_groups.append((gval, cv_id))
+                        else:
+                            open_groups.append((gval, cv_id))
+                if open_groups or collapsed_groups:
+                    parts = []
+                    for gval, vid in open_groups:
+                        card = self.converter.generate_database_view_embed(db_url, vid)
+                        parts.append(f"<h3>📌 {html.escape(gb)}: {html.escape(gval)} (常時展開)</h3>\n{card}")
+                    for gval, vid in collapsed_groups:
+                        card = self.converter.generate_database_view_embed(db_url, vid)
+                        t_txt = html.escape(f"📂 {gb}: {gval} (折りたたみ保管)")
+                        parts.append(
+                            f'<ac:structured-macro ac:name="expand">'
+                            f'<ac:parameter ac:name="title">{t_txt}</ac:parameter>'
+                            f'<ac:rich-text-body>{card}</ac:rich-text-body>'
+                            f'</ac:structured-macro>'
+                        )
+                    return "\n".join(parts)
+
+            target_view_id = None
+            if v_type == "board" or "ボード" in v_name:
+                target_view_id = next((v["id"] for v in views_info if isinstance(v, dict) and v.get("type") == "board"), None)
+                if not target_view_id:
+                    target_view_id = next((vid for name, vid in conf_views.items() if "ボード" in name or "board" in name.lower()), None)
+            elif v_type == "gallery" or "ギャラリー" in v_name:
+                target_view_id = next((v["id"] for v in views_info if isinstance(v, dict) and v.get("type") == "gallery"), None)
+                if not target_view_id:
+                    target_view_id = next((vid for name, vid in conf_views.items() if "ギャラリー" in name or "gallery" in name.lower()), None)
+            elif v_name and v_name in conf_views:
+                target_view_id = conf_views[v_name]
+            elif conf_views:
+                target_view_id = next(iter(conf_views.values()), None)
+            return self.converter.generate_database_view_embed(db_url, target_view_id)
+
+        if ref_type == "link_to_page_db":
+            db_url = target_info.get("url") or (
+                f"{self._web_base_url()}/spaces/{self.space_key}/database/{target_info['confluence_id']}"
+            )
+            conf_views = target_info.get("views", {}) or {}
+            saved_vid = next(iter(conf_views.values()), None) if conf_views else None
+            return self.converter.generate_database_view_embed(db_url, saved_vid)
+
+        # page_link / mention / link_to_page
+        target_title = target_info.get("title") or ref.get("link_label") or ref.get("target_raw_title") or "Page"
+        escaped_title = html.escape(target_title)
+        link_label = html.escape(ref.get("link_label") or target_title)
+        anchor_name = ref.get("anchor") or ""
+        anchor_attr = f' ac:anchor="{html.escape(anchor_name)}"' if anchor_name else ""
+        link_xml = (
+            f'<ac:link ac:card-appearance="inline"{anchor_attr}>'
+            f'<ri:page ri:content-title="{escaped_title}" />'
+            f'<ac:link-body>{link_label}</ac:link-body>'
+            f'</ac:link>'
+        )
+        return f"<p>{link_xml}</p>" if ref_type == "link_to_page" else link_xml
+
+    def resolve_pending_external_references(self) -> int:
+        """レジストリに蓄積された過去実行の未解決参照を、今回移行済みノード等で事後自動更新（方式A）する。"""
+        pending = list(self._registry_data.get("unresolved_references") or [])
+        if not pending:
+            return 0
+
+        matched_by_page: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
+        still_unresolved: List[Dict[str, Any]] = []
+        for ref in pending:
+            src_page_id = str(ref.get("source_confluence_id") or "").strip()
+            marker_id = str(ref.get("marker_id") or ref.get("id") or "").strip()
+            target_info = self._match_registry_target(ref)
+            if src_page_id and marker_id and target_info:
+                matched_by_page.setdefault(src_page_id, []).append((ref, target_info))
+            else:
+                still_unresolved.append(ref)
+
+        if not matched_by_page:
+            return 0
+
+        resolved_count = 0
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        resolved_history = list(self._registry_data.get("resolved_references") or [])
+
+        for src_page_id, pairs in matched_by_page.items():
+            try:
+                page_obj = self.client.get_page_by_id(src_page_id, expand="body.storage,version,title,space")
+                if not page_obj:
+                    for ref, _ in pairs:
+                        still_unresolved.append(ref)
+                    continue
+                body_val = ((page_obj.get("body") or {}).get("storage") or {}).get("value") or ""
+                current_version = (page_obj.get("version") or {}).get("number", 1)
+                page_title = page_obj.get("title") or ""
+                space_key = ((page_obj.get("space") or {}).get("key")) or self.space_key
+
+                updated_body = body_val
+                page_resolved_refs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+                for ref, target_info in pairs:
+                    marker_id = str(ref.get("marker_id") or ref.get("id") or "").strip()
+                    pattern = re.compile(
+                        rf'<ac:structured-macro[^>]*ac:name="anchor"[^>]*>\s*'
+                        rf'<ac:parameter[^>]*>unresolved-start:{re.escape(marker_id)}</ac:parameter>\s*'
+                        rf'</ac:structured-macro>.*?'
+                        rf'<ac:structured-macro[^>]*ac:name="anchor"[^>]*>\s*'
+                        rf'<ac:parameter[^>]*>unresolved-end:{re.escape(marker_id)}</ac:parameter>\s*'
+                        rf'</ac:structured-macro>',
+                        re.DOTALL,
+                    )
+                    if not pattern.search(updated_body):
+                        still_unresolved.append(ref)
+                        continue
+                    replacement_html = self._render_resolved_reference_html(ref, target_info)
+                    updated_body = pattern.sub(lambda _m, r=replacement_html: r, updated_body)
+                    page_resolved_refs.append((ref, target_info))
+
+                if page_resolved_refs and updated_body != body_val:
+                    self.client.update_page(
+                        page_id=src_page_id,
+                        space_key=space_key,
+                        title=page_title,
+                        body=updated_body,
+                        current_version=current_version,
+                    )
+                    for ref, target_info in page_resolved_refs:
+                        res_rec = dict(ref)
+                        res_rec["resolved_at"] = now_iso
+                        res_rec["resolved_confluence_id"] = str(target_info.get("confluence_id") or "")
+                        res_rec["resolved_url"] = str(target_info.get("url") or "")
+                        resolved_history.append(res_rec)
+                        resolved_count += 1
+                    logger.info(
+                        f"Backward-resolved {len(page_resolved_refs)} reference(s) on past page [{page_title}] (ID: {src_page_id})."
+                    )
+                else:
+                    for ref, _ in pairs:
+                        if ref not in still_unresolved:
+                            still_unresolved.append(ref)
+            except Exception as e:
+                logger.warning(f"Failed to backward-resolve references on page {src_page_id}: {e}")
+                for ref, _ in pairs:
+                    if ref not in still_unresolved:
+                        still_unresolved.append(ref)
+
+        self._registry_data["unresolved_references"] = still_unresolved
+        self._registry_data["resolved_references"] = resolved_history
+        self._resolved_references_log = resolved_history
+        return resolved_count
+
+    def save_registry(self) -> Optional[str]:
+        """現在の移行結果・外部DB更新・未解決参照リストを --registry ファイルへマージ保存する。"""
+        if not self.registry_path:
+            return None
+        merge_nodes_into_registry(
+            self._registry_data,
+            migration_map=self.migration_map,
+            space_key=self.space_key,
+            raw_titles_by_id=self._raw_titles_by_id,
+            external_updates=self._external_db_updates,
+        )
+        existing_unresolved = list(self._registry_data.get("unresolved_references") or [])
+        seen_ids = {str(r.get("marker_id") or r.get("id") or "") for r in existing_unresolved}
+        for ref in self.get_unresolved_references():
+            mid = str(ref.get("marker_id") or ref.get("id") or "")
+            if mid and mid in seen_ids:
+                continue
+            if mid:
+                seen_ids.add(mid)
+            existing_unresolved.append(ref)
+        self._registry_data["unresolved_references"] = existing_unresolved
+        save_registry_file(self.registry_path, self._registry_data)
+        logger.info(
+            f"Saved migration registry to {self.registry_path} "
+            f"(nodes={len(self._registry_data.get('nodes', {}))}, "
+            f"unresolved={len(existing_unresolved)}, "
+            f"resolved={len(self._registry_data.get('resolved_references', []))})."
+        )
+        return self.registry_path
 
     def _flush_pending_db_csv_notices(self) -> None:
         """600件超DBのWebUIインポート用CSVを添付したページの本文先頭に、ダウンロードリンク付き案内パネルを追記する。"""
@@ -2868,7 +3352,9 @@ class ConfluenceImporter:
         db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{db_conf_id}"
         body_children = [
             c for c in (db_node.children or [])
-            if not self.is_empty_database_row(c) and database_row_has_substantive_body(c)
+            if not self.is_empty_database_row(c) and (
+                database_row_has_substantive_body(c) or bool(getattr(c, "_aggregated_subpages", None))
+            )
         ]
         if not body_children:
             return
@@ -3064,12 +3550,27 @@ class ConfluenceImporter:
         """パス2: 全データベースおよびページの作成完了後、相互リンクおよび埋め込みDBビューを完全に解決して更新する（並行実行）。"""
         all_nodes: List[PageNode] = []
         aggregated_dbs: List[PageNode] = []
+        seen_conf_ids: Set[str] = set()
+
+        def _append_unique_node(n: PageNode) -> None:
+            info = self.migration_map.get(n.id)
+            cid = str(info.get("confluence_id")) if info and info.get("confluence_id") else ""
+            if cid:
+                if cid in seen_conf_ids:
+                    return
+                seen_conf_ids.add(cid)
+            all_nodes.append(n)
+
         def _collect(n: PageNode):
+            if self.only_unmigrated and normalize_notion_id(n.id) in self._skipped_existing_ids:
+                for c in n.children:
+                    _collect(c)
+                return
             if n.node_type == "database_row" and self.is_empty_database_row(n):
                 return
             if n.node_type == "database" and self._get_db_migration_mode(n) in ("skip", "consolidate"):
                 return
-            all_nodes.append(n)
+            _append_unique_node(n)
             if n.node_type == "database":
                 if (
                     getattr(n, "_skipped_row_child_pages", False)
@@ -3078,12 +3579,18 @@ class ConfluenceImporter:
                     return
                 if getattr(n, "_aggregated_mode", False) or self._is_aggregated_db(n):
                     aggregated_dbs.append(n)
-                    # 1ページ集約方式: 行個別のupdateは行わず、レコード配下のネスト子ページ/DBのみ収集
+                    # 1ページ集約方式: 行個別のupdateは行わず、レコード配下の集約対象外ネスト子ページ/DBのみ収集
                     for c in n.children:
+                        agg_sub_obj_ids = {id(x) for x in (getattr(c, "_aggregated_subpages", None) or [])}
                         for sub in (getattr(c, "children", None) or []):
+                            if id(sub) in agg_sub_obj_ids:
+                                continue
                             _collect(sub)
                     return
+            agg_sub_obj_ids = {id(x) for x in (getattr(n, "_aggregated_subpages", None) or [])}
             for c in n.children:
+                if id(c) in agg_sub_obj_ids:
+                    continue
                 _collect(c)
         _collect(root_node)
 
@@ -3104,6 +3611,8 @@ class ConfluenceImporter:
 
         for db_n in aggregated_dbs:
             self._update_aggregated_detail_page_pass2(db_n)
+
+        self._update_row_subpage_agg_pages_pass2()
 
     @staticmethod
     def _build_text_key_to_entry_map(entries: Optional[List[Dict[str, Any]]]) -> Dict[str, str]:
@@ -3550,6 +4059,20 @@ class ConfluenceImporter:
             if not pass2_already_done:
                 self._process_aggregated_attachments(chunk, agg_page_id)
 
+            for child in chunk:
+                if getattr(child, "_aggregated_subpages", None):
+                    row_anchor = make_aggregated_row_anchor_id(child.id, child.title)
+                    row_anchor_url = f"{agg_page_url}#{row_anchor}" if row_anchor else agg_page_url
+                    self._provision_row_subpage_agg_page(
+                        row_node=child,
+                        parent_id=agg_page_id,
+                        parent_title=agg_page_title,
+                        parent_url=row_anchor_url,
+                        parent_anchor=row_anchor,
+                        overwrite=overwrite,
+                        is_resume=is_resume,
+                    )
+
             return {
                 "node_id": agg_node_id,
                 "confluence_id": agg_page_id,
@@ -3615,14 +4138,231 @@ class ConfluenceImporter:
         db_node._aggregated_detail_pages = public_pages_meta
         return public_pages_meta
 
+    def _prepare_row_subpage_aggregation(
+        self, row_node: PageNode
+    ) -> Tuple[List[PageNode], List[PageNode]]:
+        """database_row 直下の子ページを『親へ集約する小規模子ページ』と『独立ページのまま残す子ノード』に分割する。"""
+        children = list(getattr(row_node, "children", None) or [])
+        if not self.aggregate_row_subpages or not children:
+            row_node._aggregated_subpages = []
+            return [], children
+        aggregatable: List[PageNode] = []
+        remaining: List[PageNode] = []
+        for sub in children:
+            if is_aggregatable_row_subpage(sub, max_blocks=self.row_subpage_max_blocks):
+                aggregatable.append(sub)
+            else:
+                remaining.append(sub)
+        row_node._aggregated_subpages = aggregatable
+        return aggregatable, remaining
+
+    def _iter_aggregated_subpage_descendants(self, subpages: List[PageNode]) -> List[PageNode]:
+        """集約された子ページおよびその配下の小規模子孫ページを前順で列挙する。"""
+        collected: List[PageNode] = []
+
+        def _walk(sp: PageNode) -> None:
+            collected.append(sp)
+            for child in (getattr(sp, "children", None) or []):
+                if getattr(child, "node_type", "") == "page":
+                    _walk(child)
+
+        for sp in subpages:
+            _walk(sp)
+        return collected
+
+    def _register_aggregated_subpages_in_map(
+        self,
+        row_node: PageNode,
+        page_id: str,
+        page_url: str,
+        page_title: str,
+    ) -> None:
+        """レコードに集約された小規模子ページ群を migration_map にアンカーURL付きで登録する。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return
+        for sp in self._iter_aggregated_subpage_descendants(subpages):
+            anchor_id = make_aggregated_row_anchor_id(sp.id, sp.title)
+            sp_url = f"{page_url}#{anchor_id}" if anchor_id else page_url
+            self.migration_map[sp.id] = {
+                "confluence_id": page_id,
+                "title": sp.title,
+                "url": sp_url,
+                "node_type": sp.node_type,
+                "aggregated_page_title": page_title,
+                "aggregated_anchor": anchor_id,
+            }
+
+    def _upload_aggregated_subpages_attachments(
+        self,
+        row_node: PageNode,
+        page_id: str,
+        uploaded_filenames: Optional[Set[str]] = None,
+        row_idx: Optional[int] = None,
+    ) -> None:
+        """レコードに集約された小規模子ページ群の添付ファイル・画像を親/集約ページへアップロードする。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return
+        for sp in self._iter_aggregated_subpage_descendants(subpages):
+            if not getattr(sp, "blocks", None):
+                continue
+            if row_idx is not None and uploaded_filenames is not None:
+                self._disambiguate_row_attachment_filenames(sp.blocks, row_idx, uploaded_filenames)
+            self._process_attachments(sp.blocks, page_id, uploaded_filenames=uploaded_filenames)
+
     def _process_aggregated_attachments(self, body_children: List[PageNode], agg_page_id: str):
         """1ページ集約詳細ページ配下の全レコード本文に含まれる画像・添付ファイルを一括アップロードする。"""
         agg_uploaded_filenames: Set[str] = set()
         for idx, child in enumerate(body_children, start=1):
-            if not getattr(child, "blocks", None):
+            if getattr(child, "blocks", None):
+                self._disambiguate_row_attachment_filenames(child.blocks, idx, agg_uploaded_filenames)
+                self._process_attachments(child.blocks, agg_page_id, uploaded_filenames=agg_uploaded_filenames)
+
+    def _provision_row_subpage_agg_page(
+        self,
+        row_node: PageNode,
+        parent_id: str,
+        parent_title: Optional[str] = None,
+        parent_url: Optional[str] = None,
+        parent_anchor: Optional[str] = None,
+        overwrite: bool = True,
+        is_resume: bool = False,
+    ) -> Optional[str]:
+        """DBレコード単位で独立した子ページ集約ページを作成・添付アップロード・migration_map登録する。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return None
+
+        sub_agg_node_id = f"{row_node.id}__subpages"
+        base_title = f"{row_node.title} - 子ページ集約"
+        cached = self.checkpoint.get_node_info(sub_agg_node_id) if self.checkpoint else None
+        if self.checkpoint and self.checkpoint.is_pass1_done(sub_agg_node_id) and cached and cached.get("confluence_id"):
+            sub_agg_id = str(cached["confluence_id"])
+            sub_agg_title = cached.get("title") or base_title
+            sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
+        elif is_resume:
+            if not (cached and cached.get("confluence_id")):
+                return None
+            sub_agg_id = str(cached["confluence_id"])
+            sub_agg_title = cached.get("title") or base_title
+            sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
+        else:
+            sub_agg_title, existing = self._resolve_unique_page_title(
+                base_title=base_title,
+                notion_node_id=sub_agg_node_id,
+                allow_existing_overwrite=overwrite,
+            )
+            if existing and overwrite:
+                sub_agg_id = str(existing["id"])
+                sub_webui = existing.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
+            else:
+                with self._get_parent_lock(parent_id):
+                    created = self.client.create_page(
+                        space_key=self.space_key,
+                        title=sub_agg_title,
+                        body="<p>子ページ集約ページを生成中...</p>",
+                        parent_id=parent_id,
+                    )
+                sub_agg_id = str(created["id"])
+                sub_webui = created.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
+            sub_agg_url = f"{self._web_base_url()}{sub_webui}"
+
+            uploaded_fn: Set[str] = set()
+            self._upload_aggregated_subpages_attachments(row_node, sub_agg_id, uploaded_filenames=uploaded_fn, row_idx=1)
+            body_html = self.converter.generate_row_subpage_aggregation_html(
+                row_node,
+                parent_title=parent_title or row_node.title,
+                parent_url=parent_url,
+                parent_anchor=parent_anchor,
+            )
+            if body_html.strip():
+                latest = self.client.get_page_by_id(sub_agg_id, expand="version")
+                cur_ver = latest.get("version", {}).get("number", 1) if latest else 1
+                self.client.update_page(
+                    page_id=sub_agg_id,
+                    space_key=self.space_key,
+                    title=sub_agg_title,
+                    body=body_html,
+                    current_version=cur_ver,
+                    parent_id=parent_id,
+                )
+            if self.checkpoint:
+                self.checkpoint.record_pass1(
+                    node_id=sub_agg_node_id,
+                    confluence_id=sub_agg_id,
+                    title=sub_agg_title,
+                    url=sub_agg_url,
+                    node_type="page",
+                )
+            if self.dashboard:
+                self.dashboard.record_pass1_done(sub_agg_title, node_type="page")
+
+        row_node._subpages_agg_page_id = sub_agg_id
+        row_node._subpages_agg_page_title = sub_agg_title
+        row_node._subpages_agg_page_url = sub_agg_url
+        row_node._subpages_agg_parent_title = parent_title or row_node.title
+        row_node._subpages_agg_parent_url = parent_url
+        row_node._subpages_agg_parent_anchor = parent_anchor
+
+        with self._lock:
+            self.migration_map[sub_agg_node_id] = {
+                "confluence_id": sub_agg_id,
+                "title": sub_agg_title,
+                "url": sub_agg_url,
+                "node_type": "page",
+            }
+            self._register_aggregated_subpages_in_map(row_node, sub_agg_id, sub_agg_url, sub_agg_title)
+            self._row_subpage_agg_nodes.append(row_node)
+        return sub_agg_id
+
+    def _update_row_subpage_agg_pages_pass2(self) -> None:
+        """Pass 2: DBレコード単位の独立した子ページ集約ページを相互リンク解決済みHTMLで1回ずつ更新する。"""
+        with self._lock:
+            nodes_snapshot = list(self._row_subpage_agg_nodes)
+        seen_row_ids: Set[str] = set()
+        for row_node in nodes_snapshot:
+            if row_node.id in seen_row_ids:
                 continue
-            self._disambiguate_row_attachment_filenames(child.blocks, idx, agg_uploaded_filenames)
-            self._process_attachments(child.blocks, agg_page_id, uploaded_filenames=agg_uploaded_filenames)
+            seen_row_ids.add(row_node.id)
+            sub_agg_node_id = f"{row_node.id}__subpages"
+            sub_agg_id = getattr(row_node, "_subpages_agg_page_id", None)
+            sub_agg_title = getattr(row_node, "_subpages_agg_page_title", None)
+            if not sub_agg_id or not sub_agg_title:
+                continue
+            if self.checkpoint and self.checkpoint.is_pass2_done(sub_agg_node_id):
+                if self.dashboard:
+                    self.dashboard.record_pass2_skip(sub_agg_title)
+                continue
+            try:
+                body_html = self.converter.generate_row_subpage_aggregation_html(
+                    row_node,
+                    parent_title=getattr(row_node, "_subpages_agg_parent_title", row_node.title),
+                    parent_url=getattr(row_node, "_subpages_agg_parent_url", None),
+                    parent_anchor=getattr(row_node, "_subpages_agg_parent_anchor", None),
+                )
+                latest = self.client.get_page_by_id(sub_agg_id, expand="version")
+                if latest:
+                    cur_ver = latest.get("version", {}).get("number", 1)
+                    self.client.update_page(
+                        page_id=sub_agg_id,
+                        space_key=self.space_key,
+                        title=sub_agg_title,
+                        body=body_html,
+                        current_version=cur_ver,
+                    )
+                    if self.checkpoint:
+                        self.checkpoint.record_pass2(sub_agg_node_id)
+                    if self.dashboard:
+                        self.dashboard.record_pass2_done(sub_agg_title)
+            except Exception as e:
+                logger.error(f"Pass 2 update error for row subpage aggregation [{sub_agg_title}] ({sub_agg_id}): {e}")
+                with self._lock:
+                    self.pass2_errors.append({
+                        "title": sub_agg_title,
+                        "page_id": str(sub_agg_id),
+                        "error": str(e),
+                    })
 
     def _process_attachments(self, blocks: List[Dict[str, Any]], page_id: str, uploaded_filenames: Optional[Set[str]] = None):
         """ブロックツリー内の画像・添付ファイル・メディアをダウンロードし、Confluenceにアップロードする。"""
@@ -3976,6 +4716,107 @@ class ConfluenceImporter:
             logger.info(f"Skipping empty database row page creation: [{node.title}] (ID: {node.id})")
             return None
 
+        # --only-unmigrated: レジストリに既に存在する移行済みノードはスキップし、配下の未移行子ノードのみ処理
+        if self.only_unmigrated:
+            ext_existing = self._lookup_external_entry(
+                [node.id],
+                allowed_types=("page", "database", "database_row"),
+            )
+            if ext_existing and ext_existing.get("confluence_id"):
+                existing_conf_id = str(ext_existing["confluence_id"])
+                with self._lock:
+                    self._skipped_existing_ids.add(normalize_notion_id(node.id))
+                logger.debug(
+                    f"[Only-Unmigrated] Skipping already-migrated {node.node_type} [{node.title}] "
+                    f"(ID: {node.id}, Confluence ID: {existing_conf_id})"
+                )
+                next_parent_id = existing_conf_id
+                if node.node_type == "database":
+                    db_mode = self._get_db_migration_mode(node)
+                    db_stats = analyze_database_child_page_stats(node)
+                    if db_mode in ("skip", "consolidate") or db_stats["skip_child_pages"]:
+                        return existing_conf_id
+                    if db_mode == "aggregated":
+                        details_ext = self._lookup_external_entry(
+                            [f"{node.id}__details", f"{node.id}__details__1"],
+                            allowed_types=("page",),
+                        )
+                        if details_ext and details_ext.get("confluence_id"):
+                            next_parent_id = str(details_ext["confluence_id"])
+                        unmigrated_nested = []
+                        for row_c in (node.children or []):
+                            if self.is_empty_database_row(row_c):
+                                continue
+                            if self.aggregate_row_subpages:
+                                agg_subs, rem_subs = self._prepare_row_subpage_aggregation(row_c)
+                                if agg_subs:
+                                    subpages_ext = self._lookup_external_entry([f"{row_c.id}__subpages"], allowed_types=("page",))
+                                    if not subpages_ext and any(
+                                        not self._lookup_external_entry([s.id], allowed_types=("page", "database"))
+                                        for s in agg_subs
+                                    ):
+                                        self._provision_row_subpage_agg_page(
+                                            row_node=row_c,
+                                            parent_id=next_parent_id,
+                                            parent_title=(details_ext.get("title") if details_ext else None) or row_c.title,
+                                            overwrite=overwrite,
+                                        )
+                                unmigrated_nested.extend(rem_subs)
+                            else:
+                                unmigrated_nested.extend(getattr(row_c, "children", None) or [])
+                        if unmigrated_nested:
+                            self._import_children_concurrently(
+                                parent_node=node,
+                                children=unmigrated_nested,
+                                parent_id=next_parent_id,
+                                overwrite=overwrite,
+                                allow_sub_parallel=allow_sub_parallel,
+                            )
+                        return existing_conf_id
+                    # individual mode: 個別レコード行ごとに未移行判定を継続
+                    if node.children:
+                        self._import_children_concurrently(
+                            parent_node=node,
+                            children=node.children,
+                            parent_id=next_parent_id,
+                            overwrite=overwrite,
+                            allow_sub_parallel=allow_sub_parallel,
+                        )
+                    return existing_conf_id
+                if node.node_type == "database_row" and self.aggregate_row_subpages:
+                    agg_subs, rem_subs = self._prepare_row_subpage_aggregation(node)
+                    if agg_subs:
+                        subpages_ext = self._lookup_external_entry([f"{node.id}__subpages"], allowed_types=("page",))
+                        if not subpages_ext and any(
+                            not self._lookup_external_entry([s.id], allowed_types=("page", "database"))
+                            for s in agg_subs
+                        ):
+                            self._provision_row_subpage_agg_page(
+                                row_node=node,
+                                parent_id=existing_conf_id,
+                                parent_title=ext_existing.get("title") or node.title,
+                                parent_url=ext_existing.get("url"),
+                                overwrite=overwrite,
+                            )
+                    if rem_subs:
+                        self._import_children_concurrently(
+                            parent_node=node,
+                            children=rem_subs,
+                            parent_id=next_parent_id,
+                            overwrite=overwrite,
+                            allow_sub_parallel=allow_sub_parallel,
+                        )
+                    return existing_conf_id
+                if node.children:
+                    self._import_children_concurrently(
+                        parent_node=node,
+                        children=node.children,
+                        parent_id=next_parent_id,
+                        overwrite=overwrite,
+                        allow_sub_parallel=allow_sub_parallel,
+                    )
+                return existing_conf_id
+
         # レジューム判定: 既にPass 1完了済みノードの場合はConfluence作成をスキップ
         if self.checkpoint and self.checkpoint.is_pass1_done(node.id):
             cached = self.checkpoint.get_node_info(node.id)
@@ -4030,10 +4871,15 @@ class ConfluenceImporter:
                 elif node.node_type == "database" and self._is_aggregated_db(node):
                     node._aggregated_mode = True
                     self._register_skipped_db_rows(node, confluence_url, skip_only_bodyless=True)
-                    body_children = [
-                        c for c in (node.children or [])
-                        if not self.is_empty_database_row(c) and database_row_has_substantive_body(c)
-                    ]
+                    body_children = []
+                    nested_children = []
+                    for c in (node.children or []):
+                        if self.is_empty_database_row(c):
+                            continue
+                        agg_subs, rem_subs = self._prepare_row_subpage_aggregation(c)
+                        if database_row_has_substantive_body(c) or agg_subs:
+                            body_children.append(c)
+                        nested_children.extend(rem_subs)
                     agg_pages_meta = self._provision_aggregated_detail_pages(
                         db_node=node,
                         body_children=body_children,
@@ -4047,11 +4893,6 @@ class ConfluenceImporter:
                         self.migration_map[node.id]["aggregated_detail_page_title"] = first_agg["title"]
                         self.migration_map[node.id]["aggregated_detail_page_url"] = first_agg["url"]
                         self.migration_map[node.id]["aggregated_detail_pages"] = agg_pages_meta
-                        nested_children = [
-                            sub
-                            for c in (node.children or [])
-                            for sub in (getattr(c, "children", None) or [])
-                        ]
                         if nested_children:
                             self._import_children_concurrently(
                                 parent_node=node,
@@ -4072,6 +4913,9 @@ class ConfluenceImporter:
 
         if self.dashboard:
             self.dashboard.set_worker_busy(node.title, node_type=node.node_type)
+
+        if getattr(node, "id", None) and getattr(node, "title", None) is not None:
+            self._raw_titles_by_id.setdefault(node.id, str(node.title))
 
         if node.node_type == "database":
             db_mode = self._get_db_migration_mode(node)
@@ -4141,10 +4985,15 @@ class ConfluenceImporter:
                     f"(0/{db_stats['total_rows']} rows have substantive body -> title column uses 'text')."
                 )
             elif is_aggregated_mode:
-                body_children = [
-                    c for c in (node.children or [])
-                    if not self.is_empty_database_row(c) and database_row_has_substantive_body(c)
-                ]
+                body_children = []
+                nested_children = []
+                for c in (node.children or []):
+                    if self.is_empty_database_row(c):
+                        continue
+                    agg_subs, rem_subs = self._prepare_row_subpage_aggregation(c)
+                    if database_row_has_substantive_body(c) or agg_subs:
+                        body_children.append(c)
+                    nested_children.extend(rem_subs)
                 logger.info(
                     f"Aggregated mode DB [{node.title}] ({len(body_children)}/{db_stats['total_rows']} rows with body): "
                     f"creating detail page(s) with 'text' key column and hidden 'hyperlink' column."
@@ -4161,11 +5010,6 @@ class ConfluenceImporter:
                     agg_page_id = first_agg["confluence_id"]
                     agg_page_title = first_agg["title"]
                     agg_page_url = first_agg["url"]
-                nested_children = [
-                    sub
-                    for c in (node.children or [])
-                    for sub in (getattr(c, "children", None) or [])
-                ]
                 if nested_children:
                     self._import_children_concurrently(
                         parent_node=node,
@@ -4619,6 +5463,11 @@ class ConfluenceImporter:
         )
         node.title = target_title
 
+        if node.node_type == "database_row" and self.aggregate_row_subpages:
+            _, remaining_children = self._prepare_row_subpage_aggregation(node)
+        else:
+            remaining_children = node.children
+
         if existing_page and overwrite:
             confluence_page_id = existing_page["id"]
             # プライベート移行モード（既存ルート上書き前の即時ロック）
@@ -4627,6 +5476,14 @@ class ConfluenceImporter:
             self._process_cover(node, confluence_page_id)
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
+            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
+                self._provision_row_subpage_agg_page(
+                    row_node=node,
+                    parent_id=confluence_page_id,
+                    parent_title=target_title,
+                    parent_url=f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}",
+                    overwrite=overwrite,
+                )
 
             # 本文生成
             body_xhtml = self.converter.generate_page_content(node)
@@ -4666,6 +5523,14 @@ class ConfluenceImporter:
             self._process_cover(node, confluence_page_id)
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
+            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
+                self._provision_row_subpage_agg_page(
+                    row_node=node,
+                    parent_id=confluence_page_id,
+                    parent_title=target_title,
+                    parent_url=confluence_url,
+                    overwrite=overwrite,
+                )
 
             body_xhtml = self.converter.generate_page_content(node)
             if not body_xhtml.strip():
@@ -4762,10 +5627,10 @@ class ConfluenceImporter:
             node.comments = []
 
         # 6. 子ノードのインポート（今回作成したページを親として深さ優先・ブランチ並行実行）
-        if node.children:
+        if remaining_children:
             self._import_children_concurrently(
                 parent_node=node,
-                children=node.children,
+                children=remaining_children,
                 parent_id=confluence_page_id,
                 overwrite=overwrite,
                 allow_sub_parallel=allow_sub_parallel,

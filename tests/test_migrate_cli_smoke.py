@@ -686,7 +686,7 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
                 mock_ext.return_value.extract_tree.return_value = PageNode(id="r", title="Root", node_type="page")
                 mock_enricher.return_value.enrich_tree.return_value = {"databases_enriched": 0, "properties_mapped": 0}
                 self._run_main(
-                    ["--zip", zpath, "--enrich-via-api", "--dry-run"],
+                    ["--zip", zpath, "--enrich-via-api", "--dry-run", "--no-step1-cache"],
                     env={"NOTION_TOKEN": "pat_valid_without_user_scope"},
                 )
                 mock_ext.assert_called_once()

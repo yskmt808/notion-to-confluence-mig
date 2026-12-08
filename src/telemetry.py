@@ -135,6 +135,10 @@ class SanitizedTelemetry:
 
         def traverse(n, d):
             nonlocal total, pages, dbs, rows, max_d
+            if getattr(n, "_is_virtual_container", False):
+                for c in (getattr(n, "children", None) or []):
+                    traverse(c, d)
+                return
             total += 1
             max_d = max(max_d, d)
             if n.node_type == "page":

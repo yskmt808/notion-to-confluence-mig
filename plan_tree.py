@@ -22,6 +22,7 @@ from src.tree_planner import (
     analyze_zips_lightweight,
     build_summary_markdown,
     build_zip_stats_markdown,
+    collect_zip_file_size_stats,
     count_unique_db_csvs,
     count_zip_source_files,
     export_pages_csv,
@@ -124,6 +125,22 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
         help="分析対象外のページ/DB UUIDを1行1件で記載したテキスト/CSVファイルパス（#コメント可）",
     )
     parser.add_argument(
+        "--step1-cache",
+        type=str,
+        default=None,
+        help="(--zip / --zip-dir フルパース時) Step 1 キャッシュファイルパス。未指定時は migrate.py と共通のキャッシュを自動利用・保存します",
+    )
+    parser.add_argument(
+        "--no-step1-cache",
+        action="store_true",
+        help="Step 1 キャッシュの読込・保存を無効化します",
+    )
+    parser.add_argument(
+        "--refresh-step1-cache",
+        action="store_true",
+        help="既存の Step 1 キャッシュを無視して ZIP を再解析し、キャッシュを上書き更新します",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -144,6 +161,7 @@ def main(argv: List[str] = None) -> int:
 
     t0 = time.monotonic()
     api_calls = 0
+    zip_file_stats = None
     include_db_rows = not args.exclude_db_rows
     exclude_ids = load_exclude_ids(args.exclude_ids, args.exclude_file or None)
     if exclude_ids:
@@ -261,8 +279,15 @@ def main(argv: List[str] = None) -> int:
             source_label = f"Export ZIP fast-tree x {len(zip_files)} ({os.path.basename(zip_files[0])})"
         else:
             print(f"📦 エクスポートZIP ({file_summary}) からページツリーを解析中...")
-            roots = scan_zips_to_plan_trees(zip_files, root_page_id=args.root_page_id or None)
+            roots = scan_zips_to_plan_trees(
+                zip_files,
+                root_page_id=args.root_page_id or None,
+                step1_cache_path=args.step1_cache,
+                use_step1_cache=not args.no_step1_cache,
+                refresh_step1_cache=args.refresh_step1_cache,
+            )
             source_label = f"Export ZIP x {len(zip_files)} ({os.path.basename(zip_files[0])})"
+        zip_file_stats = collect_zip_file_size_stats(zip_files, exclude_ids=exclude_ids)
         if args.root_page_id:
             source_label += f" [root={args.root_page_id}]"
 
@@ -283,6 +308,7 @@ def main(argv: List[str] = None) -> int:
         source_label=source_label,
         api_calls=api_calls,
         elapsed_seconds=elapsed,
+        zip_file_stats=zip_file_stats,
     )
     export_summary_markdown(summary_md, md_path)
 

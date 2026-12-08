@@ -24,12 +24,19 @@ import zipfile
 from src.extractor import (
     NotionExtractor,
     PageNode,
+    analyze_database_child_page_stats,
     count_migratable_nodes,
+    extract_subtrees_container,
+    find_subtree_node,
+    find_subtree_with_parent,
     get_node_external_synced_blocks,
     get_node_missing_zip_attachments,
     get_node_unresolved_external_dbs,
     get_node_unresolved_external_pages,
     get_node_unsupported_page_elements,
+    is_aggregatable_row_subpage,
+    normalize_subtree_queries,
+    subtree_contains_database,
 )
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
 from src.importer import ConfluenceImporter
@@ -42,12 +49,20 @@ from src.db_triage import (
     format_db_triage_table,
     load_db_triage_consolidations,
     load_db_triage_overrides,
+    resolve_db_migration_mode,
 )
 from src.cancellation import CancellationManager, MigrationCancelledException
 from src.telemetry import SanitizedTelemetry
 from src.api_enricher import NotionApiEnricher
 from src.worksheet import WorksheetManager
 from src.dashboard import MigrationDashboard
+from src.step1_cache import (
+    default_step1_cache_path,
+    load_step1_cache,
+    load_step1_cache_payload,
+    normalize_subtree_scope,
+    save_step1_cache,
+)
 from src.user_mapper import UserMappingManager
 from src.logger_util import setup_notice_log_level, setup_uncaught_exception_handler
 from src.timezone_util import get_local_timezone
@@ -99,38 +114,116 @@ def setup_logger(verbose: bool = False, dashboard_mode: bool = False, log_file: 
         root_logger.addHandler(console_handler)
 
 
-def print_tree(node: PageNode, depth: int = 0):
-    indent = "  " * depth
-    type_emoji = "📊" if node.node_type == "database" else ("📋" if node.node_type == "database_row" else "📄")
-    print(f"{indent}{type_emoji} [{node.node_type}] {node.title} (Blocks: {len(node.blocks)})")
-    for child in node.children:
-        print_tree(child, depth + 1)
+def print_tree(node: PageNode, depth: int = 0, skip_notion_ids: Optional[Set[str]] = None):
+    norm_skip = {str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x}
+    skipped_counter = [0]
+
+    def _has_unmigrated(n: PageNode) -> bool:
+        nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
+        if not norm_skip or nid not in norm_skip:
+            return True
+        if getattr(n, "node_type", "") == "database":
+            # aggregated/skip DB配下のdatabase_row自体は未移行とみなさない
+            return any(_has_unmigrated(sub) for c in (n.children or []) for sub in (getattr(c, "children", None) or []))
+        return any(_has_unmigrated(c) for c in (n.children or []))
+
+    def _walk_print(n: PageNode, d: int) -> None:
+        nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
+        is_skipped = bool(norm_skip and nid in norm_skip)
+        if is_skipped and not _has_unmigrated(n):
+            skipped_counter[0] += 1
+            return
+        indent = "  " * d
+        type_emoji = "📊" if n.node_type == "database" else ("📋" if n.node_type == "database_row" else "📄")
+        skip_mark = " [親のみ移行済]" if is_skipped else ""
+        print(f"{indent}{type_emoji} [{n.node_type}] {n.title} (Blocks: {len(n.blocks)}){skip_mark}")
+        for child in n.children:
+            _walk_print(child, d + 1)
+
+    _walk_print(node, depth)
+    if skipped_counter[0] > 0:
+        print(f"  ⏭️ 移行済みのためスキップ・非表示: {skipped_counter[0]} 件のノード/サブツリー")
 
 
 def collect_tree_stats(
     node: PageNode,
     individual_db_child_threshold: int = 0,
     db_mode_overrides: Optional[Dict[str, str]] = None,
+    aggregate_row_subpages: bool = False,
+    row_subpage_max_blocks: int = 50,
+    skip_notion_ids: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     stats = {
         "total": 0,
         "pages": 0,
         "databases": 0,
         "database_rows": 0,
+        "aggregated_row_subpages": 0,
+        "row_subpage_agg_pages": 0,
         "max_depth": 0,
     }
 
+    def _count_subtree_pages(sub: PageNode) -> int:
+        cnt = 1 if sub.node_type == "page" else 0
+        for gc in (getattr(sub, "children", None) or []):
+            cnt += _count_subtree_pages(gc)
+        return cnt
+
+    norm_skip_ids = {str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x}
+
     def _traverse(n: PageNode, depth: int):
-        if n.node_type == "database":
-            stats["databases"] += 1
-        elif n.node_type == "database_row":
-            stats["database_rows"] += 1
-        else:
-            stats["pages"] += 1
-        if depth > stats["max_depth"]:
-            stats["max_depth"] = depth
+        nid_norm = str(getattr(n, "id", "") or "").replace("-", "").lower()
+        is_skipped = bool(norm_skip_ids and nid_norm and nid_norm in norm_skip_ids)
+        if not is_skipped:
+            if n.node_type == "database":
+                stats["databases"] += 1
+            elif n.node_type == "database_row":
+                stats["database_rows"] += 1
+            else:
+                stats["pages"] += 1
+            if depth > stats["max_depth"]:
+                stats["max_depth"] = depth
+        has_row_agg = False
+        if is_skipped and n.node_type == "database":
+            db_mode = resolve_db_migration_mode(
+                n,
+                individual_db_child_threshold=individual_db_child_threshold,
+                mode_overrides=db_mode_overrides,
+            )
+            db_stats = analyze_database_child_page_stats(n)
+            if db_mode in ("skip", "consolidate") or db_stats["skip_child_pages"]:
+                return
+            if db_mode == "aggregated":
+                for row_c in (n.children or []):
+                    r_norm = str(getattr(row_c, "id", "") or "").replace("-", "").lower()
+                    subpages_done = f"{r_norm}__subpages" in norm_skip_ids
+                    row_has_unmigrated_agg = False
+                    for sub in (getattr(row_c, "children", None) or []):
+                        if aggregate_row_subpages and is_aggregatable_row_subpage(sub, max_blocks=row_subpage_max_blocks):
+                            s_norm = str(getattr(sub, "id", "") or "").replace("-", "").lower()
+                            if not subpages_done and s_norm not in norm_skip_ids:
+                                stats["aggregated_row_subpages"] += _count_subtree_pages(sub)
+                                row_has_unmigrated_agg = True
+                        else:
+                            _traverse(sub, depth + 2)
+                    if row_has_unmigrated_agg:
+                        stats["row_subpage_agg_pages"] += 1
+                return
         for child in n.children:
+            if (
+                aggregate_row_subpages
+                and n.node_type == "database_row"
+                and is_aggregatable_row_subpage(child, max_blocks=row_subpage_max_blocks)
+            ):
+                c_norm = str(getattr(child, "id", "") or "").replace("-", "").lower()
+                subpages_done = f"{nid_norm}__subpages" in norm_skip_ids
+                if not is_skipped or (not subpages_done and c_norm not in norm_skip_ids):
+                    stats["aggregated_row_subpages"] += _count_subtree_pages(child)
+                    has_row_agg = True
+                continue
             _traverse(child, depth + 1)
+        if has_row_agg:
+            stats["row_subpage_agg_pages"] += 1
 
     _traverse(node, 1)
     # total は実際に作成・移行されるページ数（ダッシュボード母数と完全一致）
@@ -138,6 +231,9 @@ def collect_tree_stats(
         node,
         individual_db_child_threshold=individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
+        aggregate_row_subpages=aggregate_row_subpages,
+        row_subpage_max_blocks=row_subpage_max_blocks,
+        skip_notion_ids=norm_skip_ids or None,
     )
     return stats
 
@@ -148,6 +244,9 @@ def print_tree_summary(
     show_all: bool = False,
     individual_db_child_threshold: int = 0,
     db_mode_overrides: Optional[Dict[str, str]] = None,
+    aggregate_row_subpages: bool = False,
+    row_subpage_max_blocks: int = 50,
+    skip_notion_ids: Optional[Set[str]] = None,
 ):
     """
     Notionツリー構造の標準出力を表示する。
@@ -158,17 +257,25 @@ def print_tree_summary(
         root,
         individual_db_child_threshold=individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
+        aggregate_row_subpages=aggregate_row_subpages,
+        row_subpage_max_blocks=row_subpage_max_blocks,
+        skip_notion_ids=skip_notion_ids,
     )
     threshold = 25
 
     if stats["total"] <= threshold or verbose or show_all:
         print("🌲 抽出されたNotionツリー構造:")
-        print_tree(root)
+        print_tree(root, skip_notion_ids={str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x} or None)
         print("")
         return
 
     print(f"🌲 抽出されたNotionツリー概要 (合計: {stats['total']} ノード):")
     print(f"  • 📄 通常ページ      : {stats['pages']} 件")
+    if stats.get("aggregated_row_subpages"):
+        print(
+            f"  • 📦 レコード子集約  : {stats['aggregated_row_subpages']} 件 "
+            f"-> {stats.get('row_subpage_agg_pages', 0)} ページ (DBレコード単位の集約ページへ統合)"
+        )
     if stats["databases"]:
         print(f"  • 📊 データベース    : {stats['databases']} 件")
     if stats["database_rows"]:
@@ -182,18 +289,33 @@ def print_tree_summary(
     print(f"{type_emoji} [{root.node_type}] {root.title}")
 
     max_children_preview = 8
-    children_to_show = root.children[:max_children_preview]
-    for idx, child in enumerate(children_to_show):
-        is_last = (idx == len(root.children) - 1)
-        prefix = "└── " if is_last else "├── "
-        c_type_emoji = "📊" if child.node_type == "database" else ("📋" if child.node_type == "database_row" else "📄")
-
+    norm_skip_set = {str(x).replace("-", "").lower() for x in (skip_notion_ids or ()) if x}
+    visible_sections = []
+    skipped_sections_count = 0
+    for child in root.children:
         c_stats = collect_tree_stats(
             child,
             individual_db_child_threshold=individual_db_child_threshold,
             db_mode_overrides=db_mode_overrides,
+            aggregate_row_subpages=aggregate_row_subpages,
+            row_subpage_max_blocks=row_subpage_max_blocks,
+            skip_notion_ids=skip_notion_ids,
         )
-        if c_stats["total"] > 1:
+        norm_cid = str(getattr(child, "id", "") or "").replace("-", "").lower()
+        is_c_skipped = bool(norm_skip_set and norm_cid in norm_skip_set)
+        if c_stats["total"] == 0 and is_c_skipped:
+            skipped_sections_count += 1
+            continue
+        visible_sections.append((child, c_stats, is_c_skipped))
+
+    children_to_show = visible_sections[:max_children_preview]
+    has_trailing = len(visible_sections) > max_children_preview or skipped_sections_count > 0
+    for idx, (child, c_stats, is_c_skipped) in enumerate(children_to_show):
+        is_last = (idx == len(children_to_show) - 1) and not has_trailing
+        prefix = "└── " if is_last else "├── "
+        c_type_emoji = "📊" if child.node_type == "database" else ("📋" if child.node_type == "database_row" else "📄")
+
+        if c_stats["total"] > 1 or (is_c_skipped and c_stats["total"] >= 1):
             detail_parts = []
             if c_stats["pages"]:
                 detail_parts.append(f"ページ: {c_stats['pages']}件")
@@ -201,7 +323,8 @@ def print_tree_summary(
                 detail_parts.append(f"DB: {c_stats['databases']}件")
             if c_stats["database_rows"]:
                 detail_parts.append(f"DB行: {c_stats['database_rows']}件")
-            detail_str = f" ({', '.join(detail_parts)})"
+            prefix_skip = "本体移行済・残: " if is_c_skipped else ""
+            detail_str = f" ({prefix_skip}{', '.join(detail_parts)})" if detail_parts else ""
         elif child.node_type == "database" and child.children:
             detail_str = f" ({len(child.children)} 行)"
         else:
@@ -213,11 +336,16 @@ def print_tree_summary(
         sub_dbs = [sc for sc in child.children if sc.node_type == "database"]
         sub_prefix = "      " if is_last else "  │   "
         for sdb in sub_dbs:
+            sdb_norm = str(getattr(sdb, "id", "") or "").replace("-", "").lower()
+            if norm_skip_set and sdb_norm in norm_skip_set:
+                continue
             print(f"{sub_prefix}📊 [database] {sdb.title} ({len(sdb.children)} 行)")
 
-    if len(root.children) > max_children_preview:
-        remaining_children = len(root.children) - max_children_preview
-        print(f"  └── ... 他 {remaining_children} 件の主要ページ・セクション")
+    if len(visible_sections) > max_children_preview:
+        remaining_children = len(visible_sections) - max_children_preview
+        print(f"  {'├──' if skipped_sections_count > 0 else '└──'} ... 他 {remaining_children} 件の主要ページ・セクション")
+    if skipped_sections_count > 0:
+        print(f"  └── ⏭️ 移行済みセクション（スキップ）: {skipped_sections_count} 件")
 
     print("")
     print(f"💡 ページ総数が多いため概要のみ表示しています。全 {stats['total']} 件の全階層ツリーを展開表示するには `--show-all-pages` または `--verbose` を指定してください。")
@@ -1123,6 +1251,17 @@ _RESUMABLE_CLI_OPTIONS = (
     "repair_inpage_links",
     "individual_db_child_threshold",
     "import_db_triage",
+    "subtree_id",
+    "exclude_child_subtrees",
+    "only_unmigrated",
+    "step1_cache",
+    "no_step1_cache",
+    "refresh_step1_cache",
+    "aggregate_row_subpages",
+    "row_subpage_max_blocks",
+    "registry",
+    "link_registry",
+    "fallback_db_view_table",
     "verbose",
 )
 
@@ -1502,6 +1641,25 @@ def main():
         help="先行移行の実行結果マッピングファイル (migration_result.json 等) のパス。未収録の外部DB/ページ参照を解決するために事前ロードします (複数指定可、カンマ区切り可)",
     )
     parser.add_argument(
+        "--registry",
+        type=str,
+        default=None,
+        help="双方向移行レジストリJSONのパス。既存ノード・未解決参照を読み込み、完了時に今回の結果と事後解決結果をマージ保存します (SPECIFICATION.md 7.2)",
+    )
+    parser.add_argument(
+        "--link-registry",
+        dest="link_registry",
+        type=str,
+        nargs="+",
+        default=None,
+        help="リンク・DBビュー名前解決専用の参照レジストリ/migration_result.json のパス (複数指定可)",
+    )
+    parser.add_argument(
+        "--fallback-db-view-table",
+        action="store_true",
+        help="未移行・未解決の外部DBビューについて、プレースホルダーではなくHTML内のテーブルをConfluence標準テーブルとしてフォールバック展開する",
+    )
+    parser.add_argument(
         "--timezone", "--tz",
         type=str,
         default=None,
@@ -1579,6 +1737,59 @@ def main():
         type=str,
         default=None,
         help="編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (aggregated / individual / static_table / skip) を上書き適用する",
+    )
+    parser.add_argument(
+        "--subtree-id",
+        action="extend",
+        nargs="+",
+        type=str,
+        default=None,
+        help="ZIPモードでエクスポートZIP内の特定ノード（Notionページ/DB IDまたは一意なタイトル）をルートとしてサブツリーのみを抽出・移行します（複数指定可: スペース区切り・カンマ区切り・複数回指定に対応）",
+    )
+    parser.add_argument(
+        "--exclude-child-subtrees", "--root-and-leaves",
+        dest="exclude_child_subtrees",
+        action="store_true",
+        help="ルートノード本体と直下の末端ページ（子を持たずDBでもないページ）のみを移行し、配下の子サブツリーおよびDBを除外します（段階的分割移行の初回実行用）",
+    )
+    parser.add_argument(
+        "--rollback-subtree",
+        type=str,
+        default=None,
+        help="指定したサブツリー（Notion IDまたは一意なタイトル）の移行を取り消し、nonscopeトークンでConfluence上の作成済みページ/DBを削除して残存ページの参照を未展開ブロックへ戻します（--registry必須）",
+    )
+    parser.add_argument(
+        "--only-unmigrated", "--skip-migrated",
+        dest="only_unmigrated",
+        action="store_true",
+        help="--registry 等に既に登録されている移行済みノードをスキップし、未移行の残りノード／サブツリーのみを一括移行します",
+    )
+    parser.add_argument(
+        "--step1-cache",
+        type=str,
+        default=None,
+        help="Step 1（ZIP解析結果）のキャッシュファイルパス。未指定時はZIPと同じディレクトリに自動保存して次回以降再利用します",
+    )
+    parser.add_argument(
+        "--no-step1-cache",
+        action="store_true",
+        help="Step 1（ZIP解析結果）のキャッシュ読込・保存を無効化し、毎回ZIPから再解析します",
+    )
+    parser.add_argument(
+        "--refresh-step1-cache",
+        action="store_true",
+        help="既存のStep 1キャッシュを無視してZIPを再解析し、キャッシュを上書き更新します",
+    )
+    parser.add_argument(
+        "--aggregate-row-subpages",
+        action="store_true",
+        help="DBレコード（database_row）直下の小規模な子ページを親レコード/集約詳細ページの折りたたみに集約し、ページ数を削減します（配下にDB定義を含む子ページは独立ページとして維持）",
+    )
+    parser.add_argument(
+        "--row-subpage-max-blocks",
+        type=int,
+        default=50,
+        help="--aggregate-row-subpages 有効時に親へ集約する子ページサブツリーの最大ブロック数（デフォルト: 50）",
     )
     parser.add_argument(
         "-v", "--verbose",
@@ -1730,6 +1941,17 @@ def main():
         print("エラー: Confluence の設定 (.env) が不足しています。")
         sys.exit(1)
 
+    if getattr(args, "rollback_subtree", None):
+        if not use_zip:
+            print("❌ エラー: --rollback-subtree は ZIP モード (--zip / --zip-dir) でのみ利用できます。")
+            sys.exit(1)
+        if not getattr(args, "registry", None):
+            print("❌ エラー: --rollback-subtree には --registry <PATH> の指定が必要です。")
+            sys.exit(1)
+        if not args.dry_run and (not non_scoped_user or not non_scoped_token or not conf_url):
+            print("❌ エラー: --rollback-subtree の削除実行には nonscope トークン (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) と CONFLUENCE_URL が必要です。")
+            sys.exit(1)
+
     need_notion_check = (not use_zip) or bool(args.enrich_via_api) or bool(args.repair_inpage_links and notion_token)
     need_conf_check = not args.dry_run
     validate_api_credentials(
@@ -1773,11 +1995,206 @@ def main():
 
     # Step 1: Notionデータ抽出 (ZIP or REST API)
     step1_start = datetime.now(resolved_tz)
+    subtree_parent_node = None
+    workspace_users: Optional[List[Dict[str, Any]]] = None
+    api_enriched_done = False
+    api_enriched_from_cache = False
+    cached_enrich_summary: Optional[Dict[str, Any]] = None
     if use_zip:
         print(f"📥 [Step 1/3] Notion HTMLエクスポートZIP（{len(zip_files)}ファイル）から並行解析中... (開始: {step1_start.strftime('%H:%M:%S')})")
         try:
-            extractor = MultiZipExtractor(zip_paths=zip_files)
-            tree = extractor.extract_tree()
+            use_cache = not getattr(args, "no_step1_cache", False)
+            refresh_cache = bool(getattr(args, "refresh_step1_cache", False))
+            explicit_cache = getattr(args, "step1_cache", None)
+            subtree_queries = normalize_subtree_queries(getattr(args, "subtree_id", None))
+            subtree_scope = normalize_subtree_scope(subtree_queries)
+            exclude_child_subtrees_flag = bool(getattr(args, "exclude_child_subtrees", False))
+            raw_cache_path = (explicit_cache or default_step1_cache_path(zip_files, enriched=False)) if use_cache else None
+            full_enriched_cache_path = (
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=None, exclude_child_subtrees=False))
+                if use_cache
+                else None
+            )
+            unpruned_scoped_enriched_cache_path = (
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=subtree_scope, exclude_child_subtrees=False))
+                if (use_cache and subtree_scope and exclude_child_subtrees_flag)
+                else None
+            )
+            enriched_cache_path = (
+                (explicit_cache or default_step1_cache_path(
+                    zip_files,
+                    enriched=True,
+                    subtree_scope=subtree_scope,
+                    exclude_child_subtrees=exclude_child_subtrees_flag,
+                ))
+                if use_cache
+                else None
+            )
+            tree = None
+            already_extracted_subtree = False
+            already_pruned_child_subtrees = False
+
+            def _apply_exclude_child_subtrees(target_tree: PageNode) -> None:
+                target_roots = list(target_tree.children) if getattr(target_tree, "_is_virtual_container", False) else [target_tree]
+                total_kept = 0
+                total_pruned = 0
+                for t_root in target_roots:
+                    pruned_ids = set()
+                    def _collect_pruned(n: PageNode) -> None:
+                        nid = str(getattr(n, "id", "") or "").replace("-", "").lower()
+                        if nid:
+                            pruned_ids.add(nid)
+                        for ch in (getattr(n, "children", None) or []):
+                            _collect_pruned(ch)
+                    kept_children: List[PageNode] = []
+                    pruned_count = 0
+                    for ch in (getattr(t_root, "children", None) or []):
+                        is_leaf_page = (
+                            getattr(ch, "node_type", "") == "page"
+                            and not getattr(ch, "children", None)
+                            and not subtree_contains_database(ch)
+                        )
+                        if is_leaf_page:
+                            kept_children.append(ch)
+                        else:
+                            pruned_count += 1
+                            _collect_pruned(ch)
+                    t_root.children = kept_children
+                    def _mark_pruned_blocks(blks: List[Dict[str, Any]]) -> None:
+                        for b in blks or []:
+                            bt = b.get("type", "")
+                            if bt == "child_page":
+                                bid = str(b.get("id") or "").replace("-", "").lower()
+                                if bid in pruned_ids:
+                                    b["_is_unresolved_external_page"] = True
+                            elif bt == "child_database":
+                                cands = [b.get("database_id"), b.get("id")] + [
+                                    ds.get("id") for ds in (b.get("data_sources") or []) if isinstance(ds, dict)
+                                ]
+                                if any(str(c or "").replace("-", "").lower() in pruned_ids for c in cands if c):
+                                    b["_is_unresolved_external_db"] = True
+                            elif bt == "link_to_page":
+                                lp = b.get("link_to_page") or {}
+                                if str(lp.get("database_id") or "").replace("-", "").lower() in pruned_ids:
+                                    b["_is_unresolved_external_db"] = True
+                                elif str(lp.get("page_id") or "").replace("-", "").lower() in pruned_ids:
+                                    b["_is_unresolved_external_page"] = True
+                            data = b.get(bt)
+                            if isinstance(data, dict) and isinstance(data.get("rich_text"), list):
+                                for rt in data["rich_text"]:
+                                    if not isinstance(rt, dict):
+                                        continue
+                                    pid = str(rt.get("page_id") or "").replace("-", "").lower()
+                                    href = (rt.get("href") or ((rt.get("text") or {}).get("link") or {}).get("url") or "")
+                                    if (pid and pid in pruned_ids) or any(
+                                        u.replace("-", "").lower() in pruned_ids
+                                        for u in re.findall(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(href))
+                                    ):
+                                        rt["_is_unresolved_external_page"] = True
+                            if b.get("children_blocks"):
+                                _mark_pruned_blocks(b["children_blocks"])
+                    _mark_pruned_blocks(getattr(t_root, "blocks", []) or [])
+                    for kept_ch in kept_children:
+                        _mark_pruned_blocks(getattr(kept_ch, "blocks", []) or [])
+                    total_kept += len(kept_children)
+                    total_pruned += pruned_count
+                print(
+                    f"🌿 ルート＋末端ページ抽出 (--exclude-child-subtrees): "
+                    f"直下の末端ページ {total_kept} 件を含め、子サブツリー/DB {total_pruned} 件を除外しました"
+                )
+
+            if args.enrich_via_api:
+                if use_cache and not refresh_cache:
+                    cache_candidates = []
+                    for cp in (full_enriched_cache_path, unpruned_scoped_enriched_cache_path, enriched_cache_path):
+                        if cp and cp not in cache_candidates:
+                            cache_candidates.append(cp)
+                    for cand_path in cache_candidates:
+                        payload = load_step1_cache_payload(
+                            cand_path,
+                            zip_files,
+                            expected_subtree_scope=subtree_scope,
+                            expected_exclude_child_subtrees=exclude_child_subtrees_flag,
+                            check_subtree_scope=True,
+                        )
+                        if payload and payload.get("enriched"):
+                            tree = payload["tree"]
+                            cached_enrich_summary = payload.get("enrich_summary")
+                            ws_u = payload.get("workspace_users")
+                            if isinstance(ws_u, list):
+                                workspace_users = ws_u
+                            api_enriched_done = True
+                            api_enriched_from_cache = True
+                            if payload.get("subtree_scope") is not None:
+                                already_extracted_subtree = True
+                                if not getattr(tree, "_is_virtual_container", False):
+                                    subtree_parent_node = getattr(tree, "_subtree_parent_node", None)
+                            already_pruned_child_subtrees = bool(payload.get("exclude_child_subtrees", False))
+                            print(f"⚡ Step 1 + API補完キャッシュから高速復元しました: {cand_path}")
+                            break
+                if tree is None:
+                    if raw_cache_path and raw_cache_path != enriched_cache_path and not refresh_cache:
+                        tree = load_step1_cache(raw_cache_path, zip_files)
+                        if tree is not None:
+                            print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
+                    if tree is None:
+                        extractor = MultiZipExtractor(zip_paths=zip_files)
+                        tree = extractor.extract_tree()
+                        if raw_cache_path and raw_cache_path != enriched_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
+                            print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
+                    if subtree_queries:
+                        tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
+                        if subtree_parent_node is not None and not getattr(tree, "_is_virtual_container", False):
+                            setattr(tree, "_subtree_parent_node", subtree_parent_node)
+                        already_extracted_subtree = True
+                        if getattr(tree, "_is_virtual_container", False):
+                            roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
+                            print(f"🌿 複数サブツリー抽出 (--subtree-id={','.join(subtree_queries)}): {len(tree.children)}件 -> {roots_desc}")
+                        else:
+                            print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
+                    if exclude_child_subtrees_flag:
+                        _apply_exclude_child_subtrees(tree)
+                        already_pruned_child_subtrees = True
+                    print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
+                    enricher = NotionApiEnricher(token=notion_token)
+                    if args.dump_api_enrichment:
+                        cached_enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+                    else:
+                        cached_enrich_summary = enricher.enrich_tree(tree)
+                    ws_u = getattr(enricher, "workspace_users", None)
+                    if isinstance(ws_u, list):
+                        workspace_users = ws_u
+                    api_enriched_done = True
+                    if enriched_cache_path and save_step1_cache(
+                        enriched_cache_path,
+                        zip_files,
+                        tree,
+                        enriched=True,
+                        enrich_summary=cached_enrich_summary,
+                        workspace_users=workspace_users,
+                        subtree_scope=subtree_scope,
+                        exclude_child_subtrees=exclude_child_subtrees_flag,
+                    ):
+                        print(f"💾 Step 1 + API補完結果をキャッシュに保存しました: {enriched_cache_path}")
+            else:
+                if raw_cache_path and not refresh_cache:
+                    tree = load_step1_cache(raw_cache_path, zip_files)
+                    if tree is not None:
+                        print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
+                if tree is None:
+                    extractor = MultiZipExtractor(zip_paths=zip_files)
+                    tree = extractor.extract_tree()
+                    if raw_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
+                        print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
+            if subtree_queries and not already_extracted_subtree:
+                tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
+                if getattr(tree, "_is_virtual_container", False):
+                    roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
+                    print(f"🌿 複数サブツリー抽出 (--subtree-id={','.join(subtree_queries)}): {len(tree.children)}件 -> {roots_desc}")
+                else:
+                    print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
+            if exclude_child_subtrees_flag and not already_pruned_child_subtrees:
+                _apply_exclude_child_subtrees(tree)
         except Exception as e:
             logging.error(f"HTMLエクスポート解析エラー: {e}", exc_info=args.verbose)
             print(f"❌ [ERROR] HTMLエクスポート解析エラー: {e}")
@@ -1794,7 +2211,8 @@ def main():
     # タイトルプレフィックスの再帰的適用
     if title_prefix:
         def _apply_prefix(node: PageNode):
-            node.title = f"{title_prefix}{node.title}"
+            if not getattr(node, "_is_virtual_container", False):
+                node.title = f"{title_prefix}{node.title}"
             for child in node.children:
                 _apply_prefix(child)
         _apply_prefix(tree)
@@ -1804,22 +2222,26 @@ def main():
     print(f"✓ Step 1 完了: 所要時間 {step1_elapsed:.2f} 秒\n")
 
     # Task B.3: Notion APIによるハイブリッド補完モード
-    workspace_users: Optional[List[Dict[str, Any]]] = None
     if args.enrich_via_api:
-        print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
-        enricher = NotionApiEnricher(token=notion_token)
-        if args.dump_api_enrichment:
-            enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+        if api_enriched_done:
+            enrich_summary = cached_enrich_summary or {"databases_enriched": 0, "properties_mapped": 0}
+            cache_note = " (キャッシュ利用)" if api_enriched_from_cache else ""
         else:
-            enrich_summary = enricher.enrich_tree(tree)
-        ws_u = getattr(enricher, "workspace_users", None)
-        if isinstance(ws_u, list):
-            workspace_users = ws_u
+            print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
+            enricher = NotionApiEnricher(token=notion_token)
+            if args.dump_api_enrichment:
+                enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+            else:
+                enrich_summary = enricher.enrich_tree(tree)
+            ws_u = getattr(enricher, "workspace_users", None)
+            if isinstance(ws_u, list):
+                workspace_users = ws_u
+            cache_note = ""
         user_msg = ""
         if enrich_summary.get("users_fetched") or enrich_summary.get("users_enriched"):
             user_msg = f", {enrich_summary.get('users_fetched', 0)} 名のユーザーキャッシュ ({enrich_summary.get('users_enriched', 0)} 箇所補完)"
-        print(f"✓ API補完完了: {enrich_summary['databases_enriched']} 件のデータベース, {enrich_summary['properties_mapped']} 件の正確なカラム型をマージしました{user_msg}")
-        if args.dump_api_enrichment:
+        print(f"✓ API補完完了{cache_note}: {enrich_summary['databases_enriched']} 件のデータベース, {enrich_summary['properties_mapped']} 件の正確なカラム型をマージしました{user_msg}")
+        if args.dump_api_enrichment and not api_enriched_from_cache:
             print(f"📝 API補完詳細ダンプを出力しました: {args.dump_api_enrichment}")
         print()
     elif args.dump_api_enrichment:
@@ -1870,6 +2292,45 @@ def main():
         print("==================================================")
         return
 
+    # サブツリー移行取り消し (--rollback-subtree)
+    if getattr(args, "rollback_subtree", None):
+        from src.importer import ConfluenceClient
+        from src.rollback import rollback_subtree_migration
+
+        try:
+            rb_target, rb_parent = find_subtree_with_parent(tree, args.rollback_subtree)
+        except Exception as e:
+            print(f"❌ [ERROR] ロールバック対象サブツリーの特定に失敗しました: {e}")
+            sys.exit(1)
+
+        delete_client = (
+            None
+            if args.dry_run
+            else ConfluenceClient(conf_url, non_scoped_user, non_scoped_token, web_url=conf_url)
+        )
+        rb_res = rollback_subtree_migration(
+            target_node=rb_target,
+            registry_path=args.registry,
+            delete_client=delete_client,
+            space_key=conf_space or "",
+            parent_node=rb_parent,
+            dry_run=args.dry_run,
+        )
+        mode_lbl = "DRY RUN" if args.dry_run else "完了"
+        print(f"🧹 サブツリー移行取り消し ({mode_lbl}): [{rb_target.title}] (ID: {rb_target.id})")
+        print(f"  • 削除対象ページ/DB : {len(rb_res['delete_targets'])} 件 (実行済: {rb_res['deleted_count']} 件)")
+        for dt in rb_res["delete_targets"][:10]:
+            print(f"     - [{'DB' if dt['is_database'] else 'Page'}] {dt['title']} (ID: {dt['confluence_id']})")
+        if len(rb_res["delete_targets"]) > 10:
+            print(f"     ... 他 {len(rb_res['delete_targets']) - 10} 件")
+        print(f"  • 未展開ブロックへ戻した参照: {rb_res['reverted_refs_count']} 件 (対象残存ページ: {rb_res['revert_pages_count']} 件)")
+        if rb_res["failed_deletes"]:
+            print(f"  ⚠️ 削除失敗: {len(rb_res['failed_deletes'])} 件")
+            for fd in rb_res["failed_deletes"]:
+                print(f"     - {fd['title']} ({fd['confluence_id']}): {fd['reason']}")
+            sys.exit(1)
+        return
+
     # Task B.11: ユーザーマッピングの適用
     user_mapper = None
     if args.user_mapping:
@@ -1900,6 +2361,74 @@ def main():
             print(f"❌ [ERROR] {err_msg}")
             sys.exit(1)
 
+    # --subtree-id 指定時かつ --confluence-parent-id / --new-tree 未指定の場合、ZIP上の親ノードから親ページIDを自動解決
+    has_virtual_subtrees = getattr(tree, "_is_virtual_container", False)
+    if (subtree_parent_node is not None or has_virtual_subtrees) and not conf_parent_id and not getattr(args, "new_tree", False):
+        from src.registry import load_external_registry_maps, normalize_notion_id as _norm_nid
+        reg_candidates: List[str] = []
+        if getattr(args, "registry", None):
+            reg_candidates.append(args.registry)
+        if getattr(args, "link_registry", None):
+            reg_candidates.extend(args.link_registry)
+        if getattr(args, "external_mapping", None):
+            ext_m = args.external_mapping
+            if isinstance(ext_m, str):
+                reg_candidates.extend([p.strip() for p in ext_m.split(",") if p.strip()])
+            elif isinstance(ext_m, list):
+                reg_candidates.extend(ext_m)
+        ext_map: Dict[str, Any] = {}
+        if reg_candidates:
+            ext_map, _ = load_external_registry_maps(reg_candidates, default_space_key=conf_space or "")
+        parent_lookup_client = None
+        if not args.dry_run and conf_url and conf_user and conf_token and conf_space:
+            from src.importer import ConfluenceClient
+            parent_lookup_client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
+
+        def _resolve_zip_parent_id(p_node: Any, label_prefix: str = "") -> Optional[str]:
+            if p_node is None:
+                return None
+            if ext_map:
+                p_nid = _norm_nid(getattr(p_node, "id", ""))
+                p_entry = ext_map.get(p_nid) or ext_map.get(getattr(p_node, "id", ""))
+                if p_entry and p_entry.get("confluence_id"):
+                    resolved = str(p_entry["confluence_id"])
+                    print(
+                        f"🔗 {label_prefix}親ページ自動設定 (レジストリ一致): [{p_node.title}] "
+                        f"(ID: {p_node.id}) -> Confluence 親ページ ID: {resolved}"
+                    )
+                    return resolved
+            if parent_lookup_client is not None:
+                try:
+                    found_parent = parent_lookup_client.get_page_by_title(
+                        conf_space,
+                        p_node.title,
+                        title_prefix=title_prefix,
+                        cql_fallback=True,
+                        use_cache=True,
+                    )
+                    if found_parent and found_parent.get("id"):
+                        resolved = str(found_parent["id"])
+                        print(
+                            f"🔗 {label_prefix}親ページ自動設定 (Confluenceタイトル一致): [{p_node.title}] "
+                            f"(ID: {p_node.id}) -> Confluence 親ページ ID: {resolved}"
+                        )
+                        return resolved
+                except Exception as e:
+                    logger.debug(f"Auto parent lookup by title failed for [{p_node.title}]: {e}")
+            print(
+                f"ℹ️ {label_prefix}ZIP上の親ノード: [{p_node.title}] (ID: {p_node.id}) "
+                f"— レジストリ/Confluence上に未検出のためルート配置となります"
+            )
+            return None
+
+        if has_virtual_subtrees:
+            for sub_root in tree.children:
+                sub_p = getattr(sub_root, "_subtree_parent_node", None)
+                if sub_p is not None:
+                    sub_root._resolved_parent_id = _resolve_zip_parent_id(sub_p, label_prefix=f"[{sub_root.title}] ")
+        elif subtree_parent_node is not None:
+            conf_parent_id = _resolve_zip_parent_id(subtree_parent_node)
+
     # テレメトリとチェックポイントにツリー情報を記録
     telemetry.record_tree(tree)
     if not args.verify_only and not args.debug_create_db and not args.recover_db:
@@ -1927,12 +2456,38 @@ def main():
                 telemetry.save_reports(json_path=json_p, md_path=md_p)
             sys.exit(1)
 
+    skip_notion_id_map: Dict[str, str] = {}
+    if getattr(args, "only_unmigrated", False):
+        from src.registry import load_external_registry_maps, normalize_notion_id as _norm_nid_skip
+        skip_reg_paths: List[str] = []
+        if getattr(args, "registry", None):
+            skip_reg_paths.append(args.registry)
+        if getattr(args, "link_registry", None):
+            skip_reg_paths.extend(args.link_registry)
+        if getattr(args, "external_mapping", None):
+            ext_m = args.external_mapping
+            if isinstance(ext_m, str):
+                skip_reg_paths.extend([p.strip() for p in ext_m.split(",") if p.strip()])
+            elif isinstance(ext_m, list):
+                skip_reg_paths.extend(ext_m)
+        if not skip_reg_paths:
+            print("❌ エラー: --only-unmigrated には --registry（または --link-registry / --external-mapping）の指定が必要です。")
+            sys.exit(1)
+        loaded_skip_map, _ = load_external_registry_maps(skip_reg_paths, default_space_key=conf_space or "")
+        for k, v in loaded_skip_map.items():
+            if isinstance(v, dict) and v.get("confluence_id"):
+                skip_notion_id_map[_norm_nid_skip(k)] = str(v["confluence_id"])
+        print(f"⏭️ 未移行ノードのみ移行モード (--only-unmigrated): レジストリ上の既存 {len(skip_notion_id_map)} ノードをスキップします")
+
     print_tree_summary(
         tree,
         verbose=args.verbose,
         show_all=args.show_all_pages,
         individual_db_child_threshold=args.individual_db_child_threshold,
         db_mode_overrides=db_mode_overrides,
+        aggregate_row_subpages=bool(getattr(args, "aggregate_row_subpages", False)),
+        row_subpage_max_blocks=int(getattr(args, "row_subpage_max_blocks", 50) or 50),
+        skip_notion_ids=(set(skip_notion_id_map.keys()) if getattr(args, "only_unmigrated", False) else None),
     )
 
     if args.debug_create_db:
@@ -2021,6 +2576,11 @@ def main():
         }
         if db_consolidations:
             verifier_kwargs["db_consolidations"] = db_consolidations
+        if getattr(args, "aggregate_row_subpages", False):
+            verifier_kwargs["aggregate_row_subpages"] = True
+            verifier_kwargs["row_subpage_max_blocks"] = int(getattr(args, "row_subpage_max_blocks", 50) or 50)
+        if getattr(args, "only_unmigrated", False) and skip_notion_id_map:
+            verifier_kwargs["skip_notion_ids"] = skip_notion_id_map
         verifier = MigrationVerifier(
             confluence_client,
             **verifier_kwargs,
@@ -2108,6 +2668,18 @@ def main():
         verify_resume_remote=not (args.resume and args.no_verify),
         api_url=conf_api_url,
         **({"db_consolidations": db_consolidations} if db_consolidations else {}),
+        **(
+            {
+                "aggregate_row_subpages": True,
+                "row_subpage_max_blocks": int(getattr(args, "row_subpage_max_blocks", 50) or 50),
+            }
+            if getattr(args, "aggregate_row_subpages", False)
+            else {}
+        ),
+        **({"registry_path": args.registry} if getattr(args, "registry", None) else {}),
+        **({"link_registry_paths": args.link_registry} if getattr(args, "link_registry", None) else {}),
+        **({"fallback_db_view_table": True} if getattr(args, "fallback_db_view_table", False) else {}),
+        **({"only_unmigrated": True} if getattr(args, "only_unmigrated", False) else {}),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
     )
 
@@ -2249,6 +2821,12 @@ def main():
         print(f" - Markdown形式: {md_p}")
 
     # 結果の保存 (詳細なタイミング分析データ付き)
+    raw_unresolved = (
+        importer.get_unresolved_references()
+        if hasattr(importer, "get_unresolved_references")
+        else []
+    )
+    unresolved_refs = raw_unresolved if isinstance(raw_unresolved, list) else []
     result_path = "migration_result.json"
     with open(result_path, "w", encoding="utf-8") as f:
         json.dump(
@@ -2265,6 +2843,7 @@ def main():
                     "step3_verify_seconds": round(step3_elapsed, 2),
                 },
                 "mapping": mapping,
+                "unresolved_references": unresolved_refs,
             },
             f,
             ensure_ascii=False,

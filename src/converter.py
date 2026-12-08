@@ -7,6 +7,7 @@ import os
 import re
 import html
 import math
+import hashlib
 import logging
 import unicodedata
 import urllib.parse
@@ -169,6 +170,11 @@ class NotionToConfluenceConverter:
     ):
         self.id_to_title_map = id_to_title_map or {}
         self.migration_map: Dict[str, Dict[str, Any]] = {}
+        self.external_migration_map: Dict[str, Dict[str, Any]] = {}
+        self.fallback_db_view_table: bool = False
+        self.emit_unresolved_markers: bool = False
+        self.unresolved_references_emitted: Dict[str, Dict[str, Any]] = {}
+        self._unresolved_seq: int = 0
         self.skipped_db_rows: Dict[str, Dict[str, Any]] = {}
         self.confluence_base_url: str = ""
         self.space_key: str = ""
@@ -194,6 +200,122 @@ class NotionToConfluenceConverter:
                 self.metadata_template = metadata_template
         else:
             self.metadata_template = metadata_template
+
+    def _lookup_migration_entry(self, node_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """現在の migration_map および external_migration_map からノード情報を検索する。"""
+        if not node_id:
+            return None
+        norm = str(node_id).replace("-", "").strip().lower()
+        hyphenated = (
+            f"{norm[:8]}-{norm[8:12]}-{norm[12:16]}-{norm[16:20]}-{norm[20:]}"
+            if len(norm) == 32
+            else ""
+        )
+        for store_name in ("migration_map", "external_migration_map"):
+            store = getattr(self, store_name, None)
+            if not store:
+                continue
+            for k in (node_id, norm, hyphenated):
+                if k and k in store:
+                    return store[k]
+        return None
+
+    def _lookup_database_entry(
+        self,
+        candidate_ids: List[str],
+        source_name: str = "",
+        allow_page: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """migration_map および external_migration_map からDB（またはページ）エントリをID・タイトルで検索する。"""
+        allowed_types = ("database", "page") if allow_page else ("database",)
+        for store_name in ("migration_map", "external_migration_map"):
+            store = getattr(self, store_name, None)
+            if not store:
+                continue
+            for cid in candidate_ids:
+                if not cid:
+                    continue
+                norm_cid = str(cid).replace("-", "").strip().lower()
+                direct = store.get(cid) or store.get(norm_cid)
+                if direct and direct.get("node_type") in allowed_types:
+                    return direct
+                for mid, minfo in store.items():
+                    if str(mid).replace("-", "").strip().lower() == norm_cid and minfo.get("node_type") in allowed_types:
+                        return minfo
+
+        if source_name:
+            norm_source = normalize_db_title(source_name)
+            for store_name in ("migration_map", "external_migration_map"):
+                store = getattr(self, store_name, None)
+                if not store:
+                    continue
+                for minfo in store.values():
+                    if minfo.get("node_type") != "database":
+                        continue
+                    for cand_t in (minfo.get("title", ""), minfo.get("raw_title", "")):
+                        if not cand_t:
+                            continue
+                        norm_m_title = normalize_db_title(cand_t)
+                        if (
+                            cand_t == source_name
+                            or cand_t.endswith(source_name)
+                            or (
+                                norm_source
+                                and (
+                                    norm_m_title == norm_source
+                                    or norm_m_title.endswith(norm_source)
+                                    or norm_source.endswith(norm_m_title)
+                                )
+                            )
+                        ):
+                            return minfo
+        return None
+
+    def _make_unresolved_marker_id(self, ref_type: str, target_key: str) -> str:
+        """未解決参照の事後自動置換用の一意かつ決定的なマーカーIDを生成する。"""
+        self._unresolved_seq = getattr(self, "_unresolved_seq", 0) + 1
+        src = str(getattr(self, "current_node_id", "") or "root").replace("-", "").lower()
+        seed = f"{src}|{ref_type}|{target_key}|{self._unresolved_seq}"
+        return "u-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+
+    def _wrap_unresolved_marker(self, ref_type: str, html_body: str, ref_meta: Dict[str, Any]) -> str:
+        """未解決マークHTMLをアンカー境界マーカーで囲み、unresolved_references_emitted へ記録する。"""
+        target_key = ref_meta.get("target_notion_id") or ref_meta.get("target_raw_title") or "unknown"
+        marker_id = self._make_unresolved_marker_id(ref_type, str(target_key))
+        rec = dict(ref_meta)
+        rec["id"] = marker_id
+        rec["marker_id"] = marker_id
+        rec["ref_type"] = ref_type
+        rec["source_notion_id"] = str(getattr(self, "current_node_id", "") or "").replace("-", "").lower()
+        rec["source_title"] = str(getattr(self, "current_page_title", "") or "")
+        if not hasattr(self, "unresolved_references_emitted") or self.unresolved_references_emitted is None:
+            self.unresolved_references_emitted = {}
+        self.unresolved_references_emitted[marker_id] = rec
+        if not getattr(self, "emit_unresolved_markers", False):
+            return html_body
+        return (
+            f'<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:{marker_id}</ac:parameter></ac:structured-macro>'
+            f"{html_body}"
+            f'<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:{marker_id}</ac:parameter></ac:structured-macro>'
+        )
+
+    @staticmethod
+    def _render_fallback_db_table_html(fallback_rows: List[List[str]], db_label: str) -> str:
+        """--fallback-db-view-table 有効時に未解決DBビューをConfluence標準テーブルとして描画する。"""
+        if not fallback_rows:
+            return ""
+        escaped_label = html.escape(db_label or "Database")
+        header = fallback_rows[0]
+        body_rows = fallback_rows[1:]
+        ths = "".join(f"<th><p>{html.escape(c)}</p></th>" for c in header)
+        trs = []
+        for r in body_rows:
+            tds = "".join(f"<td><p>{html.escape(c)}</p></td>" for c in r)
+            trs.append(f"<tr>{tds}</tr>")
+        return (
+            f"<p><strong>📊 {escaped_label} (テーブルフォールバック)</strong></p>"
+            f"<table><thead><tr>{ths}</tr></thead><tbody>{''.join(trs)}</tbody></table>"
+        )
 
     def _lookup_skipped_db_row(self, target_id: Optional[str]) -> Optional[Dict[str, Any]]:
         """子ページ作成をスキップしたDB行IDかどうかを判定し、スキップメタ情報を返す。"""
@@ -621,9 +743,7 @@ class NotionToConfluenceConverter:
                     target_page_id = mention_data.get("page", {}).get("id", "")
                     norm_id = target_page_id.replace("-", "").lower()
                     target_title = None
-                    target_info = None
-                    if hasattr(self, "migration_map") and self.migration_map:
-                        target_info = self.migration_map.get(target_page_id) or self.migration_map.get(norm_id)
+                    target_info = self._lookup_migration_entry(target_page_id)
                     if target_info and target_info.get("title"):
                         target_title = target_info.get("title")
                     elif self.id_to_title_map:
@@ -641,7 +761,7 @@ class NotionToConfluenceConverter:
                         continue
 
                     escaped_title = html.escape(target_title)
-                    if item.get("_is_unresolved_external_page"):
+                    if item.get("_is_unresolved_external_page") and not target_info:
                         m_href = (item.get("href") or "").strip()
                         if m_href.startswith(("http://", "https://")):
                             ext_url = m_href
@@ -652,9 +772,20 @@ class NotionToConfluenceConverter:
                         else:
                             ext_url = ""
                         if ext_url:
-                            result.append(f'<a href="{html.escape(ext_url)}">{escaped_title}</a>（⚠️ 移行対象外ページ）')
+                            ph = f'<a href="{html.escape(ext_url)}">{escaped_title}</a>（⚠️ 移行対象外ページ）'
                         else:
-                            result.append(f'<span>{escaped_title}（⚠️ 移行対象外ページ）</span>')
+                            ph = f'<span>{escaped_title}（⚠️ 移行対象外ページ）</span>'
+                        result.append(
+                            self._wrap_unresolved_marker(
+                                "mention",
+                                ph,
+                                {
+                                    "target_notion_id": norm_id,
+                                    "target_raw_title": target_title,
+                                    "link_label": target_title,
+                                },
+                            )
+                        )
                         continue
 
                     link_html = (
@@ -796,17 +927,16 @@ class NotionToConfluenceConverter:
                         if u_norm not in candidate_uuids:
                             candidate_uuids.append(u_norm)
 
-                # 候補UUIDからページまたはDBの情報を探索
+                # 候補UUIDからページまたはDBの情報を探索 (migration_map + external_migration_map)
                 for c_uid in candidate_uuids:
                     for key in (c_uid, f"{c_uid[:8]}-{c_uid[8:12]}-{c_uid[12:16]}-{c_uid[16:20]}-{c_uid[20:]}"):
                         if self.id_to_title_map and key in self.id_to_title_map:
                             target_title = self.id_to_title_map[key]
-                        if self.migration_map and key in self.migration_map:
-                            target_info = self.migration_map[key]
-                        if target_title or target_info:
-                            target_uuid = c_uid
-                            break
+                    ext_or_cur = self._lookup_migration_entry(c_uid)
+                    if ext_or_cur:
+                        target_info = ext_or_cur
                     if target_title or target_info:
+                        target_uuid = c_uid
                         break
 
                 # 自ページIDとの直接一致判定 (id_to_title_map未登録時や同一ページ内リンクの確実な解決)
@@ -905,14 +1035,25 @@ class NotionToConfluenceConverter:
                         f'<ac:link-body>{escaped}</ac:link-body>'
                         f'</ac:link>'
                     )
-                elif item.get("_is_unresolved_external_page"):
+                elif item.get("_is_unresolved_external_page") and not target_info:
+                    raw_label = re.sub(r"<[^>]+>", "", (item.get("plain_text") or (item.get("text") or {}).get("content", ""))).strip()
                     if href and href.startswith(("http://", "https://")):
-                        escaped = f'<a href="{html.escape(href)}">{escaped}</a>（⚠️ 移行対象外ページ）'
+                        ph = f'<a href="{html.escape(href)}">{escaped}</a>（⚠️ 移行対象外ページ）'
                     elif href and href.startswith("/"):
                         abs_url = f"https://www.notion.so{href}"
-                        escaped = f'<a href="{html.escape(abs_url)}">{escaped}</a>（⚠️ 移行対象外ページ）'
+                        ph = f'<a href="{html.escape(abs_url)}">{escaped}</a>（⚠️ 移行対象外ページ）'
                     else:
-                        escaped = f'<span>{escaped}（⚠️ 移行対象外ページ）</span>'
+                        ph = f'<span>{escaped}（⚠️ 移行対象外ページ）</span>'
+                    escaped = self._wrap_unresolved_marker(
+                        "page_link",
+                        ph,
+                        {
+                            "target_notion_id": target_uuid or (candidate_uuids[0] if candidate_uuids else ""),
+                            "target_raw_title": raw_label or target_title or "",
+                            "link_label": raw_label or target_title or "",
+                            "anchor": anchor_name or "",
+                        },
+                    )
                 elif href:
                     safe_href = f"https://www.notion.so{href}" if href.startswith("/") else href
                     escaped = f'<a href="{html.escape(safe_href)}">{escaped}</a>'
@@ -1351,36 +1492,37 @@ class NotionToConfluenceConverter:
             elif b_type == "child_page":
                 child_title = b.get("child_page", {}).get("title", "Untitled Page")
                 target_id = b.get("id")
-                target_info = None
+                target_info = self._lookup_migration_entry(target_id)
 
-                if hasattr(self, "migration_map") and self.migration_map:
-                    # 1. target_id (Notion UUID) による完全一致探索
-                    if target_id:
-                        norm_target = target_id.replace("-", "").lower()
-                        for mid, minfo in self.migration_map.items():
-                            if mid.replace("-", "").lower() == norm_target:
-                                target_info = minfo
+                if not target_info and hasattr(self, "migration_map") and self.migration_map:
+                    # 2. タイトルによる探索（完全一致・前方一致・後方一致・部分一致）
+                    for m in self.migration_map.values():
+                        if m.get("node_type") == "page":
+                            m_title = m.get("title", "")
+                            if (
+                                m_title == child_title
+                                or m_title.startswith(child_title)
+                                or m_title.endswith(child_title)
+                                or child_title in m_title
+                            ):
+                                target_info = m
                                 break
 
-                    # 2. タイトルによる探索（完全一致・前方一致・後方一致・部分一致）
-                    if not target_info:
-                        for m in self.migration_map.values():
-                            if m.get("node_type") == "page":
-                                m_title = m.get("title", "")
-                                if (
-                                    m_title == child_title
-                                    or m_title.startswith(child_title)
-                                    or m_title.endswith(child_title)
-                                    or child_title in m_title
-                                ):
-                                    target_info = m
-                                    break
-
                 if not target_info and b.get("_is_unresolved_external_page"):
+                    norm_tid = str(target_id or "").replace("-", "").strip().lower()
+                    note_html = self._render_warning_note_macro(
+                        f"移行対象外の外部ページ: {child_title}",
+                        "<p>参照先ページがエクスポートZIPに含まれていないためリンクを解決できませんでした。</p>",
+                    )
                     output.append(
-                        self._render_warning_note_macro(
-                            f"移行対象外の外部ページ: {child_title}",
-                            "<p>参照先ページがエクスポートZIPに含まれていないためリンクを解決できませんでした。</p>",
+                        self._wrap_unresolved_marker(
+                            "link_to_page",
+                            note_html,
+                            {
+                                "target_notion_id": norm_tid,
+                                "target_raw_title": child_title,
+                                "link_label": child_title,
+                            },
                         )
                     )
                 elif self._is_aggregated_row_entry(target_info):
@@ -1403,41 +1545,16 @@ class NotionToConfluenceConverter:
                     views_info = b.get("views", [])
                     source_name = data_sources[0].get("name", "") if data_sources else ""
 
-                    db_info = None
-                    if hasattr(self, "migration_map") and self.migration_map:
-                        # 1. UUIDによる直接探索を最優先 (ブロックID, database_id, data_sourcesのID)
-                        candidate_ids = []
-                        if b.get("database_id"):
-                            candidate_ids.append(b.get("database_id"))
-                        if b.get("id"):
-                            candidate_ids.append(b.get("id"))
-                        for ds in data_sources:
-                            if isinstance(ds, dict) and ds.get("id"):
-                                candidate_ids.append(ds.get("id"))
+                    candidate_ids = []
+                    if b.get("database_id"):
+                        candidate_ids.append(b.get("database_id"))
+                    if b.get("id"):
+                        candidate_ids.append(b.get("id"))
+                    for ds in data_sources:
+                        if isinstance(ds, dict) and ds.get("id"):
+                            candidate_ids.append(ds.get("id"))
 
-                        for cid in candidate_ids:
-                            norm_cid = cid.replace("-", "").lower()
-                            for mid, minfo in self.migration_map.items():
-                                if mid.replace("-", "").lower() == norm_cid and minfo.get("node_type") in ("database", "page"):
-                                    db_info = minfo
-                                    break
-                            if db_info:
-                                break
-
-                        # 2. 見つからない場合はタイトルによるフォールバック
-                        if not db_info and source_name:
-                            norm_source = normalize_db_title(source_name)
-                            for mid, minfo in self.migration_map.items():
-                                if minfo.get("node_type") == "database":
-                                    m_title = minfo.get("title", "")
-                                    norm_m_title = normalize_db_title(m_title)
-                                    if (
-                                        m_title == source_name
-                                        or m_title.endswith(source_name)
-                                        or (norm_source and (norm_m_title == norm_source or norm_m_title.endswith(norm_source) or norm_source.endswith(norm_m_title)))
-                                    ):
-                                        db_info = minfo
-                                        break
+                    db_info = self._lookup_database_entry(candidate_ids, source_name=source_name, allow_page=True)
 
                     if db_info:
                         db_url = db_info.get("url")
@@ -1542,12 +1659,32 @@ class NotionToConfluenceConverter:
                             output.append(embed_html)
                     else:
                         db_label = source_name or b.get("database_id") or b.get("id") or "外部データベース"
-                        output.append(
-                            self._render_warning_note_macro(
+                        if getattr(self, "fallback_db_view_table", False) and b.get("fallback_rows"):
+                            output.append(self._render_fallback_db_table_html(b.get("fallback_rows", []), str(db_label)))
+                        else:
+                            norm_db_id = str(b.get("database_id") or b.get("id") or "").replace("-", "").strip().lower()
+                            primary_v = views_info[0] if views_info else {}
+                            v_cfg = primary_v.get("configuration", {}) or {}
+                            gb = (v_cfg.get("group_by") or {}).get("property_name") if isinstance(v_cfg.get("group_by"), dict) else None
+                            note_html = self._render_warning_note_macro(
                                 f"未展開の外部データベース: {db_label}",
                                 "<p>移行対象外（エクスポートZIP未収録）の外部データベースのため展開できませんでした。</p>",
                             )
-                        )
+                            output.append(
+                                self._wrap_unresolved_marker(
+                                    "db_view",
+                                    note_html,
+                                    {
+                                        "target_notion_id": norm_db_id,
+                                        "target_raw_title": str(source_name or db_label),
+                                        "view_spec": {
+                                            "name": primary_v.get("name", ""),
+                                            "type": primary_v.get("type", ""),
+                                            "group_by": gb or "",
+                                        },
+                                    },
+                                )
+                            )
 
                 else:
                     db_title = b.get("database_title") or b.get("child_database", {}).get("title", "Untitled Database")
@@ -1555,32 +1692,15 @@ class NotionToConfluenceConverter:
                     db_url = None
                     is_consolidated_alias = False
                     consolidated_view_id = None
-                    if hasattr(self, "migration_map") and self.migration_map:
-                        # Notion ID またはタイトル一致でマッピングされた Confluence Database の URL を検索
-                        m_entry = self.migration_map.get(b.get("id"))
-                        if not m_entry and b.get("id"):
-                            norm_bid = str(b.get("id")).replace("-", "").lower()
-                            for mid, minfo in self.migration_map.items():
-                                if str(mid).replace("-", "").lower() == norm_bid:
-                                    m_entry = minfo
-                                    break
-                        if m_entry and m_entry.get("node_type") in ("database", "page"):
-                            db_url = m_entry.get("url")
-                            is_consolidated_alias = bool(m_entry.get("is_consolidated_alias"))
-                            consolidated_view_id = m_entry.get("consolidated_view_id")
-                        if not db_url:
-                            norm_db_t = normalize_db_title(db_title)
-                            for m in self.migration_map.values():
-                                if m.get("node_type") == "database":
-                                    m_title = m.get("title", "")
-                                    norm_m_t = normalize_db_title(m_title)
-                                    if (
-                                        m_title == db_title
-                                        or m_title.endswith(db_title)
-                                        or (norm_db_t and (norm_m_t == norm_db_t or norm_m_t.endswith(norm_db_t) or norm_db_t.endswith(norm_m_t)))
-                                    ):
-                                        db_url = m.get("url")
-                                        break
+                    m_entry = self._lookup_database_entry(
+                        [b.get("id")] if b.get("id") else [],
+                        source_name=db_title,
+                        allow_page=True,
+                    )
+                    if m_entry and m_entry.get("node_type") in ("database", "page"):
+                        db_url = m_entry.get("url")
+                        is_consolidated_alias = bool(m_entry.get("is_consolidated_alias"))
+                        consolidated_view_id = m_entry.get("consolidated_view_id")
 
                     if db_url:
                         if is_consolidated_alias:
@@ -1592,6 +1712,22 @@ class NotionToConfluenceConverter:
                             output.append(
                                 f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
                             )
+                    elif b.get("_is_unresolved_external_db"):
+                        norm_bid = str(b.get("id") or "").replace("-", "").strip().lower()
+                        note_html = self._render_warning_note_macro(
+                            f"未展開の外部データベース: {db_title}",
+                            "<p>移行対象外（未移行サブツリー）のデータベースのため、後続実行で自動連結されます。</p>",
+                        )
+                        output.append(
+                            self._wrap_unresolved_marker(
+                                "link_to_page_db",
+                                note_html,
+                                {
+                                    "target_notion_id": norm_bid,
+                                    "target_raw_title": db_title,
+                                },
+                            )
+                        )
                     else:
                         output.append(
                             f'<p><ac:link ac:card-appearance="inline">'
@@ -1671,17 +1807,35 @@ class NotionToConfluenceConverter:
                             f'</ac:link></p>'
                         )
                     elif b.get("_is_unresolved_external_db"):
+                        norm_target_id = str(target_page_id or "").replace("-", "").strip().lower()
+                        note_html = self._render_warning_note_macro(
+                            f"未展開の外部データベース: {target_page_id}",
+                            "<p>移行対象外（エクスポートZIP未収録）の外部データベースのため展開できませんでした。</p>",
+                        )
                         output.append(
-                            self._render_warning_note_macro(
-                                f"未展開の外部データベース: {target_page_id}",
-                                "<p>移行対象外（エクスポートZIP未収録）の外部データベースのため展開できませんでした。</p>",
+                            self._wrap_unresolved_marker(
+                                "link_to_page_db",
+                                note_html,
+                                {
+                                    "target_notion_id": norm_target_id,
+                                    "target_raw_title": str(target_title or target_page_id or ""),
+                                },
                             )
                         )
                     elif b.get("_is_unresolved_external_page"):
+                        norm_target_id = str(target_page_id or "").replace("-", "").strip().lower()
+                        note_html = self._render_warning_note_macro(
+                            f"移行対象外の外部ページ: {target_page_id}",
+                            "<p>参照先ページがエクスポートZIPに含まれていないためリンクを解決できませんでした。</p>",
+                        )
                         output.append(
-                            self._render_warning_note_macro(
-                                f"移行対象外の外部ページ: {target_page_id}",
-                                "<p>参照先ページがエクスポートZIPに含まれていないためリンクを解決できませんでした。</p>",
+                            self._wrap_unresolved_marker(
+                                "link_to_page",
+                                note_html,
+                                {
+                                    "target_notion_id": norm_target_id,
+                                    "target_raw_title": str(target_title or target_page_id or ""),
+                                },
                             )
                         )
                     else:
@@ -2281,6 +2435,33 @@ class NotionToConfluenceConverter:
         parsed_d = _parse_date_string(s_val)
         return parsed_d if parsed_d else s_val.split("T")[0]
 
+    def _split_csv_users(self, prop: Any) -> Tuple[str, str]:
+        """people/created_by/last_edited_by プロパティから (解決済みaccountIdパイプ結合, 未解決ユーザー表示名カンマ結合) を返す。"""
+        if not isinstance(prop, dict):
+            return "", ""
+        p_type = prop.get("type", "")
+        if p_type not in ("people", "created_by", "last_edited_by"):
+            return "", ""
+        users = prop.get("users") or ([prop[p_type]] if isinstance(prop.get(p_type), dict) and prop[p_type] else [])
+        acc_ids: List[str] = []
+        unresolved_names: List[str] = []
+        has_mapper = bool(self.user_mapper and getattr(self.user_mapper, "mappings", None))
+        for u in users:
+            if not isinstance(u, dict):
+                continue
+            u_id = u.get("id")
+            u_name = u.get("name")
+            u_email = u.get("person", {}).get("email") if isinstance(u.get("person"), dict) else None
+            if has_mapper:
+                m = self.user_mapper.resolve_user(user_id=u_id, email=u_email, name=u_name)
+                if m and m.is_resolved():
+                    acc_ids.append(m.confluence_account_id)
+                    continue
+            label = (u_name or u_email or u_id or "").strip()
+            if label:
+                unresolved_names.append(label)
+        return "|".join(acc_ids), ", ".join(unresolved_names)
+
     def _format_prop_for_csv(
         self,
         prop: Any,
@@ -2369,20 +2550,10 @@ class NotionToConfluenceConverter:
             val = prop.get("value") if prop.get("value") is not None else prop.get("number")
             return self._normalize_number_for_csv(val)
         elif p_type in ("people", "created_by", "last_edited_by"):
-            users = prop.get("users") or ([prop[p_type]] if isinstance(prop.get(p_type), dict) and prop[p_type] else [])
-            if self.user_mapper and self.user_mapper.mappings:
-                acc_ids = []
-                for u in users:
-                    u_id = u.get("id")
-                    u_name = u.get("name")
-                    u_email = u.get("person", {}).get("email") if isinstance(u.get("person"), dict) else None
-                    m = self.user_mapper.resolve_user(user_id=u_id, email=u_email, name=u_name)
-                    if m and m.is_resolved():
-                        acc_ids.append(m.confluence_account_id)
-                if acc_ids:
-                    return "|".join(acc_ids)
-            names = [u.get("name") for u in users if u.get("name")]
-            return ", ".join(names) if names else ""
+            resolved_str, unresolved_str = self._split_csv_users(prop)
+            if self.user_mapper and getattr(self.user_mapper, "mappings", None):
+                return resolved_str
+            return unresolved_str
         elif p_type == "relation":
             relations = prop.get("relations") or prop.get("relation") or []
             titles = []
@@ -2598,6 +2769,37 @@ class NotionToConfluenceConverter:
                 fields.append((clean_p_name, conf_type, cfg))
                 prop_pairs.append((clean_p_name, p_name))
 
+        # user型カラムに未解決ユーザーが含まれる場合、元のカラム名をprefixにした退避用text列を追加
+        expanded_fields: List[Tuple[str, str, str]] = [fields[0]]
+        prop_entries: List[Tuple[str, str, str]] = []
+        for (clean_p_name, conf_type, cfg), (_, raw_p_name) in zip(fields[1:], prop_pairs):
+            if conf_type == "user":
+                expanded_fields.append((clean_p_name, conf_type, cfg))
+                prop_entries.append((clean_p_name, raw_p_name, "user"))
+                has_unresolved = False
+                for child in getattr(db_node, "children", []) or []:
+                    prop = child.properties.get(raw_p_name)
+                    if prop is None and clean_p_name != raw_p_name:
+                        prop = child.properties.get(clean_p_name)
+                    _, unresolved_str = self._split_csv_users(prop)
+                    if unresolved_str:
+                        has_unresolved = True
+                        break
+                if has_unresolved:
+                    fb_base = f"{clean_p_name} (未解決ユーザー)"
+                    fb_col_name = fb_base
+                    suffix_idx = 2
+                    while fb_col_name.lower() in seen_field_names:
+                        fb_col_name = f"{fb_base}_{suffix_idx}"
+                        suffix_idx += 1
+                    seen_field_names.add(fb_col_name.lower())
+                    expanded_fields.append((fb_col_name, "text", ""))
+                    prop_entries.append((fb_col_name, raw_p_name, "user_unresolved"))
+            else:
+                expanded_fields.append((clean_p_name, conf_type, cfg))
+                prop_entries.append((clean_p_name, raw_p_name, "normal"))
+        fields = expanded_fields
+
         field_type_map = {f_name: f_type for f_name, f_type, _ in fields}
 
         hidden_link_col_name: Optional[str] = None
@@ -2688,12 +2890,17 @@ class NotionToConfluenceConverter:
             if hidden_link_col_name:
                 row_cells.append(self._escape_csv_cell(safe_link_val))
 
-            for clean_p_name, raw_p_name in prop_pairs:
+            for clean_p_name, raw_p_name, col_role in prop_entries:
                 prop = child.properties.get(raw_p_name)
                 if prop is None and clean_p_name != raw_p_name:
                     prop = child.properties.get(clean_p_name)
-                preserve_time = field_type_map.get(clean_p_name) == "text"
-                val_str = self._format_prop_for_csv(prop, clean_p_name, child.title, preserve_time=preserve_time)
+                if col_role == "user":
+                    val_str, _ = self._split_csv_users(prop)
+                elif col_role == "user_unresolved":
+                    _, val_str = self._split_csv_users(prop)
+                else:
+                    preserve_time = field_type_map.get(clean_p_name) == "text"
+                    val_str = self._format_prop_for_csv(prop, clean_p_name, child.title, preserve_time=preserve_time)
                 row_cells.append(self._escape_csv_cell(val_str))
 
             data_lines.append(",".join(row_cells))
@@ -2765,6 +2972,7 @@ class NotionToConfluenceConverter:
         self.current_page_headings = set()
         self.current_page_block_anchors = {}
         self.referenced_anchors = set()
+        self._unresolved_seq = 0
         self._collect_page_anchors(getattr(node, "blocks", []))
         cover_html = ""
         if getattr(node, "_legacy_inline_cover", False):
@@ -2959,7 +3167,216 @@ class NotionToConfluenceConverter:
             parts.append('<hr />')
             parts.append('<h2>📄 レコード詳細本文</h2>')
             parts.append(self.blocks_to_storage_format(row_node.blocks))
+        subpages_link_title = getattr(row_node, "_subpages_agg_page_title", None)
+        if subpages_link_title:
+            if not row_node.blocks:
+                parts.append('<hr />')
+            escaped_st = html.escape(subpages_link_title)
+            parts.append(
+                f'<h3>📂 子ページまとめ</h3>'
+                f'<p><ac:link ac:card-appearance="inline">'
+                f'<ri:page ri:content-title="{escaped_st}" />'
+                f'<ac:link-body>{escaped_st}</ac:link-body>'
+                f'</ac:link></p>'
+            )
+        else:
+            subpages_html = self._render_aggregated_row_subpages_html(row_node)
+            if subpages_html:
+                if not row_node.blocks:
+                    parts.append('<hr />')
+                parts.append('<h3>📂 子ページまとめ</h3>')
+                parts.append(subpages_html)
 
+        return "\n".join(parts)
+
+    def _render_aggregated_row_subpages_html(self, row_node: PageNode) -> str:
+        """レコード配下の集約対象小規模子ページ群をアンカー付き expand マクロとして描画する。"""
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if not subpages:
+            return ""
+        out: List[str] = []
+
+        def _render_sub_into(gp: PageNode, target_list: List[str]) -> None:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(gp, "id", None)
+                self.current_page_title = getattr(gp, "title", None)
+                g_anchor = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                target_list.append(
+                    f'<h4><ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(g_anchor)}</ac:parameter>'
+                    f'</ac:structured-macro>{html.escape(gp.title or "(無題)")}</h4>'
+                )
+                if gp.blocks:
+                    target_list.append(self.blocks_to_storage_format(gp.blocks))
+                for gg in (getattr(gp, "children", None) or []):
+                    if getattr(gg, "node_type", "") == "page":
+                        _render_sub_into(gg, target_list)
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
+
+        for sp in subpages:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(sp, "id", None)
+                self.current_page_title = getattr(sp, "title", None)
+                anchor_id = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                anchor_macro = (
+                    f'<ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(anchor_id)}</ac:parameter>'
+                    f'</ac:structured-macro>'
+                )
+                inner_parts: List[str] = [anchor_macro]
+                if sp.blocks:
+                    inner_parts.append(self.blocks_to_storage_format(sp.blocks))
+                for grand in (getattr(sp, "children", None) or []):
+                    if getattr(grand, "node_type", "") == "page":
+                        _render_sub_into(grand, inner_parts)
+                if len(inner_parts) == 1:
+                    inner_parts.append("<p>（本文なし）</p>")
+                sp_title = clean_parameter_text(f"📄 {sp.title or '(無題)'}")
+                out.append(
+                    f'<ac:structured-macro ac:name="expand">'
+                    f'<ac:parameter ac:name="title">{sp_title}</ac:parameter>'
+                    f'<ac:rich-text-body>{"".join(inner_parts)}</ac:rich-text-body>'
+                    f'</ac:structured-macro>'
+                )
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
+        return "\n".join(out)
+
+    def generate_row_subpage_aggregation_html(
+        self,
+        row_node: PageNode,
+        parent_title: Optional[str] = None,
+        parent_url: Optional[str] = None,
+        parent_anchor: Optional[str] = None,
+    ) -> str:
+        """DBレコード単位の独立した子ページ集約ページHTML（集約子ページ専用目次＋レコード戻りリンク＋各子ページ本文）を生成する。"""
+        parts: List[str] = []
+        row_label = row_node.title or "(無題)"
+        back_links: List[str] = []
+        if parent_title:
+            esc_pt = html.escape(parent_title)
+            esc_lbl = html.escape(row_label)
+            if parent_anchor:
+                anchor_attr = f' ac:anchor="{html.escape(parent_anchor)}"'
+                back_links.append(
+                    f'⬅️ <strong>レコードページへ戻る</strong>: '
+                    f'<ac:link{anchor_attr}>'
+                    f'<ri:page ri:content-title="{esc_pt}" />'
+                    f'<ac:link-body>{esc_lbl}</ac:link-body>'
+                    f'</ac:link>'
+                )
+            else:
+                back_links.append(
+                    f'⬅️ <strong>レコードページへ戻る</strong>: '
+                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ri:page ri:content-title="{esc_pt}" />'
+                    f'<ac:link-body>{esc_lbl}</ac:link-body>'
+                    f'</ac:link>'
+                )
+        elif parent_url:
+            back_links.append(
+                f'⬅️ <strong>レコードページへ戻る</strong>: '
+                f'<a href="{html.escape(parent_url)}">{html.escape(row_label)}</a>'
+            )
+
+        db_url = getattr(row_node, "parent_db_url", None)
+        entry_id = getattr(row_node, "entry_id", None)
+        if db_url and entry_id:
+            pin_url = html.escape(f"{db_url}?entryId={entry_id}")
+            back_links.append(f'📌 <a href="{pin_url}">DBの該当レコードを直接開く</a>')
+        elif db_url:
+            back_links.append(f'📊 <a href="{html.escape(db_url)}">DBトップを開く</a>')
+
+        if back_links:
+            parts.append(f'<p>{" ／ ".join(back_links)}</p>')
+
+        top_anchor_id = "row-subpages-top"
+        top_anchor_macro = (
+            f'<ac:structured-macro ac:name="anchor">'
+            f'<ac:parameter ac:name="">{top_anchor_id}</ac:parameter>'
+            f'</ac:structured-macro>'
+        )
+
+        subpages = getattr(row_node, "_aggregated_subpages", None) or []
+        if subpages:
+            toc_items: List[str] = []
+            for sp in subpages:
+                sp_anchor = make_aggregated_row_anchor_id(getattr(sp, "id", None), getattr(sp, "title", None))
+                sp_lbl = html.escape(sp.title or "(無題)")
+                toc_items.append(
+                    f'<li><ac:link ac:anchor="{html.escape(sp_anchor)}">'
+                    f'<ac:link-body>📄 {sp_lbl}</ac:link-body></ac:link></li>'
+                )
+            parts.append(f'<p>{top_anchor_macro}<strong>📑 目次（集約子ページ一覧）</strong></p>')
+            parts.append(f'<ul>{"".join(toc_items)}</ul>')
+        else:
+            parts.append(top_anchor_macro)
+        parts.append("<hr />")
+
+        section_nav_items = [
+            f'⬆️ <ac:link ac:anchor="{top_anchor_id}"><ac:link-body>目次に戻る</ac:link-body></ac:link>'
+        ]
+        if back_links:
+            section_nav_items.append(back_links[0])
+        section_nav_html = f'<p style="color: #42526E; font-size: 13px;">{" ／ ".join(section_nav_items)}</p>'
+
+        def _render_desc(gp: PageNode, target_list: List[str], level: int = 3) -> None:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(gp, "id", None)
+                self.current_page_title = getattr(gp, "title", None)
+                g_anchor = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                h_tag = f"h{min(6, level)}"
+                target_list.append(
+                    f'<{h_tag}><ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(g_anchor)}</ac:parameter>'
+                    f'</ac:structured-macro>📄 {html.escape(gp.title or "(無題)")}</{h_tag}>'
+                )
+                if gp.blocks:
+                    target_list.append(self.blocks_to_storage_format(gp.blocks))
+                for gg in (getattr(gp, "children", None) or []):
+                    if getattr(gg, "node_type", "") == "page":
+                        _render_desc(gg, target_list, level=level + 1)
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
+
+        for sp in subpages:
+            saved_id = self.current_node_id
+            saved_title = self.current_page_title
+            try:
+                self.current_node_id = getattr(sp, "id", None)
+                self.current_page_title = getattr(sp, "title", None)
+                anchor_id = make_aggregated_row_anchor_id(self.current_node_id, self.current_page_title)
+                anchor_macro = (
+                    f'<ac:structured-macro ac:name="anchor">'
+                    f'<ac:parameter ac:name="">{html.escape(anchor_id)}</ac:parameter>'
+                    f'</ac:structured-macro>'
+                )
+                parts.append(f"<h2>{anchor_macro}📄 {html.escape(sp.title or '(無題)')}</h2>")
+                parts.append(section_nav_html)
+                has_body = False
+                if sp.blocks:
+                    parts.append(self.blocks_to_storage_format(sp.blocks))
+                    has_body = True
+                for grand in (getattr(sp, "children", None) or []):
+                    if getattr(grand, "node_type", "") == "page":
+                        _render_desc(grand, parts, level=3)
+                        has_body = True
+                if not has_body:
+                    parts.append("<p>（本文なし）</p>")
+                parts.append("<hr />")
+            finally:
+                self.current_node_id = saved_id
+                self.current_page_title = saved_title
         return "\n".join(parts)
 
     def generate_aggregated_database_details_html(
@@ -2973,9 +3390,19 @@ class NotionToConfluenceConverter:
         escaped_db_url = html.escape(db_web_url)
         parts: List[str] = [
             f'<p>📊 <strong>親データベース</strong>: <a href="{escaped_db_url}">{escaped_db_title}</a></p>',
-            '<ac:structured-macro ac:name="toc" />',
-            "<hr />",
         ]
+        if row_entries:
+            toc_items: List[str] = []
+            for r_node, _eid in row_entries:
+                r_anchor = make_aggregated_row_anchor_id(getattr(r_node, "id", None), getattr(r_node, "title", None))
+                r_lbl = html.escape(r_node.title or "(無題)")
+                toc_items.append(
+                    f'<li><ac:link ac:anchor="{html.escape(r_anchor)}">'
+                    f'<ac:link-body>{r_lbl}</ac:link-body></ac:link></li>'
+                )
+            parts.append('<p><strong>📑 目次（集約レコード一覧）</strong></p>')
+            parts.append(f'<ul>{"".join(toc_items)}</ul>')
+        parts.append("<hr />")
         for row_node, entry_id in row_entries:
             self.current_node_id = getattr(row_node, "id", None)
             self.current_page_title = getattr(row_node, "title", None)
@@ -3003,5 +3430,19 @@ class NotionToConfluenceConverter:
                 )
             if row_node.blocks:
                 parts.append(self.blocks_to_storage_format(row_node.blocks))
+            subpages_link_title = getattr(row_node, "_subpages_agg_page_title", None)
+            if subpages_link_title:
+                escaped_st = html.escape(subpages_link_title)
+                parts.append(
+                    f'<p>📂 <strong>子ページまとめ</strong>: '
+                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ri:page ri:content-title="{escaped_st}" />'
+                    f'<ac:link-body>{escaped_st}</ac:link-body>'
+                    f'</ac:link></p>'
+                )
+            else:
+                subpages_html = self._render_aggregated_row_subpages_html(row_node)
+                if subpages_html:
+                    parts.append(subpages_html)
             parts.append("<hr />")
         return "\n".join(parts)

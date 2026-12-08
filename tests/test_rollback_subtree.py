@@ -1,0 +1,235 @@
+import os
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from src.extractor import PageNode
+from src.registry import load_registry_file, save_registry_file
+
+
+class TestRollbackSubtree(unittest.TestCase):
+    def _build_tree_and_registry(self, reg_path: str):
+        top_id = "00001111222233334444555566667777"
+        sub_id = "aaaa1111222233334444555566667777"
+        db_id = "bbbb1111222233334444555566667777"
+        row_id = "cccc1111222233334444555566667777"
+
+        row_node = PageNode(id=row_id, title="Row 1", node_type="database_row")
+        db_node = PageNode(id=db_id, title="Sub DB", node_type="database", children=[row_node])
+        sub_node = PageNode(id=sub_id, title="Subtree A", node_type="page", children=[db_node])
+        top_node = PageNode(id=top_id, title="Top Page", node_type="page", children=[sub_node])
+
+        save_registry_file(
+            reg_path,
+            {
+                "nodes": {
+                    top_id: {
+                        "notion_id": top_id,
+                        "raw_title": "Top Page",
+                        "title": "Top Page",
+                        "confluence_id": "1001",
+                        "space_key": "TEST",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/1001",
+                        "node_type": "page",
+                    },
+                    sub_id: {
+                        "notion_id": sub_id,
+                        "raw_title": "Subtree A",
+                        "title": "Subtree A",
+                        "confluence_id": "2001",
+                        "space_key": "TEST",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/2001",
+                        "node_type": "page",
+                    },
+                    db_id: {
+                        "notion_id": db_id,
+                        "raw_title": "Sub DB",
+                        "title": "Sub DB",
+                        "confluence_id": "3001",
+                        "space_key": "TEST",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/database/3001",
+                        "node_type": "database",
+                    },
+                    f"{db_id}__details": {
+                        "notion_id": f"{db_id}__details",
+                        "raw_title": "Sub DB - 詳細ページ一覧",
+                        "title": "Sub DB - 詳細ページ一覧",
+                        "confluence_id": "3002",
+                        "space_key": "TEST",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/3002",
+                        "node_type": "page",
+                    },
+                },
+                "unresolved_references": [],
+                "resolved_references": [
+                    {
+                        "id": "u-111111111111",
+                        "marker_id": "u-111111111111",
+                        "ref_type": "db_view",
+                        "source_confluence_id": "1001",
+                        "source_notion_id": top_id,
+                        "source_title": "Top Page",
+                        "target_notion_id": db_id,
+                        "target_raw_title": "Sub DB",
+                        "resolved_confluence_id": "3001",
+                        "resolved_url": "https://example.atlassian.net/wiki/spaces/TEST/database/3001",
+                    },
+                    {
+                        "id": "u-222222222222",
+                        "marker_id": "u-222222222222",
+                        "ref_type": "link_to_page",
+                        "source_confluence_id": "1001",
+                        "source_notion_id": top_id,
+                        "source_title": "Top Page",
+                        "target_notion_id": sub_id,
+                        "target_raw_title": "Subtree A",
+                        "link_label": "Subtree A",
+                        "resolved_confluence_id": "2001",
+                        "resolved_url": "https://example.atlassian.net/wiki/spaces/TEST/pages/2001",
+                    },
+                ],
+            },
+        )
+        return top_node
+
+    def test_rollback_uses_nonscope_token_deletes_resources_and_restores_unresolved_blocks(self):
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "export.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            reg_path = Path(tmpdir) / "registry.json"
+            top_node = self._build_tree_and_registry(str(reg_path))
+
+            mock_extractor = MagicMock()
+            mock_extractor.extract_tree.return_value = top_node
+
+            top_storage = (
+                '<p>Intro</p>'
+                '<ac:structured-macro ac:name="native-embed:database" ac:schema-version="1">'
+                '<ac:parameter ac:name="url">https://example.atlassian.net/wiki/spaces/TEST/database/3001?savedViewId=v1</ac:parameter>'
+                '</ac:structured-macro>'
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Subtree A" />'
+                '<ac:link-body>Subtree A</ac:link-body></ac:link></p>'
+            )
+
+            created_clients = []
+
+            class _FakeClient:
+                def __init__(self, url, username, token, web_url=None):
+                    self.url = url
+                    self.username = username
+                    self.token = token
+                    self.web_url = web_url
+                    self.deleted_pages = []
+                    self.deleted_dbs = []
+                    self.delete_order = []
+                    self.updated_pages = []
+                    created_clients.append(self)
+
+                def delete_page(self, pid):
+                    self.deleted_pages.append(pid)
+                    self.delete_order.append(pid)
+                    return True
+
+                def delete_database(self, did):
+                    self.deleted_dbs.append(did)
+                    self.delete_order.append(did)
+                    return True
+
+                def get_page_by_id(self, pid, expand=None):
+                    if pid == "1001":
+                        return {
+                            "id": "1001",
+                            "title": "Top Page",
+                            "version": {"number": 3},
+                            "space": {"key": "TEST"},
+                            "body": {"storage": {"value": top_storage}},
+                        }
+                    return None
+
+                def update_page(self, **kw):
+                    self.updated_pages.append(kw)
+                    return {"id": kw["page_id"]}
+
+            with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+                 patch("src.importer.ConfluenceClient", _FakeClient), \
+                 patch("migrate.validate_api_credentials"), \
+                 patch.dict(os.environ, {
+                     "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                     "CONFLUENCE_API_URL": "https://api.atlassian.com/ex/confluence/cloud-1",
+                     "CONFLUENCE_USERNAME": "nonscope-user",
+                     "CONFLUENCE_API_TOKEN": "nonscope-token",
+                     "CONFLUENCE_SCOPED_USERNAME": "scoped-user",
+                     "CONFLUENCE_SCOPED_API_TOKEN": "scoped-token",
+                     "CONFLUENCE_SPACE_KEY": "TEST",
+                 }), \
+                 patch.object(sys, "argv", [
+                     "migrate.py", "--zip", str(zip_path),
+                     "--rollback-subtree", "Subtree A",
+                     "--registry", str(reg_path),
+                 ]):
+                migrate.main()
+
+            self.assertEqual(len(created_clients), 1)
+            dc = created_clients[0]
+            # Must use nonscope token + site URL (not scoped token)
+            self.assertEqual(dc.username, "nonscope-user")
+            self.assertEqual(dc.token, "nonscope-token")
+            self.assertEqual(dc.url, "https://example.atlassian.net/wiki")
+
+            self.assertEqual(dc.deleted_pages, ["3002", "2001"])
+            self.assertEqual(dc.deleted_dbs, ["3001"])
+            self.assertEqual(dc.delete_order, ["3002", "3001", "2001"])
+
+            # Top Page (1001) should have both resolved blocks reverted to unresolved markers
+            self.assertEqual(len(dc.updated_pages), 1)
+            reverted_body = dc.updated_pages[0]["body"]
+            self.assertIn("unresolved-start:u-111111111111", reverted_body)
+            self.assertIn("unresolved-end:u-111111111111", reverted_body)
+            self.assertIn("unresolved-start:u-222222222222", reverted_body)
+            self.assertIn("unresolved-end:u-222222222222", reverted_body)
+            self.assertNotIn("native-embed:database", reverted_body)
+            self.assertNotIn('ri:content-title="Subtree A"', reverted_body)
+
+            # Registry updated: deleted nodes removed, resolved_references moved back to unresolved_references
+            reg_after = load_registry_file(str(reg_path))
+            self.assertIn("00001111222233334444555566667777", reg_after["nodes"])
+            self.assertNotIn("aaaa1111222233334444555566667777", reg_after["nodes"])
+            self.assertNotIn("bbbb1111222233334444555566667777", reg_after["nodes"])
+            self.assertEqual(len(reg_after["resolved_references"]), 0)
+            self.assertEqual(len(reg_after["unresolved_references"]), 2)
+
+    def test_rollback_dry_run_makes_no_changes(self):
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "export.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            reg_path = Path(tmpdir) / "registry.json"
+            top_node = self._build_tree_and_registry(str(reg_path))
+
+            mock_extractor = MagicMock()
+            mock_extractor.extract_tree.return_value = top_node
+
+            with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+                 patch.object(sys, "argv", [
+                     "migrate.py", "--zip", str(zip_path),
+                     "--rollback-subtree", "Subtree A",
+                     "--registry", str(reg_path),
+                     "--dry-run",
+                 ]):
+                migrate.main()
+
+            reg_after = load_registry_file(str(reg_path))
+            self.assertIn("aaaa1111222233334444555566667777", reg_after["nodes"])
+            self.assertEqual(len(reg_after["resolved_references"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

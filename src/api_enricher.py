@@ -214,20 +214,29 @@ class NotionApiEnricher:
         # 2. ツリー走査（DB補完＋未展開同期ブロックのピンポイント解決＋全ノードのユーザー補完）
         db_nodes_by_norm_id: Dict[str, PageNode] = {}
         db_nodes_order: List[PageNode] = []
+        target_nodes: List[PageNode] = []
 
-        def traverse(node: PageNode):
+        def _collect_nodes(node: PageNode):
+            if not getattr(node, "_is_virtual_container", False):
+                target_nodes.append(node)
+            for child in node.children:
+                _collect_nodes(child)
+
+        _collect_nodes(root_node)
+        total_nodes = len(target_nodes)
+        total_dbs = sum(1 for n in target_nodes if n.node_type == "database")
+        logger.info(f"[0/{total_nodes}] [API-ENRICH] Starting enrichment for {total_nodes} node(s) ({total_dbs} database(s))...")
+
+        for node_idx, node in enumerate(target_nodes, 1):
+            progress_prefix = f"[{node_idx}/{total_nodes}] "
             if node.node_type == "database":
-                self._enrich_database(node, summary)
+                self._enrich_database(node, summary, progress_prefix=progress_prefix)
                 norm_db = (node.id or "").replace("-", "").lower()
                 if norm_db:
                     db_nodes_by_norm_id[norm_db] = node
                 db_nodes_order.append(node)
-            self._enrich_node_external_synced_blocks(node, summary)
+            self._enrich_node_external_synced_blocks(node, summary, progress_prefix=progress_prefix)
             self._enrich_node_users(node, summary)
-            for child in node.children:
-                traverse(child)
-
-        traverse(root_node)
 
         # 2.5. ページ内に埋め込まれた Linked View (child_database ブロック) 側のビュー定義も取得・統合
         dumped_linked_views = self._enrich_linked_database_views(root_node, db_nodes_by_norm_id, summary)
@@ -550,7 +559,7 @@ class NotionApiEnricher:
         _walk_nodes(root_node)
         return linked_dumps
 
-    def _enrich_database(self, db_node: PageNode, summary: Dict[str, Any]):
+    def _enrich_database(self, db_node: PageNode, summary: Dict[str, Any], progress_prefix: str = ""):
         """単一データベースのスキーマ・ビュー定義・行ユーザー/監査情報をAPI取得してノードへ統合する。"""
         db_id = db_node.id.replace("-", "")
         # 36桁UUID形式に変換
@@ -559,7 +568,7 @@ class NotionApiEnricher:
         else:
             formatted_id = db_node.id
 
-        logger.info(f"[API-ENRICH] Fetching exact schema for database [{db_node.title}] ({formatted_id})")
+        logger.info(f"{progress_prefix}[API-ENRICH] Fetching exact schema for database [{db_node.title}] ({formatted_id})")
 
         # 1. データベースのプロパティスキーマ取得 (2022-06-28 API)
         existing_col_order: List[str] = []
@@ -581,13 +590,13 @@ class NotionApiEnricher:
                 db_node.properties["schema"] = schema
                 summary["databases_enriched"] += 1
                 summary["properties_mapped"] += len(schema)
-                logger.info(f"[API-ENRICH] Mapped {len(schema)} exact properties for [{db_node.title}]: {list(schema.keys())}")
+                logger.info(f"{progress_prefix}[API-ENRICH] Mapped {len(schema)} exact properties for [{db_node.title}]: {list(schema.keys())}")
             else:
-                err_msg = f"Failed to retrieve DB schema for {db_node.title}: HTTP {res.status_code} - {res.text}"
+                err_msg = f"{progress_prefix}Failed to retrieve DB schema for {db_node.title}: HTTP {res.status_code} - {res.text}"
                 logger.warning(err_msg)
                 summary["errors"].append(err_msg)
         except Exception as e:
-            err_msg = f"Exception fetching DB schema for {db_node.title}: {e}"
+            err_msg = f"{progress_prefix}Exception fetching DB schema for {db_node.title}: {e}"
             logger.warning(err_msg)
             summary["errors"].append(err_msg)
 
@@ -616,9 +625,9 @@ class NotionApiEnricher:
                 if views_info:
                     db_node.properties["views_config"] = views_info
                     summary["views_enriched"] += len(views_info)
-                    logger.info(f"[API-ENRICH] Retrieved {len(views_info)} view configs for [{db_node.title}]: {[v['name'] for v in views_info]}")
+                    logger.info(f"{progress_prefix}[API-ENRICH] Retrieved {len(views_info)} view configs for [{db_node.title}]: {[v['name'] for v in views_info]}")
         except Exception as ve:
-            logger.debug(f"[API-ENRICH] Views API skipped or not available for {db_node.title}: {ve}")
+            logger.debug(f"{progress_prefix}[API-ENRICH] Views API skipped or not available for {db_node.title}: {ve}")
 
         # 2.5. Notion上の見た目（ビューのproperties順、または既存のHTML/CSV列順）に合わせてschemaキー順を整列
         if schema:
@@ -1025,6 +1034,7 @@ class NotionApiEnricher:
         self,
         node: PageNode,
         summary: Optional[Dict[str, Any]] = None,
+        progress_prefix: str = "",
     ) -> int:
         """未展開同期ブロック (_is_external_synced_block) を持つページについてのみ Notion API を呼び出し、
         多段参照の同期ブロック展開および不可視の空要素除外を行う。
@@ -1102,7 +1112,7 @@ class NotionApiEnricher:
                 summary["synced_blocks_resolved"] = summary.get("synced_blocks_resolved", 0) + resolved_count
                 summary["empty_synced_blocks_removed"] = summary.get("empty_synced_blocks_removed", 0) + removed_empty_count
             logger.info(
-                f"[API-ENRICH] Page [{node.title}] ({node.id}): "
+                f"{progress_prefix}[API-ENRICH] Page [{node.title}] ({node.id}): "
                 f"resolved {resolved_count} multi-hop synced block(s), removed {removed_empty_count} empty/invisible block(s)."
             )
         return resolved_count + removed_empty_count
@@ -1114,15 +1124,23 @@ class NotionApiEnricher:
     ) -> int:
         """ツリー内の未展開同期ブロックを持つページのみピンポイントでAPI補完・展開する。"""
         total_changed = 0
-
-        def _walk(n: PageNode):
-            nonlocal total_changed
-            total_changed += self._enrich_node_external_synced_blocks(n, summary)
-            for c in getattr(n, "children", None) or []:
-                _walk(c)
-
         if root_node:
-            _walk(root_node)
+            target_nodes: List[PageNode] = []
+
+            def _collect(n: PageNode):
+                if not getattr(n, "_is_virtual_container", False):
+                    target_nodes.append(n)
+                for c in getattr(n, "children", None) or []:
+                    _collect(c)
+
+            _collect(root_node)
+            total_nodes = len(target_nodes)
+            for idx, n in enumerate(target_nodes, 1):
+                total_changed += self._enrich_node_external_synced_blocks(
+                    n,
+                    summary,
+                    progress_prefix=f"[{idx}/{total_nodes}] ",
+                )
             if total_changed > 0:
                 mark_unresolved_external_references(root_node)
         return total_changed

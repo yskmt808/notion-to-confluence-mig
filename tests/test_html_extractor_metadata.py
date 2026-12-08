@@ -198,6 +198,41 @@ class TestHtmlExtractorMetadataAndOrdering(unittest.TestCase):
             if os.path.exists(tf_path):
                 os.remove(tf_path)
 
+    def test_attach_database_rows_handles_cr_only_csv(self):
+        """CSVにCR単体改行が含まれても _attach_database_rows と軽量カウントが _csv.Error で落ちないことを検証"""
+        from src.tree_planner import _count_csv_data_rows_fast
+
+        db_html = """
+        <html>
+        <head><title>CR DB</title></head>
+        <body>
+          <h1 class="page-title">CR DB</h1>
+          <div class="page-body"></div>
+        </body>
+        </html>
+        """
+        cr_csv = 'Name,Note\rRow 1,"line1\rline2"\rRow 2,plain\r'
+        self.assertEqual(_count_csv_data_rows_fast(cr_csv.encode("utf-8")), 2)
+
+        tf = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        tf_path = tf.name
+        tf.close()
+        try:
+            with zipfile.ZipFile(tf_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("CR DB 00000000000000000000000000000101.html", db_html.encode("utf-8"))
+                zf.writestr("CR DB 00000000000000000000000000000101.csv", cr_csv.encode("utf-8"))
+
+            extractor = HtmlZipExtractor(tf_path)
+            root = extractor.extract_tree()
+            db_node = root if root.node_type == "database" else root.children[0]
+            self.assertEqual(db_node.node_type, "database")
+            self.assertEqual(len(db_node.children), 2)
+            self.assertEqual([c.title for c in db_node.children], ["Row 1", "Row 2"])
+            self.assertEqual(db_node.children[0].properties.get("Note", {}).get("value"), "line1\rline2")
+        finally:
+            if os.path.exists(tf_path):
+                os.remove(tf_path)
+
 
 
 if __name__ == "__main__":

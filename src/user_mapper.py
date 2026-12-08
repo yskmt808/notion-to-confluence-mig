@@ -58,7 +58,7 @@ class UserMappingManager:
                         confluence_display_name=item.get("confluence_display_name", ""),
                     )
         else:
-            with open(file_path, "r", encoding="utf-8-sig") as f:
+            with open(file_path, "r", encoding="utf-8-sig", newline="") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     self.add_mapping(

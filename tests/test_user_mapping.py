@@ -110,7 +110,72 @@ class TestUserMapping(unittest.TestCase):
         csv_str = conv.generate_database_csv(db_node, {})
         # Should generate "user" field type and account ID in data row
         self.assertIn("担当者,user,", csv_str)
+        self.assertNotIn("担当者 (未解決ユーザー)", csv_str)
         self.assertIn("712020:00000000-0000-0000-0000-000000000001", csv_str)
+
+    def test_converter_people_unresolved_user_split_column(self):
+        conv = NotionToConfluenceConverter(user_mapper=self.manager)
+        db_node = PageNode(
+            id="test-db-unres",
+            title="担当者管理DB",
+            node_type="database",
+            properties={
+                "schema": {"担当者": {"type": "people"}},
+            },
+            children=[
+                PageNode(
+                    id="row-1",
+                    title="タスク1",
+                    node_type="database_row",
+                    properties={
+                        "担当者": {
+                            "type": "people",
+                            "users": [{"id": "412d872b-0000-0000-0000-000000000001", "name": "testuser"}],
+                        }
+                    },
+                ),
+                PageNode(
+                    id="row-2",
+                    title="タスク2",
+                    node_type="database_row",
+                    properties={
+                        "担当者": {
+                            "type": "people",
+                            "users": [{"id": "99999999-0000-0000-0000-000000000002", "name": "retired_user"}],
+                        }
+                    },
+                ),
+                PageNode(
+                    id="row-3",
+                    title="タスク3",
+                    node_type="database_row",
+                    properties={
+                        "担当者": {
+                            "type": "people",
+                            "users": [
+                                {"id": "412d872b-0000-0000-0000-000000000001", "name": "testuser"},
+                                {"id": "99999999-0000-0000-0000-000000000003", "name": "guest_user"},
+                            ],
+                        }
+                    },
+                ),
+            ],
+        )
+        csv_str = conv.generate_database_csv(db_node, {"row-1": "101", "row-2": "102", "row-3": "103"})
+        self.assertIn("担当者,user,", csv_str)
+        self.assertIn("担当者 (未解決ユーザー),text,", csv_str)
+
+        import csv as _csv
+        import io as _io
+        data_part = csv_str.split("<data>\n", 1)[1].split("\n</data>", 1)[0]
+        rows = list(_csv.DictReader(_io.StringIO(data_part, newline="")))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["担当者"], "712020:00000000-0000-0000-0000-000000000001")
+        self.assertEqual(rows[0]["担当者 (未解決ユーザー)"], "")
+        self.assertEqual(rows[1]["担当者"], "")
+        self.assertEqual(rows[1]["担当者 (未解決ユーザー)"], "retired_user")
+        self.assertEqual(rows[2]["担当者"], "712020:00000000-0000-0000-0000-000000000001")
+        self.assertEqual(rows[2]["担当者 (未解決ユーザー)"], "guest_user")
 
     def test_converter_people_without_user_mapping_falls_back_to_text(self):
         conv_no_map = NotionToConfluenceConverter(user_mapper=None)
