@@ -295,7 +295,20 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
 
         mock_get.side_effect = fake_get
         db_node = PageNode(id="11111111111111111111111111111111", title="Tasks", node_type="database")
-        root = PageNode(id="00000000000000000000000000000000", title="Root", node_type="page", children=[db_node])
+        root = PageNode(
+            id="00000000000000000000000000000000",
+            title="Root",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "22222222222222222222222222222222",
+                    "type": "child_database",
+                    "database_id": "11111111111111111111111111111111",
+                    "is_linked_database": True,
+                }
+            ],
+            children=[db_node],
+        )
 
         with self.assertLogs("src.api_enricher", level="INFO") as cm:
             self.enricher.enrich_tree(root)
@@ -304,6 +317,8 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
         self.assertIn("[0/2] [API-ENRICH] Starting enrichment for 2 node(s) (1 database(s))", logs_joined)
         self.assertIn("[2/2] [API-ENRICH] Fetching exact schema for database [Tasks]", logs_joined)
         self.assertIn("[2/2] [API-ENRICH] Mapped 1 exact properties for [Tasks]", logs_joined)
+        self.assertIn("[0/1] [API-ENRICH] Starting linked database view lookup for 1 child_database block(s)", logs_joined)
+        self.assertIn("[1/1] [API-ENRICH] Direct /v1/views/", logs_joined)
 
 
 class TestTaskB4WorksheetManager(unittest.TestCase):

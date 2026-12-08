@@ -302,6 +302,7 @@ class NotionApiEnricher:
 
     def _fetch_views_for_database_id(self, raw_id: str, label: str = "") -> List[Dict[str, Any]]:
         """指定した database_id / Linked View block_id / view_id に対して Notion Views API を呼び出す。"""
+        progress_prefix = getattr(self, "_current_progress_prefix", "")
         formatted_id = self._format_uuid(raw_id)
         views_info: List[Dict[str, Any]] = []
 
@@ -324,7 +325,7 @@ class NotionApiEnricher:
                 raw_views = res_v.json().get("results", [])
                 if not raw_views:
                     logger.info(
-                        f"[API-ENRICH] Views API returned 0 results for {label or formatted_id} "
+                        f"{progress_prefix}[API-ENRICH] Views API returned 0 results for {label or formatted_id} "
                         f"(query database_id={formatted_id})"
                     )
                 for v in raw_views:
@@ -335,12 +336,12 @@ class NotionApiEnricher:
                             views_info.append(_to_view_dict(v_detail.json()))
                         else:
                             logger.warning(
-                                f"[API-ENRICH] Failed to fetch view detail {vid} for {label or formatted_id}: "
+                                f"{progress_prefix}[API-ENRICH] Failed to fetch view detail {vid} for {label or formatted_id}: "
                                 f"HTTP {v_detail.status_code}"
                             )
             else:
                 logger.info(
-                    f"[API-ENRICH] Views API query by database_id={formatted_id} returned HTTP {res_v.status_code} "
+                    f"{progress_prefix}[API-ENRICH] Views API query by database_id={formatted_id} returned HTTP {res_v.status_code} "
                     f"for {label or formatted_id}"
                 )
 
@@ -351,16 +352,16 @@ class NotionApiEnricher:
                     if isinstance(vd, dict) and vd.get("id"):
                         views_info.append(_to_view_dict(vd))
                         logger.info(
-                            f"[API-ENRICH] Resolved view directly via /v1/views/{formatted_id} "
+                            f"{progress_prefix}[API-ENRICH] Resolved view directly via /v1/views/{formatted_id} "
                             f"for {label or formatted_id}: name={vd.get('name')!r}, type={vd.get('type')!r}"
                         )
                 else:
                     logger.info(
-                        f"[API-ENRICH] Direct /v1/views/{formatted_id} returned HTTP {res_single.status_code} "
+                        f"{progress_prefix}[API-ENRICH] Direct /v1/views/{formatted_id} returned HTTP {res_single.status_code} "
                         f"for {label or formatted_id}"
                     )
         except Exception as ve:
-            logger.warning(f"[API-ENRICH] Views API exception for {label or formatted_id}: {ve}")
+            logger.warning(f"{progress_prefix}[API-ENRICH] Views API exception for {label or formatted_id}: {ve}")
         return views_info
 
     @staticmethod
@@ -393,44 +394,69 @@ class NotionApiEnricher:
         """ページ本文中の Linked View (child_database ブロック) からビュー定義を取得し、埋め込みと元DBへ統合する。"""
         linked_dumps: List[Dict[str, Any]] = []
         fetched_block_cache: Dict[str, List[Dict[str, Any]]] = {}
+        linked_candidates: List[Tuple[Dict[str, Any], str]] = []
 
-        def _walk_blocks(blocks: List[Dict[str, Any]], page_title: str) -> None:
+        def _collect_blocks(blocks: List[Dict[str, Any]], page_title: str) -> None:
             for b in blocks or []:
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "child_database":
-                    block_id = str(b.get("id") or "").strip()
-                    target_id = str(
-                        b.get("database_id")
-                        or ((b.get("data_sources") or [{}])[0].get("id") if b.get("data_sources") else "")
-                        or ""
-                    ).strip()
-                    if b.get("_is_unresolved_external_db"):
-                        logger.info(
-                            f"[API-ENRICH] Skipping unresolved external child_database on [{page_title}] "
-                            f"(block={block_id}, target={target_id}, views={b.get('views')})"
+                    linked_candidates.append((b, page_title))
+                if b.get("children_blocks"):
+                    _collect_blocks(b["children_blocks"], page_title)
+
+        def _collect_nodes(node: PageNode) -> None:
+            if getattr(node, "blocks", None):
+                _collect_blocks(node.blocks, node.title or "")
+            for c in getattr(node, "children", None) or []:
+                _collect_nodes(c)
+
+        _collect_nodes(root_node)
+        total_linked = len(linked_candidates)
+        if total_linked > 0:
+            logger.info(
+                f"[0/{total_linked}] [API-ENRICH] Starting linked database view lookup for {total_linked} child_database block(s)..."
+            )
+
+        for lv_idx, (b, page_title) in enumerate(linked_candidates, 1):
+            progress_prefix = f"[{lv_idx}/{total_linked}] "
+            block_id = str(b.get("id") or "").strip()
+            target_id = str(
+                b.get("database_id")
+                or ((b.get("data_sources") or [{}])[0].get("id") if b.get("data_sources") else "")
+                or ""
+            ).strip()
+            if b.get("_is_unresolved_external_db"):
+                logger.info(
+                    f"{progress_prefix}[API-ENRICH] Skipping unresolved external child_database on [{page_title}] "
+                    f"(block={block_id}, target={target_id}, views={b.get('views')})"
+                )
+                continue
+            norm_bid = block_id.replace("-", "").lower()
+            norm_tid = target_id.replace("-", "").lower()
+            if not norm_bid or not norm_tid or norm_bid == norm_tid:
+                logger.info(
+                    f"{progress_prefix}[API-ENRICH] Skipping child_database linked-view lookup on [{page_title}] "
+                    f"(block={block_id}, target={target_id}, is_linked={b.get('is_linked_database')}, "
+                    f"views={b.get('views')})"
+                )
+            else:
+                if norm_bid not in fetched_block_cache:
+                    self._current_progress_prefix = progress_prefix
+                    try:
+                        fetched_block_cache[norm_bid] = self._fetch_views_for_database_id(
+                            block_id,
+                            label=f"linked view on [{page_title}]",
                         )
-                        continue
-                    norm_bid = block_id.replace("-", "").lower()
-                    norm_tid = target_id.replace("-", "").lower()
-                    if not norm_bid or not norm_tid or norm_bid == norm_tid:
-                        logger.info(
-                            f"[API-ENRICH] Skipping child_database linked-view lookup on [{page_title}] "
-                            f"(block={block_id}, target={target_id}, is_linked={b.get('is_linked_database')}, "
-                            f"views={b.get('views')})"
-                        )
-                    else:
-                        if norm_bid not in fetched_block_cache:
-                            fetched_block_cache[norm_bid] = self._fetch_views_for_database_id(
-                                block_id, label=f"linked view on [{page_title}]"
-                            )
-                        linked_views = fetched_block_cache[norm_bid]
-                        if not linked_views:
-                            logger.info(
-                                f"[API-ENRICH] No linked views retrieved on [{page_title}] "
-                                f"(block={block_id}, target={target_id}, orig_views={b.get('views')})"
-                            )
-                        if linked_views:
+                    finally:
+                        self._current_progress_prefix = ""
+                linked_views = fetched_block_cache[norm_bid]
+                if not linked_views:
+                    logger.info(
+                        f"{progress_prefix}[API-ENRICH] No linked views retrieved on [{page_title}] "
+                        f"(block={block_id}, target={target_id}, orig_views={b.get('views')})"
+                    )
+                if linked_views:
                             summary["views_enriched"] += len(linked_views)
                             orig_views = b.get("views") or []
                             orig_hint_name = (
@@ -544,19 +570,9 @@ class NotionApiEnricher:
                                 "views": resolved_block_views,
                             })
                             logger.info(
-                                f"[API-ENRICH] Retrieved {len(linked_views)} linked view(s) on [{page_title}] "
+                                f"{progress_prefix}[API-ENRICH] Retrieved {len(linked_views)} linked view(s) on [{page_title}] "
                                 f"(block={block_id}): {[rv.get('name') for rv in resolved_block_views]}"
                             )
-                if b.get("children_blocks"):
-                    _walk_blocks(b["children_blocks"], page_title)
-
-        def _walk_nodes(node: PageNode) -> None:
-            if getattr(node, "blocks", None):
-                _walk_blocks(node.blocks, node.title or "")
-            for c in getattr(node, "children", None) or []:
-                _walk_nodes(c)
-
-        _walk_nodes(root_node)
         return linked_dumps
 
     def _enrich_database(self, db_node: PageNode, summary: Dict[str, Any], progress_prefix: str = ""):
