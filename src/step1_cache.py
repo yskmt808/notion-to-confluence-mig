@@ -56,14 +56,18 @@ def default_step1_cache_path(
     zip_paths: List[str],
     enriched: bool = False,
     subtree_scope: Optional[List[str]] = None,
+    exclude_child_subtrees: bool = False,
 ) -> str:
     """ZIP ファイル群に対応するデフォルトの Step 1 キャッシュファイルパスを返す。"""
     abs_paths = [os.path.abspath(p) for p in zip_paths]
     key_str = "\n".join(abs_paths)
     digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:12]
     scope_suffix = ""
-    if enriched and subtree_scope:
-        scope_digest = hashlib.sha1("\n".join(subtree_scope).encode("utf-8")).hexdigest()[:8]
+    if enriched and (subtree_scope or exclude_child_subtrees):
+        scope_parts = list(subtree_scope or [])
+        if exclude_child_subtrees:
+            scope_parts.append("__exclude_child_subtrees__")
+        scope_digest = hashlib.sha1("\n".join(scope_parts).encode("utf-8")).hexdigest()[:8]
         scope_suffix = f"_{scope_digest}"
     prefix = "step1_enriched_cache_" if enriched else "step1_cache_"
     hidden_prefix = f".notion_mig_{prefix}"
@@ -77,6 +81,7 @@ def load_step1_cache_payload(
     cache_path: str,
     zip_paths: List[str],
     expected_subtree_scope: Optional[List[str]] = None,
+    expected_exclude_child_subtrees: bool = False,
     check_subtree_scope: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """キャッシュが存在し ZIP の指紋と一致する場合にペイロード辞書を返す。"""
@@ -98,12 +103,19 @@ def load_step1_cache_payload(
             return None
         if check_subtree_scope:
             cached_scope = payload.get("subtree_scope")
+            cached_excl = bool(payload.get("exclude_child_subtrees", False))
             # cached_scope is None (全体キャッシュ) は任意のサブツリー指定を満たす。
             # サブツリー限定キャッシュは同一スコープ指定時のみ再利用する。
             if cached_scope is not None and cached_scope != expected_subtree_scope:
                 logger.info(
                     f"Step 1 enriched cache subtree scope mismatch "
                     f"(cached={cached_scope}, requested={expected_subtree_scope}); re-enriching."
+                )
+                return None
+            # 子サブツリー除外済みキャッシュは、除外なし実行では再利用不可
+            if cached_excl and not expected_exclude_child_subtrees:
+                logger.info(
+                    "Step 1 enriched cache was pruned with --exclude-child-subtrees; re-enriching full subtree."
                 )
                 return None
         return payload
@@ -126,6 +138,7 @@ def save_step1_cache(
     enrich_summary: Optional[Dict[str, Any]] = None,
     workspace_users: Optional[List[Dict[str, Any]]] = None,
     subtree_scope: Optional[List[str]] = None,
+    exclude_child_subtrees: bool = False,
 ) -> bool:
     """PageNode ツリー（および任意の API 補完結果）と ZIP 指紋をアトミックにキャッシュファイルへ保存する。"""
     if not cache_path or tree is None:
@@ -143,6 +156,7 @@ def save_step1_cache(
             "enrich_summary": enrich_summary,
             "workspace_users": workspace_users,
             "subtree_scope": list(subtree_scope) if subtree_scope else None,
+            "exclude_child_subtrees": bool(exclude_child_subtrees),
         }
         fd, tmp_path = tempfile.mkstemp(prefix=".step1_cache_", suffix=".tmp", dir=parent or ".")
         try:

@@ -2008,107 +2008,34 @@ def main():
             explicit_cache = getattr(args, "step1_cache", None)
             subtree_queries = normalize_subtree_queries(getattr(args, "subtree_id", None))
             subtree_scope = normalize_subtree_scope(subtree_queries)
+            exclude_child_subtrees_flag = bool(getattr(args, "exclude_child_subtrees", False))
             raw_cache_path = (explicit_cache or default_step1_cache_path(zip_files, enriched=False)) if use_cache else None
             full_enriched_cache_path = (
-                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=None))
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=None, exclude_child_subtrees=False))
                 if use_cache
                 else None
             )
+            unpruned_scoped_enriched_cache_path = (
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=subtree_scope, exclude_child_subtrees=False))
+                if (use_cache and subtree_scope and exclude_child_subtrees_flag)
+                else None
+            )
             enriched_cache_path = (
-                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=subtree_scope))
+                (explicit_cache or default_step1_cache_path(
+                    zip_files,
+                    enriched=True,
+                    subtree_scope=subtree_scope,
+                    exclude_child_subtrees=exclude_child_subtrees_flag,
+                ))
                 if use_cache
                 else None
             )
             tree = None
             already_extracted_subtree = False
+            already_pruned_child_subtrees = False
 
-            if args.enrich_via_api:
-                if use_cache and not refresh_cache:
-                    cache_candidates = []
-                    if full_enriched_cache_path:
-                        cache_candidates.append(full_enriched_cache_path)
-                    if enriched_cache_path and enriched_cache_path != full_enriched_cache_path:
-                        cache_candidates.append(enriched_cache_path)
-                    for cand_path in cache_candidates:
-                        payload = load_step1_cache_payload(
-                            cand_path,
-                            zip_files,
-                            expected_subtree_scope=subtree_scope,
-                            check_subtree_scope=True,
-                        )
-                        if payload and payload.get("enriched"):
-                            tree = payload["tree"]
-                            cached_enrich_summary = payload.get("enrich_summary")
-                            ws_u = payload.get("workspace_users")
-                            if isinstance(ws_u, list):
-                                workspace_users = ws_u
-                            api_enriched_done = True
-                            api_enriched_from_cache = True
-                            if payload.get("subtree_scope") is not None:
-                                already_extracted_subtree = True
-                                if not getattr(tree, "_is_virtual_container", False):
-                                    subtree_parent_node = getattr(tree, "_subtree_parent_node", None)
-                            print(f"⚡ Step 1 + API補完キャッシュから高速復元しました: {cand_path}")
-                            break
-                if tree is None:
-                    if raw_cache_path and raw_cache_path != enriched_cache_path and not refresh_cache:
-                        tree = load_step1_cache(raw_cache_path, zip_files)
-                        if tree is not None:
-                            print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
-                    if tree is None:
-                        extractor = MultiZipExtractor(zip_paths=zip_files)
-                        tree = extractor.extract_tree()
-                        if raw_cache_path and raw_cache_path != enriched_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
-                            print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
-                    if subtree_queries:
-                        tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
-                        if subtree_parent_node is not None and not getattr(tree, "_is_virtual_container", False):
-                            setattr(tree, "_subtree_parent_node", subtree_parent_node)
-                        already_extracted_subtree = True
-                        if getattr(tree, "_is_virtual_container", False):
-                            roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
-                            print(f"🌿 複数サブツリー抽出 (--subtree-id={','.join(subtree_queries)}): {len(tree.children)}件 -> {roots_desc}")
-                        else:
-                            print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
-                    print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
-                    enricher = NotionApiEnricher(token=notion_token)
-                    if args.dump_api_enrichment:
-                        cached_enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
-                    else:
-                        cached_enrich_summary = enricher.enrich_tree(tree)
-                    ws_u = getattr(enricher, "workspace_users", None)
-                    if isinstance(ws_u, list):
-                        workspace_users = ws_u
-                    api_enriched_done = True
-                    if enriched_cache_path and save_step1_cache(
-                        enriched_cache_path,
-                        zip_files,
-                        tree,
-                        enriched=True,
-                        enrich_summary=cached_enrich_summary,
-                        workspace_users=workspace_users,
-                        subtree_scope=subtree_scope,
-                    ):
-                        print(f"💾 Step 1 + API補完結果をキャッシュに保存しました: {enriched_cache_path}")
-            else:
-                if raw_cache_path and not refresh_cache:
-                    tree = load_step1_cache(raw_cache_path, zip_files)
-                    if tree is not None:
-                        print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
-                if tree is None:
-                    extractor = MultiZipExtractor(zip_paths=zip_files)
-                    tree = extractor.extract_tree()
-                    if raw_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
-                        print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
-            if subtree_queries and not already_extracted_subtree:
-                tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
-                if getattr(tree, "_is_virtual_container", False):
-                    roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
-                    print(f"🌿 複数サブツリー抽出 (--subtree-id={','.join(subtree_queries)}): {len(tree.children)}件 -> {roots_desc}")
-                else:
-                    print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
-            if getattr(args, "exclude_child_subtrees", False):
-                target_roots = list(tree.children) if getattr(tree, "_is_virtual_container", False) else [tree]
+            def _apply_exclude_child_subtrees(target_tree: PageNode) -> None:
+                target_roots = list(target_tree.children) if getattr(target_tree, "_is_virtual_container", False) else [target_tree]
                 total_kept = 0
                 total_pruned = 0
                 for t_root in target_roots:
@@ -2175,6 +2102,99 @@ def main():
                     f"🌿 ルート＋末端ページ抽出 (--exclude-child-subtrees): "
                     f"直下の末端ページ {total_kept} 件を含め、子サブツリー/DB {total_pruned} 件を除外しました"
                 )
+
+            if args.enrich_via_api:
+                if use_cache and not refresh_cache:
+                    cache_candidates = []
+                    for cp in (full_enriched_cache_path, unpruned_scoped_enriched_cache_path, enriched_cache_path):
+                        if cp and cp not in cache_candidates:
+                            cache_candidates.append(cp)
+                    for cand_path in cache_candidates:
+                        payload = load_step1_cache_payload(
+                            cand_path,
+                            zip_files,
+                            expected_subtree_scope=subtree_scope,
+                            expected_exclude_child_subtrees=exclude_child_subtrees_flag,
+                            check_subtree_scope=True,
+                        )
+                        if payload and payload.get("enriched"):
+                            tree = payload["tree"]
+                            cached_enrich_summary = payload.get("enrich_summary")
+                            ws_u = payload.get("workspace_users")
+                            if isinstance(ws_u, list):
+                                workspace_users = ws_u
+                            api_enriched_done = True
+                            api_enriched_from_cache = True
+                            if payload.get("subtree_scope") is not None:
+                                already_extracted_subtree = True
+                                if not getattr(tree, "_is_virtual_container", False):
+                                    subtree_parent_node = getattr(tree, "_subtree_parent_node", None)
+                            already_pruned_child_subtrees = bool(payload.get("exclude_child_subtrees", False))
+                            print(f"⚡ Step 1 + API補完キャッシュから高速復元しました: {cand_path}")
+                            break
+                if tree is None:
+                    if raw_cache_path and raw_cache_path != enriched_cache_path and not refresh_cache:
+                        tree = load_step1_cache(raw_cache_path, zip_files)
+                        if tree is not None:
+                            print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
+                    if tree is None:
+                        extractor = MultiZipExtractor(zip_paths=zip_files)
+                        tree = extractor.extract_tree()
+                        if raw_cache_path and raw_cache_path != enriched_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
+                            print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
+                    if subtree_queries:
+                        tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
+                        if subtree_parent_node is not None and not getattr(tree, "_is_virtual_container", False):
+                            setattr(tree, "_subtree_parent_node", subtree_parent_node)
+                        already_extracted_subtree = True
+                        if getattr(tree, "_is_virtual_container", False):
+                            roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
+                            print(f"🌿 複数サブツリー抽出 (--subtree-id={','.join(subtree_queries)}): {len(tree.children)}件 -> {roots_desc}")
+                        else:
+                            print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
+                    if exclude_child_subtrees_flag:
+                        _apply_exclude_child_subtrees(tree)
+                        already_pruned_child_subtrees = True
+                    print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
+                    enricher = NotionApiEnricher(token=notion_token)
+                    if args.dump_api_enrichment:
+                        cached_enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+                    else:
+                        cached_enrich_summary = enricher.enrich_tree(tree)
+                    ws_u = getattr(enricher, "workspace_users", None)
+                    if isinstance(ws_u, list):
+                        workspace_users = ws_u
+                    api_enriched_done = True
+                    if enriched_cache_path and save_step1_cache(
+                        enriched_cache_path,
+                        zip_files,
+                        tree,
+                        enriched=True,
+                        enrich_summary=cached_enrich_summary,
+                        workspace_users=workspace_users,
+                        subtree_scope=subtree_scope,
+                        exclude_child_subtrees=exclude_child_subtrees_flag,
+                    ):
+                        print(f"💾 Step 1 + API補完結果をキャッシュに保存しました: {enriched_cache_path}")
+            else:
+                if raw_cache_path and not refresh_cache:
+                    tree = load_step1_cache(raw_cache_path, zip_files)
+                    if tree is not None:
+                        print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {raw_cache_path}")
+                if tree is None:
+                    extractor = MultiZipExtractor(zip_paths=zip_files)
+                    tree = extractor.extract_tree()
+                    if raw_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
+                        print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
+            if subtree_queries and not already_extracted_subtree:
+                tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
+                if getattr(tree, "_is_virtual_container", False):
+                    roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
+                    print(f"🌿 複数サブツリー抽出 (--subtree-id={','.join(subtree_queries)}): {len(tree.children)}件 -> {roots_desc}")
+                else:
+                    print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
+            if exclude_child_subtrees_flag and not already_pruned_child_subtrees:
+                _apply_exclude_child_subtrees(tree)
         except Exception as e:
             logging.error(f"HTMLエクスポート解析エラー: {e}", exc_info=args.verbose)
             print(f"❌ [ERROR] HTMLエクスポート解析エラー: {e}")

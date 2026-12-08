@@ -247,6 +247,72 @@ class TestStep1Cache(unittest.TestCase):
                     migrate.main()
                 self.assertEqual(calls["multi"], 0)
 
+    def test_enrich_via_api_respects_exclude_child_subtrees_and_cache_scope(self):
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "exclude_enrich.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+
+            leaf = PageNode(id="leaf-001", title="Leaf", node_type="page")
+            child_db = PageNode(id="db-001", title="Child DB", node_type="database")
+            sub_a = PageNode(id="sub-a", title="Sub A", node_type="page", children=[leaf, child_db])
+            full_tree = PageNode(id="root-000", title="Root", node_type="page", children=[sub_a])
+
+            calls = {"extract": 0, "enrich": 0}
+            enriched_child_counts = []
+
+            class _FakeExtractor:
+                def __init__(self, zip_paths):
+                    pass
+
+                def extract_tree(self):
+                    calls["extract"] += 1
+                    return full_tree
+
+            class _FakeEnricher:
+                def __init__(self, token):
+                    self.workspace_users = []
+
+                def enrich_tree(self, tree, dump_path=None):
+                    calls["enrich"] += 1
+                    enriched_child_counts.append([c.id for c in tree.children])
+                    return {"databases_enriched": 0, "properties_mapped": 0}
+
+            ok_resp = type("Resp", (), {"ok": True, "status_code": 200, "text": "{}"})()
+            with patch("migrate.MultiZipExtractor", _FakeExtractor), \
+                 patch("migrate.NotionApiEnricher", _FakeEnricher), \
+                 patch("requests.get", return_value=ok_resp), \
+                 patch.dict("os.environ", {"NOTION_TOKEN": "secret_tok"}):
+                # 1. --exclude-child-subtrees: enrich_tree only sees Leaf (Child DB is already pruned!)
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-a", "--exclude-child-subtrees",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 1)
+                self.assertEqual(enriched_child_counts[0], ["leaf-001"])
+
+                # 2. Same --exclude-child-subtrees reuses pruned enriched cache
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-a", "--exclude-child-subtrees",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["enrich"], 1)
+
+                # 3. Without --exclude-child-subtrees: must NOT reuse pruned cache; enriches both Leaf and Child DB
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--subtree-id", "sub-a",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 2)
+                self.assertEqual(enriched_child_counts[1], ["leaf-001", "db-001"])
+
 
 if __name__ == "__main__":
     unittest.main()
