@@ -757,6 +757,8 @@ class HtmlZipExtractor:
                     ref_basenames.add(b_name)
                 for u in UUID_PATTERN.findall(href_clean):
                     ref_uuids.add(normalize_id(u))
+            for u in UUID_PATTERN.findall(raw_html or ""):
+                ref_uuids.add(normalize_id(u))
             return ref_uuids, ref_basenames
 
         parent_raw = ""
@@ -804,15 +806,18 @@ class HtmlZipExtractor:
                 self_uuids, self_basenames = _extract_html_link_refs(parent_raw)
                 other_uuids: Set[str] = set()
                 other_basenames: Set[str] = set()
+                other_raws: List[str] = []
                 for sib in competing_siblings:
                     try:
                         sib_raw = zf.read(sib).decode("utf-8", errors="replace")
                         s_u, s_b = _extract_html_link_refs(sib_raw)
                         other_uuids.update(s_u)
                         other_basenames.update(s_b)
+                        other_raws.append(sib_raw)
                     except Exception:
                         continue
 
+                is_primary_sibling = parent_html_file == min([parent_html_file] + competing_siblings)
                 filtered_children: List[str] = []
                 for f in dir_children:
                     if not (f.endswith(".html") or f.endswith(".csv")):
@@ -823,7 +828,12 @@ class HtmlZipExtractor:
                     f_norm_id = normalize_id(f_uids[-1]) if f_uids else ""
                     in_self = (bool(f_norm_id) and f_norm_id in self_uuids) or (f_base_norm in self_basenames)
                     in_other = (bool(f_norm_id) and f_norm_id in other_uuids) or (f_base_norm in other_basenames)
-                    if in_self or not in_other:
+                    if not in_self and not in_other:
+                        f_title_guess = re.sub(r"\s+[0-9a-fA-F]{32}(?:_all)?\.(?:html|csv)$", "", f_base_norm).strip()
+                        if f_title_guess:
+                            in_self = f_title_guess in parent_raw
+                            in_other = any(f_title_guess in sr for sr in other_raws)
+                    if in_self or (not in_other and is_primary_sibling):
                         filtered_children.append(f)
                 dir_children = filtered_children
 

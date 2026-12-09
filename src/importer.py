@@ -5250,6 +5250,10 @@ class ConfluenceImporter:
                     confluence_page_id = db_res["id"]
                     webui = db_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/database/{confluence_page_id}")
                     confluence_url = f"{self._web_base_url()}{webui}"
+                    logger.info(
+                        f"Created native Confluence Database: [{node.title}] "
+                        f"(Confluence ID: {confluence_page_id}, Notion ID: {node.id}, Parent: {parent_id})"
+                    )
                     if overflow_plain_csv:
                         remaining_data_rows = max(0, total_data_rows - MAX_CONFLUENCE_DB_CREATE_ROWS)
                         safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
@@ -5311,6 +5315,10 @@ class ConfluenceImporter:
                     webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
                     confluence_url = f"{self._web_base_url()}{webui}"
                     created_as_fallback_page = True
+                    logger.warning(
+                        f"Created fallback Confluence page for database [{node.title}] "
+                        f"(Confluence Page ID: {confluence_page_id}, Notion ID: {node.id}, Parent: {parent_id})"
+                    )
 
             if skip_row_pages:
                 self._register_skipped_db_rows(node, confluence_url)

@@ -293,6 +293,35 @@ class TestHtmlExtractorMetadataAndOrdering(unittest.TestCase):
             if os.path.exists(tf_path):
                 os.remove(tf_path)
 
+    def test_same_name_sibling_pages_disambiguate_inline_db_without_href(self):
+        """同名兄弟ページでhrefリンクが無いインラインDB等でもタイトル一致等で片方のみに紐付き、両方に重複付与されないこと"""
+        root_html = "<html><head><title>Root</title></head><body><h1 class='page-title'>Root</h1><div class='page-body'></div></body></html>"
+        p1_html = "<html><head><title>Dup</title></head><body><h1 class='page-title'>Dup</h1><div class='page-body'><p>empty</p></div></body></html>"
+        p2_html = "<html><head><title>Dup</title></head><body><h1 class='page-title'>Dup</h1><div class='page-body'><div class='collection-content'><h3>TargetDB</h3></div></div></body></html>"
+        db_html = "<html><head><title>TargetDB</title></head><body><h1 class='page-title'>TargetDB</h1><div class='page-body'></div></body></html>"
+        db_csv = "Name\nRow1\n"
+
+        tf = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        tf_path = tf.name
+        tf.close()
+        try:
+            with zipfile.ZipFile(tf_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Root 00000000000000000000000000000001.html", root_html.encode("utf-8"))
+                zf.writestr("Root/Dup aaaa000000000000000000000000aaaa.html", p1_html.encode("utf-8"))
+                zf.writestr("Root/Dup bbbb000000000000000000000000bbbb.html", p2_html.encode("utf-8"))
+                zf.writestr("Root/Dup/TargetDB 22222222222222222222222222222222.html", db_html.encode("utf-8"))
+                zf.writestr("Root/Dup/TargetDB 22222222222222222222222222222222.csv", db_csv.encode("utf-8"))
+
+            tree = HtmlZipExtractor(tf_path).extract_tree()
+            by_id = {c.id: c for c in tree.children}
+            p1 = by_id["aaaa0000-0000-0000-0000-00000000aaaa"]
+            p2 = by_id["bbbb0000-0000-0000-0000-00000000bbbb"]
+            self.assertEqual(p1.children, [])
+            self.assertEqual([c.title for c in p2.children], ["TargetDB"])
+        finally:
+            if os.path.exists(tf_path):
+                os.remove(tf_path)
+
 
 
 if __name__ == "__main__":
