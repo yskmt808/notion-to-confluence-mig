@@ -633,7 +633,7 @@ class NotionToConfluenceConverter:
                 if self.migration_map:
                     target_info = self.migration_map.get(target_id) or self.migration_map.get(norm_id)
                     if not target_info:
-                        for mid, minfo in self.migration_map.items():
+                        for mid, minfo in list(self.migration_map.items()):
                             if mid.replace("-", "").lower() == norm_id:
                                 target_info = minfo
                                 break
@@ -1496,7 +1496,7 @@ class NotionToConfluenceConverter:
 
                 if not target_info and hasattr(self, "migration_map") and self.migration_map:
                     # 2. タイトルによる探索（完全一致・前方一致・後方一致・部分一致）
-                    for m in self.migration_map.values():
+                    for m in list(self.migration_map.values()):
                         if m.get("node_type") == "page":
                             m_title = m.get("title", "")
                             if (
@@ -1748,7 +1748,7 @@ class NotionToConfluenceConverter:
                     norm_id = target_page_id.replace("-", "").lower()
                     db_info = self.migration_map.get(target_page_id) or self.migration_map.get(norm_id)
                     if not db_info:
-                        for mid, minfo in self.migration_map.items():
+                        for mid, minfo in list(self.migration_map.items()):
                             if mid.replace("-", "").lower() == norm_id:
                                 db_info = minfo
                                 break

@@ -1918,7 +1918,7 @@ class ConfluenceImporter:
             if candidate_title:
                 clean_t = candidate_title.strip()
                 norm_t = normalize_db_title(clean_t)
-                for mid, minfo in self.migration_map.items():
+                for mid, minfo in list(self.migration_map.items()):
                     if minfo.get("node_type") == "database":
                         m_title = minfo.get("title", "")
                         norm_m = normalize_db_title(m_title)
@@ -2007,7 +2007,7 @@ class ConfluenceImporter:
             if candidate_title:
                 clean_t = candidate_title.strip()
                 norm_t = normalize_db_title(clean_t)
-                for mid, minfo in self.migration_map.items():
+                for mid, minfo in list(self.migration_map.items()):
                     if minfo.get("node_type") == "page":
                         m_title = minfo.get("title", "")
                         norm_m = normalize_db_title(m_title)
@@ -2770,9 +2770,10 @@ class ConfluenceImporter:
         collect_titles(root_node)
 
         # 外部マッピングや事前解決済みのタイトルをマージ
-        for mid, mtitle in getattr(self, "_node_to_title", {}).items():
-            if mid not in id_title_map:
-                id_title_map[mid] = mtitle
+        with self._lock:
+            for mid, mtitle in list(getattr(self, "_node_to_title", {}).items()):
+                if mid not in id_title_map:
+                    id_title_map[mid] = mtitle
 
         self.converter.id_to_title_map = id_title_map
         self.converter.migration_map = self.migration_map
@@ -2844,7 +2845,8 @@ class ConfluenceImporter:
             self._resolve_external_and_remote_references(root_node)
 
             # 2. データベースの最新ビュー一覧を再取得して確実に migration_map を補完
-            db_items = [(nid, ninfo) for nid, ninfo in self.migration_map.items() if ninfo.get("node_type") == "database"]
+            with self._lock:
+                db_items = [(nid, ninfo) for nid, ninfo in list(self.migration_map.items()) if ninfo.get("node_type") == "database"]
             for i, (nid, ninfo) in enumerate(db_items, 1):
                 db_conf_id = ninfo["confluence_id"]
                 if self.dashboard:
@@ -2897,7 +2899,7 @@ class ConfluenceImporter:
             src_nid = rec.get("source_notion_id") or ""
             src_info = self.migration_map.get(src_nid)
             if not src_info and src_nid:
-                for mid, minfo in self.migration_map.items():
+                for mid, minfo in list(self.migration_map.items()):
                     if normalize_notion_id(mid) == normalize_notion_id(src_nid):
                         src_info = minfo
                         break
@@ -3573,7 +3575,7 @@ class ConfluenceImporter:
                 tgt_db = db_by_norm[tgt_nid]
                 tgt_info = self.migration_map.get(tgt_db.id)
                 if not tgt_info:
-                    for mid, minfo in self.migration_map.items():
+                    for mid, minfo in list(self.migration_map.items()):
                         if mid.replace("-", "").lower() == tgt_nid:
                             tgt_info = minfo
                             break
@@ -5133,10 +5135,11 @@ class ConfluenceImporter:
             )
             if legacy_page and overwrite:
                 # 既存ページが今回のマイグレーションツリーのアクティブノードに割り当てられている場合は絶対に削除しない
-                is_active_page = any(
-                    str(minfo.get("confluence_id")) == str(legacy_page.get("id"))
-                    for minfo in self.migration_map.values()
-                )
+                with self._lock:
+                    is_active_page = any(
+                        str(minfo.get("confluence_id")) == str(legacy_page.get("id"))
+                        for minfo in list(self.migration_map.values())
+                    )
                 if not is_active_page:
                     logger.info(f"Removing unmapped legacy page for database overwrite: [{node.title}] (ID: {legacy_page['id']})")
                     self.client.delete_page(legacy_page["id"])
