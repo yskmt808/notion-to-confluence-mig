@@ -1323,6 +1323,7 @@ _RESUMABLE_CLI_OPTIONS = (
     "repair_inpage_links",
     "repair_inpage_links_only",
     "individual_db_child_threshold",
+    "max_db_create_cells",
     "import_db_triage",
     "subtree_id",
     "exclude_child_subtrees",
@@ -1811,6 +1812,12 @@ def _main_cli():
         type=int,
         default=0,
         help="本文ありレコード数がこの件数以下のDBのみ個別子ページ（従来pageLink方式）で作成する閾値 (デフォルト: 0=全DBで1ページ集約方式)",
+    )
+    parser.add_argument(
+        "--max-db-create-cells",
+        type=int,
+        default=7500,
+        help="Confluence Databases 新規作成時の総セル数 (行数×列数) 上限。超過分はWebUI追記用CSVとして添付・保存する (デフォルト: 7500, 0=無制限)",
     )
     parser.add_argument(
         "--db-triage",
@@ -2900,6 +2907,7 @@ def _main_cli():
         title_prefix=title_prefix,
         external_mapping=args.external_mapping,
         individual_db_child_threshold=args.individual_db_child_threshold,
+        max_db_create_cells=getattr(args, "max_db_create_cells", 7500),
         db_mode_overrides=db_mode_overrides,
         verify_resume_remote=not (args.resume and args.no_verify),
         api_url=conf_api_url,

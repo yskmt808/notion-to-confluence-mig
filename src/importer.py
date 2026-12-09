@@ -1583,6 +1583,7 @@ class ConfluenceImporter:
         db_put_url: Optional[str] = None,
         db_put_user: Optional[str] = None,
         db_put_token: Optional[str] = None,
+        max_db_create_cells: Optional[int] = None,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -1596,6 +1597,11 @@ class ConfluenceImporter:
         self.prune_blocks_on_pass2 = prune_blocks_on_pass2
         self.title_prefix = title_prefix or ""
         self.individual_db_child_threshold = max(0, int(individual_db_child_threshold or 0))
+        self.max_db_create_cells: int = (
+            MAX_CONFLUENCE_DB_CREATE_CELLS
+            if max_db_create_cells is None
+            else max(0, int(max_db_create_cells))
+        )
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
         self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
         self.aggregate_row_subpages: bool = bool(aggregate_row_subpages)
@@ -3172,10 +3178,16 @@ class ConfluenceImporter:
                     row_count = int(n.get("rows") or 0)
                     rem_count = int(n.get("remaining_rows") or max(0, row_count - MAX_CONFLUENCE_DB_CREATE_ROWS))
                     created_count = int(n.get("created_rows") or max(0, row_count - rem_count))
+                    cell_cap = int(n.get("max_cells") if n.get("max_cells") is not None else self.max_db_create_cells)
+                    limit_label = (
+                        f"{MAX_CONFLUENCE_DB_CREATE_ROWS}件 / {cell_cap}セル"
+                        if cell_cap > 0
+                        else f"{MAX_CONFLUENCE_DB_CREATE_ROWS}件"
+                    )
                     esc_fname = _xml_escape(fname)
                     panel_parts.append(
                         f'<ac:structured-macro ac:name="info"><ac:rich-text-body>'
-                        f"<p><strong>データベース「{db_title}」は API 作成上限（{MAX_CONFLUENCE_DB_CREATE_ROWS}件 / {MAX_CONFLUENCE_DB_CREATE_CELLS}セル）を超えるため（全{row_count}件）、"
+                        f"<p><strong>データベース「{db_title}」は API 作成上限（{limit_label}）を超えるため（全{row_count}件）、"
                         f"先頭 {created_count} 件で作成しました。</strong></p>"
                         f"<p>既存レコードがあるため、Web UI から残り {rem_count} 件の CSV ファイルをインポートすると View・カラム型を保持したままレコード追加できます: "
                         f'<ac:link><ri:attachment ri:filename="{esc_fname}" />'
@@ -5239,7 +5251,7 @@ class ConfluenceImporter:
                 create_csv_body, overflow_plain_csv, total_data_rows = _split_database_csv_for_row_limit(
                     csv_body,
                     max_rows=MAX_CONFLUENCE_DB_CREATE_ROWS,
-                    max_cells=MAX_CONFLUENCE_DB_CREATE_CELLS,
+                    max_cells=self.max_db_create_cells,
                 )
                 remaining_data_rows = max(0, len(overflow_plain_csv.splitlines()) - 1) if overflow_plain_csv else 0
                 created_data_rows = max(0, total_data_rows - remaining_data_rows)
@@ -5251,7 +5263,7 @@ class ConfluenceImporter:
                 if overflow_plain_csv:
                     logger.warning(
                         f"Database [{node.title}] has {total_data_rows} rows (split at {created_data_rows} rows; "
-                        f"limit: {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {MAX_CONFLUENCE_DB_CREATE_CELLS} cells). "
+                        f"limit: {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {self.max_db_create_cells} cells). "
                         f"Creating DB with first {created_data_rows} rows and attaching remaining {remaining_data_rows} rows CSV."
                     )
                 logger.info(f"Creating native Confluence Database: [{node.title}] (ID: {node.id}) under parent {parent_id}")
@@ -5300,18 +5312,19 @@ class ConfluenceImporter:
                                         "rows": total_data_rows,
                                         "created_rows": created_data_rows,
                                         "remaining_rows": remaining_data_rows,
+                                        "max_cells": self.max_db_create_cells,
                                     }
                                 )
                             target_page_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{target_att_page_id}"
                             msg = (
-                                f"Database [{node.title}] ({total_data_rows} rows, API limit {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {MAX_CONFLUENCE_DB_CREATE_CELLS} cells): "
+                                f"Database [{node.title}] ({total_data_rows} rows, API limit {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {self.max_db_create_cells} cells): "
                                 f"created DB with first {created_data_rows} rows (ID: {confluence_page_id}), "
                                 f"attached remaining {remaining_data_rows} rows CSV [{csv_filename}] to {target_page_url}, "
                                 f"and saved local copy at [{local_csv_path}]."
                             )
                         else:
                             msg = (
-                                f"Database [{node.title}] ({total_data_rows} rows, API limit {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {MAX_CONFLUENCE_DB_CREATE_CELLS} cells): "
+                                f"Database [{node.title}] ({total_data_rows} rows, API limit {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {self.max_db_create_cells} cells): "
                                 f"created DB with first {created_data_rows} rows (ID: {confluence_page_id}) "
                                 f"and saved remaining {remaining_data_rows} rows CSV locally at [{local_csv_path}]."
                             )

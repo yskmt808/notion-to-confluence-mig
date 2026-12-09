@@ -1207,6 +1207,16 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         self.assertEqual(len(head_data), 150)  # 7500 // 50 = 150
         self.assertEqual(len(rem_lines) - 1, 180)  # 330 - 150 = 180
 
+        # max_cells をカスタム指定した場合はその値で分割され、0指定時は行数上限のみで判定されること
+        head_3000, rem_3000, _ = _split_database_csv_for_row_limit(csv_body, max_cells=3000)
+        h3000_lines = head_3000.splitlines()
+        self.assertEqual(len(h3000_lines[h3000_lines.index("<data>") + 2 : h3000_lines.index("</data>")]), 60)  # 3000 // 50
+        self.assertEqual(len(rem_3000.splitlines()) - 1, 270)
+
+        head_unlimited, rem_unlimited, _ = _split_database_csv_for_row_limit(csv_body, max_cells=0)
+        self.assertEqual(rem_unlimited, "")
+        self.assertEqual(head_unlimited, csv_body)
+
 
 if __name__ == "__main__":
     unittest.main()
