@@ -320,6 +320,32 @@ class TestForwardDynamicViewAndBackwardResolution(unittest.TestCase):
             self.assertEqual(len(reg_after_2["unresolved_references"]), 0)
             self.assertEqual(len(reg_after_2["resolved_references"]), 2)
 
+    def test_registry_lock_blocks_active_pid_and_cleans_stale_lock(self):
+        """RegistryLock が生存PIDのロックを拒否し、死んだPIDの古いロックを自動掃除して解放すること。"""
+        from src.registry import RegistryLock, RegistryLockError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "reg.json")
+            lock_path = f"{os.path.abspath(reg_path)}.lock"
+
+            # 1. 別プロセス（生存PID扱い）がロック保持中の場合は RegistryLockError で即時拒否
+            with open(lock_path, "w", encoding="utf-8") as f:
+                json.dump({"pid": 999999, "started_at": "2026-12-09T00:00:00Z"}, f)
+            with patch("src.registry._is_pid_alive", return_value=True):
+                with self.assertRaises(RegistryLockError):
+                    RegistryLock(reg_path).acquire()
+            self.assertTrue(os.path.exists(lock_path))
+
+            # 2. 死んだPIDの古いロックファイルは自動削除してロック取得できること
+            with patch("src.registry._is_pid_alive", return_value=False):
+                lock = RegistryLock(reg_path)
+                lock.acquire()
+                try:
+                    self.assertTrue(os.path.exists(lock_path))
+                finally:
+                    lock.release()
+            self.assertFalse(os.path.exists(lock_path))
+
 
 if __name__ == "__main__":
     unittest.main()

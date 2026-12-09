@@ -1560,6 +1560,15 @@ def validate_api_credentials(
 
 
 def main():
+    from src.registry import RegistryLock
+
+    try:
+        _main_cli()
+    finally:
+        RegistryLock.release_all_held()
+
+
+def _main_cli():
     parser = argparse.ArgumentParser(description="Notion to Confluence Migration Tool")
     parser.add_argument(
         "--notion-page-id",
@@ -2035,6 +2044,25 @@ def main():
     if getattr(args, "repair_inpage_links_only", False) and not effective_repair_notion_token:
         print("❌ エラー: --repair-inpage-links-only には --notion-token または環境変数 NOTION_TOKEN の指定が必要です。")
         sys.exit(1)
+
+    is_registry_write_mode = bool(
+        getattr(args, "registry", None)
+        and not args.dry_run
+        and not args.verify_only
+        and not getattr(args, "repair_inpage_links_only", False)
+        and not getattr(args, "export_worksheet", False)
+        and not getattr(args, "export_user_mapping", False)
+        and not getattr(args, "debug_create_db", None)
+        and not getattr(args, "debug_create_db_bisect", None)
+    )
+    if is_registry_write_mode:
+        from src.registry import RegistryLock, RegistryLockError
+
+        try:
+            RegistryLock(args.registry).acquire()
+        except RegistryLockError as rle:
+            print(f"❌ エラー: {rle}")
+            sys.exit(1)
 
     need_notion_check = (not is_rollback_mode) and ((not use_zip) or bool(args.enrich_via_api) or bool((args.repair_inpage_links or getattr(args, "repair_inpage_links_only", False)) and effective_repair_notion_token))
     need_conf_check = not args.dry_run

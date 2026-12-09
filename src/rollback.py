@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.converter import NotionToConfluenceConverter
 from src.registry import (
+    RegistryLock,
     load_registry_file,
     normalize_notion_id,
     save_registry_file,
@@ -212,6 +213,33 @@ def rollback_subtree_migration(
     3) registry.json から削除ノードを除き、resolved_references を unresolved_references へ戻す
        （中断等で registry 未反映の Pass 1 完了ノードがある場合は checkpoint_path からも補完する）
     """
+    reg_lock = RegistryLock(registry_path) if (not dry_run and registry_path) else None
+    if reg_lock is not None:
+        reg_lock.acquire()
+    try:
+        return _rollback_subtree_impl(
+            target_node=target_node,
+            registry_path=registry_path,
+            delete_client=delete_client,
+            space_key=space_key,
+            parent_node=parent_node,
+            dry_run=dry_run,
+            checkpoint_path=checkpoint_path,
+        )
+    finally:
+        if reg_lock is not None:
+            reg_lock.release()
+
+
+def _rollback_subtree_impl(
+    target_node: Any,
+    registry_path: str,
+    delete_client: Any,
+    space_key: str,
+    parent_node: Optional[Any] = None,
+    dry_run: bool = False,
+    checkpoint_path: Optional[str] = None,
+) -> Dict[str, Any]:
     reg_data = load_registry_file(registry_path, default_space_key=space_key)
     reg_nodes = reg_data.get("nodes", {})
     lookup_nodes = dict(reg_nodes)

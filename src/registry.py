@@ -5,14 +5,146 @@
 
 from __future__ import annotations
 
+import atexit
 import datetime
+import errno
 import json
 import logging
 import os
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+class RegistryLockError(RuntimeError):
+    """別のアクティブプロセスが同一レジストリファイルをロックしている場合に送出される例外。"""
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """指定PIDのプロセスが現在生存しているかを判定する。"""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as e:
+        if getattr(e, "errno", None) == errno.ESRCH:
+            return False
+        if getattr(e, "errno", None) == errno.EPERM:
+            return True
+        return True
+    return True
+
+
+class RegistryLock:
+    """同一レジストリファイルへの複数プロセス同時書き込みを防止する排他ロックファイル管理。"""
+
+    _HELD_LOCKS: Dict[str, "RegistryLock"] = {}
+
+    def __init__(self, registry_path: str):
+        self.registry_path = os.path.abspath(registry_path)
+        self.lock_path = f"{self.registry_path}.lock"
+        self._acquired = False
+
+    @classmethod
+    def release_all_held(cls) -> None:
+        for lock_obj in list(cls._HELD_LOCKS.values()):
+            try:
+                lock_obj.release()
+            except Exception:
+                pass
+
+    def acquire(self) -> None:
+        if self._acquired:
+            return
+        if self.lock_path in RegistryLock._HELD_LOCKS:
+            return
+        parent = os.path.dirname(self.lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        payload = {
+            "pid": os.getpid(),
+            "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "registry_path": self.registry_path,
+        }
+
+        for _ in range(2):
+            try:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False)
+                except Exception:
+                    try:
+                        os.remove(self.lock_path)
+                    except Exception:
+                        pass
+                    raise
+                self._acquired = True
+                RegistryLock._HELD_LOCKS[self.lock_path] = self
+                atexit.register(self.release)
+                return
+            except FileExistsError:
+                holder_pid: Optional[int] = None
+                holder_started = ""
+                try:
+                    with open(self.lock_path, "r", encoding="utf-8") as lf:
+                        ldata = json.load(lf)
+                    if isinstance(ldata, dict):
+                        raw_pid = ldata.get("pid")
+                        if raw_pid is not None:
+                            holder_pid = int(raw_pid)
+                        holder_started = str(ldata.get("started_at") or "")
+                except Exception:
+                    holder_pid = None
+
+                if holder_pid is not None and not _is_pid_alive(holder_pid):
+                    logger.warning(
+                        f"Removing stale registry lock file [{self.lock_path}] from dead PID {holder_pid}."
+                    )
+                    try:
+                        os.remove(self.lock_path)
+                        continue
+                    except Exception:
+                        pass
+
+                pid_desc = f"PID={holder_pid}" if holder_pid is not None else "PID=不明"
+                time_desc = f", 開始時刻={holder_started}" if holder_started else ""
+                raise RegistryLockError(
+                    f"レジストリファイル [{self.registry_path}] は別のプロセス ({pid_desc}{time_desc}) によってロックされています "
+                    f"(ロックファイル: {self.lock_path})。並列実行する場合はプロセスごとに別々の --registry ファイルを指定してください。"
+                )
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        RegistryLock._HELD_LOCKS.pop(self.lock_path, None)
+        try:
+            if os.path.exists(self.lock_path):
+                with open(self.lock_path, "r", encoding="utf-8") as lf:
+                    ldata = json.load(lf)
+                if isinstance(ldata, dict) and int(ldata.get("pid") or -1) == os.getpid():
+                    os.remove(self.lock_path)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            try:
+                os.remove(self.lock_path)
+            except Exception:
+                pass
+
+    def __enter__(self) -> "RegistryLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.release()
 
 
 def normalize_notion_id(raw_id: Optional[str]) -> str:
