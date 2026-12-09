@@ -523,6 +523,35 @@ def print_verification_results(verify_results: List[Dict[str, Any]], verbose: bo
         print("💡 全ページの個別検証項目を表示するには `--verbose` または `--show-all-pages` を指定してください。")
 
 
+def _sanitize_cli_args_for_report(argv: Optional[List[str]] = None) -> str:
+    """レポート記録用にコマンドライン引数を整形し、トークン等の機密値をマスクする。"""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if not tokens:
+        return "(なし)"
+    secret_flags = ("--notion-token", "--token", "--api-token", "--password", "--secret")
+    masked: List[str] = []
+    mask_next = False
+    for tok in tokens:
+        if mask_next:
+            masked.append("***")
+            mask_next = False
+            continue
+        matched_eq = False
+        for sf in secret_flags:
+            if tok == sf:
+                masked.append(tok)
+                mask_next = True
+                matched_eq = True
+                break
+            if tok.startswith(sf + "="):
+                masked.append(f"{sf}=***")
+                matched_eq = True
+                break
+        if not matched_eq:
+            masked.append(tok)
+    return " ".join(masked)
+
+
 def write_failures_and_warnings_report(
     finished_at: datetime,
     pass2_errors: Optional[List[Dict[str, Any]]] = None,
@@ -541,6 +570,7 @@ def write_failures_and_warnings_report(
     subtree_ids: Optional[List[str]] = None,
     exclude_child_subtrees: bool = False,
     only_unmigrated: bool = False,
+    cli_options: Optional[str] = None,
 ) -> str:
     """移行・検証の成功サマリーと全件の失敗・警告リストを日時付きファイル名で出力する（上書き防止）。"""
     os.makedirs(output_dir, exist_ok=True)
@@ -626,6 +656,8 @@ def write_failures_and_warnings_report(
         scope_flags.append("`--only-unmigrated`")
     if scope_flags:
         lines.append(f"- **範囲オプション**: {', '.join(scope_flags)}")
+    if cli_options:
+        lines.append(f"- **指定オプション**: `{cli_options}`")
     lines.extend([
         f"- **移行済み総数**: {len(map_items)} 件（{type_breakdown}）",
         f"- **整合性検証サマリー**: 合計 {len(v_results)} ページ | 正常(PASS): {v_pass} | 警告(WARN): {v_warn} | 失敗(FAIL): {v_fail}",
@@ -1289,6 +1321,7 @@ _RESUMABLE_CLI_OPTIONS = (
     "private",
     "visibility",
     "repair_inpage_links",
+    "repair_inpage_links_only",
     "individual_db_child_threshold",
     "import_db_triage",
     "subtree_id",
@@ -1754,6 +1787,11 @@ def main():
         help="Notion API を呼び出して、エクスポート時にアンカー (#) が欠落した自ページリンクを正確に特定・修復する追加PASSを実行する",
     )
     parser.add_argument(
+        "--repair-inpage-links-only",
+        action="store_true",
+        help="Step 2（ページ作成・更新）をスキップし、Step 1ツリー/キャッシュとレジストリまたはConfluenceタイトル検索からアンカー欠落ページ内リンクを再検出して事後修復のみを実行する（--subtree-id 対応）",
+    )
+    parser.add_argument(
         "--notion-token",
         type=str,
         default=os.environ.get("NOTION_TOKEN") or os.environ.get("NOTION_API_KEY") or "",
@@ -1993,10 +2031,15 @@ def main():
             print("❌ エラー: --rollback-subtree の削除実行には nonscope トークン (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) と CONFLUENCE_URL が必要です。")
             sys.exit(1)
 
-    need_notion_check = (not is_rollback_mode) and ((not use_zip) or bool(args.enrich_via_api) or bool(args.repair_inpage_links and notion_token))
+    effective_repair_notion_token = (getattr(args, "notion_token", "") or notion_token or "").strip()
+    if getattr(args, "repair_inpage_links_only", False) and not effective_repair_notion_token:
+        print("❌ エラー: --repair-inpage-links-only には --notion-token または環境変数 NOTION_TOKEN の指定が必要です。")
+        sys.exit(1)
+
+    need_notion_check = (not is_rollback_mode) and ((not use_zip) or bool(args.enrich_via_api) or bool((args.repair_inpage_links or getattr(args, "repair_inpage_links_only", False)) and effective_repair_notion_token))
     need_conf_check = not args.dry_run
     validate_api_credentials(
-        notion_token=notion_token if need_notion_check else None,
+        notion_token=effective_repair_notion_token if need_notion_check else None,
         conf_url=conf_api_url if need_conf_check else None,
         conf_user=conf_user if need_conf_check else None,
         conf_token=conf_token if need_conf_check else None,
@@ -2671,6 +2714,7 @@ def main():
             subtree_ids=normalize_subtree_queries(getattr(args, "subtree_id", None)) or None,
             exclude_child_subtrees=bool(getattr(args, "exclude_child_subtrees", False)),
             only_unmigrated=bool(getattr(args, "only_unmigrated", False)),
+            cli_options=_sanitize_cli_args_for_report(sys.argv[1:]),
         )
         print(f"📝 失敗・警告レポートを出力しました: {issues_report_path}")
         if args.generate_debug_report:
@@ -2679,6 +2723,116 @@ def main():
             telemetry.save_reports(json_path=json_p, md_path=md_p)
             print(f"📋 サニタイズド診断レポートを出力しました: {json_p}, {md_p}")
         print(f"🎉 検証のみモード完了 (抽出: {step1_elapsed:.2f}s | 検証: {step3_elapsed:.2f}s | 合計: {total_elapsed:.2f}s)")
+        return
+
+    if getattr(args, "repair_inpage_links_only", False):
+        from src.inpage_link_repairer import InPageLinkRepairer
+
+        repair_start = datetime.now(resolved_tz)
+        print(f"🔧 [Repair-Only] Step 2をスキップし、ページ内リンクの事後修復を実行中... (開始: {repair_start.strftime('%H:%M:%S')})")
+        meta_tpl = args.metadata_template
+        if use_zip and meta_tpl == "default":
+            meta_tpl = ""
+        elif meta_tpl == "default":
+            from src.converter import DEFAULT_METADATA_TEMPLATE
+            meta_tpl = DEFAULT_METADATA_TEMPLATE
+        elif meta_tpl.lower() in ("none", "false", "off", "0", ""):
+            meta_tpl = ""
+
+        repair_importer = ConfluenceImporter(
+            url=conf_url,
+            username=conf_user,
+            token=conf_token,
+            space_key=conf_space,
+            checkpoint=None,
+            cancel_manager=cancel_manager,
+            telemetry=telemetry,
+            timezone=resolved_tz,
+            user_mapper=user_mapper,
+            metadata_template=meta_tpl,
+            private_mode=private_mode,
+            title_prefix=title_prefix,
+            external_mapping=args.external_mapping,
+            individual_db_child_threshold=args.individual_db_child_threshold,
+            db_mode_overrides=db_mode_overrides,
+            api_url=conf_api_url,
+            **({"registry_path": args.registry} if getattr(args, "registry", None) else {}),
+            **({"link_registry_paths": args.link_registry} if getattr(args, "link_registry", None) else {}),
+        )
+        combined_map: Dict[str, Dict[str, Any]] = {}
+        for k, v in (getattr(repair_importer, "external_migration_map", None) or {}).items():
+            combined_map[k] = dict(v)
+        if checkpoint:
+            for k, v in (checkpoint.get_migration_map() or {}).items():
+                if k not in combined_map:
+                    combined_map[k] = dict(v)
+        repair_importer.migration_map = dict(combined_map)
+        repair_importer.converter.migration_map = dict(combined_map)
+
+        def _scan_repair_candidates(node: PageNode):
+            if not getattr(node, "_is_virtual_container", False):
+                ntype = getattr(node, "node_type", "page")
+                if ntype not in ("database", "archived"):
+                    nid_norm = node.id.replace("-", "").lower()
+                    has_row_mapping = bool(
+                        combined_map.get(node.id)
+                        or combined_map.get(nid_norm)
+                        or repair_importer._lookup_external_entry([node.id])
+                    )
+                    if ntype != "database_row" or has_row_mapping:
+                        repair_importer.converter.generate_page_content(node)
+            for ch in (getattr(node, "children", None) or []):
+                _scan_repair_candidates(ch)
+
+        _scan_repair_candidates(tree)
+        candidates = getattr(repair_importer.converter, "inpage_repair_candidates", []) or []
+        for cand in candidates:
+            p_id = str(cand.get("page_id") or "")
+            p_norm = p_id.replace("-", "").lower()
+            entry = (
+                combined_map.get(p_id)
+                or combined_map.get(p_norm)
+                or repair_importer._lookup_external_entry([p_id])
+            )
+            if entry and entry.get("confluence_id"):
+                cand["confluence_page_id"] = str(entry["confluence_id"])
+                if not cand.get("page_title") and entry.get("title"):
+                    cand["page_title"] = entry["title"]
+            elif not cand.get("confluence_page_id") and cand.get("page_title"):
+                found_page = repair_importer.client.get_page_by_title(
+                    space_key=conf_space,
+                    title=str(cand["page_title"]),
+                    title_prefix=title_prefix or "",
+                    use_cache=True,
+                )
+                if found_page and found_page.get("id"):
+                    cid = str(found_page["id"])
+                    cand["confluence_page_id"] = cid
+                    cand["page_title"] = found_page.get("title") or cand["page_title"]
+                    repair_importer.migration_map[p_id] = {
+                        "confluence_id": cid,
+                        "title": cand["page_title"],
+                        "node_type": "page",
+                    }
+                    repair_importer.converter.migration_map[p_id] = repair_importer.migration_map[p_id]
+
+        if not candidates:
+            print("💡 修復対象のアンカー欠落ページ内リンクは見つかりませんでした。")
+            return
+
+        repair_importer.save_inpage_repair_candidates()
+        repairer = InPageLinkRepairer(
+            confluence_client=repair_importer.client,
+            notion_token=args.notion_token,
+            space_key=conf_space or repair_importer.space_key or "",
+        )
+        repair_summary = repairer.repair_pages(root_node=tree, converter=repair_importer.converter)
+        end_time = datetime.now(resolved_tz)
+        total_elapsed = (end_time - start_time).total_seconds()
+        print(
+            f"🎉 事後修復のみモード完了 (修復: {repair_summary.get('repaired_count', 0)} 件 / "
+            f"失敗: {repair_summary.get('failed_count', 0)} 件 | 合計: {total_elapsed:.2f}s)"
+        )
         return
 
     # Step 2: Confluenceへインポート
@@ -2939,6 +3093,7 @@ def main():
         subtree_ids=normalize_subtree_queries(getattr(args, "subtree_id", None)) or None,
         exclude_child_subtrees=bool(getattr(args, "exclude_child_subtrees", False)),
         only_unmigrated=bool(getattr(args, "only_unmigrated", False)),
+        cli_options=_sanitize_cli_args_for_report(sys.argv[1:]),
     )
 
     print("\n==================================================")

@@ -1032,6 +1032,94 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
                 allow_v2_only=True,
             )
 
+    def test_repair_inpage_links_only_with_subtree_id(self):
+        """--repair-inpage-links-only が --subtree-id と組み合わせて Step 2 をスキップし、候補再検出と修復のみ実行すること。"""
+        import zipfile
+        zpath = os.path.join(self.tmpdir, "repair_only.zip")
+        root_html = "<html><head><title>Root</title></head><body><h1 class='page-title'>Root</h1><div class='page-body'></div></body></html>"
+        suba_html = (
+            "<html><head><title>SubA</title></head><body><h1 class='page-title'>SubA</h1>"
+            "<div class='page-body'>"
+            "<p id='blk-1111'>See <a href='SubA%20aaaa000000000000000000000000aaaa.html'>See details</a></p>"
+            "<h2 id='sec-2222'>TargetSec</h2>"
+            "</div></body></html>"
+        )
+        subb_html = (
+            "<html><head><title>SubB</title></head><body><h1 class='page-title'>SubB</h1>"
+            "<div class='page-body'>"
+            "<p id='blk-3333'>See <a href='SubB%20bbbb000000000000000000000000bbbb.html'>OtherSec</a></p>"
+            "</div></body></html>"
+        )
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Root 00000000000000000000000000000001.html", root_html.encode("utf-8"))
+            zf.writestr("Root/SubA aaaa000000000000000000000000aaaa.html", suba_html.encode("utf-8"))
+            zf.writestr("Root/SubB bbbb000000000000000000000000bbbb.html", subb_html.encode("utf-8"))
+
+        reg_path = os.path.join(self.tmpdir, "reg.json")
+        with open(reg_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "nodes": {
+                    "aaaa0000-0000-0000-0000-00000000aaaa": {
+                        "confluence_id": "conf-suba",
+                        "title": "SubA",
+                        "node_type": "page",
+                    }
+                }
+            }, f)
+
+        cp_path = os.path.join(self.tmpdir, "cp_empty.json")
+        with (
+            patch("migrate.validate_api_credentials"),
+            patch("src.importer.ConfluenceImporter.import_tree") as mock_import_tree,
+            patch("src.importer.ConfluenceClient.get_page_by_id", return_value={"id": "conf-suba", "title": "SubA", "version": {"number": 1}, "space": {"key": "DOCS"}}),
+            patch("src.importer.ConfluenceClient.update_page") as mock_update_page,
+            patch("src.inpage_link_repairer.InPageLinkRepairer.fetch_notion_block", return_value={
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"plain_text": "TargetSec", "href": "https://www.notion.so/aaaa000000000000000000000000aaaa#sec2222"}]},
+            }),
+            patch("src.inpage_link_repairer.InPageLinkRepairer.extract_anchor_target_from_block", return_value="TargetSec"),
+        ):
+            out, _ = self._run_main([
+                "--zip", zpath,
+                "--checkpoint", cp_path,
+                "--no-step1-cache",
+                "--subtree-id", "aaaa0000-0000-0000-0000-00000000aaaa",
+                "--registry", reg_path,
+                "--repair-inpage-links-only",
+                "--notion-token", "ntn_dummy",
+                "--debug-report-dir", self.tmpdir,
+            ], env=self.CONFLUENCE_ENV)
+
+            mock_import_tree.assert_not_called()
+            mock_update_page.assert_called_once()
+            self.assertEqual(mock_update_page.call_args.kwargs["page_id"], "conf-suba")
+            self.assertIn("事後修復のみモード完了", out)
+
+    def test_write_failures_and_warnings_report_records_sanitized_cli_options(self):
+        """移行レポートに指定オプションが記録され、トークン値がマスクされること。"""
+        from datetime import datetime, timezone
+        sanitized = migrate._sanitize_cli_args_for_report([
+            "--zip", "export.zip",
+            "--subtree-id", "aaaa-bbbb",
+            "--notion-token", "ntn_secret_123",
+            "--repair-inpage-links-only",
+        ])
+        self.assertIn("--zip export.zip", sanitized)
+        self.assertIn("--subtree-id aaaa-bbbb", sanitized)
+        self.assertIn("--notion-token ***", sanitized)
+        self.assertNotIn("ntn_secret_123", sanitized)
+
+        report_path = migrate.write_failures_and_warnings_report(
+            finished_at=datetime(2026, 12, 9, 11, 40, 0, tzinfo=timezone.utc),
+            output_dir=self.tmpdir,
+            cli_options=sanitized,
+        )
+        with open(report_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("- **指定オプション**:", content)
+        self.assertIn("--repair-inpage-links-only", content)
+        self.assertNotIn("ntn_secret_123", content)
+
 
 if __name__ == "__main__":
     unittest.main()
