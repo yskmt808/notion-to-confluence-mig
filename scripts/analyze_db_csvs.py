@@ -95,10 +95,29 @@ def analyze_csv_bytes(name: str, raw_bytes: bytes, source: str = "") -> Dict[str
     }
 
 
-def _collect_from_zip(zip_path: str, include_all_csv: bool = False) -> List[Dict[str, Any]]:
+def _is_db_csv(basename: str, full_path: str, html_bases: set[str]) -> bool:
+    """Notion DB定義のCSVか、ページ添付のCSVかを判定する。"""
+    if re.search(r"\s+[0-9a-fA-F]{32}(?:_all)?\.csv$", basename, re.IGNORECASE):
+        return True
+    clean_base = re.sub(r"(?:_all)?\.csv$", "", full_path.replace("\\", "/"), flags=re.IGNORECASE)
+    return clean_base in html_bases
+
+
+def _collect_from_zip(
+    zip_path: str,
+    include_all_csv: bool = False,
+    include_attachments: bool = False,
+) -> Tuple[List[Dict[str, Any]], int]:
     results: List[Dict[str, Any]] = []
+    skipped_attachments = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
-        csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv") and not n.endswith("/")]
+        names = zf.namelist()
+        html_bases = {
+            re.sub(r"\.html$", "", n.replace("\\", "/"), flags=re.IGNORECASE)
+            for n in names
+            if n.lower().endswith(".html") and not n.endswith("/")
+        }
+        csv_names = [n for n in names if n.lower().endswith(".csv") and not n.endswith("/")]
         normal_bases = {
             re.sub(r"\.csv$", "", n, flags=re.IGNORECASE)
             for n in csv_names
@@ -109,43 +128,73 @@ def _collect_from_zip(zip_path: str, include_all_csv: bool = False) -> List[Dict
                 base_without_all = re.sub(r"_all\.csv$", "", name, flags=re.IGNORECASE)
                 if base_without_all in normal_bases:
                     continue
+            bname = os.path.basename(name)
+            if not include_attachments and not _is_db_csv(bname, name, html_bases):
+                skipped_attachments += 1
+                continue
             raw = zf.read(name)
-            results.append(analyze_csv_bytes(os.path.basename(name), raw, source=f"{os.path.basename(zip_path)}:{name}"))
-    return results
+            results.append(analyze_csv_bytes(bname, raw, source=f"{os.path.basename(zip_path)}:{name}"))
+    return results, skipped_attachments
 
 
-def _collect_from_paths(paths: Iterable[str], include_all_csv: bool = False) -> List[Dict[str, Any]]:
+def _collect_from_paths(
+    paths: Iterable[str],
+    include_all_csv: bool = False,
+    include_attachments: bool = False,
+) -> Tuple[List[Dict[str, Any]], int]:
     results: List[Dict[str, Any]] = []
+    skipped_attachments = 0
     for p in paths:
         if os.path.isdir(p):
             for root, _, files in os.walk(p):
+                html_bases = {
+                    re.sub(r"\.html$", "", os.path.join(root, fn).replace("\\", "/"), flags=re.IGNORECASE)
+                    for fn in files
+                    if fn.lower().endswith(".html")
+                }
                 for fn in sorted(files):
                     full = os.path.join(root, fn)
                     if fn.lower().endswith(".zip"):
-                        results.extend(_collect_from_zip(full, include_all_csv=include_all_csv))
+                        z_res, z_skip = _collect_from_zip(
+                            full,
+                            include_all_csv=include_all_csv,
+                            include_attachments=include_attachments,
+                        )
+                        results.extend(z_res)
+                        skipped_attachments += z_skip
                     elif fn.lower().endswith(".csv"):
                         if not include_all_csv and fn.lower().endswith("_all.csv"):
                             normal_cand = os.path.join(root, re.sub(r"_all\.csv$", ".csv", fn, flags=re.IGNORECASE))
                             if os.path.exists(normal_cand):
                                 continue
+                        if not include_attachments and not _is_db_csv(fn, full, html_bases):
+                            skipped_attachments += 1
+                            continue
                         with open(full, "rb") as f:
                             results.append(analyze_csv_bytes(fn, f.read(), source=full))
         elif os.path.isfile(p):
             if p.lower().endswith(".zip"):
-                results.extend(_collect_from_zip(p, include_all_csv=include_all_csv))
+                z_res, z_skip = _collect_from_zip(
+                    p,
+                    include_all_csv=include_all_csv,
+                    include_attachments=include_attachments,
+                )
+                results.extend(z_res)
+                skipped_attachments += z_skip
             elif p.lower().endswith(".csv"):
                 with open(p, "rb") as f:
                     results.append(analyze_csv_bytes(os.path.basename(p), f.read(), source=p))
-    return results
+    return results, skipped_attachments
 
 
 def print_report(
     records: List[Dict[str, Any]],
     sort_by: str = "cells",
     top_n: int = 30,
+    skipped_attachments: int = 0,
 ) -> None:
     if not records:
-        print("対象の CSV ファイルが見つかりませんでした。")
+        print(f"対象の DB CSV ファイルが見つかりませんでした。(添付CSV除外: {skipped_attachments} 件)")
         return
 
     sort_key_map = {
@@ -156,7 +205,7 @@ def print_report(
     }
     ordered = sorted(records, key=sort_key_map[sort_by], reverse=True)
 
-    print(f"\n📊 DB CSV 分析サマリー (対象: {len(ordered)} ファイル / ソート: {sort_by})")
+    print(f"\n📊 DB CSV 分析サマリー (対象: {len(ordered)} ファイル / 添付CSV除外: {skipped_attachments} 件 / ソート: {sort_by})")
     print("=" * 110)
     print(f"{'No':>3} | {'rows':>6} | {'cols':>4} | {'cells':>8} | {'non_empty':>9} | {'size':>10} | {'max_cell':>8} | {'DB / CSV名'}")
     print("-" * 110)
@@ -237,6 +286,11 @@ def main() -> int:
         help="*_all.csv も重複除外せず含める",
     )
     parser.add_argument(
+        "--include-attachments",
+        action="store_true",
+        help="ページに添付されたCSVファイル（UUID無し・対応HTML無し）も除外せず含める",
+    )
+    parser.add_argument(
         "--output-csv",
         type=str,
         default="",
@@ -244,8 +298,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    records = _collect_from_paths(args.inputs, include_all_csv=args.include_all_csv)
-    print_report(records, sort_by=args.sort_by, top_n=args.top)
+    records, skipped_attachments = _collect_from_paths(
+        args.inputs,
+        include_all_csv=args.include_all_csv,
+        include_attachments=args.include_attachments,
+    )
+    print_report(records, sort_by=args.sort_by, top_n=args.top, skipped_attachments=skipped_attachments)
     if args.output_csv and records:
         export_summary_csv(records, args.output_csv)
     return 0
