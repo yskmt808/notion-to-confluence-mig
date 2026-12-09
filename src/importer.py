@@ -4675,8 +4675,31 @@ class ConfluenceImporter:
                 valid_d = d if _is_valid_item(d) else None
                 return valid_p, valid_d
 
+            norm_target_nid = normalize_notion_id(notion_node_id)
+            ext_map = getattr(self, "external_migration_map", None) or {}
+
+            def _is_title_claimed_externally(title_to_check: str) -> bool:
+                """別ZIP移行等のレジストリ (external_migration_map) 上で、同一スペース内の別ノードに同じタイトルが既に割り当てられているか判定する。"""
+                t_clean = (title_to_check or "").strip()
+                if not t_clean:
+                    return False
+                for mid, minfo in ext_map.items():
+                    if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                        continue
+                    m_nid = normalize_notion_id(minfo.get("notion_id") or mid)
+                    if m_nid and m_nid == norm_target_nid:
+                        continue
+                    m_space = str(minfo.get("space_key") or "").strip()
+                    if m_space and self.space_key and m_space != self.space_key:
+                        continue
+                    m_title = str(minfo.get("title") or "").strip()
+                    if m_title and m_title == t_clean:
+                        return True
+                return False
+
             target_title = cleaned_title
             existing_page, existing_db = _inspect_existing(target_title)
+            ext_claimed = _is_title_claimed_externally(target_title)
 
             # 同種コンテンツの既存オブジェクトを取得
             target_same_type_existing = existing_db if is_database else existing_page
@@ -4684,12 +4707,13 @@ class ConfluenceImporter:
             target_diff_type_existing = existing_page if is_database else existing_db
 
             # 既存同種オブジェクトが migration_map / external_migration_map で既に別の notion_node_id にマッピングされているか判定
-            claimed_by_other = False
-            if target_same_type_existing:
+            claimed_by_other = ext_claimed
+            if target_same_type_existing and not claimed_by_other:
                 eid = str(target_same_type_existing.get("id"))
-                for map_dict in (self.migration_map, getattr(self, "external_migration_map", {}) or {}):
+                for map_dict in (self.migration_map, ext_map):
                     for mid, minfo in map_dict.items():
-                        if mid != notion_node_id and str(minfo.get("confluence_id")) == eid:
+                        m_nid = normalize_notion_id(minfo.get("notion_id") or mid) if isinstance(minfo, dict) else normalize_notion_id(mid)
+                        if m_nid != norm_target_nid and isinstance(minfo, dict) and str(minfo.get("confluence_id")) == eid:
                             claimed_by_other = True
                             break
                     if claimed_by_other:
@@ -4710,9 +4734,11 @@ class ConfluenceImporter:
             # - 異種コンテンツが同名で存在する場合（Page vs Database 衝突）
             # - 同種コンテンツが存在するが上書き不可の場合（同一スペース内の既存コンテンツ）
             # - 同一実行内で既に他のノードによって予約されている場合
+            # - 別ZIP等のレジストリ上で別ノードが同一タイトルを使用している場合
             has_conflict = (
                 target_diff_type_existing is not None
                 or target_title in self._reserved_titles
+                or ext_claimed
                 or (target_same_type_existing is not None and not can_overwrite)
             )
 
@@ -4724,7 +4750,7 @@ class ConfluenceImporter:
                     candidate = f"{cleaned_title} ({suffix})"
                     if len(candidate) > 255:
                         candidate = candidate[:255]
-                    if candidate not in self._reserved_titles:
+                    if candidate not in self._reserved_titles and not _is_title_claimed_externally(candidate):
                         cand_p, cand_d = _inspect_existing(candidate)
                         cand_same = cand_d if is_database else cand_p
                         cand_diff = cand_p if is_database else cand_d
@@ -5268,13 +5294,37 @@ class ConfluenceImporter:
                     )
                 logger.info(f"Creating native Confluence Database: [{node.title}] (ID: {node.id}) under parent {parent_id}")
                 try:
-                    with self._get_parent_lock(parent_id):
-                        db_res = self.client.create_database(
-                            space_id=space_id,
-                            title=node.title,
-                            parent_id=parent_id,
-                            csv_body=create_csv_body,
-                        )
+                    db_res = None
+                    orig_db_title = node.title
+                    for _db_dup_try in range(4):
+                        try:
+                            with self._get_parent_lock(parent_id):
+                                db_res = self.client.create_database(
+                                    space_id=space_id,
+                                    title=node.title,
+                                    parent_id=parent_id,
+                                    csv_body=create_csv_body,
+                                )
+                            break
+                        except Exception as db_err:
+                            db_err_l = str(db_err).lower()
+                            if ("already exists" in db_err_l or "duplicate" in db_err_l or ("title" in db_err_l and "400" in db_err_l)) and _db_dup_try < 3:
+                                with self._lock:
+                                    self._reserved_titles.add(node.title)
+                                    self._node_to_title.pop(node.id, None)
+                                new_db_title, _ = self._resolve_unique_page_title(
+                                    base_title=orig_db_title,
+                                    notion_node_id=node.id,
+                                    allow_existing_overwrite=False,
+                                    is_database=True,
+                                )
+                                logger.warning(
+                                    f"Confluence rejected duplicate database title [{node.title}] ({db_err}); "
+                                    f"retrying with [{new_db_title}]."
+                                )
+                                node.title = new_db_title
+                                continue
+                            raise
                     confluence_page_id = db_res["id"]
                     webui = db_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/database/{confluence_page_id}")
                     confluence_url = f"{self._web_base_url()}{webui}"

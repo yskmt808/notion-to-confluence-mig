@@ -346,6 +346,49 @@ class TestForwardDynamicViewAndBackwardResolution(unittest.TestCase):
                     lock.release()
             self.assertFalse(os.path.exists(lock_path))
 
+    def test_cross_zip_duplicate_db_title_in_registry_resolves_unique_suffix(self):
+        """別ZIPから移行済みの同名DBがregistryに存在する場合、CQLで見つからなくても (2) 採番で衝突回避すること。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "nodes": {
+                        "11111111111111111111111111111111": {
+                            "notion_id": "11111111111111111111111111111111",
+                            "raw_title": "Shared DB",
+                            "title": "Shared DB",
+                            "confluence_id": "conf-db-1",
+                            "space_key": "TEST",
+                            "url": "https://example.atlassian.net/wiki/spaces/TEST/database/conf-db-1",
+                            "node_type": "database",
+                        }
+                    },
+                    "unresolved_references": [],
+                    "resolved_references": [],
+                },
+            )
+            with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+                mock_cli = mock_cli_cls.return_value
+                mock_cli.web_url = "https://example.atlassian.net/wiki"
+                mock_cli.get_page_by_title.return_value = None
+                mock_cli.get_database_by_title.return_value = None
+                imp = ConfluenceImporter(
+                    url="https://example.atlassian.net/wiki",
+                    username="u@example.com",
+                    token="tok",
+                    space_key="TEST",
+                    registry_path=reg_path,
+                )
+                resolved_title, existing = imp._resolve_unique_page_title(
+                    base_title="Shared DB",
+                    notion_node_id="22222222-2222-2222-2222-222222222222",
+                    allow_existing_overwrite=True,
+                    is_database=True,
+                )
+                self.assertEqual(resolved_title, "Shared DB (2)")
+                self.assertIsNone(existing)
+
 
 if __name__ == "__main__":
     unittest.main()
