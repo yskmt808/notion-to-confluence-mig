@@ -1189,6 +1189,24 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         self.assertTrue(all(t >= 200 for t in put_timeouts))
         self.assertEqual(put_versions, [2, 3, 4])
 
+    def test_split_database_csv_for_cell_limit_7500(self):
+        """行数が500件以下でも総セル数(rows*cols)が7500を超える場合は自動分割されること。"""
+        from src.importer import _split_database_csv_for_row_limit, MAX_CONFLUENCE_DB_CREATE_CELLS
+
+        self.assertEqual(MAX_CONFLUENCE_DB_CREATE_CELLS, 7500)
+        cols = ["operation_type", "entry_index"] + [f"c{i}" for i in range(48)]  # 計50列
+        header = ",".join(cols)
+        data_rows = [",".join(["add", str(r)] + ["1"] * 48) for r in range(330)]
+        csv_body = "\n".join(["<fields>", "</fields>", "<data>", header] + data_rows + ["</data>"]) + "\n"
+
+        head_csv, rem_csv, total_rows = _split_database_csv_for_row_limit(csv_body)
+        self.assertEqual(total_rows, 330)
+        head_lines = head_csv.splitlines()
+        head_data = head_lines[head_lines.index("<data>") + 2 : head_lines.index("</data>")]
+        rem_lines = rem_csv.splitlines()
+        self.assertEqual(len(head_data), 150)  # 7500 // 50 = 150
+        self.assertEqual(len(rem_lines) - 1, 180)  # 330 - 150 = 180
+
 
 if __name__ == "__main__":
     unittest.main()
