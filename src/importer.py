@@ -5063,9 +5063,63 @@ class ConfluenceImporter:
                 )
                 return None
 
+            db_props = getattr(node, "properties", None) or {}
+            db_desc = str(db_props.get("_db_description") or "").strip()
+            has_explicit_icon = bool(db_props.get("_db_has_explicit_icon")) or (
+                bool(getattr(node, "icon", None)) and node.icon != "🗄️"
+            )
+            has_db_header_meta = bool(db_desc or getattr(node, "cover", None) or has_explicit_icon)
+
+            wrapper_page_id: Optional[str] = None
+            wrapper_title: Optional[str] = None
+            wrapper_url: Optional[str] = None
+            db_parent_id = parent_id
+            db_base_title = node.title
+            if has_db_header_meta:
+                wrapper_node_id = f"{node.id}__wrapper"
+                wrapper_title, existing_wrapper = self._resolve_unique_page_title(
+                    base_title=node.title,
+                    notion_node_id=wrapper_node_id,
+                    allow_existing_overwrite=overwrite,
+                    is_database=False,
+                )
+                if existing_wrapper and overwrite:
+                    wrapper_page_id = str(existing_wrapper["id"])
+                    w_webui = existing_wrapper.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{wrapper_page_id}")
+                    wrapper_url = f"{self._web_base_url()}{w_webui}"
+                else:
+                    wrapper_page_id, wrapper_url = self._create_or_update_page(
+                        title=wrapper_title,
+                        body="<p>データベースを埋め込み中...</p>",
+                        parent_id=parent_id,
+                        overwrite=False,
+                    )
+                self._apply_root_private_restriction(node, wrapper_page_id)
+                if has_explicit_icon and node.icon:
+                    self.client.set_page_emoji(wrapper_page_id, node.icon)
+                if getattr(node, "cover", None):
+                    self._process_cover(node, wrapper_page_id)
+                with self._lock:
+                    self.migration_map[wrapper_node_id] = {
+                        "confluence_id": wrapper_page_id,
+                        "title": wrapper_title,
+                        "url": wrapper_url,
+                        "node_type": "page",
+                    }
+                    if self.checkpoint:
+                        self.checkpoint.record_pass1(
+                            node_id=wrapper_node_id,
+                            confluence_id=wrapper_page_id,
+                            title=wrapper_title,
+                            url=wrapper_url,
+                            node_type="page",
+                        )
+                db_parent_id = wrapper_page_id
+                db_base_title = f"{wrapper_title} (DB)"
+
             # 重複タイトル解決（同名DBが存在する場合に安全にユニークタイトルを採番）
             target_title, existing_db = self._resolve_unique_page_title(
-                base_title=node.title,
+                base_title=db_base_title,
                 notion_node_id=node.id,
                 allow_existing_overwrite=overwrite,
                 is_database=True,
@@ -5292,17 +5346,17 @@ class ConfluenceImporter:
                         f"limit: {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {self.max_db_create_cells} cells). "
                         f"Creating DB with first {created_data_rows} rows and attaching remaining {remaining_data_rows} rows CSV."
                     )
-                logger.info(f"Creating native Confluence Database: [{node.title}] (ID: {node.id}) under parent {parent_id}")
+                logger.info(f"Creating native Confluence Database: [{node.title}] (ID: {node.id}) under parent {db_parent_id}")
                 try:
                     db_res = None
                     orig_db_title = node.title
                     for _db_dup_try in range(4):
                         try:
-                            with self._get_parent_lock(parent_id):
+                            with self._get_parent_lock(db_parent_id):
                                 db_res = self.client.create_database(
                                     space_id=space_id,
                                     title=node.title,
-                                    parent_id=parent_id,
+                                    parent_id=db_parent_id,
                                     csv_body=create_csv_body,
                                 )
                             break
@@ -5388,7 +5442,7 @@ class ConfluenceImporter:
                         space_key=self.space_key,
                         title=node.title,
                         body=fallback_body,
-                        parent_id=parent_id,
+                        parent_id=db_parent_id,
                     )
                     confluence_page_id = res["id"]
                     webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
@@ -5656,6 +5710,25 @@ class ConfluenceImporter:
                     self._reparent_pending_children_concurrently(pending_children, db_web_url, confluence_page_id)
                     logger.info(f"[Approach B] Deferred {len(pending_child_ids)} row views for database [{node.title}] (reparented; index resolve via --resume)")
 
+            if wrapper_page_id and wrapper_title:
+                wrapper_parts: List[str] = []
+                if db_desc:
+                    desc_html = "<p>" + "<br/>".join(html.escape(ln) for ln in db_desc.splitlines()) + "</p>"
+                    wrapper_parts.append(desc_html)
+                wrapper_parts.append(
+                    f'<p><a href="{html.escape(confluence_url)}" data-card-appearance="embed">{html.escape(confluence_url)}</a></p>'
+                )
+                latest_w = self.client.get_page_by_id(wrapper_page_id, expand="version")
+                cur_w_ver = latest_w.get("version", {}).get("number", 1) if latest_w else 1
+                self.client.update_page(
+                    page_id=wrapper_page_id,
+                    space_key=self.space_key,
+                    title=wrapper_title,
+                    body="".join(wrapper_parts),
+                    current_version=cur_w_ver,
+                    parent_id=parent_id,
+                )
+
             recorded_node_type = "page" if created_as_fallback_page else "database"
             with self._lock:
                 db_map_entry = {
@@ -5667,6 +5740,8 @@ class ConfluenceImporter:
                     "views_info": views_info_list,
                     "pending_row_views": pending_child_ids,
                 }
+                if wrapper_page_id:
+                    db_map_entry["wrapper_page_id"] = wrapper_page_id
                 if is_aggregated_mode and agg_page_id:
                     db_map_entry["aggregated_detail_page_id"] = agg_page_id
                     db_map_entry["aggregated_detail_page_title"] = agg_page_title

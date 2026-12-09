@@ -1217,6 +1217,80 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         self.assertEqual(rem_unlimited, "")
         self.assertEqual(head_unlimited, csv_body)
 
+    def test_db_with_header_metadata_creates_wrapper_page_with_embed(self):
+        """DBにアイコン・カバー・説明がある場合、ラッパーページを作成して設定を反映し、その配下にDBを作成して本文に埋め込むこと。"""
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.web_url = "https://example.atlassian.net/wiki"
+            cli.base_url = "https://example.atlassian.net/wiki"
+            cli.get_space_id.return_value = "sp-1"
+            cli.get_page_by_title.return_value = None
+            cli.get_database_by_title.return_value = None
+            cli.get_database_entries.return_value = []
+            cli.get_database_views.return_value = [{"id": "v1", "name": "すべて", "type": "table"}]
+            cli.create_page.return_value = {
+                "id": "wrap-100",
+                "_links": {"webui": "/spaces/TEST/pages/wrap-100"},
+            }
+            cli.get_page_by_id.return_value = {"id": "wrap-100", "version": {"number": 1}}
+            cli.create_database.return_value = {
+                "id": "db-200",
+                "_links": {"webui": "/spaces/TEST/database/db-200"},
+            }
+            cli.update_page.return_value = {
+                "id": "wrap-100",
+                "_links": {"webui": "/spaces/TEST/pages/wrap-100"},
+            }
+            cli.upload_attachment.return_value = {"id": "att-cover-1", "extensions": {"fileId": "file-cover-1"}}
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u@example.com",
+                token="tok",
+                space_key="TEST",
+            )
+            db_node = PageNode(
+                id="dddd0000-0000-0000-0000-000000000001",
+                title="MetaDB",
+                node_type="database",
+                icon="🚀",
+                cover={"type": "file", "_local_bytes": b"fakepng", "_filename": "cover.png"},
+                properties={
+                    "schema": {"Name": {"type": "title"}},
+                    "_db_has_explicit_icon": True,
+                    "_db_description": "DBの説明文",
+                },
+                children=[
+                    PageNode(
+                        id="rrrr0000-0000-0000-0000-000000000001",
+                        title="Row 1",
+                        node_type="database_row",
+                        properties={"Name": {"type": "title", "value": "Row 1"}},
+                    )
+                ],
+            )
+            res_map = imp.import_tree(db_node, parent_id="root-1", overwrite=True)
+
+            # ラッパーページが元の親(root-1)配下に作成され、アイコン・カバー・説明+DB埋め込みが設定される
+            cli.create_page.assert_called_once()
+            self.assertEqual(cli.create_page.call_args.kwargs["title"], "MetaDB")
+            self.assertEqual(cli.create_page.call_args.kwargs["parent_id"], "root-1")
+            cli.set_page_emoji.assert_called_once_with("wrap-100", "🚀")
+            cli.set_page_cover.assert_called_once()
+
+            # DB本体はラッパーページ(wrap-100)配下に作成される
+            cli.create_database.assert_called_once()
+            self.assertEqual(cli.create_database.call_args.kwargs["parent_id"], "wrap-100")
+            self.assertEqual(cli.create_database.call_args.kwargs["title"], "MetaDB (DB)")
+
+            # ラッパーページ本文に説明文とDB埋め込みリンクが含まれる
+            cli.update_page.assert_called()
+            updated_body = cli.update_page.call_args.kwargs["body"]
+            self.assertIn("DBの説明文", updated_body)
+            self.assertIn('data-card-appearance="embed"', updated_body)
+            self.assertIn("/spaces/TEST/database/db-200", updated_body)
+            self.assertEqual(res_map[db_node.id]["wrapper_page_id"], "wrap-100")
+
 
 if __name__ == "__main__":
     unittest.main()

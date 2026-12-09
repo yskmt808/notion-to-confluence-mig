@@ -595,9 +595,25 @@ class HtmlZipExtractor:
 
         # アイコン (絵文字またはNotion標準SVGアイコンを解決)
         icon = self._extract_icon_from_soup(soup)
+        has_explicit_icon = bool(icon)
 
         # カバー画像
         cover = self._extract_cover_from_soup(soup, zf=zf, current_dir=os.path.dirname(html_file))
+
+        # DB等の <header> 内説明文 (page-description / description クラス、認証バッジ等は除外)
+        header_description = ""
+        header_el = soup.find("header")
+        if header_el:
+            for desc_el in header_el.find_all(
+                class_=lambda c: c and any(
+                    ("page-description" in cls or cls == "description") and "verif" not in cls
+                    for cls in (c if isinstance(c, list) else [c])
+                )
+            ):
+                txt = desc_el.get_text("\n", strip=True)
+                if txt:
+                    header_description = txt
+                    break
 
         # ノードタイプの判定（データベースか通常ページか）
         is_database = node_id in db_csv_map
@@ -643,6 +659,11 @@ class HtmlZipExtractor:
         # プロパティテーブルの抽出（存在する場合）
         prop_table = soup.find("table", class_="properties")
         page_properties = self._extract_properties_from_table(prop_table)
+        if is_database:
+            if has_explicit_icon:
+                page_properties["_db_has_explicit_icon"] = True
+            if header_description:
+                page_properties["_db_description"] = header_description
         page_created_by = None
         page_last_edited_by = None
         for p_val in page_properties.values():
@@ -1052,6 +1073,14 @@ class HtmlZipExtractor:
                                 a_target_id = normalize_id(a_uids[-1])
                         if a_target_id and a_txt:
                             html_title_to_uuid[_norm_title_key(a_txt)] = a_target_id
+                if not html_title_to_uuid and row_html_map:
+                    for a_el in db_soup.find_all("a", href=True):
+                        a_txt = a_el.get_text(strip=True)
+                        a_uids = extract_uuids(a_el.get("href", ""))
+                        if a_uids and a_txt:
+                            a_target_id = normalize_id(a_uids[-1])
+                            if a_target_id in row_html_map:
+                                html_title_to_uuid[_norm_title_key(a_txt)] = a_target_id
                 db_soup.decompose()
             except Exception as e:
                 logger.debug(f"Failed parsing db_html_path for row mapping: {e}")
@@ -1060,13 +1089,47 @@ class HtmlZipExtractor:
         used_row_ids = set()
 
         fieldnames = [fn.lstrip("\ufeff").strip() for fn in (reader.fieldnames or []) if fn is not None]
+        known_title_keys = set(html_title_to_uuid.keys()) | set(row_html_by_title.keys()) | set(row_html_by_stem.keys())
+
+        def _score_title_col(col_name: str) -> int:
+            if not col_name or (not known_title_keys and not row_html_map):
+                return 0
+            hits = 0
+            for r in rows[:200]:
+                raw_v = ""
+                for rk, rv in r.items():
+                    if rk is not None and rk.lstrip("\ufeff").strip() == col_name:
+                        raw_v = rv or ""
+                        break
+                if not raw_v:
+                    continue
+                v_uids = extract_uuids(raw_v)
+                if v_uids and normalize_id(v_uids[-1]) in row_html_map:
+                    hits += 1
+                    continue
+                v_clean = re.sub(r"\s*\([^)]*\.html\)$", "", raw_v).strip()
+                v_clean = urllib.parse.unquote(re.sub(r"[\r\n]+", " ", v_clean).strip())
+                nk = _norm_title_key(v_clean)
+                if nk and nk in known_title_keys:
+                    hits += 1
+            return hits
+
         title_col_name: Optional[str] = None
         for cand in ("タスク名", "名前", "Title", "Name", "タイトル"):
             if cand in fieldnames:
                 title_col_name = cand
                 break
-        if not title_col_name and fieldnames:
-            title_col_name = fieldnames[0]
+        if (not title_col_name or (_score_title_col(title_col_name) == 0 and (known_title_keys or row_html_map))) and fieldnames:
+            best_col = title_col_name or fieldnames[0]
+            best_score = _score_title_col(best_col)
+            for col in fieldnames:
+                sc = _score_title_col(col)
+                if sc > best_score:
+                    best_score = sc
+                    best_col = col
+            title_col_name = best_col
+        if title_col_name and isinstance(getattr(db_node, "properties", None), dict):
+            db_node.properties["title_column"] = title_col_name
 
         def _is_csv_relation_val(val_str: str) -> bool:
             unquoted = urllib.parse.unquote(val_str)

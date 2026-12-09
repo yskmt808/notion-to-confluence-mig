@@ -322,6 +322,73 @@ class TestHtmlExtractorMetadataAndOrdering(unittest.TestCase):
             if os.path.exists(tf_path):
                 os.remove(tf_path)
 
+    def test_attach_database_rows_detects_custom_title_column_without_cell_title_class(self):
+        """cell-titleクラスが無く、タイトル列が先頭列や既定名(名前/Title等)でなくても行HTMLと照合してキー列を特定できること"""
+        from src.extractor import analyze_database_child_page_stats
+
+        db_html = (
+            "<html><head><title>Projects</title></head><body><h1 class='page-title'>Projects</h1>"
+            "<div class='page-body'><table><tr><td>Open</td><td><a href='Projects/Alpha%2011111111111111111111111111111111.html'>Alpha</a></td></tr></table></div></body></html>"
+        )
+        db_csv = "ステータス,案件名\nOpen,Alpha\n"
+        row_html = "<html><head><title>Alpha</title></head><body><h1 class='page-title'>Alpha</h1><div class='page-body'><p>Detail body</p></div></body></html>"
+
+        tf = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        tf_path = tf.name
+        tf.close()
+        try:
+            with zipfile.ZipFile(tf_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Projects 00000000000000000000000000000010.html", db_html.encode("utf-8"))
+                zf.writestr("Projects 00000000000000000000000000000010.csv", db_csv.encode("utf-8"))
+                zf.writestr("Projects/Alpha 11111111111111111111111111111111.html", row_html.encode("utf-8"))
+
+            tree = HtmlZipExtractor(tf_path).extract_tree()
+            db_node = tree if tree.node_type == "database" else tree.children[0]
+            self.assertEqual(db_node.properties.get("title_column"), "案件名")
+            self.assertEqual(len(db_node.children), 1)
+            self.assertEqual(db_node.children[0].title, "Alpha")
+            self.assertTrue(db_node.children[0].blocks)
+            stats = analyze_database_child_page_stats(db_node)
+            self.assertEqual(stats["body_rows"], 1)
+            self.assertFalse(stats["skip_child_pages"])
+        finally:
+            if os.path.exists(tf_path):
+                os.remove(tf_path)
+
+    def test_extract_db_header_icon_cover_and_description_ignoring_verification(self):
+        """DBのHTML内<header>にあるアイコン・カバー画像・説明(page-description)を抽出し、認証バッジは無視すること"""
+        db_html = (
+            "<html><head><title>MetaDB</title></head><body><article>"
+            "<header>"
+            "<img class='page-cover-image' src='MetaDB/cover.png'/>"
+            "<div class='page-header-icon'><span class='icon'>🚀</span></div>"
+            "<h1 class='page-title'>MetaDB</h1>"
+            "<div class='verification-badge'>Verified by Admin</div>"
+            "<p class='page-description'>This is DB description.\nLine 2</p>"
+            "</header>"
+            "<div class='page-body'></div>"
+            "</article></body></html>"
+        )
+        db_csv = "Name\nRow1\n"
+
+        tf = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        tf_path = tf.name
+        tf.close()
+        try:
+            with zipfile.ZipFile(tf_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("MetaDB 00000000000000000000000000000020.html", db_html.encode("utf-8"))
+                zf.writestr("MetaDB 00000000000000000000000000000020.csv", db_csv.encode("utf-8"))
+                zf.writestr("MetaDB/cover.png", b"fakepng")
+
+            tree = HtmlZipExtractor(tf_path).extract_tree()
+            db_node = tree if tree.node_type == "database" else tree.children[0]
+            self.assertEqual(db_node.icon, "🚀")
+            self.assertTrue(db_node.properties.get("_db_has_explicit_icon"))
+            self.assertIsNotNone(db_node.cover)
+            self.assertEqual(db_node.properties.get("_db_description"), "This is DB description.\nLine 2")
+        finally:
+            if os.path.exists(tf_path):
+                os.remove(tf_path)
 
 
 if __name__ == "__main__":
