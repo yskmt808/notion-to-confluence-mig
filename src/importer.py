@@ -2492,8 +2492,9 @@ class ConfluenceImporter:
             if prop_key:
                 _parse_condition(str(prop_key), node)
 
-        _walk_filter(view_cfg.get("filter"))
-        quick_filters = view_cfg.get("quick_filters")
+        _v_cfg = view_cfg.get("configuration") or {}
+        _walk_filter(view_cfg.get("filter") or _v_cfg.get("filter"))
+        quick_filters = view_cfg.get("quick_filters") or _v_cfg.get("quick_filters")
         if isinstance(quick_filters, dict):
             for q_key, q_cond in quick_filters.items():
                 if isinstance(q_cond, dict):
@@ -2546,17 +2547,33 @@ class ConfluenceImporter:
             if self.dashboard:
                 self.dashboard.record_warning(msg)
 
-        def _apply_sorts_to_existing_view(view_name: str, view_sorts: List[Dict[str, Any]]) -> None:
+        def _apply_filters_sorts_to_existing_view(
+            view_name: str,
+            view_filters: List[Dict[str, Any]],
+            view_sorts: List[Dict[str, Any]],
+        ) -> None:
+            if not view_filters and not view_sorts:
+                return
             url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
             r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
             if not r_get.ok:
                 logger.warning(
-                    f"Failed to fetch database [{confluence_page_id}] before applying sorts to [{view_name}]: "
+                    f"Failed to fetch database [{confluence_page_id}] before applying filters/sorts to [{view_name}]: "
                     f"HTTP {r_get.status_code}"
                 )
                 return
             cur_v = r_get.json().get("version", {}).get("number", 1)
             metadata_lines = ["<metadata>"]
+            if view_filters:
+                filter_exprs = []
+                for f in view_filters:
+                    field = f["field"]
+                    op = f.get("operator", "=")
+                    val = f["value"]
+                    filter_exprs.append(f"['{field}' {op} '{val}']")
+                primary_field = view_filters[0]["field"]
+                combined_expr = ",".join(filter_exprs)
+                metadata_lines.append(f'add_filter,{view_name},{primary_field},"{combined_expr}"')
             for s in view_sorts:
                 field = s["field"]
                 direction = s.get("direction", "asc")
@@ -2570,10 +2587,14 @@ class ConfluenceImporter:
                 timeout=30,
             )
             if r_put.ok:
-                logger.info(f"Applied sorts {view_sorts} to existing view [{view_name}] on DB [{node.title}]")
+                logger.info(
+                    f"Applied filters/sorts to existing view [{view_name}] on DB [{node.title}] "
+                    f"({confluence_page_id}): filters={view_filters}, sorts={view_sorts}"
+                )
             else:
                 logger.warning(
-                    f"Failed to apply sorts to view [{view_name}] on DB [{node.title}]: HTTP {r_put.status_code}"
+                    f"Failed to apply filters/sorts to view [{view_name}] on DB [{node.title}]: "
+                    f"HTTP {r_put.status_code} - {r_put.text}"
                 )
 
         logger.info(f"Applying {len(views_config)} API view configs for [{node.title}]")
@@ -2592,7 +2613,7 @@ class ConfluenceImporter:
             )
 
             sorts: List[Dict[str, Any]] = []
-            for s in vc.get("sorts") or []:
+            for s in (vc.get("sorts") or v_cfg.get("sorts") or []):
                 if isinstance(s, dict) and s.get("property"):
                     f_name = prop_id_to_name.get(str(s["property"]), str(s["property"]))
                     if sanitize_fn:
@@ -2609,10 +2630,12 @@ class ConfluenceImporter:
                         if h_name and h_name not in hidden_fields:
                             hidden_fields.append(h_name)
 
-            if v_name in ("Untitled", "Default view") and v_type == "table" and not filters:
-                if sorts and "すべてのデータ" in existing_names:
-                    _apply_sorts_to_existing_view("すべてのデータ", sorts)
-                continue
+            if v_name in ("Untitled", "Default view") and v_type == "table":
+                if (filters or sorts) and "すべてのデータ" in existing_names:
+                    _apply_filters_sorts_to_existing_view("すべてのデータ", filters, sorts)
+                    continue
+                if not filters:
+                    continue
 
             if v_type == "board":
                 gb = v_cfg.get("group_by")
@@ -2644,7 +2667,14 @@ class ConfluenceImporter:
                     r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
                     if r_get.ok:
                         cur_v = r_get.json().get("version", {}).get("number", 1)
-                        b_csv = f"<metadata>\nadd_view,{board_view_name},board,{gb_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
+                        b_meta = ["<metadata>", f"add_view,{board_view_name},board,{gb_field}"]
+                        if filters:
+                            f_exprs = [f"['{f['field']}' {f.get('operator', '=')} '{f['value']}']" for f in filters]
+                            b_meta.append(f'add_filter,{board_view_name},{filters[0]["field"]},"{",".join(f_exprs)}"')
+                        for s in sorts:
+                            b_meta.append(f'add_sort,{board_view_name},{s["field"]},"[\'{s["field"]}\' {s.get("direction", "asc")}]"')
+                        b_meta.append("</metadata>")
+                        b_csv = "\n".join(b_meta + ["<data>", "operation_type,entry_index", "</data>"])
                         r_put = requests.put(
                             url_get,
                             json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
@@ -2654,7 +2684,10 @@ class ConfluenceImporter:
                         if r_put.ok:
                             existing_names.add(board_view_name)
                             existing_board_names.add(board_view_name)
-                            logger.info(f"Created API board view [{board_view_name}] on database [{node.title}]")
+                            logger.info(
+                                f"Created API board view [{board_view_name}] on database [{node.title}] "
+                                f"(filters={filters}, sorts={sorts})"
+                            )
                         else:
                             _record_view_warning(
                                 f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました: HTTP {r_put.status_code} - {r_put.text}"
@@ -2663,29 +2696,32 @@ class ConfluenceImporter:
                         _record_view_warning(
                             f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました (DB取得 HTTP {r_get.status_code})"
                         )
+                elif filters or sorts:
+                    _apply_filters_sorts_to_existing_view(board_view_name, filters, sorts)
                 continue
 
             if v_name in existing_names:
+                if filters or sorts:
+                    _apply_filters_sorts_to_existing_view(v_name, filters, sorts)
                 continue
 
             if v_type == "gallery":
-                if not has_gallery_view:
-                    created_g = self.client.create_database_view(
-                        confluence_page_id,
-                        view_name=v_name,
-                        layout="gallery",
-                        filters=filters or None,
-                        sorts=sorts or None,
-                        hidden_fields=hidden_fields or None,
-                        return_pending_on_put_ok=True,
+                created_g = self.client.create_database_view(
+                    confluence_page_id,
+                    view_name=v_name,
+                    layout="gallery",
+                    filters=filters or None,
+                    sorts=sorts or None,
+                    hidden_fields=hidden_fields or None,
+                    return_pending_on_put_ok=True,
+                )
+                if created_g:
+                    existing_names.add(v_name)
+                    has_gallery_view = True
+                else:
+                    _record_view_warning(
+                        f"DB [{node.title}] のギャラリービュー [{v_name}] 作成に失敗しました。"
                     )
-                    if created_g:
-                        existing_names.add(v_name)
-                        has_gallery_view = True
-                    else:
-                        _record_view_warning(
-                            f"DB [{node.title}] のギャラリービュー [{v_name}] 作成に失敗しました。"
-                        )
                 continue
 
             # Confluence Databases API は list / calendar / timeline 等に非対応のため table へフォールバック
@@ -5294,12 +5330,14 @@ class ConfluenceImporter:
                 extra_views_for_create: List[Dict[str, Any]] = []
                 for c_title in (getattr(node, "_consolidated_source_titles", None) or []):
                     extra_views_for_create.append({"name": c_title, "layout": "table"})
-                db_req_for_create = getattr(self, "_db_view_requirements", {}).get(node.id.replace("-", "").lower(), {})
-                if db_req_for_create.get("needs_gallery"):
-                    extra_views_for_create.append({"name": "ギャラリービュー", "layout": "gallery"})
-                for ev in (db_req_for_create.get("embedded_views") or []):
-                    if isinstance(ev, dict) and ev.get("name"):
-                        extra_views_for_create.append(ev)
+                has_api_views_cfg = bool(node.properties.get("views_config")) and not getattr(self.client, "_database_put_unsupported", False)
+                if not has_api_views_cfg:
+                    db_req_for_create = getattr(self, "_db_view_requirements", {}).get(node.id.replace("-", "").lower(), {})
+                    if db_req_for_create.get("needs_gallery"):
+                        extra_views_for_create.append({"name": "ギャラリービュー", "layout": "gallery"})
+                    for ev in (db_req_for_create.get("embedded_views") or []):
+                        if isinstance(ev, dict) and ev.get("name"):
+                            extra_views_for_create.append(ev)
 
                 dedup_extra_views: List[Dict[str, Any]] = []
                 seen_ev_names = {"すべてのデータ"}

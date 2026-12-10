@@ -1036,6 +1036,52 @@ class TestSmartDbViews(unittest.TestCase):
         put_csv = mock_put.call_args.kwargs["json"]["body"]["value"]
         self.assertIn("add_view,ステータス別ボード,board,ステータス", put_csv)
 
+    def test_existing_view_and_default_view_receive_filters_and_sorts_without_duplicate(self):
+        """既存ビュー(すべてのデータ等)やconfiguration配下のfilter/sortsでも重複作成せずadd_filter/add_sortを反映すること"""
+        db_node = PageNode(
+            id="db-existing-fs",
+            title="既存ビューDB",
+            node_type="database",
+            properties={"schema": {"ステータス": {"type": "select"}, "期日": {"type": "date"}}},
+        )
+        views_config = [
+            {
+                "name": "Untitled",
+                "type": "table",
+                "configuration": {
+                    "filter": {"property": "ステータス", "select": {"equals": "進行中"}},
+                    "sorts": [{"property": "期日", "direction": "ascending"}],
+                },
+            },
+            {
+                "name": "カスタム一覧",
+                "type": "table",
+                "filter": {"property": "ステータス", "select": {"equals": "未着手"}},
+                "sorts": [{"property": "期日", "direction": "descending"}],
+            },
+        ]
+        existing_views = [
+            {"id": "v-all", "name": "すべてのデータ", "type": "table"},
+            {"id": "v-custom", "name": "カスタム一覧", "type": "table"},
+        ]
+        importer = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", "TEST")
+        importer.client.create_database_view = MagicMock()
+
+        with (
+            patch("src.importer.requests.get", return_value=MagicMock(ok=True, json=lambda: {"version": {"number": 1}})),
+            patch("src.importer.requests.put", return_value=MagicMock(ok=True)) as mock_put,
+        ):
+            importer._apply_api_views_config("db-conf-fs", db_node, views_config, existing_views, ["ステータス"], [])
+
+        importer.client.create_database_view.assert_not_called()
+        self.assertEqual(mock_put.call_count, 2)
+        csv1 = mock_put.call_args_list[0].kwargs["json"]["body"]["value"]
+        csv2 = mock_put.call_args_list[1].kwargs["json"]["body"]["value"]
+        self.assertIn("add_filter,すべてのデータ,ステータス", csv1)
+        self.assertIn("add_sort,すべてのデータ,期日", csv1)
+        self.assertIn("add_filter,カスタム一覧,ステータス", csv2)
+        self.assertIn("add_sort,カスタム一覧,期日", csv2)
+
 
 if __name__ == "__main__":
     unittest.main()
