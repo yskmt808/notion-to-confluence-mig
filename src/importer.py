@@ -5439,7 +5439,7 @@ class ConfluenceImporter:
                     confluence_url = f"{self._web_base_url()}{webui}"
                     logger.info(
                         f"Created native Confluence Database: [{node.title}] "
-                        f"(Confluence ID: {confluence_page_id}, Notion ID: {node.id}, Parent: {parent_id})"
+                        f"(Confluence ID: {confluence_page_id}, Notion ID: {node.id}, Parent: {db_parent_id})"
                     )
                     if overflow_plain_csv:
                         safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
@@ -5449,7 +5449,7 @@ class ConfluenceImporter:
                         local_csv_path = os.path.join("reports", csv_filename)
                         with open(local_csv_path, "wb") as lf:
                             lf.write(csv_bytes)
-                        target_att_page_id = parent_id or agg_page_id
+                        target_att_page_id = wrapper_page_id or parent_id or agg_page_id
                         attached_ok = False
                         if target_att_page_id:
                             try:
@@ -5505,7 +5505,7 @@ class ConfluenceImporter:
                     created_as_fallback_page = True
                     logger.warning(
                         f"Created fallback Confluence page for database [{node.title}] "
-                        f"(Confluence Page ID: {confluence_page_id}, Notion ID: {node.id}, Parent: {parent_id})"
+                        f"(Confluence Page ID: {confluence_page_id}, Notion ID: {node.id}, Parent: {db_parent_id})"
                     )
 
             if skip_row_pages:
@@ -6097,8 +6097,20 @@ class ConfluenceImporter:
                 for c in children:
                     with self._lock:
                         info = self.migration_map.get(c.id)
-                    if info and info.get("confluence_id"):
-                        valid_cids.append(str(info["confluence_id"]))
+                        wrapper_info = self.migration_map.get(f"{c.id}__wrapper")
+                    target_cid = None
+                    if wrapper_info and wrapper_info.get("confluence_id"):
+                        target_cid = wrapper_info.get("confluence_id")
+                    elif info and info.get("wrapper_page_id"):
+                        target_cid = info.get("wrapper_page_id")
+                    elif self.checkpoint:
+                        cp_wrap = self.checkpoint.get_node_info(f"{c.id}__wrapper")
+                        if cp_wrap and cp_wrap.get("confluence_id"):
+                            target_cid = cp_wrap.get("confluence_id")
+                    if not target_cid and info and info.get("confluence_id"):
+                        target_cid = info.get("confluence_id")
+                    if target_cid:
+                        valid_cids.append(str(target_cid))
 
                 if len(valid_cids) > 1:
                     if self.dashboard and threading.current_thread() is threading.main_thread():

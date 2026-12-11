@@ -1350,6 +1350,328 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
             self.assertNotEqual(r["status"], "FAIL", f"Unexpected FAIL: {r}")
             self.assertEqual(r["issues"], [])
 
+    def test_aggregated_child_page_nested_db_placed_under_wrapper_page(self):
+        """aggregate方式の集約ページの子ページ配下にあるDB（ヘッダメタデータあり）がDBラッパーページ配下に作成・検証されること。"""
+        from src.verifier import MigrationVerifier
+
+        child_db = PageNode(
+            id="db-child-0000-0000-0000-000000000002",
+            title="ChildMetaDB",
+            node_type="database",
+            icon="📊",
+            properties={
+                "schema": {"Name": {"type": "title"}},
+                "_db_has_explicit_icon": True,
+                "_db_description": "子DBの説明",
+            },
+            children=[
+                PageNode(
+                    id="row-child-0000-0000-0000-000000000001",
+                    title="ChildRow",
+                    node_type="database_row",
+                    properties={"Name": {"type": "title", "value": "ChildRow"}},
+                )
+            ],
+        )
+        child_page = PageNode(
+            id="page-sub-0000-0000-0000-000000000001",
+            title="RowChildPage",
+            node_type="page",
+            blocks=[{"type": "paragraph", "text": "Subpage body"}],
+            children=[child_db],
+        )
+        parent_row = PageNode(
+            id="row-parent-0000-0000-0000-000000000001",
+            title="ParentRow",
+            node_type="database_row",
+            properties={"Name": {"type": "title", "value": "ParentRow"}},
+            blocks=[{"type": "paragraph", "text": "Parent row body"}],
+            children=[child_page],
+        )
+        parent_db = PageNode(
+            id="db-parent-0000-0000-0000-000000000001",
+            title="ParentAggDB",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}}},
+            children=[parent_row],
+        )
+
+        created_pages = {}
+        created_dbs = {}
+        seq = {"n": 100}
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            seq["n"] += 1
+            pid = f"page-{seq['n']}"
+            created_pages[pid] = {"id": pid, "title": title, "parent_id": parent_id, "body": body}
+            return {"id": pid, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}}
+
+        def fake_update_page(page_id, space_key, title, body, current_version, parent_id=None):
+            if page_id in created_pages:
+                created_pages[page_id]["title"] = title
+                created_pages[page_id]["body"] = body
+                if parent_id is not None:
+                    created_pages[page_id]["parent_id"] = parent_id
+            return {"id": page_id, "_links": {"webui": f"/spaces/{space_key}/pages/{page_id}"}}
+
+        def fake_create_database(space_id, title, parent_id=None, csv_body=""):
+            seq["n"] += 1
+            did = f"db-{seq['n']}"
+            created_dbs[did] = {"id": did, "title": title, "parent_id": parent_id}
+            return {"id": did, "_links": {"webui": f"/spaces/TEST/database/{did}"}}
+
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.web_url = "https://example.atlassian.net/wiki"
+            cli.base_url = "https://example.atlassian.net/wiki"
+            cli.get_space_id.return_value = "sp-1"
+            cli.get_page_by_title.return_value = None
+            cli.get_database_by_title.return_value = None
+            cli.get_database_entries.return_value = []
+            cli.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+            cli.create_page.side_effect = fake_create_page
+            cli.update_page.side_effect = fake_update_page
+            cli.create_database.side_effect = fake_create_database
+            cli.get_page_by_id.side_effect = lambda pid, expand=None: (
+                {"id": pid, "version": {"number": 1}} if pid in created_pages else None
+            )
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u@example.com",
+                token="tok",
+                space_key="TEST",
+            )
+            res_map = imp.import_tree(parent_db, parent_id="root-1", overwrite=True)
+
+        child_db_id = res_map[child_db.id]["confluence_id"]
+        child_wrapper_id = res_map[child_db.id]["wrapper_page_id"]
+        child_page_id = res_map[child_page.id]["confluence_id"]
+        agg_detail_id = res_map[parent_db.id]["aggregated_detail_page_id"]
+
+        # 集約ページの子ページは集約詳細ページ配下、ラッパーページはその子ページ配下、子DBはラッパーページ配下
+        self.assertEqual(created_pages[child_page_id]["parent_id"], agg_detail_id)
+        self.assertEqual(created_pages[child_wrapper_id]["parent_id"], child_page_id)
+        self.assertEqual(created_dbs[child_db_id]["parent_id"], child_wrapper_id)
+
+        # Step 3 検証でも同一マップで PASS すること
+        page_id_map = {nid: info["confluence_id"] for nid, info in res_map.items() if info.get("confluence_id")}
+        v_cli = MagicMock()
+        v_cli.base_url = "https://example.atlassian.net/wiki"
+        v_cli.get_page_by_id.side_effect = lambda pid, expand=None: {
+            "id": pid,
+            "title": created_pages[pid]["title"],
+            "ancestors": [{"id": created_pages[pid]["parent_id"]}],
+            "body": {"storage": {"value": "<p>ok</p>"}, "view": {"value": "<p>ok</p>"}},
+        }
+        v_cli.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+
+        def fake_req_get(url, auth=None, timeout=None):
+            for did, dinfo in created_dbs.items():
+                if url.endswith(f"/api/v2/databases/{did}"):
+                    return MagicMock(
+                        ok=True,
+                        status_code=200,
+                        json=lambda di=dinfo: {"id": di["id"], "title": di["title"], "parentId": di["parent_id"]},
+                    )
+            return MagicMock(ok=False, status_code=404)
+
+        verifier = MigrationVerifier(v_cli)
+        with patch("src.verifier.requests.get", side_effect=fake_req_get):
+            results = verifier.verify_tree(parent_db, page_id_map, expected_parent_id="root-1")
+
+        self.assertTrue(len(results) >= 4)
+        for r in results:
+            self.assertNotEqual(r["status"], "FAIL", f"Unexpected FAIL: {r}")
+            self.assertEqual(r["issues"], [])
+
+    def test_sibling_reorder_uses_db_wrapper_page_instead_of_db_id(self):
+        """兄弟ノード並び替え時に、DB本体IDではなくDBラッパーページIDを対象にして親階層を破壊しないこと。"""
+        sib1 = PageNode(
+            id="page-sib-1",
+            title="Sibling1",
+            node_type="page",
+            blocks=[{"type": "paragraph", "text": "s1"}],
+            children=[],
+        )
+        child_db = PageNode(
+            id="db-wrapped-sib",
+            title="WrappedSiblingDB",
+            node_type="database",
+            icon="📌",
+            properties={
+                "schema": {"Name": {"type": "title"}},
+                "_db_has_explicit_icon": True,
+            },
+            children=[
+                PageNode(
+                    id="row-w-1",
+                    title="WRow1",
+                    node_type="database_row",
+                    properties={"Name": {"type": "title", "value": "WRow1"}},
+                )
+            ],
+        )
+        sib2 = PageNode(
+            id="page-sib-2",
+            title="Sibling2",
+            node_type="page",
+            blocks=[{"type": "paragraph", "text": "s2"}],
+            children=[],
+        )
+        parent_page = PageNode(
+            id="page-parent-reorder",
+            title="ParentForReorder",
+            node_type="page",
+            blocks=[{"type": "paragraph", "text": "p"}],
+            children=[sib1, child_db, sib2],
+        )
+
+        seq = {"n": 200}
+        move_calls = []
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            seq["n"] += 1
+            pid = f"p-{seq['n']}"
+            return {"id": pid, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}}
+
+        def fake_create_database(space_id, title, parent_id=None, csv_body=""):
+            seq["n"] += 1
+            did = f"d-{seq['n']}"
+            return {"id": did, "_links": {"webui": f"/spaces/TEST/database/{did}"}}
+
+        def fake_move_page_position(page_id, position, target_id):
+            move_calls.append((page_id, position, target_id))
+            return True
+
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.web_url = "https://example.atlassian.net/wiki"
+            cli.base_url = "https://example.atlassian.net/wiki"
+            cli.get_space_id.return_value = "sp-1"
+            cli.get_page_by_title.return_value = None
+            cli.get_database_by_title.return_value = None
+            cli.get_database_entries.return_value = []
+            cli.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+            cli.create_page.side_effect = fake_create_page
+            cli.create_database.side_effect = fake_create_database
+            cli.get_page_by_id.return_value = {"id": "dummy", "version": {"number": 1}}
+            cli.update_page.return_value = {"id": "dummy", "_links": {"webui": "/spaces/TEST/pages/dummy"}}
+            cli.move_page_position.side_effect = fake_move_page_position
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u@example.com",
+                token="tok",
+                space_key="TEST",
+            )
+            res_map = imp.import_tree(parent_page, parent_id="root-1", overwrite=True)
+
+        sib1_cid = res_map[sib1.id]["confluence_id"]
+        sib2_cid = res_map[sib2.id]["confluence_id"]
+        wrap_cid = res_map[child_db.id]["wrapper_page_id"]
+        db_cid = res_map[child_db.id]["confluence_id"]
+
+        self.assertEqual(
+            move_calls,
+            [
+                (wrap_cid, "after", sib1_cid),
+                (sib2_cid, "after", wrap_cid),
+            ],
+        )
+        for pid, _, tid in move_calls:
+            self.assertNotEqual(pid, db_cid)
+            self.assertNotEqual(tid, db_cid)
+
+    def test_large_db_overflow_csv_attached_to_wrapper_page_when_present(self):
+        """カバーページ(DBラッパーページ)がある場合、大規模DBの分割CSVは親ページではなくラッパーページに添付・追記されること。"""
+        rows = [
+            PageNode(
+                id=f"row-ovf-{i}",
+                title=f"Row {i}",
+                node_type="database_row",
+                properties={"Name": {"type": "title", "value": f"Row {i}"}},
+            )
+            for i in range(1, 502)
+        ]
+        db_node = PageNode(
+            id="db-large-wrap-1",
+            title="LargeMetaDB",
+            node_type="database",
+            icon="📦",
+            properties={
+                "schema": {"Name": {"type": "title"}},
+                "_db_has_explicit_icon": True,
+                "_db_description": "大規模DB",
+            },
+            children=rows,
+        )
+
+        page_bodies = {}
+        upload_calls = []
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            pid = "wrap-large-1"
+            page_bodies[pid] = {"title": title, "body": body, "version": 1, "parent_id": parent_id}
+            return {"id": pid, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}}
+
+        def fake_get_page_by_id(page_id, expand=None):
+            if page_id in page_bodies:
+                p = page_bodies[page_id]
+                return {
+                    "id": page_id,
+                    "title": p["title"],
+                    "version": {"number": p["version"]},
+                    "body": {"storage": {"value": p["body"]}},
+                    "space": {"key": "TEST"},
+                }
+            return None
+
+        def fake_update_page(page_id, space_key, title, body, current_version, parent_id=None):
+            page_bodies[page_id] = {
+                "title": title,
+                "body": body,
+                "version": current_version + 1,
+                "parent_id": parent_id,
+            }
+            return {"id": page_id, "_links": {"webui": f"/spaces/{space_key}/pages/{page_id}"}}
+
+        def fake_upload_attachment(page_id, filename, data_bytes, mime_type="application/octet-stream"):
+            upload_calls.append((page_id, filename, mime_type))
+            return {"id": "att-csv-1"}
+
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.web_url = "https://example.atlassian.net/wiki"
+            cli.base_url = "https://example.atlassian.net/wiki"
+            cli.get_space_id.return_value = "sp-1"
+            cli.get_page_by_title.return_value = None
+            cli.get_database_by_title.return_value = None
+            cli.get_database_entries.return_value = []
+            cli.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+            cli.create_page.side_effect = fake_create_page
+            cli.get_page_by_id.side_effect = fake_get_page_by_id
+            cli.update_page.side_effect = fake_update_page
+            cli.upload_attachment.side_effect = fake_upload_attachment
+            cli.create_database.return_value = {
+                "id": "db-large-1",
+                "_links": {"webui": "/spaces/TEST/database/db-large-1"},
+            }
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u@example.com",
+                token="tok",
+                space_key="TEST",
+            )
+            imp.import_tree(db_node, parent_id="root-parent-99", overwrite=True)
+
+        self.assertEqual(len(upload_calls), 1)
+        self.assertEqual(upload_calls[0][0], "wrap-large-1")
+        self.assertIn("LargeMetaDB (DB)_webui_import_remaining_1rows.csv", upload_calls[0][1])
+        self.assertIn("LargeMetaDB (DB)_webui_import_remaining_1rows.csv", page_bodies["wrap-large-1"]["body"])
+        self.assertIn("native-embed:database", page_bodies["wrap-large-1"]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()
