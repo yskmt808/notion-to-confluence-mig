@@ -5044,14 +5044,15 @@ class ConfluenceImporter:
                     node._aggregated_mode = True
                     self._register_skipped_db_rows(node, confluence_url, skip_only_bodyless=True)
                     body_children = []
-                    nested_children = []
+                    nested_children_by_row: List[Tuple[PageNode, List[PageNode]]] = []
                     for c in (node.children or []):
                         if self.is_empty_database_row(c):
                             continue
                         agg_subs, rem_subs = self._prepare_row_subpage_aggregation(c)
                         if database_row_has_substantive_body(c) or agg_subs:
                             body_children.append(c)
-                        nested_children.extend(rem_subs)
+                        if rem_subs:
+                            nested_children_by_row.append((c, rem_subs))
                     agg_pages_meta = self._provision_aggregated_detail_pages(
                         db_node=node,
                         body_children=body_children,
@@ -5065,14 +5066,27 @@ class ConfluenceImporter:
                         self.migration_map[node.id]["aggregated_detail_page_title"] = first_agg["title"]
                         self.migration_map[node.id]["aggregated_detail_page_url"] = first_agg["url"]
                         self.migration_map[node.id]["aggregated_detail_pages"] = agg_pages_meta
-                        if nested_children:
-                            self._import_children_concurrently(
-                                parent_node=node,
-                                children=nested_children,
-                                parent_id=first_agg["confluence_id"],
-                                overwrite=overwrite,
-                                allow_sub_parallel=allow_sub_parallel,
-                            )
+                        row_to_agg_page_id: Dict[str, str] = {}
+                        for pm in agg_pages_meta:
+                            pm_cid = str(pm.get("confluence_id") or "")
+                            for rid in (pm.get("row_ids") or []):
+                                if pm_cid:
+                                    row_to_agg_page_id[rid] = pm_cid
+                        if nested_children_by_row:
+                            grouped_nested: Dict[Optional[str], List[PageNode]] = {}
+                            for row_c, rem_subs in nested_children_by_row:
+                                target_pid = row_to_agg_page_id.get(row_c.id) or first_agg["confluence_id"]
+                                if row_to_agg_page_id.get(row_c.id):
+                                    setattr(row_c, "_aggregated_detail_page_id", row_to_agg_page_id[row_c.id])
+                                grouped_nested.setdefault(target_pid, []).extend(rem_subs)
+                            for target_pid, group_children in grouped_nested.items():
+                                self._import_children_concurrently(
+                                    parent_node=node,
+                                    children=group_children,
+                                    parent_id=target_pid,
+                                    overwrite=overwrite,
+                                    allow_sub_parallel=allow_sub_parallel,
+                                )
                 elif node.children:
                     self._import_children_concurrently(
                         parent_node=node,
@@ -5756,9 +5770,7 @@ class ConfluenceImporter:
                 if db_desc:
                     desc_html = "<p>" + "<br/>".join(html.escape(ln) for ln in db_desc.splitlines()) + "</p>"
                     wrapper_parts.append(desc_html)
-                wrapper_parts.append(
-                    f'<p><a href="{html.escape(confluence_url)}" data-card-appearance="embed">{html.escape(confluence_url)}</a></p>'
-                )
+                wrapper_parts.append(self.converter.generate_database_view_embed(confluence_url))
                 latest_w = self.client.get_page_by_id(wrapper_page_id, expand="version")
                 cur_w_ver = latest_w.get("version", {}).get("number", 1) if latest_w else 1
                 self.client.update_page(

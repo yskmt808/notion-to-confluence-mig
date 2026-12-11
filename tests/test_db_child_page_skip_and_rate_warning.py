@@ -1283,13 +1283,72 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
             self.assertEqual(cli.create_database.call_args.kwargs["parent_id"], "wrap-100")
             self.assertEqual(cli.create_database.call_args.kwargs["title"], "MetaDB (DB)")
 
-            # ラッパーページ本文に説明文とDB埋め込みリンクが含まれる
+            # ラッパーページ本文に説明文と標準DB埋め込みマクロ(native-embed:database)が含まれる
             cli.update_page.assert_called()
             updated_body = cli.update_page.call_args.kwargs["body"]
             self.assertIn("DBの説明文", updated_body)
-            self.assertIn('data-card-appearance="embed"', updated_body)
+            self.assertIn('ac:name="native-embed:database"', updated_body)
             self.assertIn("/spaces/TEST/database/db-200", updated_body)
             self.assertEqual(res_map[db_node.id]["wrapper_page_id"], "wrap-100")
+
+    def test_step3_verifier_handles_db_wrapper_and_aggregated_nested_db(self):
+        """Step 3検証でDBラッパーページ配下のDB親判定、およびaggregate方式DB行配下のネストDBの親判定がPASSすること。"""
+        from src.verifier import MigrationVerifier
+
+        nested_db = PageNode(
+            id="db-nested-1",
+            title="NestedDB",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}}},
+            children=[],
+        )
+        row1 = PageNode(
+            id="row-1",
+            title="Row 1",
+            node_type="database_row",
+            properties={"Name": {"type": "title", "value": "Row 1"}},
+            children=[nested_db],
+        )
+        parent_db = PageNode(
+            id="db-parent-1",
+            title="ParentDB",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}}},
+            children=[row1],
+        )
+        page_id_map = {
+            "db-parent-1__wrapper": "wrap-100",
+            "db-parent-1": "db-200",
+            "db-parent-1__details__1": "det-301",
+            "db-parent-1__details__2": "det-302",
+            "db-nested-1": "db-400",
+        }
+
+        cli = MagicMock()
+        cli.base_url = "https://example.atlassian.net/wiki"
+        cli.get_page_by_id.return_value = {
+            "id": "wrap-100",
+            "title": "ParentDB",
+            "ancestors": [{"id": "root-1"}],
+            "body": {"storage": {"value": "<p>desc</p>"}, "view": {"value": "<p>desc</p>"}},
+        }
+        cli.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+
+        def fake_req_get(url, auth=None, timeout=None):
+            if url.endswith("/api/v2/databases/db-200"):
+                return MagicMock(ok=True, status_code=200, json=lambda: {"id": "db-200", "title": "ParentDB (DB)", "parentId": "wrap-100"})
+            if url.endswith("/api/v2/databases/db-400"):
+                return MagicMock(ok=True, status_code=200, json=lambda: {"id": "db-400", "title": "NestedDB", "parentId": "det-302"})
+            return MagicMock(ok=False, status_code=404)
+
+        verifier = MigrationVerifier(cli)
+        with patch("src.verifier.requests.get", side_effect=fake_req_get):
+            results = verifier.verify_tree(parent_db, page_id_map, expected_parent_id="root-1")
+
+        self.assertEqual(len(results), 3)
+        for r in results:
+            self.assertNotEqual(r["status"], "FAIL", f"Unexpected FAIL: {r}")
+            self.assertEqual(r["issues"], [])
 
 
 if __name__ == "__main__":
