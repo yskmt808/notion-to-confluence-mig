@@ -1648,6 +1648,8 @@ class ConfluenceImporter:
         self.timezone = resolve_timezone(timezone)
         self._lock = threading.RLock()
         self._slot_lock = threading.Lock()
+        self._defer_db_view_provisioning: bool = False
+        self._pending_db_view_tasks: List[Dict[str, Any]] = []
         self._available_parallel_slots = self.page_workers
         self._parent_locks: Dict[str, threading.Lock] = {}
         self._reserved_titles: Set[str] = set()
@@ -2878,6 +2880,9 @@ class ConfluenceImporter:
             self.dashboard.start(total_nodes)
             self.dashboard.set_main_task(f"Pass 1: 事前マッピング・タイトル初期化中...")
 
+        self._defer_db_view_provisioning = True
+        with self._lock:
+            self._pending_db_view_tasks = []
         try:
             if getattr(root_node, "_is_virtual_container", False):
                 for sub_root in root_node.children:
@@ -2891,6 +2896,9 @@ class ConfluenceImporter:
                     self.dashboard.set_main_task(f"Pass 1: ルートノード移行中 [{root_node.title}]")
                 self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True)
 
+            self._defer_db_view_provisioning = False
+            resolved_db_view_ids = self._flush_pending_database_views()
+
             # Pass 2: 全ページのリンク解決と更新 (データベースビュー・相互リンクの完全同期)
             logger.info("Executing Pass 2: Resolving embedded database views, pending row views and cross-page links...")
             if self.dashboard:
@@ -2901,18 +2909,35 @@ class ConfluenceImporter:
             # Pass 2 直前にも未解決参照を再度動的解決
             self._resolve_external_and_remote_references(root_node)
 
-            # 2. データベースの最新ビュー一覧を再取得して確実に migration_map を補完
+            # 2. データベースの最新ビュー一覧を再取得して確実に migration_map を補完（遅延一括取得済みのDBはスキップ）
             with self._lock:
-                db_items = [(nid, ninfo) for nid, ninfo in list(self.migration_map.items()) if ninfo.get("node_type") == "database"]
-            for i, (nid, ninfo) in enumerate(db_items, 1):
-                db_conf_id = ninfo["confluence_id"]
+                db_items = [
+                    (nid, ninfo)
+                    for nid, ninfo in list(self.migration_map.items())
+                    if ninfo.get("node_type") == "database" and nid not in resolved_db_view_ids
+                ]
+            if db_items:
                 if self.dashboard:
-                    self.dashboard.set_main_task(f"Pass 2: データベース最新ビュー再取得中 ({i}/{len(db_items)}: [{ninfo['title']}])")
-                views = self.client.get_database_views(db_conf_id)
-                if views:
-                    ninfo["views"] = {v["name"]: v["id"] for v in views if v.get("name") and v.get("id")}
-                    ninfo["views_info"] = views
-                    logger.info(f"Refreshed views for database [{ninfo['title']}]: {list(ninfo['views'].keys())}")
+                    self.dashboard.set_main_task(f"Pass 2: データベース最新ビュー再取得中 ({len(db_items)} 件)")
+                def _refresh_one_db_views(item: Tuple[str, Dict[str, Any]]) -> None:
+                    nid, ninfo = item
+                    db_conf_id = ninfo["confluence_id"]
+                    views = self.client.get_database_views(db_conf_id)
+                    if views:
+                        with self._lock:
+                            ninfo["views"] = {v["name"]: v["id"] for v in views if v.get("name") and v.get("id")}
+                            ninfo["views_info"] = views
+                        logger.info(f"Refreshed views for database [{ninfo['title']}]: {list(ninfo['views'].keys())}")
+
+                refresh_workers = min(self.page_workers, len(db_items))
+                if refresh_workers > 1:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=refresh_workers) as executor:
+                        futs = [executor.submit(_refresh_one_db_views, it) for it in db_items]
+                        for fut in concurrent.futures.as_completed(futs):
+                            fut.result()
+                else:
+                    for it in db_items:
+                        _refresh_one_db_views(it)
 
             self._populate_consolidated_aliases(root_node)
             self.converter.migration_map = self.migration_map
@@ -2945,6 +2970,8 @@ class ConfluenceImporter:
                 except Exception:
                     pass
             raise
+        finally:
+            self._defer_db_view_provisioning = False
 
     def get_unresolved_references(self) -> List[Dict[str, Any]]:
         """今回実行中に未解決マークとして出力された参照リスト（source_confluence_id 付与済み）を返す。"""
@@ -3680,6 +3707,455 @@ class ConfluenceImporter:
         if self.dashboard:
             self.dashboard.record_pass1_done(node.title, node_type="page")
         return confluence_page_id
+
+    def _recreate_database_on_413(
+        self,
+        node: PageNode,
+        confluence_page_id: str,
+        recreate_ctx: Dict[str, Any],
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """get_database_views が HTTP 413 を返した際、投入行数を半減させてDBを再作成し 413 解消を試みる。"""
+        csv_body = recreate_ctx.get("csv_body") or ""
+        cur_rows = int(recreate_ctx.get("created_rows") or 0)
+        if not csv_body or cur_rows <= 1:
+            return confluence_page_id, []
+
+        space_id = self.client.get_space_id(self.space_key)
+        if not space_id:
+            return confluence_page_id, []
+
+        cur_db_id = confluence_page_id
+        orig_db_url = recreate_ctx.get("old_db_url") or ""
+        db_parent_id = recreate_ctx.get("db_parent_id")
+        parent_id = recreate_ctx.get("parent_id")
+        agg_page_id = recreate_ctx.get("agg_page_id")
+        wrapper_page_id = recreate_ctx.get("wrapper_page_id")
+        wrapper_title = recreate_ctx.get("wrapper_title")
+        db_desc = recreate_ctx.get("db_desc") or ""
+        single_props = recreate_ctx.get("single_props") or []
+        multi_props = recreate_ctx.get("multi_props") or []
+        skip_row_pages = bool(recreate_ctx.get("skip_row_pages"))
+        is_aggregated_mode = bool(recreate_ctx.get("is_aggregated_mode"))
+
+        latest_views: List[Dict[str, Any]] = []
+        new_overflow_csv = ""
+        total_data_rows = int(recreate_ctx.get("total_rows") or cur_rows)
+        new_created_rows = cur_rows
+        new_db_url = orig_db_url
+        individual_children: List[PageNode] = []
+        if not is_aggregated_mode and not skip_row_pages:
+            with self._lock:
+                individual_children = [
+                    c for c in (node.children or [])
+                    if c.id in self.migration_map and not self.is_empty_database_row(c)
+                ]
+            if individual_children and db_parent_id:
+                for c in individual_children:
+                    c.entry_id = None
+                self._reparent_pending_children_concurrently(individual_children, orig_db_url, db_parent_id)
+
+        for attempt in range(1, 4):
+            next_rows = max(1, cur_rows // 2)
+            if next_rows >= cur_rows:
+                break
+            new_create_csv, new_overflow_csv, total_data_rows = _split_database_csv_for_row_limit(
+                csv_body,
+                max_rows=next_rows,
+                max_cells=0,
+            )
+            remaining_rows = max(0, len(new_overflow_csv.splitlines()) - 1) if new_overflow_csv else 0
+            new_created_rows = max(0, total_data_rows - remaining_rows)
+            logger.warning(
+                f"HTTP 413 detected on get_database_views for [{node.title}] (ID: {cur_db_id}, rows={cur_rows}). "
+                f"Deleting and recreating DB with reduced rows={new_created_rows} (attempt {attempt}/3)..."
+            )
+            try:
+                self.client.delete_database(cur_db_id)
+            except Exception as del_err:
+                logger.warning(f"Failed to delete oversized DB {cur_db_id} during 413 recovery: {del_err}")
+
+            with self._get_parent_lock(db_parent_id):
+                db_res = self.client.create_database(
+                    space_id=space_id,
+                    title=node.title,
+                    parent_id=db_parent_id,
+                    csv_body=new_create_csv,
+                )
+            cur_db_id = str(db_res["id"])
+            webui = db_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/database/{cur_db_id}")
+            new_db_url = f"{self._web_base_url()}{webui}"
+            self._apply_root_private_restriction(node, cur_db_id)
+            if single_props or multi_props:
+                self.client.update_database_field_options(
+                    cur_db_id,
+                    single_select_fields=single_props,
+                    multi_select_fields=multi_props,
+                )
+            latest_views = self.client.get_database_views(cur_db_id)
+            err_status = (getattr(self.client, "_last_views_error_status", None) or {}).get(cur_db_id)
+            cur_rows = new_created_rows
+            if err_status != 413:
+                break
+
+        # 分割CSV・ラッパーページ・migration_map・checkpointを新DBに合わせて更新
+        if new_overflow_csv:
+            remaining_rows = max(0, len(new_overflow_csv.splitlines()) - 1)
+            safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
+            csv_filename = f"{safe_db_name}_webui_import_remaining_{remaining_rows}rows.csv"
+            csv_bytes = new_overflow_csv.encode("utf-8")
+            os.makedirs("reports", exist_ok=True)
+            local_csv_path = os.path.join("reports", csv_filename)
+            with open(local_csv_path, "wb") as lf:
+                lf.write(csv_bytes)
+            target_att_page_id = wrapper_page_id or parent_id or agg_page_id
+            attached_ok = False
+            if target_att_page_id:
+                try:
+                    att_res = self.client.upload_attachment(
+                        target_att_page_id,
+                        csv_filename,
+                        csv_bytes,
+                        mime_type="text/csv",
+                    )
+                    attached_ok = bool(att_res)
+                except Exception as att_err:
+                    logger.warning(f"Failed to attach 413-recovered CSV [{csv_filename}] to page {target_att_page_id}: {att_err}")
+            if attached_ok and target_att_page_id:
+                with self._lock:
+                    existing_notices = self._pending_db_csv_notices.get(str(target_att_page_id), [])
+                    existing_notices = [n for n in existing_notices if n.get("db_title") != node.title]
+                    existing_notices.append({
+                        "db_title": node.title,
+                        "filename": csv_filename,
+                        "rows": total_data_rows,
+                        "created_rows": new_created_rows,
+                        "remaining_rows": remaining_rows,
+                        "max_cells": 0,
+                    })
+                    self._pending_db_csv_notices[str(target_att_page_id)] = existing_notices
+
+        if wrapper_page_id and wrapper_title and new_db_url != orig_db_url:
+            wrapper_parts: List[str] = []
+            if db_desc:
+                wrapper_parts.append("<p>" + "<br/>".join(html.escape(ln) for ln in db_desc.splitlines()) + "</p>")
+            wrapper_parts.append(self.converter.generate_database_view_embed(new_db_url))
+            latest_w = self.client.get_page_by_id(wrapper_page_id, expand="version")
+            cur_w_ver = latest_w.get("version", {}).get("number", 1) if latest_w else 1
+            self.client.update_page(
+                page_id=wrapper_page_id,
+                space_key=self.space_key,
+                title=wrapper_title,
+                body="".join(wrapper_parts),
+                current_version=cur_w_ver,
+                parent_id=parent_id,
+            )
+
+        with self._lock:
+            entry = self.migration_map.get(node.id)
+            if entry:
+                entry["confluence_id"] = cur_db_id
+                entry["url"] = new_db_url
+                if not is_aggregated_mode and not skip_row_pages:
+                    # individualモードの子ページは新DB配下への再配置・再解決対象にする
+                    pending_ids = list(entry.get("pending_row_views") or [])
+                    for child in (node.children or []):
+                        if child.id in self.migration_map and child.id not in pending_ids:
+                            pending_ids.append(child.id)
+                    entry["pending_row_views"] = pending_ids
+            if individual_children:
+                for c in individual_children:
+                    c.parent_db_url = new_db_url
+                    c.entry_id = None
+                self._reparent_pending_children_concurrently(individual_children, new_db_url, cur_db_id)
+            if orig_db_url and new_db_url != orig_db_url:
+                for mid, minfo in list(self.migration_map.items()):
+                    if mid != node.id and minfo.get("url") == orig_db_url:
+                        minfo["url"] = new_db_url
+                        if minfo.get("confluence_id") == confluence_page_id:
+                            minfo["confluence_id"] = cur_db_id
+            if self.checkpoint and entry:
+                self.checkpoint.record_pass1(
+                    node_id=node.id,
+                    confluence_id=cur_db_id,
+                    title=entry.get("title") or node.title,
+                    url=new_db_url,
+                    node_type=entry.get("node_type") or "database",
+                    views=entry.get("views") or {},
+                    views_info=entry.get("views_info") or [],
+                    pending_row_views=entry.get("pending_row_views") or [],
+                )
+
+        if self.telemetry:
+            status_note = "resolved" if err_status != 413 else "still returning HTTP 413 after max shrink retries"
+            self.telemetry.record_warning(
+                f"[Step 2] Database [{node.title}] exceeded 1MB (HTTP 413 on /views); "
+                f"deleted old DB ({confluence_page_id}) and recreated with {new_created_rows}/{total_data_rows} rows "
+                f"(New ID: {cur_db_id}, URL: {new_db_url}, status: {status_note})."
+            )
+        return cur_db_id, latest_views
+
+    def _provision_database_views_for_node(
+        self,
+        node: PageNode,
+        confluence_page_id: str,
+        overflow_extra_views: List[Dict[str, Any]],
+        single_props: List[str],
+        multi_props: List[str],
+        recreate_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, Dict[str, str], List[Dict[str, Any]]]:
+        """DBの追加ビュー作成と最新ビュー一覧(view_id_map, views_info_list)の取得を行う。"""
+        view_id_map: Dict[str, str] = {}
+        views_info_list: List[Dict[str, Any]] = []
+        try:
+            if getattr(self.client, "_database_put_unsupported", False) is True:
+                logger.info(
+                    f"Skipping post-create view provisioning/refresh for [{node.title}] "
+                    f"(PUT /api/v2/databases/{{id}} unsupported on current token; using views created at POST time)."
+                )
+                return confluence_page_id, view_id_map, views_info_list
+            if self.dashboard:
+                self.dashboard.set_worker_busy(f"{node.title} (ビュー確認)", node_type="db_view")
+            existing_views = self.client.get_database_views(confluence_page_id)
+            err_status = (getattr(self.client, "_last_views_error_status", None) or {}).get(confluence_page_id)
+            if err_status == 413 and recreate_ctx:
+                confluence_page_id, existing_views = self._recreate_database_on_413(
+                    node=node,
+                    confluence_page_id=confluence_page_id,
+                    recreate_ctx=recreate_ctx,
+                )
+                err_after = (getattr(self.client, "_last_views_error_status", None) or {}).get(confluence_page_id)
+                if err_after == 413:
+                    return confluence_page_id, view_id_map, views_info_list
+            existing_board_names = {v.get("name") for v in existing_views if v.get("type") == "board"}
+            has_gallery_view = any(v.get("type") == "gallery" or "ギャラリー" in v.get("name", "") for v in existing_views)
+            views_modified = False
+
+            if overflow_extra_views:
+                existing_view_names = {(v.get("name") or "").strip() for v in existing_views if v.get("name")}
+                for ov in overflow_extra_views:
+                    ov_name = str(ov.get("name") or "").strip()
+                    if not ov_name or ov_name in existing_view_names:
+                        continue
+                    ov_layout = str(ov.get("layout") or "table").strip().lower()
+                    if ov_layout not in ("table", "gallery", "card"):
+                        ov_layout = "table"
+                    ov_hidden = ov.get("hidden_fields") if isinstance(ov.get("hidden_fields"), list) else None
+                    if self.dashboard:
+                        self.dashboard.set_worker_busy(f"{node.title}: {ov_name}", node_type="db_view")
+                    self.client.create_database_view(
+                        confluence_page_id,
+                        view_name=ov_name,
+                        layout=ov_layout,
+                        hidden_fields=ov_hidden,
+                        return_pending_on_put_ok=True,
+                    )
+                    existing_view_names.add(ov_name)
+                    views_modified = True
+                    if ov_layout == "gallery" or "ギャラリー" in ov_name:
+                        has_gallery_view = True
+
+            confirmed_views = node.properties.get("confirmed_views")
+            if confirmed_views:
+                logger.info(f"Applying {len(confirmed_views)} confirmed views from worksheet for [{node.title}]")
+                for cv in confirmed_views:
+                    v_name = cv.get("name") or "Custom View"
+                    v_layout = cv.get("layout", "table")
+                    v_group = cv.get("group_by")
+                    if v_layout == "board" and v_group:
+                        if v_name not in existing_board_names:
+                            url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                            r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
+                            if r_get.ok:
+                                cur_v = r_get.json().get("version", {}).get("number", 1)
+                                b_csv = f"<metadata>\nadd_view,{v_name},board,{v_group}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
+                                requests.put(
+                                    url_get,
+                                    json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
+                                    auth=self.client._db_put_auth,
+                                    timeout=30,
+                                )
+                                views_modified = True
+                                logger.info(f"Created confirmed board view [{v_name}] on database [{node.title}]")
+                    elif v_layout == "gallery":
+                        if not has_gallery_view:
+                            self.client.create_database_view(confluence_page_id, view_name=v_name, layout="gallery")
+                            views_modified = True
+            elif node.properties.get("views_config"):
+                self._apply_api_views_config(
+                    confluence_page_id=confluence_page_id,
+                    node=node,
+                    views_config=node.properties["views_config"],
+                    existing_views=existing_views,
+                    single_props=single_props,
+                    multi_props=multi_props,
+                )
+                views_modified = True
+            else:
+                norm_db_id = node.id.replace("-", "").lower()
+                db_req = getattr(self, "_db_view_requirements", {}).get(norm_db_id, {})
+                STATUS_FIELD_NAMES = ("ステータス", "Status", "進捗", "状態", "優先度", "Priority")
+                primary_status_field = next((f for f in single_props if f in STATUS_FIELD_NAMES), None)
+                primary_status_vals = (
+                    self._extract_db_field_values(node, primary_status_field)
+                    if primary_status_field
+                    else []
+                )
+                is_smart_status = 2 <= len(primary_status_vals) <= 7
+
+                board_fields_to_create: List[str] = []
+                for bf in sorted(db_req.get("board_fields", set())):
+                    if bf in single_props and bf not in board_fields_to_create:
+                        board_fields_to_create.append(bf)
+                if db_req.get("needs_board") and not board_fields_to_create:
+                    fallback_bf = primary_status_field or (single_props[0] if single_props else None)
+                    if fallback_bf:
+                        board_fields_to_create.append(fallback_bf)
+                if is_smart_status and primary_status_field and primary_status_field not in board_fields_to_create:
+                    board_fields_to_create.append(primary_status_field)
+
+                for s_field in board_fields_to_create:
+                    board_view_name = f"{s_field}別ボード"
+                    if board_view_name in existing_board_names:
+                        logger.info(f"Board view [{board_view_name}] already exists on database [{node.title}], reusing it.")
+                        continue
+                    if self.dashboard:
+                        self.dashboard.set_worker_busy(f"{node.title}: {board_view_name}", node_type="db_view")
+
+                    url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                    r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
+                    if r_get.ok:
+                        cur_v = r_get.json().get("version", {}).get("number", 1)
+                        b_csv = f"<metadata>\nadd_view,{board_view_name},board,{s_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
+                        requests.put(
+                            url_get,
+                            json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
+                            auth=self.client._db_put_auth,
+                            timeout=30,
+                        )
+                        views_modified = True
+                        logger.info(f"Created board view [{board_view_name}] on database [{node.title}]")
+
+                if db_req.get("needs_gallery"):
+                    if not has_gallery_view:
+                        if self.dashboard:
+                            self.dashboard.set_worker_busy(f"{node.title}: ギャラリー", node_type="db_view")
+                        self.client.create_database_view(confluence_page_id, view_name="ギャラリービュー", layout="gallery")
+                        views_modified = True
+                    else:
+                        logger.info(f"Gallery view already exists on database [{node.title}], reusing it.")
+
+                filter_views_to_create: Dict[str, Set[str]] = {}
+                for gb_field in sorted(db_req.get("group_by_fields", set())):
+                    vals = self._extract_db_field_values(node, gb_field)
+                    if vals:
+                        filter_views_to_create.setdefault(gb_field, set()).update(vals)
+
+                requested_contexts = db_req.get("requested_contexts", set())
+                if requested_contexts:
+                    all_candidate_props = list(dict.fromkeys(single_props + multi_props))
+                    for prop_name in all_candidate_props:
+                        vals = self._extract_db_field_values(node, prop_name)
+                        for v in vals:
+                            if any((v == ctx or (len(v) >= 2 and v in ctx)) for ctx in requested_contexts):
+                                filter_views_to_create.setdefault(prop_name, set()).add(v)
+
+                if is_smart_status and primary_status_field:
+                    filter_views_to_create.setdefault(primary_status_field, set()).update(primary_status_vals)
+
+                for f_field, f_vals_set in filter_views_to_create.items():
+                    if f_vals_set:
+                        sorted_vals = sorted(list(f_vals_set))
+                        logger.info(f"Setting up filtered views for [{node.title}] on field [{f_field}]: {sorted_vals}")
+                        if self.dashboard:
+                            self.dashboard.set_worker_busy(f"{node.title}: {f_field}別", node_type="db_view")
+                        if f_field in multi_props:
+                            self.client.setup_grouped_database_views(confluence_page_id, f_field, sorted_vals, operator="contains")
+                        else:
+                            self.client.setup_grouped_database_views(confluence_page_id, f_field, sorted_vals)
+                        views_modified = True
+
+            latest_views = self.client.get_database_views(confluence_page_id) if views_modified else existing_views
+            views_info_list = [
+                {"id": v["id"], "name": v.get("name", ""), "type": v.get("type", "")}
+                for v in latest_views
+            ]
+
+            for v in latest_views:
+                v_name = v.get("name", "")
+                v_id = v.get("id", "")
+                v_type = v.get("type", "")
+                if v_name not in view_id_map:
+                    view_id_map[v_name] = v_id
+                else:
+                    if "ボード" in v_name and v_type == "board":
+                        view_id_map[v_name] = v_id
+                    elif "ギャラリー" in v_name and v_type == "gallery":
+                        view_id_map[v_name] = v_id
+
+            for v in latest_views:
+                if v.get("type") == "board":
+                    view_id_map[v.get("name", "")] = v.get("id")
+                elif v.get("type") == "gallery":
+                    view_id_map[v.get("name", "")] = v.get("id")
+        except Exception as e:
+            logger.warning(f"Error provisioning additional database views for [{node.title}]: {e}")
+        return confluence_page_id, view_id_map, views_info_list
+
+    def _flush_pending_database_views(self) -> Set[str]:
+        """Pass 1 で遅延登録した全DBのビュー作成・取得を並行実行し、migration_map と checkpoint を更新する。"""
+        with self._lock:
+            tasks = list(self._pending_db_view_tasks)
+            self._pending_db_view_tasks = []
+        if not tasks:
+            return set()
+
+        resolved_ids: Set[str] = set()
+        workers = min(self.page_workers, len(tasks))
+        logger.info(
+            f"Pass 1 -> Pass 2: Provisioning/resolving database views for {len(tasks)} database(s) "
+            f"using {workers} worker(s)..."
+        )
+        if self.dashboard:
+            self.dashboard.set_main_task(f"Pass 2準備: データベースビュー一括取得・作成中 ({len(tasks)} 件)")
+
+        def _run_task(task: Dict[str, Any]) -> None:
+            node = task["node"]
+            conf_id = task["confluence_id"]
+            final_conf_id, view_id_map, views_info_list = self._provision_database_views_for_node(
+                node=node,
+                confluence_page_id=conf_id,
+                overflow_extra_views=task["overflow_extra_views"],
+                single_props=task["single_props"],
+                multi_props=task["multi_props"],
+                recreate_ctx=task.get("recreate_ctx"),
+            )
+            with self._lock:
+                entry = self.migration_map.get(node.id)
+                if entry:
+                    entry["views"] = view_id_map
+                    entry["views_info"] = views_info_list
+                if self.checkpoint and entry:
+                    self.checkpoint.record_pass1(
+                        node_id=node.id,
+                        confluence_id=final_conf_id,
+                        title=entry.get("title") or node.title,
+                        url=entry.get("url") or "",
+                        node_type=entry.get("node_type") or "database",
+                        views=view_id_map,
+                        views_info=views_info_list,
+                        pending_row_views=entry.get("pending_row_views") or [],
+                    )
+                resolved_ids.add(node.id)
+
+        if workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                futs = [executor.submit(_run_task, t) for t in tasks]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+        else:
+            for t in tasks:
+                _run_task(t)
+        return resolved_ids
 
     def _update_aggregated_detail_page_pass2(self, db_node: PageNode):
         """Pass 2: 集約方式のDB詳細まとめページ（分割対応・並行実行）に解決済みリンクと?entryId=戻りリンクを反映する。"""
@@ -5567,6 +6043,9 @@ class ConfluenceImporter:
 
             overflow_extra_views: List[Dict[str, Any]] = []
             created_as_fallback_page = False
+            csv_body = ""
+            created_data_rows = 0
+            total_data_rows = 0
             if existing_db:
                 logger.info(f"Reusing existing Confluence Database: [{node.title}] (ID: {existing_db['id']})")
                 confluence_page_id = existing_db["id"]
@@ -5763,203 +6242,59 @@ class ConfluenceImporter:
                 )
 
             # 3.6. データベースの追加ビュー（Board/カンバン、Gallery/カード、Group byフィルタービュー）を自動プロビジョニング
-            view_id_map = {}
-            views_info_list = []
-            try:
-                if created_as_fallback_page:
-                    raise StopIteration()
-                if getattr(self.client, "_database_put_unsupported", False) is True:
-                    logger.info(
-                        f"Skipping post-create view provisioning/refresh for [{node.title}] "
-                        f"(PUT /api/v2/databases/{{id}} unsupported on current token; using views created at POST time)."
-                    )
-                    raise StopIteration()
-                if self.dashboard:
-                    self.dashboard.set_worker_busy(f"{node.title} (ビュー確認)", node_type="db_view")
-                existing_views = self.client.get_database_views(confluence_page_id)
-                existing_board_names = {v.get("name") for v in existing_views if v.get("type") == "board"}
-                has_gallery_view = any(v.get("type") == "gallery" or "ギャラリー" in v.get("name", "") for v in existing_views)
-
-                if overflow_extra_views:
-                    existing_view_names = {(v.get("name") or "").strip() for v in existing_views if v.get("name")}
-                    for ov in overflow_extra_views:
-                        ov_name = str(ov.get("name") or "").strip()
-                        if not ov_name or ov_name in existing_view_names:
-                            continue
-                        ov_layout = str(ov.get("layout") or "table").strip().lower()
-                        if ov_layout not in ("table", "gallery", "card"):
-                            ov_layout = "table"
-                        ov_hidden = ov.get("hidden_fields") if isinstance(ov.get("hidden_fields"), list) else None
-                        if self.dashboard:
-                            self.dashboard.set_worker_busy(f"{node.title}: {ov_name}", node_type="db_view")
-                        self.client.create_database_view(
-                            confluence_page_id,
-                            view_name=ov_name,
-                            layout=ov_layout,
-                            hidden_fields=ov_hidden,
-                            return_pending_on_put_ok=True,
-                        )
-                        existing_view_names.add(ov_name)
-                        if ov_layout == "gallery" or "ギャラリー" in ov_name:
-                            has_gallery_view = True
-
-                confirmed_views = node.properties.get("confirmed_views")
-                if confirmed_views:
-                    logger.info(f"Applying {len(confirmed_views)} confirmed views from worksheet for [{node.title}]")
-                    for cv in confirmed_views:
-                        v_name = cv.get("name") or "Custom View"
-                        v_layout = cv.get("layout", "table")
-                        v_group = cv.get("group_by")
-                        if v_layout == "board" and v_group:
-                            if v_name not in existing_board_names:
-                                url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
-                                r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
-                                if r_get.ok:
-                                    cur_v = r_get.json().get("version", {}).get("number", 1)
-                                    b_csv = f"<metadata>\nadd_view,{v_name},board,{v_group}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
-                                    requests.put(
-                                        url_get,
-                                        json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                                        auth=self.client._db_put_auth,
-                                        timeout=30,
-                                    )
-                                    logger.info(f"Created confirmed board view [{v_name}] on database [{node.title}]")
-                        elif v_layout == "gallery":
-                            if not has_gallery_view:
-                                self.client.create_database_view(confluence_page_id, view_name=v_name, layout="gallery")
-                elif node.properties.get("views_config"):
-                    self._apply_api_views_config(
-                        confluence_page_id=confluence_page_id,
+            view_id_map: Dict[str, str] = {}
+            views_info_list: List[Dict[str, Any]] = []
+            recreate_ctx: Optional[Dict[str, Any]] = (
+                {
+                    "csv_body": csv_body,
+                    "created_rows": created_data_rows,
+                    "total_rows": total_data_rows,
+                    "db_parent_id": db_parent_id,
+                    "parent_id": parent_id,
+                    "agg_page_id": agg_page_id,
+                    "wrapper_page_id": wrapper_page_id,
+                    "wrapper_title": wrapper_title,
+                    "db_desc": db_desc,
+                    "old_db_url": confluence_url,
+                    "single_props": single_props,
+                    "multi_props": multi_props,
+                    "skip_row_pages": skip_row_pages,
+                    "is_aggregated_mode": is_aggregated_mode,
+                }
+                if (not existing_db and not created_as_fallback_page and csv_body)
+                else None
+            )
+            if not created_as_fallback_page and getattr(self.client, "_database_put_unsupported", False) is not True:
+                if self._defer_db_view_provisioning:
+                    with self._lock:
+                        self._pending_db_view_tasks.append({
+                            "node": node,
+                            "confluence_id": confluence_page_id,
+                            "overflow_extra_views": overflow_extra_views,
+                            "single_props": single_props,
+                            "multi_props": multi_props,
+                            "recreate_ctx": recreate_ctx,
+                        })
+                else:
+                    confluence_page_id, view_id_map, views_info_list = self._provision_database_views_for_node(
                         node=node,
-                        views_config=node.properties["views_config"],
-                        existing_views=existing_views,
+                        confluence_page_id=confluence_page_id,
+                        overflow_extra_views=overflow_extra_views,
                         single_props=single_props,
                         multi_props=multi_props,
+                        recreate_ctx=recreate_ctx,
                     )
-                else:
-                    norm_db_id = node.id.replace("-", "").lower()
-                    db_req = getattr(self, "_db_view_requirements", {}).get(norm_db_id, {})
-                    STATUS_FIELD_NAMES = ("ステータス", "Status", "進捗", "状態", "優先度", "Priority")
-                    primary_status_field = next((f for f in single_props if f in STATUS_FIELD_NAMES), None)
-                    primary_status_vals = (
-                        self._extract_db_field_values(node, primary_status_field)
-                        if primary_status_field
-                        else []
-                    )
-                    is_smart_status = 2 <= len(primary_status_vals) <= 7
-
-                    # 3.6-a. ボードビュー (Board): 他ページから参照されている軸、または厳選ステータス列(値2〜7件)のみ生成
-                    board_fields_to_create: List[str] = []
-                    for bf in sorted(db_req.get("board_fields", set())):
-                        if bf in single_props and bf not in board_fields_to_create:
-                            board_fields_to_create.append(bf)
-                    if db_req.get("needs_board") and not board_fields_to_create:
-                        fallback_bf = primary_status_field or (single_props[0] if single_props else None)
-                        if fallback_bf:
-                            board_fields_to_create.append(fallback_bf)
-                    if is_smart_status and primary_status_field and primary_status_field not in board_fields_to_create:
-                        board_fields_to_create.append(primary_status_field)
-
-                    for s_field in board_fields_to_create:
-                        board_view_name = f"{s_field}別ボード"
-                        if board_view_name in existing_board_names:
-                            logger.info(f"Board view [{board_view_name}] already exists on database [{node.title}], reusing it.")
-                            continue
-                        if self.dashboard:
-                            self.dashboard.set_worker_busy(f"{node.title}: {board_view_name}", node_type="db_view")
-
-                        url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
-                        r_get = requests.get(url_get, auth=self.client._db_put_auth, timeout=15)
-                        if r_get.ok:
-                            cur_v = r_get.json().get("version", {}).get("number", 1)
-                            b_csv = f"<metadata>\nadd_view,{board_view_name},board,{s_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
-                            requests.put(
-                                url_get,
-                                json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                                auth=self.client._db_put_auth,
-                                timeout=30,
-                            )
-                            logger.info(f"Created board view [{board_view_name}] on database [{node.title}]")
-
-                    # 3.6-b. ギャラリービュー (Gallery): 他ページから明示的に参照されている場合のみ生成
-                    if db_req.get("needs_gallery"):
-                        if not has_gallery_view:
-                            if self.dashboard:
-                                self.dashboard.set_worker_busy(f"{node.title}: ギャラリー", node_type="db_view")
-                            self.client.create_database_view(confluence_page_id, view_name="ギャラリービュー", layout="gallery")
-                        else:
-                            logger.info(f"Gallery view already exists on database [{node.title}], reusing it.")
-
-                    # 3.6-c. フィルタービュー:
-                    #   1) 参照元で Group by 指定された列の全ユニーク値
-                    #   2) 参照元のページタイトル・見出し・ビュー名に一致するカテゴリ値等のピンポイント生成（件数上限なし）
-                    #   3) 代表ステータス列かつユニーク値 2〜7件のスマート厳選自動生成
-                    filter_views_to_create: Dict[str, Set[str]] = {}
-                    for gb_field in sorted(db_req.get("group_by_fields", set())):
-                        vals = self._extract_db_field_values(node, gb_field)
-                        if vals:
-                            filter_views_to_create.setdefault(gb_field, set()).update(vals)
-
-                    requested_contexts = db_req.get("requested_contexts", set())
-                    if requested_contexts:
-                        all_candidate_props = list(dict.fromkeys(single_props + multi_props))
-                        for prop_name in all_candidate_props:
-                            vals = self._extract_db_field_values(node, prop_name)
-                            for v in vals:
-                                if any((v == ctx or (len(v) >= 2 and v in ctx)) for ctx in requested_contexts):
-                                    filter_views_to_create.setdefault(prop_name, set()).add(v)
-
-                    if is_smart_status and primary_status_field:
-                        filter_views_to_create.setdefault(primary_status_field, set()).update(primary_status_vals)
-
-                    for f_field, f_vals_set in filter_views_to_create.items():
-                        if f_vals_set:
-                            sorted_vals = sorted(list(f_vals_set))
-                            logger.info(f"Setting up filtered views for [{node.title}] on field [{f_field}]: {sorted_vals}")
-                            if self.dashboard:
-                                self.dashboard.set_worker_busy(f"{node.title}: {f_field}別", node_type="db_view")
-                            if f_field in multi_props:
-                                self.client.setup_grouped_database_views(confluence_page_id, f_field, sorted_vals, operator="contains")
-                            else:
-                                self.client.setup_grouped_database_views(confluence_page_id, f_field, sorted_vals)
-
-                # 最新のビュー一覧を取得してマッピング
-                # 重複ビューがある場合、適切な type (board/gallery/table) を最優先でマッピングする
-                latest_views = self.client.get_database_views(confluence_page_id)
-                views_info_list = [
-                    {"id": v["id"], "name": v.get("name", ""), "type": v.get("type", "")}
-                    for v in latest_views
-                ]
-
-                # 1. 通常のマッピング
-                for v in latest_views:
-                    v_name = v.get("name", "")
-                    v_id = v.get("id", "")
-                    v_type = v.get("type", "")
-                    if v_name not in view_id_map:
-                        view_id_map[v_name] = v_id
-                    else:
-                        # 既存キーがある場合、ボードなら type == 'board'、ギャラリーなら type == 'gallery' を優先上書き
-                        if "ボード" in v_name and v_type == "board":
-                            view_id_map[v_name] = v_id
-                        elif "ギャラリー" in v_name and v_type == "gallery":
-                            view_id_map[v_name] = v_id
-
-                # 2. ボードビューについては必ず type == 'board' の ID を優先確保
-                for v in latest_views:
-                    if v.get("type") == "board":
-                        view_id_map[v.get("name", "")] = v.get("id")
-                    elif v.get("type") == "gallery":
-                        view_id_map[v.get("name", "")] = v.get("id")
-
-            except StopIteration:
-                pass
-            except Exception as e:
-                logger.warning(f"Error provisioning additional database views for [{node.title}]: {e}")
+                    webui = f"/spaces/{self.space_key}/database/{confluence_page_id}"
+                    confluence_url = f"{self._web_base_url()}{webui}"
+            elif not created_as_fallback_page and getattr(self.client, "_database_put_unsupported", False) is True:
+                logger.info(
+                    f"Skipping post-create view provisioning/refresh for [{node.title}] "
+                    f"(PUT /api/v2/databases/{{id}} unsupported on current token; using views created at POST time)."
+                )
 
             # 4. データベースのエントリ一覧を取得し、各子ページに対応する entryId をマッピング
             pending_child_ids = []
-            if not created_as_fallback_page:
+            if not created_as_fallback_page and node.children and not skip_row_pages:
                 expected = len(node.children)
                 logger.info(f"Checking database [{node.title}] entries index (expecting {expected} entries, non-blocking check)...")
                 entries = self.client.get_database_entries(confluence_page_id, expected_count=expected, timeout_sec=3)
