@@ -5,6 +5,7 @@ Step 1 (Notion HTML エクスポート ZIP 解析) の結果ツリーをキャ�
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import logging
 import os
@@ -89,8 +90,15 @@ def load_step1_cache_payload(
         return None
     try:
         current_fp = compute_zip_fingerprint(zip_paths)
-        with open(cache_path, "rb") as f:
-            payload = pickle.load(f)
+        was_gc = gc.isenabled()
+        if was_gc:
+            gc.disable()
+        try:
+            with open(cache_path, "rb", buffering=1024 * 1024) as f:
+                payload = pickle.load(f)
+        finally:
+            if was_gc:
+                gc.enable()
         if not isinstance(payload, dict):
             return None
         if payload.get("version") != STEP1_CACHE_VERSION:
@@ -158,10 +166,18 @@ def save_step1_cache(
             "subtree_scope": list(subtree_scope) if subtree_scope else None,
             "exclude_child_subtrees": bool(exclude_child_subtrees),
         }
+        was_gc = gc.isenabled()
+        if was_gc:
+            gc.disable()
+        try:
+            raw_bytes = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+        finally:
+            if was_gc:
+                gc.enable()
         fd, tmp_path = tempfile.mkstemp(prefix=".step1_cache_", suffix=".tmp", dir=parent or ".")
         try:
-            with os.fdopen(fd, "wb") as f:
-                pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+            with os.fdopen(fd, "wb", buffering=1024 * 1024) as f:
+                f.write(raw_bytes)
             os.replace(tmp_path, cache_path)
             return True
         except Exception:
