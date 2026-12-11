@@ -20,6 +20,12 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Union
 from bs4 import BeautifulSoup, NavigableString, Tag
 
+try:
+    import lxml  # noqa: F401
+    _BS4_PARSER = "lxml"
+except ImportError:
+    _BS4_PARSER = "html.parser"
+
 from src.extractor import (
     PageNode,
     build_unsupported_external_embed_block,
@@ -373,6 +379,14 @@ class HtmlZipExtractor:
             self._file_list = file_list
             self._file_set = set(file_list)
             self._name_map = {f.replace("\\", "/"): f for f in file_list}
+            self._nfc_name_map = {unicodedata.normalize("NFC", k): v for k, v in self._name_map.items()}
+            self._basename_map: Dict[str, str] = {}
+            self._nfc_basename_map: Dict[str, List[str]] = {}
+            for norm_f, orig_f in self._name_map.items():
+                bname = os.path.basename(norm_f)
+                self._basename_map.setdefault(bname, orig_f)
+                nfc_bname = unicodedata.normalize("NFC", bname)
+                self._nfc_basename_map.setdefault(nfc_bname, []).append(orig_f)
 
             from collections import defaultdict
             self._dir_direct_children = defaultdict(list)
@@ -578,7 +592,7 @@ class HtmlZipExtractor:
     ) -> PageNode:
         """指定されたHTMLファイルをパースしてPageNodeを構築し、配下の子ページ・子DBを再帰的に紐付ける。"""
         raw_html = zf.read(html_file).decode("utf-8")
-        soup = BeautifulSoup(raw_html, "html.parser")
+        soup = BeautifulSoup(raw_html, _BS4_PARSER)
 
         # ページIDの抽出 (ファイル名末尾の32桁16進数)
         uid_matches = UUID_PATTERN.findall(html_file)
@@ -708,7 +722,7 @@ class HtmlZipExtractor:
             return node
 
         # 通常ページの場合、同名フォルダ内の子ページ/子データベースを走査
-        node.children.extend(self._collect_child_nodes_in_dir(zf, html_file, db_csv_map))
+        node.children.extend(self._collect_child_nodes_in_dir(zf, html_file, db_csv_map, parent_raw_html=raw_html))
         return node
 
     def _collect_child_nodes_in_dir(
@@ -716,6 +730,7 @@ class HtmlZipExtractor:
         zf: zipfile.ZipFile,
         parent_html_file: str,
         db_csv_map: Dict[str, str],
+        parent_raw_html: Optional[str] = None,
     ) -> List[PageNode]:
         """親HTMLファイルと同名のサブフォルダ内にある子ページ(.html)および単独DB(.csv)を再帰構築する。"""
         import html as _html
@@ -743,6 +758,7 @@ class HtmlZipExtractor:
         if unsuffixed_sub_dir not in dir_candidates:
             dir_candidates.append(unsuffixed_sub_dir)
 
+        has_dir_map = hasattr(self, "_dir_direct_children")
         dir_map = getattr(self, "_dir_direct_children", {})
         sub_dir = unsuffixed_sub_dir
         dir_children = None
@@ -753,8 +769,8 @@ class HtmlZipExtractor:
                 dir_children = list(cand_children)
                 break
 
-        if dir_children is None:
-            namelist = zf.namelist()
+        if dir_children is None and not has_dir_map:
+            namelist = getattr(self, "_file_list", None) or zf.namelist()
             for cand in dir_candidates:
                 matched = [
                     f for f in namelist
@@ -783,22 +799,27 @@ class HtmlZipExtractor:
             return ref_uuids, ref_basenames
 
         parent_raw = ""
-        try:
-            parent_raw = zf.read(parent_html_file).decode("utf-8", errors="replace")
-        except Exception:
-            parent_raw = ""
-
         # 同一親ディレクトリ内に同名HTML（同じ stripped_base に帰着する兄弟）が複数あり、
         # かつ共有の無印フォルダ `{タイトル}/` を参照している場合は、各親HTML内のリンク有無で所属先を切り分ける
         if sub_dir == unsuffixed_sub_dir and dir_children:
+            if parent_raw_html is not None:
+                parent_raw = parent_raw_html
+            else:
+                try:
+                    parent_raw = zf.read(parent_html_file).decode("utf-8", errors="replace")
+                except Exception:
+                    parent_raw = ""
             parent_dir_path = os.path.dirname(parent_html_file.replace("\\", "/"))
             parent_dir_key = (parent_dir_path.rstrip("/") + "/") if parent_dir_path else ""
             sibling_entries = dir_map.get(parent_dir_key)
-            if sibling_entries is None:
+            if sibling_entries is None and not has_dir_map:
+                file_list = getattr(self, "_file_list", None) or zf.namelist()
                 sibling_entries = [
-                    f for f in zf.namelist()
+                    f for f in file_list
                     if ((os.path.dirname(f.replace("\\", "/")).rstrip("/") + "/") if os.path.dirname(f.replace("\\", "/")) else "") == parent_dir_key
                 ]
+            elif sibling_entries is None:
+                sibling_entries = []
             competing_siblings: List[str] = []
             for sib in sibling_entries:
                 if not sib.endswith(".html") or sib == parent_html_file:
@@ -1000,7 +1021,7 @@ class HtmlZipExtractor:
                 row_candidates = dir_map[cand_dir]
                 break
         if row_candidates is None:
-            namelist = zf.namelist()
+            namelist = getattr(self, "_file_list", None) or zf.namelist()
             for cand_dir in dir_candidates:
                 matched = [f for f in namelist if f.startswith(cand_dir)]
                 if matched:
@@ -1059,7 +1080,7 @@ class HtmlZipExtractor:
             target_db_html = db_html_path if db_html_path in zf.namelist() else (clean_db_path if clean_db_path in zf.namelist() else None)
         if target_db_html:
             try:
-                db_soup = BeautifulSoup(zf.read(target_db_html).decode("utf-8"), "html.parser")
+                db_soup = BeautifulSoup(zf.read(target_db_html).decode("utf-8"), _BS4_PARSER)
                 for cell in db_soup.find_all(class_=lambda c: c and "cell-title" in c):
                     a_el = cell.find("a")
                     if a_el:
@@ -1264,7 +1285,8 @@ class HtmlZipExtractor:
             row_children: List[PageNode] = []
             row_html_props: Dict[str, Dict[str, Any]] = {}
             if row_html_file and (row_html_file in file_set if file_set is not None else row_html_file in zf.namelist()):
-                row_soup = BeautifulSoup(zf.read(row_html_file).decode("utf-8"), "html.parser")
+                row_raw_html = zf.read(row_html_file).decode("utf-8")
+                row_soup = BeautifulSoup(row_raw_html, _BS4_PARSER)
                 row_icon = self._extract_icon_from_soup(row_soup)
                 row_cover = self._extract_cover_from_soup(row_soup, zf=zf, current_dir=os.path.dirname(row_html_file))
                 row_prop_table = row_soup.find("table", class_="properties")
@@ -1277,7 +1299,9 @@ class HtmlZipExtractor:
                     )
                 row_comments = self._extract_page_comments(row_soup)
                 row_soup.decompose()
-                row_children = self._collect_child_nodes_in_dir(zf, row_html_file, db_csv_map or {})
+                row_children = self._collect_child_nodes_in_dir(
+                    zf, row_html_file, db_csv_map or {}, parent_raw_html=row_raw_html
+                )
 
             for col_name, val in clean_row.items():
                 if not col_name or col_name == title_col_name:
@@ -1850,8 +1874,25 @@ class HtmlZipExtractor:
             if stripped_frag and stripped_frag != no_query:
                 candidate_raw_paths.append(stripped_frag)
 
-        name_map = getattr(self, "_name_map", None) or {f.replace("\\", "/"): f for f in zf.namelist()}
-        nfc_name_map = {unicodedata.normalize("NFC", k): v for k, v in name_map.items()}
+        name_map = getattr(self, "_name_map", None)
+        nfc_name_map = getattr(self, "_nfc_name_map", None)
+        basename_map = getattr(self, "_basename_map", None)
+        nfc_basename_map = getattr(self, "_nfc_basename_map", None)
+        if name_map is None or nfc_name_map is None or basename_map is None or nfc_basename_map is None:
+            file_list = getattr(self, "_file_list", None) or zf.namelist()
+            name_map = {f.replace("\\", "/"): f for f in file_list}
+            nfc_name_map = {unicodedata.normalize("NFC", k): v for k, v in name_map.items()}
+            basename_map = {}
+            nfc_basename_map = {}
+            for norm_f, orig_f in name_map.items():
+                bname = os.path.basename(norm_f)
+                basename_map.setdefault(bname, orig_f)
+                nfc_bname = unicodedata.normalize("NFC", bname)
+                nfc_basename_map.setdefault(nfc_bname, []).append(orig_f)
+            self._name_map = name_map
+            self._nfc_name_map = nfc_name_map
+            self._basename_map = basename_map
+            self._nfc_basename_map = nfc_basename_map
 
         def _lookup_path(raw_path: str) -> Optional[str]:
             clean_src = raw_path.replace("\\", "/").lstrip("/")
@@ -1875,22 +1916,17 @@ class HtmlZipExtractor:
 
             # attachment:<uuid>:<filename> の場合、UUIDとファイル名が両方一致するエントリを優先探索
             if ref_uuid:
-                for norm_f, orig_f in name_map.items():
-                    nfc_norm_f = unicodedata.normalize("NFC", norm_f)
-                    if (
-                        ref_uuid in nfc_norm_f.replace("-", "").lower()
-                        and (nfc_norm_f.endswith("/" + nfc_basename) or nfc_norm_f == nfc_basename)
-                    ):
+                for orig_f in nfc_basename_map.get(nfc_basename, ()):
+                    nfc_norm_f = unicodedata.normalize("NFC", orig_f.replace("\\", "/"))
+                    if ref_uuid in nfc_norm_f.replace("-", "").lower():
                         return orig_f
 
             # 末尾一致のフォールバック探索（Unicode NFC/NFD揺れも吸収）
-            for norm_f, orig_f in name_map.items():
-                if norm_f.endswith("/" + basename) or norm_f == basename:
-                    return orig_f
-            for norm_f, orig_f in name_map.items():
-                nfc_norm_f = unicodedata.normalize("NFC", norm_f)
-                if nfc_norm_f.endswith("/" + nfc_basename) or nfc_norm_f == nfc_basename:
-                    return orig_f
+            if basename in basename_map:
+                return basename_map[basename]
+            nfc_matches = nfc_basename_map.get(nfc_basename)
+            if nfc_matches:
+                return nfc_matches[0]
             return None
 
         for cand_raw in candidate_raw_paths:
