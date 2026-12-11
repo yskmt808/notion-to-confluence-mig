@@ -137,7 +137,13 @@ class MigrationVerifier:
         # 3. 階層（親ページID）検証
         if expected_parent_id:
             actual_parent_id = str(ancestors[-1].get("id")) if ancestors else None
-            if actual_parent_id == str(expected_parent_id):
+            if isinstance(expected_parent_id, (set, list, tuple)):
+                allowed_parents = {str(p) for p in expected_parent_id if p is not None}
+                if actual_parent_id in allowed_parents:
+                    checks_passed.append(f"Parent hierarchy match (Parent ID: {actual_parent_id})")
+                else:
+                    issues.append(f"Parent hierarchy mismatch: Expected parent in {sorted(allowed_parents)}, got {actual_parent_id}")
+            elif actual_parent_id == str(expected_parent_id):
                 checks_passed.append(f"Parent hierarchy match (Parent ID: {actual_parent_id})")
             else:
                 issues.append(f"Parent hierarchy mismatch: Expected parent {expected_parent_id}, got {actual_parent_id}")
@@ -584,7 +590,8 @@ class MigrationVerifier:
         self,
         node: PageNode,
         confluence_db_id: str,
-        expected_parent_id: Optional[str] = None,
+        expected_parent_id: Optional[Any] = None,
+        expected_title_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         """NotionのデータベースノードとConfluenceのデータベース（スキーマ・ビュー・行数）を比較・検証する。"""
         issues = []
@@ -616,16 +623,25 @@ class MigrationVerifier:
             }
 
         conf_title = db_data.get("title", "")
-        # 1-a. タイトル検証 (240文字制限による切り詰めや重複解決サフィックスを考慮)
-        if self._is_title_match(node.title, conf_title, is_database=True):
+        # 1-a. タイトル検証 (240文字制限による切り詰めや重複解決サフィックス、ラッパー配下 (DB) サフィックスを考慮)
+        target_db_title = expected_title_override or node.title
+        if self._is_title_match(target_db_title, conf_title, is_database=True) or (
+            expected_title_override and self._is_title_match(node.title, conf_title, is_database=True)
+        ):
             checks_passed.append(f"Database title match: '{conf_title}'")
         else:
-            issues.append(f"Database title mismatch: Expected '{node.title}', got '{conf_title}'")
+            issues.append(f"Database title mismatch: Expected '{target_db_title}', got '{conf_title}'")
 
         # 1-b. 親ページID検証
         if expected_parent_id:
             actual_parent_id = str(db_data.get("parentId"))
-            if actual_parent_id == str(expected_parent_id):
+            if isinstance(expected_parent_id, (set, list, tuple)):
+                allowed_parents = {str(p) for p in expected_parent_id if p is not None}
+                if actual_parent_id in allowed_parents:
+                    checks_passed.append(f"Database parent match (Parent ID: {actual_parent_id})")
+                else:
+                    issues.append(f"Database parent mismatch: Expected parent in {sorted(allowed_parents)}, got {actual_parent_id}")
+            elif actual_parent_id == str(expected_parent_id):
                 checks_passed.append(f"Database parent match (Parent ID: {actual_parent_id})")
             else:
                 issues.append(f"Database parent mismatch: Expected parent {expected_parent_id}, got {actual_parent_id}")
@@ -883,7 +899,31 @@ class MigrationVerifier:
             )
         if conf_id:
             if node.node_type == "database":
-                res = self.verify_database_node(node, conf_id, expected_parent_id)
+                if db_override_mode == "csv_only":
+                    res = self.verify_page_node(node, conf_id, expected_parent_id)
+                else:
+                    wrapper_id = page_id_map.get(f"{node.id}__wrapper")
+                    if wrapper_id:
+                        base_wrapper_title = re.sub(r" \(DB\)$", "", node.title or "")
+                        wrapper_proxy = PageNode(
+                            id=f"{node.id}__wrapper",
+                            title=base_wrapper_title,
+                            node_type="page",
+                            icon=getattr(node, "icon", None),
+                            cover=getattr(node, "cover", None),
+                            blocks=[],
+                            children=[],
+                        )
+                        results.append(self.verify_page_node(wrapper_proxy, wrapper_id, expected_parent_id))
+                        db_expected_title = node.title if (node.title or "").endswith(" (DB)") else f"{base_wrapper_title} (DB)"
+                        res = self.verify_database_node(
+                            node,
+                            conf_id,
+                            expected_parent_id=wrapper_id,
+                            expected_title_override=db_expected_title,
+                        )
+                    else:
+                        res = self.verify_database_node(node, conf_id, expected_parent_id)
             else:
                 res = self.verify_page_node(node, conf_id, expected_parent_id)
             results.append(res)
@@ -904,20 +944,33 @@ class MigrationVerifier:
 
         # 子ページの検証 (本文なしDBで子ページ作成をスキップした行、1ページ集約方式の行、および空行はスキップ)
         if not skip_db_children:
+            agg_detail_ids: List[str] = []
+            for k, v in page_id_map.items():
+                if v and (k == f"{node.id}__details" or k.startswith(f"{node.id}__details__")):
+                    sv = str(v)
+                    if sv not in agg_detail_ids:
+                        agg_detail_ids.append(sv)
             agg_detail_id = (
                 getattr(node, "_aggregated_detail_page_id", None)
                 or page_id_map.get(f"{node.id}__details")
                 or page_id_map.get(f"{node.id}__details__1")
+                or (agg_detail_ids[0] if agg_detail_ids else None)
             )
             aggregated_mode = bool(
                 getattr(node, "_aggregated_mode", False)
-                or (node.node_type == "database" and (db_override_mode == "aggregated" or agg_detail_id))
+                or (node.node_type == "database" and (db_override_mode in ("aggregated", "csv_only") or agg_detail_id))
             )
             for child in node.children:
                 if node.node_type == "database" and is_empty_database_row(child):
                     continue
                 if node.node_type == "database" and aggregated_mode:
-                    agg_parent_id = getattr(child, "_aggregated_detail_page_id", None) or agg_detail_id or this_parent_id
+                    row_agg_id = getattr(child, "_aggregated_detail_page_id", None)
+                    if row_agg_id:
+                        agg_parent_id: Any = row_agg_id
+                    elif len(agg_detail_ids) > 1:
+                        agg_parent_id = set(agg_detail_ids)
+                    else:
+                        agg_parent_id = agg_detail_id or this_parent_id
                     for sub in (getattr(child, "children", None) or []):
                         if (
                             self.aggregate_row_subpages

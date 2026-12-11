@@ -47,6 +47,7 @@ from src.db_triage import (
     collect_db_triage_rows,
     export_db_triage_csv,
     format_db_triage_table,
+    load_db_triage_cell_limits,
     load_db_triage_consolidations,
     load_db_triage_overrides,
     resolve_db_migration_mode,
@@ -193,7 +194,7 @@ def collect_tree_stats(
             db_stats = analyze_database_child_page_stats(n)
             if db_mode in ("skip", "consolidate") or db_stats["skip_child_pages"]:
                 return
-            if db_mode == "aggregated":
+            if db_mode in ("aggregated", "csv_only"):
                 for row_c in (n.children or []):
                     r_norm = str(getattr(row_c, "id", "") or "").replace("-", "").lower()
                     subpages_done = f"{r_norm}__subpages" in norm_skip_ids
@@ -2470,13 +2471,17 @@ def _main_cli():
     # DBトリアージCSVの上書き読込
     db_mode_overrides: Dict[str, str] = {}
     db_consolidations: Dict[str, str] = {}
+    db_max_cells_overrides: Dict[str, int] = {}
     if args.import_db_triage:
         try:
             db_mode_overrides = load_db_triage_overrides(args.import_db_triage)
             db_consolidations = load_db_triage_consolidations(args.import_db_triage)
+            db_max_cells_overrides = load_db_triage_cell_limits(args.import_db_triage)
             msg = f"📋 DBトリアージ上書き定義を読み込みました: {len(db_mode_overrides)} 件"
             if db_consolidations:
                 msg += f" (うち統合 consolidate: {len(db_consolidations)} 件)"
+            if db_max_cells_overrides:
+                msg += f" / DB別セル上限: {len(db_max_cells_overrides)} 件"
             print(f"{msg} ({args.import_db_triage})\n")
         except Exception as e:
             err_msg = f"DBトリアージCSVの読み込みに失敗しました: {e}"
@@ -2909,6 +2914,7 @@ def _main_cli():
         individual_db_child_threshold=args.individual_db_child_threshold,
         max_db_create_cells=getattr(args, "max_db_create_cells", 7500),
         db_mode_overrides=db_mode_overrides,
+        **({"db_max_cells_overrides": db_max_cells_overrides} if db_max_cells_overrides else {}),
         verify_resume_remote=not (args.resume and args.no_verify),
         api_url=conf_api_url,
         **({"db_consolidations": db_consolidations} if db_consolidations else {}),
