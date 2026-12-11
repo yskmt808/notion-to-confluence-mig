@@ -390,6 +390,42 @@ class TestHtmlExtractorMetadataAndOrdering(unittest.TestCase):
             if os.path.exists(tf_path):
                 os.remove(tf_path)
 
+    def test_resolve_zip_attachment_path_uses_precomputed_o1_indexes(self):
+        """extract_tree後の添付探索が事前構築インデックスを使い、zf.namelist()を都度呼ばずにNFC/NFD・attachment参照を解決すること。"""
+        import unicodedata
+        from unittest.mock import MagicMock
+        from src.html_extractor import _BS4_PARSER
+
+        self.assertEqual(_BS4_PARSER, "lxml")
+
+        nfd_name = unicodedata.normalize("NFD", "フォルダ/添付ファイル.png")
+        att_entry = "Root/sub/1234567890abcdef1234567890abcdef/report.pdf"
+
+        tf = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        tf_path = tf.name
+        tf.close()
+        try:
+            with zipfile.ZipFile(tf_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Root 00000000000000000000000000000030.html", b"<html><body><div class='page-body'></div></body></html>")
+                zf.writestr(nfd_name, b"img")
+                zf.writestr(att_entry, b"pdf")
+
+            ext = HtmlZipExtractor(tf_path)
+            ext.extract_tree()
+
+            mock_zf = MagicMock()
+            mock_zf.namelist.side_effect = AssertionError("zf.namelist() should not be called when indexes exist")
+
+            nfc_query = unicodedata.normalize("NFC", "添付ファイル.png")
+            self.assertEqual(ext._resolve_zip_attachment_path(mock_zf, "Root", nfc_query), nfd_name)
+            self.assertEqual(
+                ext._resolve_zip_attachment_path(mock_zf, "Root", "attachment:12345678-90ab-cdef-1234-567890abcdef:report.pdf"),
+                att_entry,
+            )
+        finally:
+            if os.path.exists(tf_path):
+                os.remove(tf_path)
+
 
 if __name__ == "__main__":
     unittest.main()
