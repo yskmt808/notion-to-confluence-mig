@@ -871,6 +871,7 @@ class MigrationVerifier:
                 results.extend(self.verify_tree(child, page_id_map, child_parent, _analyze_root=False))
             return results
         conf_id = page_id_map.get(node.id)
+        wrapper_page_id = page_id_map.get(f"{node.id}__wrapper") if node.node_type == "database" else None
         skip_db_children = False
         db_override_mode = None
         if node.node_type == "database":
@@ -883,7 +884,25 @@ class MigrationVerifier:
             )
         if conf_id:
             if node.node_type == "database":
-                res = self.verify_database_node(node, conf_id, expected_parent_id)
+                db_expected_parent_id = wrapper_page_id or expected_parent_id
+                res = self.verify_database_node(node, conf_id, db_expected_parent_id)
+                if wrapper_page_id and expected_parent_id:
+                    wrapper_page = self.client.get_page_by_id(wrapper_page_id, expand="ancestors")
+                    if not wrapper_page:
+                        res["issues"].append(f"Database wrapper page {wrapper_page_id} not found.")
+                        res["status"] = "FAIL"
+                    else:
+                        w_ancestors = wrapper_page.get("ancestors", []) or []
+                        w_parent_id = str(w_ancestors[-1].get("id")) if w_ancestors else None
+                        if w_parent_id == str(expected_parent_id):
+                            res["checks_passed"].append(
+                                f"Database wrapper page parent hierarchy match (Wrapper ID: {wrapper_page_id}, Parent ID: {w_parent_id})"
+                            )
+                        else:
+                            res["issues"].append(
+                                f"Database wrapper parent mismatch: Expected parent {expected_parent_id}, got {w_parent_id}"
+                            )
+                            res["status"] = "FAIL"
             else:
                 res = self.verify_page_node(node, conf_id, expected_parent_id)
             results.append(res)
@@ -904,10 +923,13 @@ class MigrationVerifier:
 
         # 子ページの検証 (本文なしDBで子ページ作成をスキップした行、1ページ集約方式の行、および空行はスキップ)
         if not skip_db_children:
+            norm_nid = str(node.id).replace("-", "").lower()
             agg_detail_id = (
                 getattr(node, "_aggregated_detail_page_id", None)
                 or page_id_map.get(f"{node.id}__details")
                 or page_id_map.get(f"{node.id}__details__1")
+                or self.skip_notion_ids.get(f"{norm_nid}__details")
+                or self.skip_notion_ids.get(f"{norm_nid}__details__1")
             )
             aggregated_mode = bool(
                 getattr(node, "_aggregated_mode", False)
@@ -917,7 +939,14 @@ class MigrationVerifier:
                 if node.node_type == "database" and is_empty_database_row(child):
                     continue
                 if node.node_type == "database" and aggregated_mode:
-                    agg_parent_id = getattr(child, "_aggregated_detail_page_id", None) or agg_detail_id or this_parent_id
+                    norm_cid = str(child.id).replace("-", "").lower()
+                    agg_parent_id = (
+                        getattr(child, "_aggregated_detail_page_id", None)
+                        or page_id_map.get(child.id)
+                        or self.skip_notion_ids.get(norm_cid)
+                        or agg_detail_id
+                        or this_parent_id
+                    )
                     for sub in (getattr(child, "children", None) or []):
                         if (
                             self.aggregate_row_subpages

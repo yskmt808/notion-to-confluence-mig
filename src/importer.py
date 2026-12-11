@@ -4915,10 +4915,23 @@ class ConfluenceImporter:
                         )
                         if details_ext and details_ext.get("confluence_id"):
                             next_parent_id = str(details_ext["confluence_id"])
-                        unmigrated_nested = []
+                        grouped_unmigrated: Dict[str, List[PageNode]] = {}
                         for row_c in (node.children or []):
                             if self.is_empty_database_row(row_c):
                                 continue
+                            row_ext = self._lookup_external_entry([row_c.id], allowed_types=("database_row", "page"))
+                            row_parent_id = (
+                                str(row_ext["confluence_id"])
+                                if row_ext and row_ext.get("confluence_id")
+                                else next_parent_id
+                            )
+                            row_parent_title = (
+                                (row_ext.get("title") if row_ext else None)
+                                or (details_ext.get("title") if details_ext else None)
+                                or row_c.title
+                            )
+                            if row_ext and row_ext.get("confluence_id"):
+                                setattr(row_c, "_aggregated_detail_page_id", str(row_ext["confluence_id"]))
                             if self.aggregate_row_subpages:
                                 agg_subs, rem_subs = self._prepare_row_subpage_aggregation(row_c)
                                 if agg_subs:
@@ -4929,18 +4942,21 @@ class ConfluenceImporter:
                                     ):
                                         self._provision_row_subpage_agg_page(
                                             row_node=row_c,
-                                            parent_id=next_parent_id,
-                                            parent_title=(details_ext.get("title") if details_ext else None) or row_c.title,
+                                            parent_id=row_parent_id,
+                                            parent_title=row_parent_title,
                                             overwrite=overwrite,
                                         )
-                                unmigrated_nested.extend(rem_subs)
+                                if rem_subs:
+                                    grouped_unmigrated.setdefault(row_parent_id, []).extend(rem_subs)
                             else:
-                                unmigrated_nested.extend(getattr(row_c, "children", None) or [])
-                        if unmigrated_nested:
+                                row_children = getattr(row_c, "children", None) or []
+                                if row_children:
+                                    grouped_unmigrated.setdefault(row_parent_id, []).extend(row_children)
+                        for target_pid, group_children in grouped_unmigrated.items():
                             self._import_children_concurrently(
                                 parent_node=node,
-                                children=unmigrated_nested,
-                                parent_id=next_parent_id,
+                                children=group_children,
+                                parent_id=target_pid,
                                 overwrite=overwrite,
                                 allow_sub_parallel=allow_sub_parallel,
                             )
@@ -5032,6 +5048,21 @@ class ConfluenceImporter:
                     self.migration_map[node.id]["views_info"] = cached["views_info"]
 
                 if node.node_type == "database":
+                    wrapper_node_id = f"{node.id}__wrapper"
+                    if self.checkpoint and self.checkpoint.is_pass1_done(wrapper_node_id):
+                        cached_w = self.checkpoint.get_node_info(wrapper_node_id)
+                        if cached_w and cached_w.get("confluence_id"):
+                            w_cid = str(cached_w["confluence_id"])
+                            w_title = cached_w.get("title") or saved_title
+                            w_url = cached_w.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{w_cid}"
+                            with self._lock:
+                                self.migration_map[wrapper_node_id] = {
+                                    "confluence_id": w_cid,
+                                    "title": w_title,
+                                    "url": w_url,
+                                    "node_type": "page",
+                                }
+                                self.migration_map[node.id]["wrapper_page_id"] = w_cid
                     resume_db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"
                     for child in node.children:
                         child.parent_db_title = node.title
@@ -5044,14 +5075,15 @@ class ConfluenceImporter:
                     node._aggregated_mode = True
                     self._register_skipped_db_rows(node, confluence_url, skip_only_bodyless=True)
                     body_children = []
-                    nested_children = []
+                    nested_children_by_row: List[Tuple[PageNode, List[PageNode]]] = []
                     for c in (node.children or []):
                         if self.is_empty_database_row(c):
                             continue
                         agg_subs, rem_subs = self._prepare_row_subpage_aggregation(c)
                         if database_row_has_substantive_body(c) or agg_subs:
                             body_children.append(c)
-                        nested_children.extend(rem_subs)
+                        if rem_subs:
+                            nested_children_by_row.append((c, rem_subs))
                     agg_pages_meta = self._provision_aggregated_detail_pages(
                         db_node=node,
                         body_children=body_children,
@@ -5065,14 +5097,27 @@ class ConfluenceImporter:
                         self.migration_map[node.id]["aggregated_detail_page_title"] = first_agg["title"]
                         self.migration_map[node.id]["aggregated_detail_page_url"] = first_agg["url"]
                         self.migration_map[node.id]["aggregated_detail_pages"] = agg_pages_meta
-                        if nested_children:
-                            self._import_children_concurrently(
-                                parent_node=node,
-                                children=nested_children,
-                                parent_id=first_agg["confluence_id"],
-                                overwrite=overwrite,
-                                allow_sub_parallel=allow_sub_parallel,
-                            )
+                        row_to_agg_page_id: Dict[str, str] = {}
+                        for pm in agg_pages_meta:
+                            pm_cid = str(pm.get("confluence_id") or "")
+                            for rid in (pm.get("row_ids") or []):
+                                if pm_cid:
+                                    row_to_agg_page_id[rid] = pm_cid
+                        if nested_children_by_row:
+                            grouped_nested: Dict[Optional[str], List[PageNode]] = {}
+                            for row_c, rem_subs in nested_children_by_row:
+                                target_pid = row_to_agg_page_id.get(row_c.id) or first_agg["confluence_id"]
+                                if row_to_agg_page_id.get(row_c.id):
+                                    setattr(row_c, "_aggregated_detail_page_id", row_to_agg_page_id[row_c.id])
+                                grouped_nested.setdefault(target_pid, []).extend(rem_subs)
+                            for target_pid, group_children in grouped_nested.items():
+                                self._import_children_concurrently(
+                                    parent_node=node,
+                                    children=group_children,
+                                    parent_id=target_pid,
+                                    overwrite=overwrite,
+                                    allow_sub_parallel=allow_sub_parallel,
+                                )
                 elif node.children:
                     self._import_children_concurrently(
                         parent_node=node,
@@ -5756,9 +5801,14 @@ class ConfluenceImporter:
                 if db_desc:
                     desc_html = "<p>" + "<br/>".join(html.escape(ln) for ln in db_desc.splitlines()) + "</p>"
                     wrapper_parts.append(desc_html)
-                wrapper_parts.append(
-                    f'<p><a href="{html.escape(confluence_url)}" data-card-appearance="embed">{html.escape(confluence_url)}</a></p>'
-                )
+                if created_as_fallback_page:
+                    wrapper_parts.append(
+                        f'<p><a href="{html.escape(confluence_url)}" data-card-appearance="embed">{html.escape(confluence_url)}</a></p>'
+                    )
+                else:
+                    wrapper_parts.append(self.converter.generate_database_view_embed(confluence_url))
+                    if self.telemetry:
+                        self.telemetry.record_macro("native-embed:database")
                 latest_w = self.client.get_page_by_id(wrapper_page_id, expand="version")
                 cur_w_ver = latest_w.get("version", {}).get("number", 1) if latest_w else 1
                 self.client.update_page(
