@@ -390,11 +390,19 @@ class HtmlZipExtractor:
 
             from collections import defaultdict
             self._dir_direct_children = defaultdict(list)
+            self._known_dirs: Set[str] = set()
             for f in file_list:
                 norm_f = f.replace("\\", "/")
                 parent = os.path.dirname(norm_f)
                 parent_key = (parent.rstrip("/") + "/") if parent else ""
                 self._dir_direct_children[parent_key].append(f)
+                cur = parent
+                while cur:
+                    dk = cur.rstrip("/") + "/"
+                    if dk in self._known_dirs:
+                        break
+                    self._known_dirs.add(dk)
+                    cur = os.path.dirname(cur)
 
             # 1. HTMLファイルとCSVファイルをインデックス化
             html_files = [f for f in file_list if f.endswith(".html")]
@@ -1021,8 +1029,11 @@ class HtmlZipExtractor:
                 row_candidates = dir_map[cand_dir]
                 break
         if row_candidates is None:
+            known_dirs = getattr(self, "_known_dirs", None)
             namelist = getattr(self, "_file_list", None) or zf.namelist()
             for cand_dir in dir_candidates:
+                if known_dirs is not None and cand_dir not in known_dirs:
+                    continue
                 matched = [f for f in namelist if f.startswith(cand_dir)]
                 if matched:
                     base_dir = cand_dir
@@ -1522,7 +1533,8 @@ class HtmlZipExtractor:
             )
             db_node.children.append(row_node)
 
-        gc.collect()
+        if len(rows) >= 500:
+            gc.collect()
 
     @staticmethod
     def _parse_date_string(val: str) -> Optional[str]:
