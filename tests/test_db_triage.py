@@ -551,6 +551,225 @@ class TestDbTriage(unittest.TestCase):
         self.assertEqual(res["status"], "PASS")
         self.assertEqual(res["issues"], [])
 
+    def test_export_and_load_db_triage_max_cells_override_and_importer_split(self):
+        """db_triage.csv に max_db_create_cells 列が出力・読込でき、Importer でDBごとにセル上限を上書きできること"""
+        import csv
+        import tempfile
+        from unittest.mock import patch
+        from src.db_triage import (
+            collect_db_triage_rows,
+            export_db_triage_csv,
+            load_db_triage_cell_limits,
+        )
+        from src.importer import ConfluenceImporter
+
+        db = PageNode(
+            id="11111111-1111-1111-1111-111111111111",
+            title="PerDbCellLimitDB",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}, "ColA": {"type": "text"}}},
+            children=[
+                PageNode(
+                    id=f"row-{i}",
+                    title=f"R{i}",
+                    node_type="database_row",
+                    properties={
+                        "Name": {"type": "title", "value": f"R{i}"},
+                        "ColA": {"type": "text", "value": f"v{i}"},
+                    },
+                )
+                for i in range(1, 7)
+            ],
+        )
+        root = PageNode(id="root-0", title="Root", node_type="page", children=[db])
+        triage_rows = collect_db_triage_rows(root)
+        self.assertIn("max_db_create_cells", triage_rows[0])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "db_triage.csv")
+            export_db_triage_csv(triage_rows, csv_path)
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                loaded_rows = list(csv.DictReader(f))
+            self.assertIn("max_db_create_cells", loaded_rows[0])
+            loaded_rows[0]["max_db_create_cells"] = "4"
+            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(loaded_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(loaded_rows)
+
+            cell_limits = load_db_triage_cell_limits(csv_path)
+            self.assertEqual(cell_limits, {"11111111111111111111111111111111": 4})
+
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.web_url = "https://example.atlassian.net/wiki"
+            cli.base_url = "https://example.atlassian.net/wiki"
+            cli.get_space_id.return_value = "sp-1"
+            cli.get_page_by_title.return_value = None
+            cli.get_database_by_title.return_value = None
+            cli.get_database_entries.return_value = []
+            cli.get_database_views.return_value = [{"id": "v1", "name": "すべてのデータ", "type": "table"}]
+            cli.create_database.return_value = {
+                "id": "db-901",
+                "_links": {"webui": "/spaces/S/database/db-901"},
+            }
+            cli.upload_attachment.return_value = {"id": "att-1"}
+            cli.get_page_by_id.return_value = {
+                "id": "parent-9",
+                "title": "Parent",
+                "version": {"number": 1},
+                "body": {"storage": {"value": "<p>x</p>"}},
+                "space": {"key": "S"},
+            }
+            cli.update_page.return_value = {"id": "parent-9"}
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="S",
+                max_db_create_cells=7500,
+                db_max_cells_overrides=cell_limits,
+            )
+            imp.import_tree(db, parent_id="parent-9", overwrite=True)
+
+            # 2列 (Name, ColA) x max_cells=4 -> 2行で分割され、残り4行が添付される
+            cli.upload_attachment.assert_called_once()
+            self.assertIn("remaining_4rows.csv", cli.upload_attachment.call_args.args[1])
+
+    def test_csv_only_mode_creates_csv_page_without_db_and_aggregates_rows(self):
+        """csv_only モードではDBを作成せずCSV添付＋ダウンロードブロックページを作成し、レコードページはaggregate方式で作成・検証されること"""
+        import csv
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from src.db_triage import load_db_triage_overrides
+        from src.importer import ConfluenceImporter
+        from src.verifier import MigrationVerifier
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "db_triage.csv")
+            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=["db_id", "migration_mode", "max_db_create_cells"])
+                writer.writeheader()
+                writer.writerow({
+                    "db_id": "22222222-2222-2222-2222-222222222222",
+                    "migration_mode": "csv_only",
+                    "max_db_create_cells": "",
+                })
+            overrides = load_db_triage_overrides(csv_path)
+            self.assertEqual(overrides, {"22222222222222222222222222222222": "csv_only"})
+
+        row1 = PageNode(
+            id="row-csv-1",
+            title="RowWithBody",
+            node_type="database_row",
+            properties={
+                "Name": {"type": "title", "value": "RowWithBody"},
+                "Status": {"type": "select", "value": "Open"},
+            },
+            blocks=[
+                {
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [{"type": "text", "plain_text": "Detail body text", "text": {"content": "Detail body text"}}]
+                    },
+                }
+            ],
+        )
+        db = PageNode(
+            id="22222222-2222-2222-2222-222222222222",
+            title="CsvOnlyDB",
+            node_type="database",
+            icon="📄",
+            properties={
+                "schema": {"Name": {"type": "title"}, "Status": {"type": "select"}},
+                "_db_has_explicit_icon": True,
+                "_db_description": "CSVで提供するDB",
+            },
+            children=[row1],
+        )
+
+        pages = {}
+        seq = {"n": 100}
+        upload_calls = []
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            seq["n"] += 1
+            pid = f"p-{seq['n']}"
+            pages[pid] = {"id": pid, "title": title, "body": body, "parent_id": parent_id, "version": 1}
+            return {"id": pid, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}}
+
+        def fake_update_page(page_id, space_key, title, body, current_version, parent_id=None):
+            pages[page_id] = {
+                "id": page_id,
+                "title": title,
+                "body": body,
+                "parent_id": parent_id if parent_id is not None else pages[page_id]["parent_id"],
+                "version": current_version + 1,
+            }
+            return {"id": page_id, "_links": {"webui": f"/spaces/{space_key}/pages/{page_id}"}}
+
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.web_url = "https://example.atlassian.net/wiki"
+            cli.base_url = "https://example.atlassian.net/wiki"
+            cli.get_space_id.return_value = "sp-1"
+            cli.get_page_by_title.return_value = None
+            cli.get_database_by_title.return_value = None
+            cli.create_page.side_effect = fake_create_page
+            cli.update_page.side_effect = fake_update_page
+            cli.get_page_by_id.side_effect = lambda pid, expand=None: (
+                {
+                    "id": pid,
+                    "title": pages[pid]["title"],
+                    "version": {"number": pages[pid]["version"]},
+                    "ancestors": [{"id": pages[pid]["parent_id"]}],
+                    "body": {"storage": {"value": pages[pid]["body"]}, "view": {"value": pages[pid]["body"]}},
+                }
+                if pid in pages
+                else None
+            )
+            cli.upload_attachment.side_effect = lambda pid, fn, data, mime_type="": (
+                upload_calls.append((pid, fn, data.decode("utf-8-sig"), mime_type)) or {"id": "att-csv-1"}
+            )
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="S",
+                db_mode_overrides=overrides,
+            )
+            res_map = imp.import_tree(db, parent_id="root-1", overwrite=True)
+
+            cli.create_database.assert_not_called()
+            db_page_id = res_map[db.id]["confluence_id"]
+            agg_page_id = res_map[db.id]["aggregated_detail_page_id"]
+            self.assertEqual(res_map[db.id]["node_type"], "page")
+            self.assertEqual(pages[db_page_id]["parent_id"], "root-1")
+            self.assertEqual(pages[agg_page_id]["parent_id"], db_page_id)
+
+            # CSV添付とダウンロードブロック
+            self.assertEqual(len(upload_calls), 1)
+            self.assertEqual(upload_calls[0][0], db_page_id)
+            self.assertEqual(upload_calls[0][1], "CsvOnlyDB.csv")
+            self.assertIn("RowWithBody", upload_calls[0][2])
+            self.assertIn("Open", upload_calls[0][2])
+            self.assertIn('ac:name="info"', pages[db_page_id]["body"])
+            self.assertIn('ri:filename="CsvOnlyDB.csv"', pages[db_page_id]["body"])
+            self.assertIn("CSVで提供するDB", pages[db_page_id]["body"])
+            self.assertIn("Detail body text", pages[agg_page_id]["body"])
+
+            # Step 3 検証もDB APIを呼ばずに PASS すること
+            page_id_map = {nid: info["confluence_id"] for nid, info in res_map.items() if info.get("confluence_id")}
+            verifier = MigrationVerifier(cli, db_mode_overrides=overrides)
+            with patch("src.verifier.requests.get") as mock_req_get:
+                v_results = verifier.verify_tree(db, page_id_map, expected_parent_id="root-1")
+            mock_req_get.assert_not_called()
+            self.assertEqual(len(v_results), 1)
+            self.assertNotEqual(v_results[0]["status"], "FAIL")
+            self.assertEqual(v_results[0]["issues"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

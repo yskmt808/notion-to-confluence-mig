@@ -15,7 +15,7 @@ from src.extractor import (
     normalize_notion_id,
 )
 
-VALID_DB_MODES = ("aggregated", "individual", "skip", "consolidate")
+VALID_DB_MODES = ("aggregated", "individual", "skip", "consolidate", "csv_only")
 
 LARGE_DB_ROW_THRESHOLD = 300
 LARGE_DB_BODY_BLOCKS_THRESHOLD = 1000
@@ -229,6 +229,7 @@ def collect_db_triage_rows(
                 "embedded_view_count": embedded_counts.get(norm_id, 0),
                 "migration_mode": mode,
                 "consolidate_target": "",
+                "max_db_create_cells": "",
                 "recommendation": _recommend_db_triage(
                     stats["total_rows"],
                     stats["body_rows"],
@@ -268,6 +269,7 @@ def export_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> str:
         "embedded_view_count",
         "migration_mode",
         "consolidate_target",
+        "max_db_create_cells",
         "recommendation",
     ]
     with open(output_path, "w", encoding="utf-8-sig", newline="") as f:
@@ -297,6 +299,8 @@ def _parse_triage_csv_rows(csv_path: str) -> Tuple[Dict[str, str], Dict[str, str
             raw_target = (row.get("consolidate_target") or "").strip()
             if not raw_id or not mode:
                 continue
+            if mode == "csv":
+                mode = "csv_only"
             if mode.startswith("consolidate:"):
                 raw_target = raw_mode.split(":", 1)[1].strip()
                 mode = "consolidate"
@@ -334,6 +338,35 @@ def load_db_triage_consolidations(csv_path: str) -> Dict[str, str]:
     """編集済みトリアージ CSV から 統合元DB ID -> 統合先DB ID のマップを読み込む。"""
     _, consolidations = _parse_triage_csv_rows(csv_path)
     return consolidations
+
+
+def load_db_triage_cell_limits(csv_path: str) -> Dict[str, int]:
+    """編集済みトリアージ CSV から DB ID -> max_db_create_cells 上書き値のマップを読み込む。"""
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"DBトリアージCSVが見つかりません: {csv_path}")
+    cell_limits: Dict[str, int] = {}
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or "max_db_create_cells" not in reader.fieldnames:
+            return cell_limits
+        for line_no, row in enumerate(reader, start=2):
+            raw_id = (row.get("db_id") or "").strip()
+            raw_cells = (row.get("max_db_create_cells") or "").strip()
+            if not raw_id or not raw_cells:
+                continue
+            try:
+                val = int(raw_cells)
+            except ValueError:
+                raise ValueError(
+                    f"DBトリアージCSV {line_no}行目の max_db_create_cells '{raw_cells}' は整数で指定してください。"
+                )
+            if val < 0:
+                raise ValueError(
+                    f"DBトリアージCSV {line_no}行目の max_db_create_cells '{raw_cells}' は0以上で指定してください。"
+                )
+            norm_id = normalize_notion_id(raw_id) or raw_id
+            cell_limits[norm_id] = val
+    return cell_limits
 
 
 def _parse_iso_timestamp(ts: Optional[str]) -> float:

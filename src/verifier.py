@@ -899,28 +899,31 @@ class MigrationVerifier:
             )
         if conf_id:
             if node.node_type == "database":
-                wrapper_id = page_id_map.get(f"{node.id}__wrapper")
-                if wrapper_id:
-                    base_wrapper_title = re.sub(r" \(DB\)$", "", node.title or "")
-                    wrapper_proxy = PageNode(
-                        id=f"{node.id}__wrapper",
-                        title=base_wrapper_title,
-                        node_type="page",
-                        icon=getattr(node, "icon", None),
-                        cover=getattr(node, "cover", None),
-                        blocks=[],
-                        children=[],
-                    )
-                    results.append(self.verify_page_node(wrapper_proxy, wrapper_id, expected_parent_id))
-                    db_expected_title = node.title if (node.title or "").endswith(" (DB)") else f"{base_wrapper_title} (DB)"
-                    res = self.verify_database_node(
-                        node,
-                        conf_id,
-                        expected_parent_id=wrapper_id,
-                        expected_title_override=db_expected_title,
-                    )
+                if db_override_mode == "csv_only":
+                    res = self.verify_page_node(node, conf_id, expected_parent_id)
                 else:
-                    res = self.verify_database_node(node, conf_id, expected_parent_id)
+                    wrapper_id = page_id_map.get(f"{node.id}__wrapper")
+                    if wrapper_id:
+                        base_wrapper_title = re.sub(r" \(DB\)$", "", node.title or "")
+                        wrapper_proxy = PageNode(
+                            id=f"{node.id}__wrapper",
+                            title=base_wrapper_title,
+                            node_type="page",
+                            icon=getattr(node, "icon", None),
+                            cover=getattr(node, "cover", None),
+                            blocks=[],
+                            children=[],
+                        )
+                        results.append(self.verify_page_node(wrapper_proxy, wrapper_id, expected_parent_id))
+                        db_expected_title = node.title if (node.title or "").endswith(" (DB)") else f"{base_wrapper_title} (DB)"
+                        res = self.verify_database_node(
+                            node,
+                            conf_id,
+                            expected_parent_id=wrapper_id,
+                            expected_title_override=db_expected_title,
+                        )
+                    else:
+                        res = self.verify_database_node(node, conf_id, expected_parent_id)
             else:
                 res = self.verify_page_node(node, conf_id, expected_parent_id)
             results.append(res)
@@ -955,7 +958,7 @@ class MigrationVerifier:
             )
             aggregated_mode = bool(
                 getattr(node, "_aggregated_mode", False)
-                or (node.node_type == "database" and (db_override_mode == "aggregated" or agg_detail_id))
+                or (node.node_type == "database" and (db_override_mode in ("aggregated", "csv_only") or agg_detail_id))
             )
             for child in node.children:
                 if node.node_type == "database" and is_empty_database_row(child):
