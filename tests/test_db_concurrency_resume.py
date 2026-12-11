@@ -376,6 +376,192 @@ class TestDatabaseConcurrencyAndResume(unittest.TestCase):
         mock_client.create_page.assert_not_called()
         mock_client.create_database.assert_not_called()
 
+    def test_deferred_parallel_db_views_runs_after_pass1_and_avoids_duplicate_calls(self):
+        """import_tree実行時はDB作成直後にget_database_viewsを呼ばず、Pass 1完了後に並行一括取得し重複呼び出しを避けること。"""
+        db1 = PageNode(
+            id="db-def-1",
+            title="DeferredDB1",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}}},
+            children=[
+                PageNode(
+                    id="row-def-1",
+                    title="R1",
+                    node_type="database_row",
+                    properties={"Name": {"type": "title", "value": "R1"}},
+                )
+            ],
+        )
+        db2 = PageNode(
+            id="db-def-2",
+            title="DeferredDB2",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}}},
+            children=[
+                PageNode(
+                    id="row-def-2",
+                    title="R2",
+                    node_type="database_row",
+                    properties={"Name": {"type": "title", "value": "R2"}},
+                )
+            ],
+        )
+        root = PageNode(id="root-def", title="RootPage", node_type="page", children=[db1, db2])
+
+        events = []
+        seq = {"n": 0}
+
+        def fake_create_db(space_id, title, parent_id=None, csv_body=""):
+            seq["n"] += 1
+            did = f"conf-db-{seq['n']}"
+            events.append(("create_database", did))
+            return {"id": did, "_links": {"webui": f"/spaces/TEST/database/{did}"}}
+
+        def fake_get_views(did):
+            events.append(("get_database_views", did))
+            return [{"id": f"v-{did}", "name": "すべてのデータ", "type": "table"}]
+
+        importer = ConfluenceImporter(
+            "https://example.atlassian.net/wiki",
+            "user",
+            "token",
+            "TEST",
+            page_workers=2,
+            checkpoint=self.checkpoint,
+        )
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.web_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "sp-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.create_page.return_value = {"id": "conf-root", "_links": {"webui": "/spaces/TEST/pages/conf-root"}}
+        mock_client.get_page_by_id.return_value = {"id": "conf-root", "version": {"number": 1}}
+        mock_client.create_database.side_effect = fake_create_db
+        mock_client.get_database_views.side_effect = fake_get_views
+        importer.client = mock_client
+
+        res_map = importer.import_tree(root, parent_id="space-home", overwrite=True)
+
+        # 全 create_database 完了後にのみ get_database_views が呼ばれ、各DBにつき1回だけ呼ばれること
+        create_indices = [idx for idx, ev in enumerate(events) if ev[0] == "create_database"]
+        view_indices = [idx for idx, ev in enumerate(events) if ev[0] == "get_database_views"]
+        self.assertEqual(len(create_indices), 2)
+        self.assertEqual(len(view_indices), 2)
+        self.assertGreater(min(view_indices), max(create_indices))
+
+        # skip_row_pages=True のDBでは get_database_entries も呼ばれないこと
+        mock_client.get_database_entries.assert_not_called()
+
+        # migration_map と checkpoint に views が反映されていること
+        self.assertIn("すべてのデータ", res_map[db1.id]["views"])
+        self.assertIn("すべてのデータ", res_map[db2.id]["views"])
+        self.assertIn("すべてのデータ", self.checkpoint.get_node_info(db1.id)["views"])
+
+    def test_413_on_get_database_views_shrinks_rows_and_recreates_db(self):
+        """get_database_views が HTTP 413 を返した場合、旧DBを削除して投入行数を半分に減らして再作成し、分割CSV・ラッパー・マップを更新すること。"""
+        rows = [
+            PageNode(
+                id=f"row-413-{i}",
+                title=f"R{i}",
+                node_type="database_row",
+                properties={"Name": {"type": "title", "value": f"R{i}"}},
+            )
+            for i in range(1, 7)
+        ]
+        db = PageNode(
+            id="db-413-1",
+            title="HugeInternalDB",
+            node_type="database",
+            icon="🔥",
+            properties={"schema": {"Name": {"type": "title"}}, "_db_has_explicit_icon": True},
+            children=rows,
+        )
+
+        created_dbs = []
+        pages = {}
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            pages["wrap-1"] = {"id": "wrap-1", "title": title, "body": body, "version": 1, "parent_id": parent_id}
+            return {"id": "wrap-1", "_links": {"webui": f"/spaces/{space_key}/pages/wrap-1"}}
+
+        def fake_update_page(page_id, space_key, title, body, current_version, parent_id=None):
+            pages[page_id] = {"id": page_id, "title": title, "body": body, "version": current_version + 1, "parent_id": parent_id}
+            return {"id": page_id, "_links": {"webui": f"/spaces/{space_key}/pages/{page_id}"}}
+
+        def fake_create_db(space_id, title, parent_id=None, csv_body=""):
+            idx = len(created_dbs) + 1
+            did = f"db-413-conf-{idx}"
+            created_dbs.append((did, csv_body))
+            return {"id": did, "_links": {"webui": f"/spaces/TEST/database/{did}"}}
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.web_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "sp-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.create_page.side_effect = fake_create_page
+        mock_client.update_page.side_effect = fake_update_page
+        mock_client.get_page_by_id.side_effect = lambda pid, expand=None: (
+            {
+                "id": pid,
+                "title": pages[pid]["title"],
+                "version": {"number": pages[pid]["version"]},
+                "body": {"storage": {"value": pages[pid]["body"]}},
+                "space": {"key": "TEST"},
+            }
+            if pid in pages
+            else None
+        )
+        mock_client.create_database.side_effect = fake_create_db
+        mock_client.upload_attachment.return_value = {"id": "att-413-1"}
+        mock_client._last_views_error_status = {}
+
+        def fake_get_views(did):
+            if did == "db-413-conf-1":
+                mock_client._last_views_error_status[did] = 413
+                return []
+            mock_client._last_views_error_status.pop(did, None)
+            return [{"id": "v-ok", "name": "すべてのデータ", "type": "table"}]
+
+        mock_client.get_database_views.side_effect = fake_get_views
+
+        from src.telemetry import SanitizedTelemetry
+        telemetry = SanitizedTelemetry()
+        importer = ConfluenceImporter(
+            "https://example.atlassian.net/wiki",
+            "user",
+            "token",
+            "TEST",
+            checkpoint=self.checkpoint,
+            telemetry=telemetry,
+        )
+        importer.client = mock_client
+
+        res_map = importer.import_tree(db, parent_id="space-home", overwrite=True)
+
+        mock_client.delete_database.assert_called_once_with("db-413-conf-1")
+        self.assertEqual(len(created_dbs), 2)
+        # 2回目は 6 // 2 = 3 行で作成されること
+        self.assertIn("R3", created_dbs[1][1])
+        self.assertNotIn("R4", created_dbs[1][1])
+
+        # 残り3行のCSVがラッパーページに添付・追記されていること
+        mock_client.upload_attachment.assert_called_once()
+        self.assertEqual(mock_client.upload_attachment.call_args.args[0], "wrap-1")
+        self.assertIn("remaining_3rows.csv", mock_client.upload_attachment.call_args.args[1])
+
+        # ラッパーページ・migration_map・checkpoint が新DB IDへ更新されていること
+        self.assertEqual(res_map[db.id]["confluence_id"], "db-413-conf-2")
+        self.assertIn("/spaces/TEST/database/db-413-conf-2", pages["wrap-1"]["body"])
+        self.assertEqual(self.checkpoint.get_node_info(db.id)["confluence_id"], "db-413-conf-2")
+        self.assertIn("すべてのデータ", res_map[db.id]["views"])
+        self.assertTrue(
+            any("HTTP 413" in str(w) and "db-413-conf-2" in str(w) for w in telemetry.warnings),
+            f"Expected 413 recreation warning in telemetry.warnings, got {telemetry.warnings}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
