@@ -553,6 +553,16 @@ def _sanitize_cli_args_for_report(argv: Optional[List[str]] = None) -> str:
     return " ".join(masked)
 
 
+def _filter_report_telemetry_warnings(telemetry_warnings: Optional[List[Any]]) -> List[Any]:
+    """Step 3 の外部DB/ページ参照警告と重複するテレメトリ警告を除外する。"""
+    return [
+        w
+        for w in (telemetry_warnings or [])
+        if not str(w).startswith("Unresolved external database reference")
+        and not str(w).startswith("Unresolved external page reference")
+    ]
+
+
 def write_failures_and_warnings_report(
     finished_at: datetime,
     pass2_errors: Optional[List[Dict[str, Any]]] = None,
@@ -589,12 +599,7 @@ def write_failures_and_warnings_report(
     p2_errs = list(pass2_errors or [])
     tel_errs = list(telemetry_errors or [])
     # 整合性検証 (Step 3) の外部DB/ページ参照警告と重複するため、テレメトリ側の同種警告はレポートから除外する
-    tel_warns = [
-        w
-        for w in (telemetry_warnings or [])
-        if not str(w).startswith("Unresolved external database reference")
-        and not str(w).startswith("Unresolved external page reference")
-    ]
+    tel_warns = _filter_report_telemetry_warnings(telemetry_warnings)
     v_results = list(verify_results or [])
     v_pass = sum(1 for r in v_results if r.get("status") == "PASS")
     v_warn = sum(1 for r in v_results if r.get("status") == "WARN")
@@ -3108,8 +3113,10 @@ def _main_cli():
     pass2_errors = raw_p2_errors if isinstance(raw_p2_errors, list) else []
     raw_tel_errors = getattr(telemetry, "errors", None)
     telemetry_errors = raw_tel_errors if isinstance(raw_tel_errors, list) else []
-    raw_tel_warnings = getattr(telemetry, "warnings", None)
-    tel_warnings = raw_tel_warnings if isinstance(raw_tel_warnings, list) else []
+    raw_tel_warnings = getattr(telemetry, "raw_warnings", None)
+    if not isinstance(raw_tel_warnings, list):
+        raw_tel_warnings = getattr(telemetry, "warnings", None)
+    tel_warnings = _filter_report_telemetry_warnings(raw_tel_warnings) if isinstance(raw_tel_warnings, list) else []
     has_import_errors = bool(pass2_errors or telemetry_errors)
 
     _report_roots = (

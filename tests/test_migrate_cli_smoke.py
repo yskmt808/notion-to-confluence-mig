@@ -773,6 +773,17 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         self.assertIn("| 1 | `page` | OkP | `n1` | [9](https://example.atlassian.net/wiki/spaces/S/pages/9) |", content)
         self.assertIn("| 2 | `database` | FailDB | `n2` | [10](https://example.atlassian.net/wiki/spaces/S/database/10) |", content)
 
+        # SanitizedTelemetry が raw_warnings に生ID/タイトルを保持し、warnings は [UUID] へサニタイズすること
+        from src.telemetry import SanitizedTelemetry
+        tel = SanitizedTelemetry()
+        tel.record_warning("External/unexpanded synced_block detected in page [テスト頁] (4137be77-284d-8041-89c8-d080073331b4)")
+        tel.record_warning("Unresolved external page reference detected in page [テスト頁] (4137be77-284d-8041-89c8-d080073331b4), target_id=4157be77-284d-8021-b09e-f9e9a1a7475d")
+        self.assertIn("[UUID]", tel.warnings[0])
+        self.assertIn("4137be77-284d-8041-89c8-d080073331b4", tel.raw_warnings[0])
+        filtered = migrate._filter_report_telemetry_warnings(tel.raw_warnings)
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("テスト頁", filtered[0])
+
     def test_debug_create_db_dry_run_and_live_mock(self):
         """--debug-create-db で対象DBのみCSV生成・API単発実行でき、チェックポイントを作成しないこと"""
         from unittest.mock import MagicMock, patch

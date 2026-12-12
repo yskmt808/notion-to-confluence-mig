@@ -58,6 +58,7 @@ class SanitizedTelemetry:
         self.max_warnings: int = 1000
         self.total_warnings_count: int = 0
         self.warnings: List[str] = []
+        self.raw_warnings: List[str] = []
         self.errors: List[Dict[str, Any]] = []
         self.unsupported_elements: List[str] = []
         self.skipped_substanceless_elements_count: int = 0
@@ -171,7 +172,8 @@ class SanitizedTelemetry:
                         else:
                             svc_info = f", service={svc}" if svc in KNOWN_UNSUPPORTED_SERVICE_NAMES else ""
                             self.record_warning(
-                                f"Unsupported page element detected in {n.node_type} {n.id} (type={b_type}{svc_info})"
+                                f"Unsupported page element detected in {n.node_type} {n.id} (type={b_type}{svc_info})",
+                                raw_message=f"Unsupported page element detected in {n.node_type} [{getattr(n, 'title', '')}] ({n.id}) (type={b_type}{svc_info})",
                             )
                     if b.get("children_blocks"):
                         _walk_blocks(b["children_blocks"])
@@ -185,7 +187,8 @@ class SanitizedTelemetry:
                     sync_ref = ext.get("synced_from")
                     ref_info = f", synced_from={sync_ref}" if sync_ref else ""
                     self.record_warning(
-                        f"External/unexpanded synced_block detected in {n.node_type} {n.id}{ref_info}"
+                        f"External/unexpanded synced_block detected in {n.node_type} {n.id}{ref_info}",
+                        raw_message=f"External/unexpanded synced_block detected in {n.node_type} [{getattr(n, 'title', '')}] ({n.id}){ref_info}",
                     )
 
             ext_dbs = get_node_unresolved_external_dbs(n)
@@ -196,7 +199,8 @@ class SanitizedTelemetry:
                     via_sync = " via synced_block" if edb.get("via_synced_block") else ""
                     ref_info = f", db_id={db_id}" if db_id else ""
                     self.record_warning(
-                        f"Unresolved external database reference{via_sync} detected in {n.node_type} {n.id}{ref_info}"
+                        f"Unresolved external database reference{via_sync} detected in {n.node_type} {n.id}{ref_info}",
+                        raw_message=f"Unresolved external database reference{via_sync} detected in {n.node_type} [{getattr(n, 'title', '')}] ({n.id}){ref_info}",
                     )
 
             ext_pages = get_node_unresolved_external_pages(n)
@@ -207,7 +211,8 @@ class SanitizedTelemetry:
                     via_sync = " via synced_block" if ep.get("via_synced_block") else ""
                     ref_info = f", target_id={target_id}" if target_id else ""
                     self.record_warning(
-                        f"Unresolved external page reference{via_sync} detected in {n.node_type} {n.id}{ref_info}"
+                        f"Unresolved external page reference{via_sync} detected in {n.node_type} {n.id}{ref_info}",
+                        raw_message=f"Unresolved external page reference{via_sync} detected in {n.node_type} [{getattr(n, 'title', '')}] ({n.id}){ref_info}",
                     )
 
             missing_atts = get_node_missing_zip_attachments(n)
@@ -217,7 +222,8 @@ class SanitizedTelemetry:
                     att_type = ma.get("type", "file")
                     via_sync = " via synced_block" if ma.get("via_synced_block") else ""
                     self.record_warning(
-                        f"Missing ZIP attachment{via_sync} detected in {n.node_type} {n.id} (type={att_type})"
+                        f"Missing ZIP attachment{via_sync} detected in {n.node_type} {n.id} (type={att_type})",
+                        raw_message=f"Missing ZIP attachment{via_sync} detected in {n.node_type} [{getattr(n, 'title', '')}] ({n.id}) (type={att_type})",
                     )
 
             for c in getattr(n, "children", []):
@@ -278,14 +284,18 @@ class SanitizedTelemetry:
         with self._lock:
             self.step_timings[step_name] = round(seconds, 2)
 
-    def record_warning(self, message: str):
-        """警告メッセージをサニタイズして記録する。"""
+    def record_warning(self, message: str, raw_message: Optional[str] = None):
+        """警告メッセージをサニタイズして記録する（ローカル表示・レポート用に生メッセージも保持）。"""
         sanitized = self.sanitize_string(message)
+        raw_msg = str(raw_message if raw_message is not None else message)
         with self._lock:
             self.total_warnings_count += 1
             self.warnings.append(sanitized)
+            self.raw_warnings.append(raw_msg)
             if len(self.warnings) > self.max_warnings:
                 self.warnings.pop(0)
+            if len(self.raw_warnings) > self.max_warnings:
+                self.raw_warnings.pop(0)
 
     def record_error(self, error: Exception, context: str = ""):
         """例外情報をサニタイズして記録する（スタックトレースからファイル本文や個人パスを消去）。"""
