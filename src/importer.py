@@ -340,6 +340,7 @@ class ConfluenceClient:
         self.headers = {"Content-Type": "application/json"}
         self._space_title_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
         self._last_views_error_status: Dict[str, int] = {}
+        self._last_attachment_error: Dict[str, str] = {}
         self._prefer_v2_content_read: bool = False
         self._database_put_unsupported: bool = False
 
@@ -758,9 +759,14 @@ class ConfluenceClient:
         except Exception as e:
             logger.warning(f"Error checking existing attachment {filename}: {e}")
 
+        att_err_key = f"{page_id}:{filename}"
+        if hasattr(self, "_last_attachment_error"):
+            self._last_attachment_error.pop(att_err_key, None)
         res = requests.post(url, auth=self.auth, headers=headers, files=files, timeout=60)
         if res.status_code not in (200, 201):
             extra = " (v2に添付アップロードAPIが無いため、Scopedトークンに write:confluence-content / write:attachment:confluence が必要です)" if res.status_code in (401, 403) else ""
+            if hasattr(self, "_last_attachment_error"):
+                self._last_attachment_error[att_err_key] = f"HTTP {res.status_code}"
             logger.warning(f"Failed to upload attachment [{filename}] to page {page_id}: {res.status_code} - {res.text}{extra}")
         return res.json() if res.status_code in (200, 201) else None
 
@@ -4741,16 +4747,17 @@ class ConfluenceImporter:
                     logger.info(f"Successfully set native cover image from ZIP: {filename} (fileId={file_id}, position={position})")
                 else:
                     node._cover_uploaded = False
+                    self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "cover upload failed"))
             except Exception as e:
                 node._cover_uploaded = False
-                logger.warning(f"Failed to upload/set local ZIP cover image {filename}: {e}")
+                self._record_attachment_warning(page_id, filename, str(e))
             return
 
         if not cover_url:
             return
 
         if not _is_safe_external_url(cover_url):
-            logger.warning(f"Skipped unsafe or non-HTTP cover URL for page {page_id}: {cover_url}")
+            self._record_attachment_warning(page_id, filename, f"unsafe or non-HTTP cover URL ({cover_url})")
             node._cover_uploaded = False
             return
 
@@ -4766,17 +4773,21 @@ class ConfluenceImporter:
                     file_bytes=resp.content,
                     mime_type=content_type,
                 )
-                file_id = self._extract_attachment_file_id(upload_res) or cover_url
-                self.client.set_page_cover(page_id, file_id, position=position)
-                node._cover_uploaded = True
-                node._native_cover_set = True
-                logger.info(f"Successfully uploaded and set native cover image: {filename} ({len(resp.content)} bytes, fileId={file_id}, position={position})")
+                if upload_res is None:
+                    node._cover_uploaded = False
+                    self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "cover upload failed"))
+                else:
+                    file_id = self._extract_attachment_file_id(upload_res) or cover_url
+                    self.client.set_page_cover(page_id, file_id, position=position)
+                    node._cover_uploaded = True
+                    node._native_cover_set = True
+                    logger.info(f"Successfully uploaded and set native cover image: {filename} ({len(resp.content)} bytes, fileId={file_id}, position={position})")
             else:
                 node._cover_uploaded = False
-                logger.warning(f"Failed to download cover image {filename}: HTTP {resp.status_code}")
+                self._record_attachment_warning(page_id, filename, f"download failed (HTTP {resp.status_code})")
         except Exception as e:
             node._cover_uploaded = False
-            logger.warning(f"Failed to download/upload cover image {filename}: {e}")
+            self._record_attachment_warning(page_id, filename, str(e))
 
     def _disambiguate_row_attachment_filenames(
         self,
@@ -5208,6 +5219,20 @@ class ConfluenceImporter:
                         "error": str(e),
                     })
 
+    def _get_attachment_error_reason(self, page_id: str, filename: str, default_reason: str = "upload failed") -> str:
+        err_map = getattr(self.client, "_last_attachment_error", None)
+        if isinstance(err_map, dict):
+            val = err_map.get(f"{page_id}:{filename}")
+            if isinstance(val, str) and val:
+                return val
+        return default_reason
+
+    def _record_attachment_warning(self, page_id: str, filename: str, reason: str) -> None:
+        msg = f"Failed to upload attachment [{filename}] to page {page_id}: {reason}"
+        logger.warning(msg)
+        if self.telemetry:
+            self.telemetry.record_warning(msg)
+
     def _process_attachments(self, blocks: List[Dict[str, Any]], page_id: str, uploaded_filenames: Optional[Set[str]] = None):
         """ブロックツリー内の画像・添付ファイル・メディアをダウンロードし、Confluenceにアップロードする。"""
         if uploaded_filenames is None:
@@ -5267,18 +5292,22 @@ class ConfluenceImporter:
                             if self.dashboard:
                                 self.dashboard.set_worker_busy(filename, node_type="attachment")
                             png_bytes = render_latex_to_png(expr)
-                            self.client.upload_attachment(
+                            eq_res = self.client.upload_attachment(
                                 page_id=page_id,
                                 filename=filename,
                                 file_bytes=png_bytes,
                                 mime_type="image/png",
                             )
-                            uploaded_filenames.add(filename)
-                            b["_attachment_uploaded"] = True
-                            logger.info(f"Successfully uploaded locally-rendered equation image: {filename}")
+                            if eq_res is not None:
+                                uploaded_filenames.add(filename)
+                                b["_attachment_uploaded"] = True
+                                logger.info(f"Successfully uploaded locally-rendered equation image: {filename}")
+                            else:
+                                b["_attachment_uploaded"] = False
+                                self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "upload returned no result"))
                         except Exception as e:
                             b["_attachment_uploaded"] = False
-                            logger.warning(f"Failed to locally render/upload equation {filename}: {e}")
+                            self._record_attachment_warning(page_id, filename, str(e))
 
             if b.get("_attachment_bytes"):
                 filename = unicodedata.normalize("NFC", self.converter._get_attachment_filename(b))
@@ -5313,10 +5342,10 @@ class ConfluenceImporter:
                             logger.info(f"Successfully uploaded attachment: {actual_title}")
                         else:
                             b["_attachment_uploaded"] = False
-                            logger.warning(f"Attachment upload returned no result for {filename}")
+                            self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "upload returned no result"))
                     except Exception as e:
                         b["_attachment_uploaded"] = False
-                        logger.warning(f"Failed to upload attachment {filename}: {e}")
+                        self._record_attachment_warning(page_id, filename, str(e))
                     finally:
                         b.pop("_attachment_bytes", None)
                         b.pop("_attachment_zip_entry", None)
@@ -5339,7 +5368,7 @@ class ConfluenceImporter:
                     b["_attachment_filename"] = filename
 
                     if not _is_safe_external_url(file_url):
-                        logger.warning(f"Skipped unsafe or non-HTTP attachment URL for page {page_id}: {file_url}")
+                        self._record_attachment_warning(page_id, filename, f"unsafe or non-HTTP URL ({file_url})")
                         b["_attachment_uploaded"] = False
                     elif filename in uploaded_filenames:
                         b["_attachment_uploaded"] = True
@@ -5364,13 +5393,13 @@ class ConfluenceImporter:
                                     logger.info(f"Successfully uploaded attachment: {filename} ({len(resp.content)} bytes)")
                                 else:
                                     b["_attachment_uploaded"] = False
-                                    logger.warning(f"Attachment upload returned no result for {filename}")
+                                    self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "upload returned no result"))
                             else:
                                 b["_attachment_uploaded"] = False
-                                logger.warning(f"Download failed for {filename}: HTTP {resp.status_code}")
+                                self._record_attachment_warning(page_id, filename, f"download failed (HTTP {resp.status_code})")
                         except Exception as e:
                             b["_attachment_uploaded"] = False
-                            logger.warning(f"Failed to download/upload attachment {filename}: {e}")
+                            self._record_attachment_warning(page_id, filename, str(e))
             elif b_type in ("image", "file", "pdf", "video", "audio") and not file_url:
                 b["_attachment_uploaded"] = False
 

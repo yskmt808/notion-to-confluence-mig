@@ -562,6 +562,64 @@ class TestDatabaseConcurrencyAndResume(unittest.TestCase):
             f"Expected 413 recreation warning in telemetry.warnings, got {telemetry.warnings}",
         )
 
+    def test_attachment_upload_http_500_records_telemetry_warning(self):
+        """添付ファイルのアップロードでHTTP 500等が発生した場合、telemetry.warningsに記録されて結果レポートへ出力されること。"""
+        from src.telemetry import SanitizedTelemetry
+
+        telemetry = SanitizedTelemetry()
+        importer = ConfluenceImporter(
+            "https://example.atlassian.net/wiki",
+            "user",
+            "token",
+            "TEST",
+            telemetry=telemetry,
+        )
+        mock_client = MagicMock()
+        mock_client.upload_attachment.return_value = None
+        mock_client._last_attachment_error = {"p-500:broken.png": "HTTP 500"}
+        importer.client = mock_client
+
+        blocks = [
+            {
+                "type": "image",
+                "_attachment_filename": "broken.png",
+                "_attachment_bytes": b"fakepng",
+                "image": {"type": "file", "file": {"url": "broken.png"}},
+            }
+        ]
+        importer._process_attachments(blocks, "p-500")
+
+        self.assertIs(blocks[0]["_attachment_uploaded"], False)
+        self.assertTrue(
+            any("broken.png" in str(w) and "p-500" in str(w) and "HTTP 500" in str(w) for w in telemetry.warnings),
+            f"Expected HTTP 500 attachment warning in telemetry.warnings, got {telemetry.warnings}",
+        )
+
+    def test_long_url_encoded_attachment_filename_is_decoded_and_truncated(self):
+        """URLエンコードされた255文字超の添付ファイル名(.xlsx等)がデコード＆200文字以内に安全短縮されること。"""
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        long_encoded = ("%E3%83%86%E3%82%B9%E3%83%88_" * 15) + "(v1)-final.xlsx"
+        self.assertGreater(len(long_encoded), 255)
+        fn = conv._get_attachment_filename({
+            "type": "file",
+            "_attachment_filename": long_encoded,
+        })
+        self.assertNotIn("%E3%", fn)
+        self.assertTrue(fn.startswith("テスト_"))
+        self.assertTrue(fn.endswith(".xlsx"))
+        self.assertLessEqual(len(fn), 200)
+
+        # 長大日本語ファイル名（デコード後も200文字超）でも200文字以内に短縮され拡張子を保持すること
+        very_long_raw = ("あ" * 240) + "(1)-test.xlsx"
+        fn2 = conv._get_attachment_filename({
+            "type": "file",
+            "_attachment_filename": very_long_raw,
+        })
+        self.assertLessEqual(len(fn2), 200)
+        self.assertTrue(fn2.endswith(".xlsx"))
+
 
 if __name__ == "__main__":
     unittest.main()

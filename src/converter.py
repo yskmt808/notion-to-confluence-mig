@@ -386,6 +386,25 @@ class NotionToConfluenceConverter:
             return f'<a href="{html.escape(row_url)}">{escaped_disp}</a>'
         return f'<span>{escaped_disp}</span>'
 
+    @staticmethod
+    def _sanitize_attachment_filename(raw_fn: str, max_len: int = 200) -> str:
+        """添付ファイル名をURLデコード・NFC正規化し、Confluence DBの255文字制限を超えないよう安全に短縮する。"""
+        fn = urllib.parse.unquote(str(raw_fn or "")).strip()
+        fn = unicodedata.normalize("NFC", os.path.basename(fn) if ("/" in fn or "\\" in fn) else fn)
+        fn = re.sub(r"[\x00-\x1f\x7f]+", "", fn).strip()
+        if not fn:
+            return "attachment.bin"
+        if len(fn) <= max_len:
+            return fn
+        import hashlib as _hashlib
+        stem, ext = os.path.splitext(fn)
+        if len(ext) > 20:
+            stem = fn
+            ext = ""
+        suffix = "_" + _hashlib.sha1(fn.encode("utf-8")).hexdigest()[:8] + ext
+        keep = max(1, max_len - len(suffix))
+        return stem[:keep] + suffix
+
     def _get_attachment_filename(self, block: Dict[str, Any]) -> str:
         """ブロック情報からConfluence用の一意で分かりやすい添付ファイル名を導出する。"""
         att_ref_re = re.compile(
@@ -397,7 +416,7 @@ class NotionToConfluenceConverter:
             m = att_ref_re.match(raw_fn)
             if m:
                 raw_fn = m.group(1).strip()
-            return unicodedata.normalize("NFC", raw_fn)
+            return self._sanitize_attachment_filename(raw_fn)
         b_type = block.get("type", "")
         b_id_short = block.get("id", "").replace("-", "")[:8]
         data = block.get(b_type, {})
@@ -417,7 +436,7 @@ class NotionToConfluenceConverter:
             unquoted_url = urllib.parse.unquote(str(url)).strip()
             m_url = att_ref_re.match(unquoted_url)
             if m_url:
-                return unicodedata.normalize("NFC", os.path.basename(m_url.group(1).strip()))
+                return self._sanitize_attachment_filename(m_url.group(1).strip())
             parsed_path = urllib.parse.urlparse(url).path
             base = os.path.basename(parsed_path)
             if base and "." in base:
@@ -425,7 +444,7 @@ class NotionToConfluenceConverter:
                 clean_ext = ext.lstrip(".").lower()
                 if len(clean_ext) <= 5 and clean_ext.isalnum():
                     clean_name = re.sub(r"[^\w\-_.]", "_", name)[:30]
-                    return unicodedata.normalize("NFC", f"{clean_name}_{b_id_short}.{clean_ext}")
+                    return self._sanitize_attachment_filename(f"{clean_name}_{b_id_short}.{clean_ext}")
         return f"{b_type}_{b_id_short}.{default_ext}"
 
     def _render_warning_note_macro(self, title: str, body_html: str) -> str:
