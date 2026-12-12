@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import datetime
 import errno
+import gc
 import json
 import logging
 import os
@@ -196,8 +197,15 @@ def load_registry_file(path: str, default_space_key: str = "") -> Dict[str, Any]
     if not path or not os.path.exists(path):
         return reg
 
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    was_gc = gc.isenabled()
+    if was_gc:
+        gc.disable()
+    try:
+        with open(path, "r", encoding="utf-8", buffering=1024 * 1024) as f:
+            data = json.load(f)
+    finally:
+        if was_gc:
+            gc.enable()
 
     if not isinstance(data, dict):
         return reg
@@ -280,10 +288,19 @@ def save_registry_file(path: str, registry_data: Dict[str, Any]) -> None:
         "resolved_references": registry_data.get("resolved_references", []),
     }
 
+    was_gc = gc.isenabled()
+    if was_gc:
+        gc.disable()
+    try:
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    finally:
+        if was_gc:
+            gc.enable()
+
     fd, tmp_path = tempfile.mkstemp(prefix=".registry_", suffix=".tmp", dir=parent or ".")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        with os.fdopen(fd, "w", encoding="utf-8", buffering=1024 * 1024) as f:
+            f.write(serialized)
         os.replace(tmp_path, path)
         try:
             os.chmod(path, 0o600)
