@@ -770,6 +770,29 @@ class TestDbTriage(unittest.TestCase):
             self.assertNotEqual(v_results[0]["status"], "FAIL")
             self.assertEqual(v_results[0]["issues"], [])
 
+    def test_self_referential_db_does_not_recommend_individual_mode(self):
+        """同一DB内の親レコード参照（自己参照カラム）では individual推奨 にならず、他DBからの参照のみ individual推奨 になること"""
+        parent_row_id = "44444444-4444-4444-4444-444444440001"
+        rows = [_row(parent_row_id, "ParentRow", has_body=True)]
+        for i in range(2, 36):
+            r = _row(f"44444444-4444-4444-4444-44444444{i:04x}", f"ChildRow-{i}", has_body=True)
+            r.properties["親アイテム"] = {
+                "type": "relation",
+                "relations": [{"id": parent_row_id, "text": "ParentRow"}],
+            }
+            rows.append(r)
+
+        self_ref_db = PageNode(
+            id="bbbb0000-0000-0000-0000-000000000001",
+            title="SelfRefDB",
+            node_type="database",
+            children=rows,
+        )
+        root = PageNode(id="root-self-ref", title="Root", node_type="page", children=[self_ref_db])
+        triage_rows = {r["db_title"]: r for r in collect_db_triage_rows(root)}
+        self.assertNotIn("individual推奨", triage_rows["SelfRefDB"]["recommendation"])
+        self.assertIn("aggregated推奨", triage_rows["SelfRefDB"]["recommendation"])
+
 
 if __name__ == "__main__":
     unittest.main()

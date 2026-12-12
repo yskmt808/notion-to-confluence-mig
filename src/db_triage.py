@@ -49,7 +49,7 @@ _UUID_CANDIDATE_RE = re.compile(
 
 
 def _collect_column_referenced_db_ids(root_node: Any) -> Set[str]:
-    """いずれかのDBの行カラム値(relation/mention/リンク等)から参照されているレコード子ページが属するDBの正規化ID集合を返す。"""
+    """他DBの行カラム値(relation/mention/リンク等)から参照されているレコード子ページが属するDBの正規化ID集合を返す（同一DB内の自己参照は除外）。"""
     row_to_db: Dict[str, str] = {}
 
     def _index_rows(node: Any, current_db_nid: Optional[str] = None) -> None:
@@ -67,28 +67,32 @@ def _collect_column_referenced_db_ids(root_node: Any) -> Set[str]:
 
     referenced_db_ids: Set[str] = set()
 
-    def _scan_value(val: Any) -> None:
+    def _scan_value(val: Any, source_db_nid: Optional[str]) -> None:
         if val is None:
             return
         if isinstance(val, str):
             for m in _UUID_CANDIDATE_RE.findall(val):
                 norm_u = normalize_notion_id(m)
-                if norm_u in row_to_db:
-                    referenced_db_ids.add(row_to_db[norm_u])
+                target_db_nid = row_to_db.get(norm_u)
+                if target_db_nid and target_db_nid != source_db_nid:
+                    referenced_db_ids.add(target_db_nid)
         elif isinstance(val, dict):
             for v in val.values():
-                _scan_value(v)
+                _scan_value(v, source_db_nid)
         elif isinstance(val, (list, tuple, set)):
             for item in val:
-                _scan_value(item)
+                _scan_value(item, source_db_nid)
 
-    def _walk_props(node: Any) -> None:
-        if getattr(node, "node_type", "") == "database_row":
+    def _walk_props(node: Any, current_db_nid: Optional[str] = None) -> None:
+        ntype = getattr(node, "node_type", "")
+        nid = normalize_notion_id(getattr(node, "id", "") or "")
+        next_db_nid = nid if ntype == "database" and nid else current_db_nid
+        if ntype == "database_row":
             props = getattr(node, "properties", None) or {}
             if isinstance(props, dict):
-                _scan_value(props)
+                _scan_value(props, current_db_nid)
         for c in (getattr(node, "children", None) or []):
-            _walk_props(c)
+            _walk_props(c, next_db_nid if ntype == "database" else current_db_nid)
 
     _walk_props(root_node)
     return referenced_db_ids
