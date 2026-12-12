@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""
+移行プロジェクト CLI (project.py)
+
+projects/<project_id>/ 配下の設定(project.json)・パラメータシート(groups.csv)・
+DBトリアージCSV・テスト/本番レジストリ・スナップショット・実行履歴を統合管理し、
+短いコマンド指定でトリアージ・テスト移行・事前転送・最終差分移行(+Notionコールアウト付与)・
+本番演習ロールバックを実行する。
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from dotenv import load_dotenv
+
+from src.delta_planner import (
+    apply_database_row_level_delta,
+    build_tree_snapshot,
+    compute_tree_delta,
+    load_snapshot,
+    save_snapshot,
+)
+from src.extractor import extract_subtrees_container, normalize_notion_id
+from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
+from src.notion_marker import NotionMigrationMarker, select_nodes_for_notion_mark
+from src.project_manager import (
+    add_group,
+    build_migrate_cli_args,
+    format_project_status_table,
+    get_env_paths,
+    get_group,
+    init_project,
+    load_project_config,
+    record_test_run_feedback,
+    resolve_group_source,
+    resolve_project_dir,
+    save_run_manifest,
+    update_group_fields,
+)
+from src.project_rollback import rollback_group
+from src.registry import load_registry_file
+
+load_dotenv()
+
+
+def _build_confluence_client_from_env() -> Any:
+    """環境変数(.env)から ConfluenceClient を構築する。"""
+    from src.importer import ConfluenceClient
+
+    conf_url = os.getenv("CONFLUENCE_URL", "").strip()
+    conf_api_url = os.getenv("CONFLUENCE_API_URL", "").strip()
+    scoped_user = os.getenv("CONFLUENCE_SCOPED_USERNAME", "").strip()
+    scoped_token = os.getenv("CONFLUENCE_SCOPED_API_TOKEN", "").strip()
+    user = scoped_user or os.getenv("CONFLUENCE_USERNAME", "").strip()
+    token = scoped_token or os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+    if not (conf_api_url or conf_url) or not user or not token:
+        raise RuntimeError(
+            "Confluence 認証情報が .env に設定されていません "
+            "(CONFLUENCE_URL / CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN 等を確認してください)。"
+        )
+    client = ConfluenceClient(conf_api_url or conf_url, user, token, web_url=conf_url or conf_api_url)
+    # Classic DB PUT 認証情報も利用可能であれば付与
+    classic_user = os.getenv("CONFLUENCE_USERNAME", "").strip()
+    classic_token = os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+    if conf_url and classic_user and classic_token:
+        client._db_put_base_url = conf_url.rstrip("/")
+        client._db_put_auth = (classic_user, classic_token)
+    return client
+
+
+def _extract_group_tree(project_dir: str, group_row: Dict[str, str], phase: str) -> Any:
+    """グループのソース(ZIPまたはZIPディレクトリ)から PageNode ツリーを抽出する。"""
+    src_flag, src_path = resolve_group_source(project_dir, group_row, phase=phase)
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"ソースパスが見つかりません: {src_path}")
+
+    if src_flag == "--zip":
+        extractor = HtmlZipExtractor(src_path)
+    else:
+        zip_files = sorted(glob.glob(os.path.join(src_path, "*.zip")))
+        if not zip_files:
+            raise FileNotFoundError(f"ディレクトリ内に .zip ファイルが見つかりません: {src_path}")
+        if len(zip_files) == 1:
+            extractor = HtmlZipExtractor(zip_files[0])
+        else:
+            extractor = MultiZipExtractor(zip_files)
+
+    tree = extractor.extract_tree()
+    subtree_raw = (group_row.get("subtree_ids") or "").strip()
+    if subtree_raw:
+        queries = [s.strip() for s in subtree_raw.split(",") if s.strip()]
+        exclude_child = str(group_row.get("exclude_child_subtrees") or "").strip().lower() in ("true", "1", "yes")
+        tree = extract_subtrees_container(tree, queries, exclude_child_subtrees=exclude_child)
+    return tree
+
+
+def _collect_warnings_and_errors_from_report_dir(report_dir: str) -> Tuple[int, List[str]]:
+    """migrate.py が出力した migration_issues_*.md からエラー件数と警告行リストを抽出する。"""
+    if not report_dir or not os.path.isdir(report_dir):
+        return 0, []
+    md_files = sorted(glob.glob(os.path.join(report_dir, "migration_issues_*.md")))
+    if not md_files:
+        return 0, []
+    latest = md_files[-1]
+    warnings_list: List[str] = []
+    errors_count = 0
+    in_errors = False
+    in_warnings = False
+    with open(latest, "r", encoding="utf-8") as f:
+        for line in f:
+            stripped = line.strip()
+            if stripped.startswith("## "):
+                in_errors = "エラー" in stripped or "Error" in stripped or "失敗" in stripped
+                in_warnings = "警告" in stripped or "Warning" in stripped
+                continue
+            if stripped.startswith("- "):
+                item = stripped[2:].strip()
+                if in_errors:
+                    errors_count += 1
+                elif in_warnings:
+                    warnings_list.append(item)
+    return errors_count, warnings_list
+
+
+def _load_migration_result_mapping(result_path: str = "migration_result.json") -> Tuple[Dict[str, Dict[str, Any]], float]:
+    """migration_result.json から mapping と total_elapsed_seconds を読み込む。"""
+    if not os.path.exists(result_path):
+        return {}, 0.0
+    try:
+        with open(result_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        mapping = data.get("mapping") if isinstance(data.get("mapping"), dict) else {}
+        elapsed = float((data.get("timing") or {}).get("total_elapsed_seconds") or 0.0)
+        return mapping, elapsed
+    except Exception:
+        return {}, 0.0
+
+
+def _diff_created_nodes(
+    pre_registry_ids: Set[str],
+    mapping: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """実行前のレジストリに存在しなかった新規作成ノード一覧を返す（ロールバック用マニフェスト向け）。"""
+    created: List[Dict[str, Any]] = []
+    for raw_nid, info in (mapping or {}).items():
+        if not isinstance(info, dict):
+            continue
+        nid = normalize_notion_id(raw_nid) or str(raw_nid)
+        if nid in pre_registry_ids:
+            continue
+        cid = str(info.get("confluence_id") or "").strip()
+        if not cid:
+            continue
+        created.append({
+            "notion_id": nid,
+            "confluence_id": cid,
+            "title": str(info.get("title") or ""),
+            "node_type": str(info.get("node_type") or "page"),
+            "url": str(info.get("url") or ""),
+        })
+        wrapper_id = str(info.get("wrapper_page_id") or "").strip()
+        if wrapper_id and wrapper_id != cid:
+            created.append({
+                "notion_id": nid,
+                "confluence_id": wrapper_id,
+                "title": f"{info.get('title') or ''} (wrapper)",
+                "node_type": "page",
+                "url": "",
+            })
+    return created
+
+
+def _index_nodes_by_id(root_node: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+
+    def _walk(n: Any) -> None:
+        if n is None:
+            return
+        if not getattr(n, "_is_virtual_container", False):
+            nid = normalize_notion_id(getattr(n, "id", "") or "")
+            if nid:
+                out[nid] = n
+        for c in (getattr(n, "children", None) or []):
+            _walk(c)
+
+    _walk(root_node)
+    return out
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    proj_dir = init_project(
+        project_id=args.project_id,
+        base_dir=args.base_dir,
+        test_space_key=args.test_space or "",
+        prod_space_key=args.prod_space or "",
+        test_parent_id=args.test_parent_id or "",
+        prod_parent_id=args.prod_parent_id or "",
+    )
+    print(f"✅ 移行プロジェクトを初期化しました: {proj_dir}")
+    print(f"   設定ファイル: {os.path.join(proj_dir, 'project.json')}")
+    print(f"   グループ定義: {os.path.join(proj_dir, 'groups.csv')}")
+    return 0
+
+
+def cmd_add_group(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    row = add_group(
+        project_dir=proj_dir,
+        group_id=args.group_id,
+        group_name=args.name or args.group_id,
+        planned_date=args.planned_date or "",
+        source_type=args.source_type,
+        pre_source_path=args.pre_source or "",
+        final_source_path=args.final_source or "",
+        subtree_ids=args.subtree_ids or "",
+        exclude_child_subtrees=bool(args.exclude_child_subtrees),
+        confluence_space_key=args.space or "",
+        confluence_parent_id=args.parent_id or "",
+        test_confluence_space_key=args.test_space or "",
+        test_confluence_parent_id=args.test_parent_id or "",
+        enrich_via_api=(False if args.no_enrich else None),
+        page_workers=args.page_workers,
+        max_db_create_cells=args.max_db_create_cells,
+        notes=args.notes or "",
+    )
+    print(f"✅ グループ '{row['group_id']}' ({row['group_name']}) を追加しました。")
+    print(f"   事前ZIP配置先: {os.path.join(proj_dir, row['pre_source_path'])}")
+    print(f"   最終ZIP配置先: {os.path.join(proj_dir, row['final_source_path'])}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    print(format_project_status_table(proj_dir))
+    return 0
+
+
+def cmd_triage(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    cli_args = build_migrate_cli_args(
+        project_dir=proj_dir,
+        group_id=args.group_id,
+        env=args.env,
+        phase=args.phase,
+        triage_only=True,
+    )
+    cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.py"), *cli_args]
+    print(f"🔎 DBトリアージを実行します: {' '.join(cmd)}")
+    proc = subprocess.run(cmd)
+    return int(proc.returncode)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    cfg = load_project_config(proj_dir)
+    group = get_group(proj_dir, args.group_id)
+    paths = get_env_paths(proj_dir, args.env, args.group_id)
+
+    phase = args.phase or ("pre" if args.env == "test" else "pre")
+    extra_args: List[str] = list(args.extra_args or [])
+    if extra_args and extra_args[0] == "--":
+        extra_args = extra_args[1:]
+
+    # 実行前レジストリの既存IDを記録（ロールバック用マニフェスト差分計算のため）
+    pre_registry_ids: Set[str] = set()
+    if os.path.exists(paths["registry"]):
+        reg_before = load_registry_file(paths["registry"])
+        for k in (reg_before.get("nodes") or {}).keys():
+            nk = normalize_notion_id(k) or str(k)
+            pre_registry_ids.add(nk)
+
+    delta_summary: Optional[Dict[str, Any]] = None
+    final_tree = None
+
+    # 最終差分移行 (phase=final) の場合、事前スナップショットと差分比較を行う
+    if phase == "final":
+        prev_snapshot = load_snapshot(paths["snapshot"])
+        if prev_snapshot is None:
+            print(f"⚠️ 事前転送スナップショットが見つかりません ({paths['snapshot']})。全件を新規扱いとして差分計画を作成します。")
+        final_tree = _extract_group_tree(proj_dir, group, phase="final")
+        plan = compute_tree_delta(final_tree, prev_snapshot)
+        delta_summary = plan.summary_dict()
+        print(
+            f"📊 最終差分サマリ [{args.group_id}]: "
+            f"追加={delta_summary['added']}, 更新={delta_summary['modified']}, "
+            f"変更なし={delta_summary['unchanged']}, 削除検知={delta_summary['deleted']}, "
+            f"行差分DB={delta_summary['databases_with_row_changes']}"
+        )
+        if plan.deleted_nodes:
+            print(f"   ℹ️ Notion側で削除されたノードが {len(plan.deleted_nodes)} 件あります（自動削除は行いません）。")
+
+        if args.dry_run:
+            print("🛑 --dry-run 指定のため、差分サマリ出力のみで終了します。")
+            return 0
+
+        # レコード単位DB差分更新を適用できる既存DBを先に処理
+        if plan.db_row_deltas and os.path.exists(paths["registry"]):
+            reg_cur = load_registry_file(paths["registry"])
+            reg_nodes = reg_cur.get("nodes") or {}
+            node_by_id = _index_nodes_by_id(final_tree)
+            prev_nodes = (prev_snapshot or {}).get("nodes") or {}
+            row_delta_targets = [
+                (db_id, rd)
+                for db_id, rd in plan.db_row_deltas.items()
+                if rd.has_changes and not rd.schema_changed and db_id in node_by_id
+            ]
+            if row_delta_targets:
+                from src.converter import NotionToConfluenceConverter
+
+                conf_client = _build_confluence_client_from_env()
+                converter = NotionToConfluenceConverter()
+                for db_id, rd in row_delta_targets:
+                    reg_entry = reg_nodes.get(db_id) or {}
+                    db_conf_id = str(reg_entry.get("confluence_id") or "").strip()
+                    if not db_conf_id:
+                        continue
+                    prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+                    ok, info = apply_database_row_level_delta(
+                        client=conf_client,
+                        converter=converter,
+                        db_node=node_by_id[db_id],
+                        db_conf_id=db_conf_id,
+                        row_delta=rd,
+                        prev_snapshot_rows=prev_rows,
+                    )
+                    if ok:
+                        print(
+                            f"   ✅ DB行差分更新成功 [{rd.db_title}]: "
+                            f"add={info.get('added', 0)}, update={info.get('updated', 0)}, delete={info.get('deleted', 0)}"
+                        )
+                    else:
+                        print(f"   ⚠️ DB行差分更新フォールバック [{rd.db_title}]: {info.get('reason')}")
+
+    # 実行ごとのレポート出力先ディレクトリを用意
+    run_ts = time.strftime("%Y%m%d_%H%M%S")
+    report_dir = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_reports")
+    os.makedirs(report_dir, exist_ok=True)
+    extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
+
+    cli_args = build_migrate_cli_args(
+        project_dir=proj_dir,
+        group_id=args.group_id,
+        env=args.env,
+        phase=phase,
+        dry_run=bool(args.dry_run),
+        extra_args=extra_with_report,
+    )
+    migrate_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.py")
+    cmd = [sys.executable, migrate_script, *cli_args]
+    print(f"🚀 移行を実行します [{args.env}/{phase}]: {' '.join(cmd)}")
+
+    t0 = time.time()
+    proc = subprocess.run(cmd)
+    wall_elapsed = time.time() - t0
+    if proc.returncode != 0:
+        print(f"❌ migrate.py が終了コード {proc.returncode} で終了しました。")
+        return int(proc.returncode)
+
+    if args.dry_run:
+        return 0
+
+    mapping, result_elapsed = _load_migration_result_mapping("migration_result.json")
+    elapsed_sec = result_elapsed or wall_elapsed
+    errors_count, warnings_list = _collect_warnings_and_errors_from_report_dir(report_dir)
+    created_nodes = _diff_created_nodes(pre_registry_ids, mapping)
+
+    manifest_path = save_run_manifest(
+        project_dir=proj_dir,
+        env=args.env,
+        group_id=args.group_id,
+        phase=phase,
+        created_nodes=created_nodes,
+        elapsed_sec=elapsed_sec,
+        errors_count=errors_count,
+        warnings_count=len(warnings_list),
+        warnings_list=warnings_list,
+        delta_summary=delta_summary,
+    )
+    print(f"📝 実行マニフェストを保存しました: {manifest_path} (新規作成ノード: {len(created_nodes)}件)")
+
+    # スナップショット保存 (pre / final)
+    if phase in ("pre", "final"):
+        try:
+            snap_tree = final_tree if final_tree is not None else _extract_group_tree(proj_dir, group, phase=phase)
+            snapshot = build_tree_snapshot(snap_tree, migration_map=mapping, group_id=args.group_id)
+            save_snapshot(paths["snapshot"], snapshot)
+            print(f"📸 スナップショットを保存しました: {paths['snapshot']} ({len(snapshot['nodes'])}ノード)")
+        except Exception as e:
+            print(f"⚠️ スナップショット保存に失敗しました: {e}")
+
+    # テスト移行結果の自動フィードバック
+    if args.env == "test":
+        fb = record_test_run_feedback(
+            project_dir=proj_dir,
+            group_id=args.group_id,
+            elapsed_sec=elapsed_sec,
+            nodes_count=len(mapping),
+            errors_count=errors_count,
+            warnings_list=warnings_list,
+            apply_triage_suggestions=bool(args.apply_triage_suggestions),
+        )
+        print(
+            f"📋 groups.csv にテスト結果を自動反映しました "
+            f"(状態={fb['group']['phase_status']}, 所要時間={elapsed_sec:.1f}s, "
+            f"エラー={errors_count}, 警告={len(warnings_list)}, 413縮小DB={len(fb['detected_413'])})"
+        )
+        if fb["triage_updated"]:
+            print(f"   🔧 db_triage.csv へ 413縮小DBの推奨注記を {fb['triage_updated']} 件反映しました。")
+
+    # 本番事前転送のステータス更新
+    if args.env == "prod" and phase == "pre":
+        update_group_fields(proj_dir, args.group_id, {"phase_status": "pre_transferred"})
+
+    # 最終移行時の Notion 移行済みコールアウト付与（--no-notion-mark 時はスキップ）
+    if phase == "final":
+        nm_cfg = cfg.get("notion_mark") or {}
+        should_mark = bool(nm_cfg.get("enabled_on_final", True)) and not bool(args.no_notion_mark)
+        if should_mark:
+            notion_token = os.getenv("NOTION_TOKEN", "").strip()
+            if not notion_token:
+                print("⚠️ NOTION_TOKEN が未設定のため、Notion 移行済みコールアウト付与をスキップします。")
+            else:
+                mark_tree = final_tree if final_tree is not None else _extract_group_tree(proj_dir, group, phase="final")
+                # レジストリ全体＋今回mappingをマージしてURL参照元にする
+                merged_map = dict(mapping)
+                if os.path.exists(paths["registry"]):
+                    reg_all = load_registry_file(paths["registry"]).get("nodes") or {}
+                    for k, v in reg_all.items():
+                        nk = normalize_notion_id(k) or str(k)
+                        if nk not in merged_map and isinstance(v, dict):
+                            merged_map[nk] = v
+                targets = select_nodes_for_notion_mark(mark_tree, merged_map)
+                marker = NotionMigrationMarker(
+                    notion_token=notion_token,
+                    ledger_path=paths["notion_marked"],
+                    callout_template=str(nm_cfg.get("callout_template") or ""),
+                    rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
+                )
+                stats = marker.mark_nodes(targets, group_id=args.group_id, dry_run=False)
+                print(
+                    f"🏷️ Notion 移行済みコールアウト付与完了: "
+                    f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, 失敗={stats['failed']}"
+                )
+        elif args.no_notion_mark:
+            print("ℹ️ --no-notion-mark 指定のため、Notion 側コールアウト付与をスキップしました（Notion更新時刻を変更しません）。")
+
+        if args.env == "prod":
+            update_group_fields(proj_dir, args.group_id, {"phase_status": "finalized"})
+
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    apply_flag = bool(args.apply)
+    conf_client = _build_confluence_client_from_env() if apply_flag else None
+    notion_token = os.getenv("NOTION_TOKEN", "").strip() if apply_flag else ""
+
+    res = rollback_group(
+        project_dir=proj_dir,
+        env=args.env,
+        group_id=args.group_id,
+        phase=args.phase,
+        apply=apply_flag,
+        confluence_client=conf_client,
+        notion_token=notion_token,
+    )
+    mode_label = "DRY-RUN (確認のみ)" if res["dry_run"] else "APPLY (実行完了)"
+    print(f"↩️ ロールバック [{mode_label}] project={args.project_id} group={args.group_id} env={args.env} phase={args.phase}")
+    print(f"   対象マニフェスト数: {res['manifests_matched']}")
+    print(
+        f"   Confluence削除: 対象={res['confluence_planned']}, "
+        f"削除済={res['confluence_deleted']}, 失敗={len(res['confluence_failed'])}"
+    )
+    nm = res["notion_unmark"]
+    print(
+        f"   Notionコールアウト削除: 対象={nm['planned']}, "
+        f"削除済={nm['deleted']}, 失敗={nm['failed']}"
+    )
+    print(f"   レジストリ除去対象: {res['registry_removed_count']}件")
+    if res["registry_backup_path"]:
+        print(f"   レジストリバックアップ: {res['registry_backup_path']}")
+    if res["removed_files"]:
+        print(f"   削除ファイル: {', '.join(res['removed_files'])}")
+    if res["dry_run"]:
+        print("💡 実際に取り消しを実行するには --apply を付けて再実行してください。")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="project.py",
+        description="Notion to Confluence 移行プロジェクト管理CLI",
+    )
+    parser.add_argument("--base-dir", default="projects", help="プロジェクト親ディレクトリ (デフォルト: projects)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="移行プロジェクトを初期化")
+    p_init.add_argument("project_id", help="プロジェクトID (例: fy2026_corp_mig)")
+    p_init.add_argument("--test-space", default="", help="テスト移行先 Confluence スペースキー")
+    p_init.add_argument("--prod-space", default="", help="本番移行先 Confluence スペースキー")
+    p_init.add_argument("--test-parent-id", default="", help="テスト移行先の親ページID")
+    p_init.add_argument("--prod-parent-id", default="", help="本番移行先の親ページID")
+    p_init.set_defaults(func=cmd_init)
+
+    # add-group
+    p_add = sub.add_parser("add-group", help="エクスポートグループを groups.csv に追加")
+    p_add.add_argument("project_id", help="プロジェクトID")
+    p_add.add_argument("group_id", help="グループID (例: grp_sales)")
+    p_add.add_argument("--name", default="", help="グループ表示名")
+    p_add.add_argument("--planned-date", default="", help="本番移行予定日 (YYYY-MM-DD)")
+    p_add.add_argument("--source-type", choices=["zip_dir", "zip"], default="zip_dir", help="ソース種別")
+    p_add.add_argument("--pre-source", default="", help="事前転送用ZIP/ディレクトリ相対パス")
+    p_add.add_argument("--final-source", default="", help="最終転送用ZIP/ディレクトリ相対パス")
+    p_add.add_argument("--subtree-ids", default="", help="対象サブツリーID (カンマ区切り)")
+    p_add.add_argument("--exclude-child-subtrees", action="store_true", help="子サブツリーを除外")
+    p_add.add_argument("--space", "--confluence-space", dest="space", default="", help="グループ固有の本番移行先 Confluence スペースキー")
+    p_add.add_argument("--parent-id", "--confluence-parent-id", dest="parent_id", default="", help="グループ固有の本番移行先親ページID")
+    p_add.add_argument("--test-space", default="", help="グループ固有のテスト移行先 Confluence スペースキー")
+    p_add.add_argument("--test-parent-id", default="", help="グループ固有のテスト移行先親ページID")
+    p_add.add_argument("--page-workers", type=int, default=None, help="ページ並列ワーカー数")
+    p_add.add_argument("--max-db-create-cells", type=int, default=None, help="DB最大セル数上限")
+    p_add.add_argument("--no-enrich", action="store_true", help="APIエンリッチを無効化")
+    p_add.add_argument("--notes", default="", help="備考")
+    p_add.set_defaults(func=cmd_add_group)
+
+    # status
+    p_st = sub.add_parser("status", help="プロジェクト全グループのステータスとテスト実績を表示")
+    p_st.add_argument("project_id", help="プロジェクトID")
+    p_st.set_defaults(func=cmd_status)
+
+    # triage
+    p_tr = sub.add_parser("triage", help="グループのDBトリアージCSVを出力")
+    p_tr.add_argument("project_id", help="プロジェクトID")
+    p_tr.add_argument("group_id", help="グループID")
+    p_tr.add_argument("--env", choices=["test", "prod"], default="test")
+    p_tr.add_argument("--phase", choices=["pre", "final"], default="pre")
+    p_tr.set_defaults(func=cmd_triage)
+
+    # run
+    p_run = sub.add_parser("run", help="テスト移行・事前転送・最終差分移行を実行")
+    p_run.add_argument("project_id", help="プロジェクトID")
+    p_run.add_argument("group_id", help="グループID")
+    p_run.add_argument("--env", choices=["test", "prod"], required=True, help="実行環境 (test または prod)")
+    p_run.add_argument("--phase", choices=["pre", "final"], default="pre", help="移行フェーズ (pre または final)")
+    p_run.add_argument("--dry-run", action="store_true", help="ドライラン（実際の作成・更新を行わない）")
+    p_run.add_argument(
+        "--no-notion-mark",
+        action="store_true",
+        help="最終移行時にNotion側コールアウト付与をスキップ（本番演習時にNotion更新時刻を変えたくない場合に使用）",
+    )
+    p_run.add_argument(
+        "--apply-triage-suggestions",
+        action="store_true",
+        help="テスト移行で413縮小DBを検知した場合、db_triage.csvへ推奨注記を自動追記",
+    )
+    p_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="migrate.py へそのまま渡す追加オプション")
+    p_run.set_defaults(func=cmd_run)
+
+    # rollback
+    p_rb = sub.add_parser("rollback", help="本番演習・テスト移行の取り消し（デフォルトはDRY-RUN）")
+    p_rb.add_argument("project_id", help="プロジェクトID")
+    p_rb.add_argument("group_id", help="グループID")
+    p_rb.add_argument("--env", choices=["test", "prod"], required=True, help="対象環境")
+    p_rb.add_argument("--phase", choices=["final", "all"], default="all", help="取り消し対象フェーズ")
+    p_rb.add_argument("--apply", action="store_true", help="実際に削除・復元を実行する（省略時はDRY-RUN）")
+    p_rb.set_defaults(func=cmd_rollback)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

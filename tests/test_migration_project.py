@@ -1,0 +1,511 @@
+import csv
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import project as project_cli
+from src.delta_planner import (
+    apply_database_row_level_delta,
+    build_tree_snapshot,
+    compute_node_content_hash,
+    compute_tree_delta,
+    load_snapshot,
+    save_snapshot,
+)
+from src.extractor import PageNode
+from src.notion_marker import (
+    NotionMigrationMarker,
+    collect_external_referenced_row_and_descendant_ids,
+    select_nodes_for_notion_mark,
+)
+from src.project_manager import (
+    add_group,
+    build_migrate_cli_args,
+    format_project_status_table,
+    get_env_paths,
+    get_group,
+    init_project,
+    record_test_run_feedback,
+    save_run_manifest,
+    update_group_fields,
+)
+from src.project_rollback import rollback_group
+from src.registry import load_registry_file, save_registry_file
+
+
+def _mk_uuid(hex_digit: str) -> str:
+    return (hex_digit * 32)[:32]
+
+
+def _mk_page(nid: str, title: str, node_type: str = "page", blocks=None, properties=None, children=None, last_edited_time=None) -> PageNode:
+    n = PageNode(id=nid, title=title, node_type=node_type)
+    n.blocks = list(blocks or [])
+    n.properties = dict(properties or {})
+    n.children = list(children or [])
+    n.last_edited_time = last_edited_time
+    return n
+
+
+class TestProjectManager(unittest.TestCase):
+    def test_init_add_group_and_build_cli_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project(
+                "fy2026_mig",
+                base_dir=tmp,
+                test_space_key="TESTSP",
+                prod_space_key="PRODSP",
+                test_parent_id="1001",
+                prod_parent_id="2001",
+            )
+            self.assertTrue(os.path.exists(os.path.join(proj_dir, "project.json")))
+            self.assertTrue(os.path.exists(os.path.join(proj_dir, "groups.csv")))
+
+            add_group(
+                proj_dir,
+                group_id="grp_sales",
+                group_name="営業部",
+                planned_date="2026-07-10",
+                source_type="zip_dir",
+                subtree_ids="aaaa1111,bbbb2222",
+                page_workers=8,
+                max_db_create_cells=5000,
+            )
+            with self.assertRaises(ValueError):
+                add_group(proj_dir, group_id="grp_sales")
+
+            # triage_only=True
+            triage_args = build_migrate_cli_args(proj_dir, "grp_sales", env="test", phase="pre", triage_only=True)
+            self.assertIn("--zip-dir", triage_args)
+            self.assertIn("--confluence-space", triage_args)
+            self.assertIn("TESTSP", triage_args)
+            self.assertIn("--title-prefix", triage_args)
+            self.assertIn("[TEST] ", triage_args)
+            self.assertIn("--db-triage", triage_args)
+            self.assertIn("--dry-run", triage_args)
+            self.assertIn("--page-workers", triage_args)
+            self.assertEqual(triage_args[triage_args.index("--page-workers") + 1], "8")
+            self.assertEqual(triage_args[triage_args.index("--max-db-create-cells") + 1], "5000")
+
+            # prod + existing triage csv
+            triage_path = os.path.join(proj_dir, "triage", "grp_sales_db_triage.csv")
+            with open(triage_path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["db_title", "recommendation", "max_db_create_cells"])
+                w.writeheader()
+                w.writerow({"db_title": "案件一覧", "recommendation": "", "max_db_create_cells": ""})
+
+            prod_args = build_migrate_cli_args(proj_dir, "grp_sales", env="prod", phase="final")
+            self.assertIn("PRODSP", prod_args)
+            self.assertNotIn("--title-prefix", prod_args)
+            self.assertIn("--import-db-triage", prod_args)
+            self.assertIn(triage_path, prod_args)
+
+            table = format_project_status_table(proj_dir)
+            self.assertIn("grp_sales", table)
+            self.assertIn("営業部", table)
+
+    def test_per_group_confluence_space_and_parent_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project(
+                "fy2026_mig",
+                base_dir=tmp,
+                test_space_key="DEF_TEST",
+                prod_space_key="DEF_PROD",
+                test_parent_id="1000",
+                prod_parent_id="2000",
+            )
+            add_group(
+                proj_dir,
+                group_id="grp_hr",
+                group_name="人事部",
+                confluence_space_key="HR_PROD",
+                confluence_parent_id="2222",
+                test_confluence_space_key="HR_TEST",
+                test_confluence_parent_id="1111",
+            )
+            # テスト環境: グループ固有テスト設定が優先される
+            test_args = build_migrate_cli_args(proj_dir, "grp_hr", env="test", phase="pre")
+            self.assertEqual(test_args[test_args.index("--confluence-space") + 1], "HR_TEST")
+            self.assertEqual(test_args[test_args.index("--confluence-parent-id") + 1], "1111")
+
+            # 本番環境: グループ固有本番設定が優先される
+            prod_args = build_migrate_cli_args(proj_dir, "grp_hr", env="prod", phase="pre")
+            self.assertEqual(prod_args[prod_args.index("--confluence-space") + 1], "HR_PROD")
+            self.assertEqual(prod_args[prod_args.index("--confluence-parent-id") + 1], "2222")
+
+            # テスト用未指定のグループは、本番スペースにフォールバックせず project.json の test デフォルトを使う
+            add_group(
+                proj_dir,
+                group_id="grp_fin",
+                group_name="経理部",
+                confluence_space_key="FIN_PROD",
+                confluence_parent_id="3333",
+            )
+            fin_test_args = build_migrate_cli_args(proj_dir, "grp_fin", env="test", phase="pre")
+            self.assertEqual(fin_test_args[fin_test_args.index("--confluence-space") + 1], "DEF_TEST")
+            self.assertEqual(fin_test_args[fin_test_args.index("--confluence-parent-id") + 1], "1000")
+
+            fin_prod_args = build_migrate_cli_args(proj_dir, "grp_fin", env="prod", phase="pre")
+            self.assertEqual(fin_prod_args[fin_prod_args.index("--confluence-space") + 1], "FIN_PROD")
+            self.assertEqual(fin_prod_args[fin_prod_args.index("--confluence-parent-id") + 1], "3333")
+
+            table = format_project_status_table(proj_dir)
+            self.assertIn("HR_PROD/2222", table)
+            self.assertIn("HR_TEST/1111", table)
+
+    def test_record_test_run_feedback_and_413_triage_writeback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p1", base_dir=tmp, test_space_key="T")
+            add_group(proj_dir, group_id="g1", group_name="開発部")
+            triage_path = os.path.join(proj_dir, "triage", "g1_db_triage.csv")
+            with open(triage_path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["db_title", "recommendation"])
+                w.writeheader()
+                w.writerow({"db_title": "大規模課題DB", "recommendation": "要確認"})
+
+            warnings = [
+                "Database [大規模課題DB (DB)] exceeded 1MB (HTTP 413 on /views); recreated with 80/200 rows.",
+                "Other warning",
+            ]
+            res = record_test_run_feedback(
+                proj_dir,
+                group_id="g1",
+                elapsed_sec=123.45,
+                nodes_count=50,
+                errors_count=0,
+                warnings_list=warnings,
+                apply_triage_suggestions=True,
+            )
+            self.assertEqual(res["group"]["phase_status"], "ready")
+            self.assertEqual(res["group"]["last_test_elapsed_sec"], "123.5")
+            self.assertEqual(res["group"]["last_test_nodes"], "50")
+            self.assertEqual(res["group"]["last_test_warnings"], "2")
+            self.assertIn("大規模課題DB (DB)(80/200rows)", res["group"]["last_test_413_dbs"])
+            self.assertEqual(res["triage_updated"], 1)
+
+            with open(triage_path, "r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertIn("413縮小実績(80/200行)", rows[0]["recommendation"])
+
+
+class TestDeltaPlanner(unittest.TestCase):
+    def test_content_hash_ignores_last_edited_time(self):
+        n1 = _mk_page(_mk_uuid("a"), "ページA", blocks=[{"type": "paragraph", "text": "hello"}], last_edited_time="2026-06-01T00:00:00Z")
+        n2 = _mk_page(_mk_uuid("a"), "ページA", blocks=[{"type": "paragraph", "text": "hello"}], last_edited_time="2026-06-15T12:00:00Z")
+        self.assertEqual(compute_node_content_hash(n1), compute_node_content_hash(n2))
+
+        n3 = _mk_page(_mk_uuid("a"), "ページA", blocks=[{"type": "paragraph", "text": "changed"}])
+        self.assertNotEqual(compute_node_content_hash(n1), compute_node_content_hash(n3))
+
+    def test_snapshot_and_tree_delta_with_db_rows(self):
+        r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row", properties={"Status": "Open"})
+        r2 = _mk_page(_mk_uuid("2"), "Row2", node_type="database_row", properties={"Status": "Done"})
+        db_pre = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", properties={"schema": {"Title": "title", "Status": "select"}}, children=[r1, r2])
+        p_stay = _mk_page(_mk_uuid("a"), "Stay", blocks=[{"type": "paragraph", "text": "same"}])
+        p_del = _mk_page(_mk_uuid("b"), "ToDelete", blocks=[{"type": "paragraph", "text": "bye"}])
+        root_pre = _mk_page(_mk_uuid("0"), "Root", children=[p_stay, p_del, db_pre])
+
+        snap = build_tree_snapshot(root_pre, migration_map={_mk_uuid("b"): {"confluence_id": "999", "url": "https://conf/999"}}, group_id="g1")
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = os.path.join(tmp, "snap.json")
+            save_snapshot(sp, snap)
+            loaded = load_snapshot(sp)
+            self.assertIsNotNone(loaded)
+
+        # Final tree: p_stay unchanged, p_del deleted, p_new added, db row1 modified, row2 deleted, row3 added
+        r1_mod = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row", properties={"Status": "Closed"})
+        r3_add = _mk_page(_mk_uuid("3"), "Row3", node_type="database_row", properties={"Status": "New"})
+        db_final = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", properties={"schema": {"Title": "title", "Status": "select"}}, children=[r1_mod, r3_add])
+        p_stay_same = _mk_page(_mk_uuid("a"), "Stay", blocks=[{"type": "paragraph", "text": "same"}], last_edited_time="2026-07-01T00:00:00Z")
+        p_new = _mk_page(_mk_uuid("c"), "NewPage", blocks=[{"type": "paragraph", "text": "hi"}])
+        root_final = _mk_page(_mk_uuid("0"), "Root", children=[p_stay_same, p_new, db_final])
+
+        plan = compute_tree_delta(root_final, loaded)
+        self.assertIn(_mk_uuid("c"), plan.added_ids)
+        self.assertIn(_mk_uuid("3"), plan.added_ids)
+        self.assertIn(_mk_uuid("a"), plan.unchanged_ids)
+        self.assertIn(_mk_uuid("d"), plan.modified_ids)
+        self.assertIn(_mk_uuid("1"), plan.modified_ids)
+        deleted_ids = {d["notion_id"] for d in plan.deleted_nodes}
+        self.assertIn(_mk_uuid("b"), deleted_ids)
+        self.assertIn(_mk_uuid("2"), deleted_ids)
+
+        rd = plan.db_row_deltas[_mk_uuid("d")]
+        self.assertFalse(rd.schema_changed)
+        self.assertEqual(rd.added_row_ids, [_mk_uuid("3")])
+        self.assertEqual(rd.modified_row_ids, [_mk_uuid("1")])
+        self.assertEqual(rd.deleted_row_ids, [_mk_uuid("2")])
+
+    @patch("src.delta_planner.requests.put")
+    @patch("src.delta_planner.requests.get")
+    def test_apply_database_row_level_delta_success_and_schema_fallback(self, mock_get, mock_put):
+        r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row", properties={"Status": "Closed"})
+        r3 = _mk_page(_mk_uuid("3"), "Row3", node_type="database_row", properties={"Status": "New"})
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1, r3])
+
+        client = MagicMock()
+        client._database_put_unsupported = False
+        client._db_put_base_url = "https://example.atlassian.net/wiki"
+        client._db_put_auth = ("u", "t")
+        client.get_database_entries.return_value = [
+            {"values": {"col1": {"value": "Row1"}}},
+            {"values": {"col1": {"value": "Row2"}}},
+        ]
+
+        converter = MagicMock()
+        converter.generate_database_csv.return_value = (
+            "<data>\nTitle,Status\nRow1,Closed\nRow3,New\n</data>"
+        )
+
+        mock_get.return_value = SimpleNamespace(ok=True, status_code=200, json=lambda: {"version": {"number": 3}})
+        mock_put.return_value = SimpleNamespace(ok=True, status_code=200)
+
+        from src.delta_planner import DatabaseRowDelta
+
+        rd = DatabaseRowDelta(
+            db_id=_mk_uuid("d"),
+            db_title="Tasks",
+            schema_changed=False,
+            added_row_ids=[_mk_uuid("3")],
+            modified_row_ids=[_mk_uuid("1")],
+            deleted_row_ids=[_mk_uuid("2")],
+        )
+        ok, info = apply_database_row_level_delta(
+            client=client,
+            converter=converter,
+            db_node=db_node,
+            db_conf_id="db-123",
+            row_delta=rd,
+            prev_snapshot_rows={_mk_uuid("1"): {"title": "Row1"}, _mk_uuid("2"): {"title": "Row2"}},
+        )
+        self.assertTrue(ok)
+        self.assertEqual(info, {"added": 1, "updated": 1, "deleted": 1})
+        put_payload = mock_put.call_args.kwargs["json"]
+        self.assertEqual(put_payload["version"]["number"], 4)
+        csv_body = put_payload["body"]["value"]
+        self.assertIn("add,,Row3,New", csv_body)
+        self.assertIn("update,0,Row1,Closed", csv_body)
+        self.assertIn("delete,1", csv_body)
+
+        # Schema change should fall back without calling HTTP
+        rd_schema = DatabaseRowDelta(db_id=_mk_uuid("d"), db_title="Tasks", schema_changed=True)
+        ok2, info2 = apply_database_row_level_delta(client, converter, db_node, "db-123", rd_schema)
+        self.assertFalse(ok2)
+        self.assertEqual(info2["reason"], "schema_changed")
+
+
+class TestNotionMarker(unittest.TestCase):
+    def test_row_and_descendant_external_reference_selection(self):
+        id_normal = _mk_uuid("1")
+        id_db_a = _mk_uuid("2")
+        id_row_unlinked = _mk_uuid("3")
+        id_row_child_unlinked = _mk_uuid("4")
+        id_row_linked = _mk_uuid("5")
+        id_row_grandchild_linked = _mk_uuid("6")
+        id_row_same_db_only = _mk_uuid("7")
+        id_db_b = _mk_uuid("8")
+        id_row_b = _mk_uuid("9")
+
+        # DB A rows and descendants
+        grandchild_linked = _mk_page(id_row_grandchild_linked, "孫ページ(外部参照あり)")
+        child_under_linked = _mk_page(id_row_child_unlinked, "子ページ(未参照)", children=[grandchild_linked])
+        row_linked = _mk_page(id_row_linked, "レコードA(外部参照あり)", node_type="database_row", children=[child_under_linked])
+        # Same DB row referencing id_row_same_db_only -> should NOT qualify as external reference
+        row_unlinked = _mk_page(
+            id_row_unlinked,
+            "レコードB(未参照)",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "text": f"see https://notion.so/{id_row_same_db_only}"}],
+        )
+        row_same_db_only = _mk_page(id_row_same_db_only, "レコードC(同一DB参照のみ)", node_type="database_row")
+        db_a = _mk_page(id_db_a, "DB_A", node_type="database", children=[row_linked, row_unlinked, row_same_db_only])
+
+        # DB B row referencing DB A's grandchild -> external (different DB)!
+        row_b = _mk_page(
+            id_row_b,
+            "DB_Bレコード",
+            node_type="database_row",
+            properties={"Ref": f"https://notion.so/{id_row_grandchild_linked}"},
+        )
+        db_b = _mk_page(id_db_b, "DB_B", node_type="database", children=[row_b])
+
+        # Normal page referencing row_linked
+        normal_page = _mk_page(
+            id_normal,
+            "通常ページ",
+            blocks=[{"type": "paragraph", "text": f"link to {id_row_linked}"}],
+            children=[db_a, db_b],
+        )
+
+        ext_refs = collect_external_referenced_row_and_descendant_ids(normal_page)
+        self.assertIn(id_row_linked, ext_refs)
+        self.assertIn(id_row_grandchild_linked, ext_refs)
+        self.assertNotIn(id_row_unlinked, ext_refs)
+        self.assertNotIn(id_row_child_unlinked, ext_refs)
+        self.assertNotIn(id_row_same_db_only, ext_refs)
+
+        all_ids = [
+            id_normal, id_db_a, id_row_unlinked, id_row_child_unlinked,
+            id_row_linked, id_row_grandchild_linked, id_row_same_db_only, id_db_b, id_row_b,
+        ]
+        mmap = {nid: {"confluence_id": f"c_{i}", "url": f"https://conf/pages/c_{i}"} for i, nid in enumerate(all_ids)}
+        selected = select_nodes_for_notion_mark(normal_page, mmap)
+        selected_ids = {s["notion_id"] for s in selected}
+
+        # Normal page, DB A, DB B always included; row_linked and grandchild_linked included; unreferenced rows/children excluded
+        self.assertEqual(
+            selected_ids,
+            {id_normal, id_db_a, id_db_b, id_row_linked, id_row_grandchild_linked},
+        )
+
+    @patch("src.notion_marker.requests.delete")
+    @patch("src.notion_marker.requests.patch")
+    def test_mark_nodes_and_unmark_group(self, mock_patch, mock_delete):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "notion_marked.json")
+            # First call returns 400 on position -> falls back to standard append
+            mock_patch.side_effect = [
+                SimpleNamespace(ok=False, status_code=400, text="Invalid field: position"),
+                SimpleNamespace(ok=True, status_code=200, json=lambda: {"results": [{"id": "blk-001"}]}),
+            ]
+            marker = NotionMigrationMarker("secret_tok", ledger_path, rate_limit_delay=0.0)
+            targets = [{
+                "notion_id": _mk_uuid("a"),
+                "title": "通常ページ",
+                "confluence_url": "https://conf/pages/101",
+            }]
+            stats = marker.mark_nodes(targets, group_id="grp1", dry_run=False)
+            self.assertEqual(stats, {"total": 1, "marked": 1, "skipped": 0, "failed": 0})
+            self.assertEqual(mock_patch.call_count, 2)
+
+            # Second run should be idempotent (skipped)
+            stats2 = marker.mark_nodes(targets, group_id="grp1", dry_run=False)
+            self.assertEqual(stats2["skipped"], 1)
+            self.assertEqual(stats2["marked"], 0)
+
+            # Unmark dry-run
+            u_dry = marker.unmark_group("grp1", dry_run=True)
+            self.assertEqual(u_dry["planned"], 1)
+            self.assertEqual(u_dry["deleted"], 0)
+            mock_delete.assert_not_called()
+
+            # Unmark apply
+            mock_delete.return_value = SimpleNamespace(ok=True, status_code=200)
+            u_apply = marker.unmark_group("grp1", dry_run=False)
+            self.assertEqual(u_apply["deleted"], 1)
+            mock_delete.assert_called_once()
+            self.assertIn("/v1/blocks/blk-001", mock_delete.call_args.args[0])
+
+
+class TestProjectRollbackAndCLI(unittest.TestCase):
+    @patch("src.notion_marker.requests.delete")
+    def test_rollback_dry_run_and_apply(self, mock_delete):
+        mock_delete.return_value = SimpleNamespace(ok=True, status_code=200)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_rb", base_dir=tmp, prod_space_key="PROD")
+            add_group(proj_dir, group_id="g1", group_name="総務部")
+            update_group_fields(proj_dir, "g1", {"phase_status": "finalized"})
+            paths = get_env_paths(proj_dir, "prod", "g1")
+
+            # Seed registry with g1 + another group g2
+            n_parent = _mk_uuid("1")
+            n_child = _mk_uuid("2")
+            n_other = _mk_uuid("9")
+            save_registry_file(paths["registry"], {
+                "version": 1,
+                "nodes": {
+                    n_parent: {"confluence_id": "100", "title": "Parent", "node_type": "page"},
+                    n_child: {"confluence_id": "200", "title": "ChildDB", "node_type": "database"},
+                    n_other: {"confluence_id": "900", "title": "OtherGroup", "node_type": "page"},
+                },
+            })
+            # Seed checkpoint & snapshot
+            with open(paths["checkpoint"], "w", encoding="utf-8") as f:
+                json.dump({"done": True}, f)
+            save_snapshot(paths["snapshot"], {"version": 1, "nodes": {}})
+
+            # Seed notion_marked.json
+            with open(paths["notion_marked"], "w", encoding="utf-8") as f:
+                json.dump({
+                    n_parent: {
+                        "notion_id": n_parent,
+                        "group_id": "g1",
+                        "title": "Parent",
+                        "callout_block_id": "blk-parent",
+                    }
+                }, f)
+
+            # Seed run_manifest (parent created before child)
+            save_run_manifest(
+                proj_dir,
+                env="prod",
+                group_id="g1",
+                phase="final",
+                created_nodes=[
+                    {"notion_id": n_parent, "confluence_id": "100", "title": "Parent", "node_type": "page"},
+                    {"notion_id": n_child, "confluence_id": "200", "title": "ChildDB", "node_type": "database"},
+                ],
+            )
+
+            # 1. DRY-RUN
+            res_dry = rollback_group(proj_dir, env="prod", group_id="g1", phase="all", apply=False)
+            self.assertTrue(res_dry["dry_run"])
+            self.assertEqual(res_dry["confluence_planned"], 2)
+            self.assertEqual(res_dry["confluence_deleted"], 0)
+            self.assertEqual(res_dry["notion_unmark"]["planned"], 1)
+            self.assertEqual(res_dry["registry_removed_count"], 2)
+            self.assertTrue(os.path.exists(paths["checkpoint"]))
+            self.assertTrue(os.path.exists(paths["snapshot"]))
+
+            # 2. APPLY
+            deleted_order = []
+            conf_client = MagicMock()
+            conf_client.delete_database.side_effect = lambda cid: deleted_order.append(("db", cid)) or True
+            conf_client.delete_page.side_effect = lambda cid: deleted_order.append(("page", cid)) or True
+
+            res_apply = rollback_group(
+                proj_dir,
+                env="prod",
+                group_id="g1",
+                phase="all",
+                apply=True,
+                confluence_client=conf_client,
+                notion_token="tok",
+            )
+            self.assertFalse(res_apply["dry_run"])
+            self.assertEqual(res_apply["confluence_deleted"], 2)
+            # Child DB deleted before parent page
+            self.assertEqual(deleted_order, [("db", "200"), ("page", "100")])
+            self.assertEqual(res_apply["notion_unmark"]["deleted"], 1)
+            self.assertIsNotNone(res_apply["registry_backup_path"])
+            self.assertTrue(os.path.exists(res_apply["registry_backup_path"]))
+            self.assertFalse(os.path.exists(paths["checkpoint"]))
+            self.assertFalse(os.path.exists(paths["snapshot"]))
+
+            # Other group entry preserved in registry
+            reg_after = load_registry_file(paths["registry"])
+            self.assertIn(n_other, reg_after["nodes"])
+            self.assertNotIn(n_parent, reg_after["nodes"])
+            self.assertNotIn(n_child, reg_after["nodes"])
+            self.assertEqual(get_group(proj_dir, "g1")["phase_status"], "planned")
+
+    def test_project_cli_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc1 = project_cli.main(["--base-dir", tmp, "init", "demo", "--test-space", "TS", "--prod-space", "PS"])
+                rc2 = project_cli.main(["--base-dir", tmp, "add-group", "demo", "grp_a", "--name", "A部", "--planned-date", "2026-08-01"])
+                rc3 = project_cli.main(["--base-dir", tmp, "status", "demo"])
+                rc4 = project_cli.main(["--base-dir", tmp, "rollback", "demo", "grp_a", "--env", "prod"])
+            self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0))
+            out = buf.getvalue()
+            self.assertIn("grp_a", out)
+            self.assertIn("DRY-RUN", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

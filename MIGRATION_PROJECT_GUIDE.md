@@ -1,0 +1,285 @@
+# 移行プロジェクト作成・進行ガイド (`project.py`)
+
+本ドキュメントは、複数の Notion エクスポート ZIP / サブツリーを日程を分けて安全に Confluence へ移行するための **プロジェクト作成からテスト移行・事前転送・本番最終切替（Notion 書き込み禁止運用を含む）・演習ロールバック** までの標準進行ガイドです。
+
+---
+
+## 1. 全体フローとフェーズ概要
+
+```mermaid
+flowchart LR
+    P0["Phase 0<br/>プロジェクト作成<br/>グループ登録"] --> P1["Phase 1<br/>DBトリアージ<br/>方針決定"]
+    P1 --> P2["Phase 2<br/>テスト移行<br/>パラメータシート充実"]
+    P2 --> P3["Phase 3<br/>本番 事前転送<br/>(Notion通常利用可)"]
+    P3 --> P4["Phase 4<br/>本番 最終切替<br/>(Notion書込禁止→差分→マーク)"]
+    P4 -.->|"演習取り消し / 緊急切戻し"| P5["Rollback<br/>移行取り消し<br/>(必要時書込禁止解除)"]
+```
+
+| フェーズ | 主なコマンド | Notion 側の状態 | 目的 |
+| :--- | :--- | :--- | :--- |
+| **Phase 0: 準備** | `project.py init` / `add-group` | 通常利用 | プロジェクトフォルダ・`groups.csv`・ZIP配置先を作成 |
+| **Phase 1: トリアージ** | `project.py triage` | 通常利用 | DB規模・移行方式（`database` / `csv_only` 等）を決定 |
+| **Phase 2: テスト移行** | `project.py run ... --env test` | 通常利用 | エラー確認・所要時間計測・HTTP 413 DB特定・パラメータシート確定 |
+| **Phase 3: 本番事前転送** | `project.py run ... --env prod --phase pre` | 通常利用 | 事前に大部分を本番スペースへ転送し、スナップショットを記録 |
+| **Phase 4: 本番最終切替** | `project.py run ... --env prod --phase final` | **一般利用者 書き込み禁止** | 差分のみ転送＋Notion先頭へ移行済みコールアウト付与→Confluence切替 |
+| **演習/切戻し** | `project.py rollback ... [--apply]` | 演習終了後に禁止解除 | テスト・本番演習の作成物／コールアウト／レジストリを安全に取り消し |
+
+---
+
+## 2. プロジェクトのディレクトリ構成
+
+`project.py init <project_id>` を実行すると、`projects/<project_id>/` 配下に以下が自動生成されます。
+
+```text
+projects/<project_id>/
+├── project.json                  # テスト/本番スペース、共通デフォルト、Notionマーク設定
+├── groups.csv                    # 移行パラメータシート（グループ定義・予定日・テスト実績）
+├── sources/
+│   ├── pre/<group_id>/           # テスト移行・本番事前転送用のエクスポートZIP配置先
+│   └── final/<group_id>/         # 本番最終転送用のエクスポートZIP配置先
+├── triage/
+│   └── <group_id>_db_triage.csv  # グループ別DBトリアージ（移行方式・セル上限）
+├── test/
+│   ├── registry.json             # テスト環境共通レジストリ（全グループ共有）
+│   ├── checkpoints/              # グループ別中断再開チェックポイント
+│   └── runs/                     # 実行マニフェスト・課題レポート履歴
+└── prod/
+    ├── registry.json             # 本番環境共通レジストリ（全グループ共有・クロスリンク解決）
+    ├── checkpoints/
+    ├── snapshots/                # 事前転送スナップショット（最終差分比較の基準）
+    ├── notion_marked.json        # Notionコールアウト付与台帳（block_id記録・ロールバック用）
+    └── runs/                     # 実行マニフェスト（ロールバック時の削除対象リスト）
+```
+
+> **ポイント**: プロジェクトIDとグループIDを指定するだけで、スペースキー・親ページID・レジストリ・チェックポイント・トリアージCSV・ワーカー数等が自動展開されるため、長い CLI オプションを毎回入力する必要がありません。
+
+---
+
+## 3. Phase 0: プロジェクト作成とグループ登録
+
+### 3.1 事前前提確認
+- `.env` に Confluence 認証情報（`CONFLUENCE_URL` / `CONFLUENCE_API_URL` / `CONFLUENCE_USERNAME` / `CONFLUENCE_API_TOKEN` 等）が設定されていること。
+- 本番最終移行で Notion 移行済みコールアウトを付与するため、`NOTION_TOKEN`（対象サブツリーに **編集・コンテンツ挿入権限** を持つインテグレーション）が設定されていること。
+
+### 3.2 プロジェクトの初期化
+```bash
+python project.py init fy2026_mig \
+  --test-space TESTSPACE \
+  --prod-space PRODSPACE \
+  --test-parent-id 111111111 \
+  --prod-parent-id 222222222
+```
+必要に応じて `projects/fy2026_mig/project.json` を開き、`defaults`（`page_workers`、`max_db_create_cells` 等）や `notion_mark.callout_template` を調整します。
+
+### 3.3 移行グループの登録（実施日・移行先が異なる単位ごとに登録）
+グループごとに移行先の Confluence スペース（`--space` / `--test-space`）と親ページID（`--parent-id` / `--test-parent-id`）を指定できます。未指定の項目は `project.json` の環境デフォルト値が使われます（テスト環境で `--test-space` 未指定時に本番用 `--space` が使われることはありません）。
+
+```bash
+# 例: 複数ZIPディレクトリを使うグループ（営業部・7/10実施・固有スペース/親ページ指定）
+python project.py add-group fy2026_mig grp_sales \
+  --name "営業部" \
+  --planned-date 2026-07-10 \
+  --source-type zip_dir \
+  --space SALES \
+  --parent-id 333333333 \
+  --test-space TEST_SALES \
+  --test-parent-id 444444444
+
+# 例: 単一ZIP＋サブツリー絞り込みを使うグループ（開発部・7/17実施）
+python project.py add-group fy2026_mig grp_dev \
+  --name "開発部" \
+  --planned-date 2026-07-17 \
+  --source-type zip \
+  --pre-source sources/pre/grp_dev/dev_pre.zip \
+  --final-source sources/final/grp_dev/dev_final.zip \
+  --space DEV \
+  --parent-id 555555555 \
+  --subtree-ids "11112222333344445555666677778888"
+```
+登録後、事前取得した Notion エクスポート ZIP を `projects/fy2026_mig/sources/pre/<group_id>/` に配置します。
+
+---
+
+## 4. Phase 1〜2: DBトリアージとテスト移行（パラメータシート作成）
+
+### 4.1 DBトリアージ CSV の出力と編集
+```bash
+python project.py triage fy2026_mig grp_sales
+```
+`projects/fy2026_mig/triage/grp_sales_db_triage.csv` が生成されます。
+表計算ソフト等で開き、必要に応じて以下を調整します：
+- `override_mode`: 大規模DBを CSV 添付＋ダウンロードブロック運用にする場合は `csv_only` 等を指定
+- `max_db_create_cells`: DB 個別にセル数上限を調整したい場合に数値を指定
+
+### 4.2 テスト移行の実行と結果の自動記録
+```bash
+python project.py run fy2026_mig grp_sales --env test --apply-triage-suggestions
+```
+テスト移行が完了すると、以下が自動的に `groups.csv` に記録されます：
+- `last_test_at`（最終テスト日時）
+- `last_test_elapsed_sec`（所要時間 → 本番作業ウィンドウの見積もりに利用）
+- `last_test_nodes`（ノード数）
+- `last_test_errors` / `last_test_warnings`（エラー・警告件数）
+- `last_test_413_dbs`（HTTP 413 で自動縮小再作成された DB 名と行数）
+- `--apply-triage-suggestions` を付けた場合、413 縮小が発生した DB の推奨注記を `db_triage.csv` にも自動追記
+
+進捗とテスト実績はいつでも一覧確認できます：
+```bash
+python project.py status fy2026_mig
+```
+エラーが 0 件になり、DB パラメータと所要時間の見積もりが確定したら Phase 3 へ進みます。
+
+---
+
+## 5. Phase 3: 本番 事前転送（Notion 通常利用継続中）
+
+本番切替の数日前〜前日に、事前取得した ZIP を使って本番スペースへ先行転送します。
+この段階では **一般利用者は Notion を通常通り編集可能** です。
+
+```bash
+python project.py run fy2026_mig grp_sales --env prod --phase pre
+```
+
+実行完了時の成果物：
+- `prod/registry.json` に本番の Notion ID ↔ Confluence ID マッピングが蓄積される（別グループからのクロスリンク解決にも利用）。
+- `prod/snapshots/grp_sales_pre_snapshot.json` に全ノード・DB行の `content_hash` スナップショットが保存される。
+- `groups.csv` の `phase_status` が `pre_transferred` に更新される。
+
+> **ヒント**: 事前転送を済ませておくことで、本番切替当日の転送対象が「事前転送以降に追加・変更された差分のみ」に絞られ、一般利用者への書き込み禁止時間を最小化できます。
+
+---
+
+## 6. Phase 4: 本番 最終切替（Notion 書き込み禁止の運用段取り）
+
+最終転送（最終エクスポート取得 → 差分転送 → Notion 側への移行済みコールアウト付与）の実施中は、**対象サブツリーに対する一般利用者の書き込みを禁止** し、切替中の更新漏れ（スプリットブレイン）を防ぎます。
+
+### 6.1 書き込み禁止設定の重要ルール（必読）
+
+1. **一般利用者・チームグループの権限を「閲覧のみ（Can view）」に変更する**
+   - 対象サブツリーの最上位ページ（またはチームスペース）の「共有（Share）」設定で、一般利用者／対象グループの権限を **「編集可能」→「閲覧のみ」** に変更します。
+   - サブツリー配下の個別ページで権限が上書き（個別共有）されている場合は、事前に棚卸ししておきます。
+2. **移行用インテグレーション（`NOTION_TOKEN`）の編集権限は必ず維持する**
+   - コールアウト追記は Notion API（`NOTION_TOKEN`）経由で行うため、**コネクト済みの移行用インテグレーションの権限は絶対に外さないでください**（外すと HTTP 403 でコールアウト付与が失敗します）。
+   - 移行実施担当者（管理者アカウント）のフルアクセス権限も維持します。
+3. **「ページをロック（Lock page）」を併用する場合の注意**
+   - 誤操作防止のためルートページ等でロックを併用しても構いませんが、**事前の演習時に「閲覧のみ＋（必要ならロック）」状態でインテグレーションからコールアウト追記が成功するか 1 ページで必ず検証** してください。
+
+---
+
+### 6.2 本番最終切替のタイムライン手順
+
+#### Step 1: 事前告知（T-3営業日〜前日）
+対象グループのユーザーへ以下を周知します：
+- 本番切替日時と **Notion 書き込み禁止の開始時刻**（例: `7/10 18:00〜`）
+- 書き込み禁止開始後は Notion 上で編集せず、切替完了アナウンス後に **Confluence 側を新しい正本として利用する** こと
+- 切替完了の目安時刻（Phase 2 の `last_test_elapsed_sec` を参考に算出）
+
+#### Step 2: Notion 対象サブツリーの書き込み禁止（T-0 開始）
+1. 対象サブツリーのルートページを開き、一般利用者／グループの権限を **「閲覧のみ（Can view）」** に変更する。
+2. 移行用インテグレーションが接続されたままであることを確認する。
+3. （任意）チャット等で「これより `<グループ名>` の Notion を閲覧専用に切り替え、最終移行を開始します」と通知する。
+
+#### Step 3: 最終エクスポート ZIP の取得・配置
+1. **書き込み禁止に切り替えた後** に、Notion から対象サブツリーの最終エクスポート（HTML + サブページ含む）を取得する。
+2. 取得した ZIP を `projects/<project_id>/sources/final/<group_id>/` に配置する。
+
+#### Step 4: 差分ドライランで変更件数を確認
+```bash
+python project.py run fy2026_mig grp_sales --env prod --phase final --dry-run
+```
+出力されるサマリ（`追加 / 更新 / 変更なし / 削除検知 / 行差分DB`）を確認し、想定外の大規模変更がないかチェックします。
+
+#### Step 5: 最終差分転送 ＋ Notion 移行済みコールアウト付与
+```bash
+python project.py run fy2026_mig grp_sales --env prod --phase final
+```
+このコマンドにより以下が順次実行されます：
+1. 変更のあった DB について、スキーマ変更がなければ Confluence Databases v2 API による **レコード単位の差分更新** を試行（スキーマ変更時等は安全にフォールバック）。
+2. 新規・更新ノードを Confluence へ転送。
+3. 対象 Notion ページの先頭へ **移行済みコールアウト**（Confluence URL リンク付き）を追記。
+   - **タイトルは変更しません**。
+   - 通常ページと DB 本体は常に付与。
+   - DB レコードページおよびその子・孫ページは、**DB レコード以外（通常ページまたは別 DB）から参照がある場合のみ** 付与。
+   - 付与した `callout_block_id` は `prod/notion_marked.json` に記録。
+4. `groups.csv` の `phase_status` が `finalized` に更新される。
+
+#### Step 6: 検収・動作確認
+- Confluence 側：直前に Notion で編集されたページ・DB行が正しく反映されているか、主要ページのリンク切れがないかを確認。
+- Notion 側：主要ページの先頭に「このページは Confluence へ移行済みです: `<Confluence URL>`」コールアウトが表示され、リンクから Confluence の該当ページへ遷移できることを確認。
+- `prod/runs/<ts>_<group_id>_final_reports/migration_issues_*.md` に致命的エラーがないことを確認。
+
+#### Step 7: 切替完了アナウンス（凍結維持）
+- 対象ユーザーへ移行完了と Confluence の入口 URL をアナウンスする。
+- **Notion 側の書き込み禁止（閲覧のみ）は解除せず、アーカイブ（参照専用）としてそのまま凍結維持** します。
+
+---
+
+## 7. 本番移行演習（リハーサル）と取り消し（Rollback）手順
+
+本番前にリハーサルを行い、終了後にクリーンな状態へ戻すための手順です。
+
+### 7.1 演習パターン A: Notion を触らずに Confluence 差分転送だけ演習する（推奨）
+`--no-notion-mark` を付けると、Notion 側へコールアウトを書き込まないため、**Notion の更新時刻（`last_edited_time`）を一切変更せずに** 差分転送の演習を繰り返せます。
+
+```bash
+# 演習実行（Notion への書き込みなし）
+python project.py run fy2026_mig grp_sales --env prod --phase final --no-notion-mark
+
+# 演習後の取り消し（まず DRY-RUN で対象確認）
+python project.py rollback fy2026_mig grp_sales --env prod --phase final
+# 問題なければ実行
+python project.py rollback fy2026_mig grp_sales --env prod --phase final --apply
+```
+
+### 7.2 演習パターン B: 書き込み禁止＋Notion コールアウト付与まで一気通貫で演習する
+本番と同じ手順を小規模な演習用サブツリーで検証する場合は、以下を行います：
+1. 演習用サブツリーで一般利用者を「閲覧のみ」に変更。
+2. `python project.py run <project_id> <group_id> --env prod --phase final` を実行し、コールアウト追記まで確認。
+3. 確認後、ロールバックを実行：
+   ```bash
+   # 1. DRY-RUN（削除される Confluence ページ数・Notion コールアウト数・レジストリ件数を確認）
+   python project.py rollback fy2026_mig grp_sales --env prod --phase all
+
+   # 2. 実実行（Notion コールアウト削除 → Confluence 子→親削除 → registry.json バックアップ＆除去 → groups.csv 復元）
+   python project.py rollback fy2026_mig grp_sales --env prod --phase all --apply
+   ```
+4. ロールバック完了後、演習用サブツリーの Notion 書き込み禁止を解除する。
+
+### 7.3 ロールバック後の再エクスポート要否について
+- Notion API でコールアウトを追記→削除すると、Notion 側の `last_edited_time` は更新されます。
+- ただし本ツールの差分判定（`compute_tree_delta`）は `last_edited_time` ではなく **コンテンツ内容の SHA-256 ハッシュ（`content_hash`）** で比較しているため、ロールバックでコールアウトが削除された後の再エクスポートであれば、誤って「変更あり」と判定されることはありません。
+- **注意**: コールアウトが残った状態（ロールバック前）でエクスポートを取得するとコールアウト自体が HTML に含まれてしまうため、**再エクスポートは必ず `rollback --apply` 完了後に取得** してください。
+
+---
+
+## 8. 本番切替当日チェックリスト（コピー用）
+
+```markdown
+### 本番切替チェックリスト: `<project_id>` / `<group_id>` (`YYYY-MM-DD`)
+
+#### 事前準備（前日まで）
+- [ ] `project.py status <project_id>` でテスト移行エラー 0 件・所要時間を確認済み
+- [ ] `triage/<group_id>_db_triage.csv` の設定が確定済み
+- [ ] `project.py run <project_id> <group_id> --env prod --phase pre`（事前転送）完了済み
+- [ ] `prod/snapshots/<group_id>_pre_snapshot.json` の生成を確認済み
+- [ ] 対象ユーザーへ書き込み禁止開始時刻・切替スケジュールを告知済み
+
+#### 切替実施（T-0）
+- [ ] Notion 対象サブツリーの一般利用者権限を **閲覧のみ（Can view）** へ変更
+- [ ] Notion 移行用インテグレーション（`NOTION_TOKEN`）の接続・編集権限が維持されていることを確認
+- [ ] 書き込み禁止後に最終エクスポート ZIP を取得し `sources/final/<group_id>/` に配置
+- [ ] `project.py run <project_id> <group_id> --env prod --phase final --dry-run` で差分件数を確認
+- [ ] `project.py run <project_id> <group_id> --env prod --phase final` を実行
+
+#### 検収・完了
+- [ ] `migration_issues_*.md` に致命的エラーがないことを確認
+- [ ] Confluence 側で主要ページ・DB・最新編集内容の反映を確認
+- [ ] Notion 側で主要ページの先頭コールアウトと Confluence URL 遷移を確認
+- [ ] `project.py status <project_id>` で `phase_status = finalized` を確認
+- [ ] 切替完了と Confluence 利用開始をユーザーへアナウンス（Notion は閲覧専用のまま凍結維持）
+
+#### （緊急切戻し時のみ）
+- [ ] `project.py rollback <project_id> <group_id> --env prod --phase final`（DRY-RUN 確認）
+- [ ] `project.py rollback <project_id> <group_id> --env prod --phase final --apply`（取り消し実行）
+- [ ] Notion 対象サブツリーの書き込み禁止を解除し、切り戻し完了をユーザーへ連絡
+```
