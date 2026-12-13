@@ -422,3 +422,337 @@ def apply_database_row_level_delta(
         return False, {"reason": f"put_database_error: {e}"}
 
     return True, {"added": added_cnt, "updated": updated_cnt, "deleted": deleted_cnt}
+
+
+def _hyphen_uuid(nid: str) -> str:
+    clean = normalize_notion_id(nid)
+    if len(clean) == 32:
+        return f"{clean[:8]}-{clean[8:12]}-{clean[12:16]}-{clean[16:20]}-{clean[20:]}"
+    return nid
+
+
+def _parse_iso_dt(ts: str) -> Optional[datetime.datetime]:
+    s = (ts or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def validate_since_timestamp(
+    since_iso: str,
+    prev_snapshot: Optional[Dict[str, Any]] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    max_age_days: int = 30,
+    max_before_snapshot_days: int = 14,
+    allow_old_since: bool = False,
+) -> datetime.datetime:
+    """
+    --via-api の基準時刻 (--since) が異常値でないかを厳格に検証するフールプルーフ関数。
+    - タイムゾーン明示 (Z または +09:00 等) を必須とし、JST/UTC 9時間ズレを防止
+    - 未来時刻を拒否
+    - 事前スナップショット captured_at より後の時刻（更新漏れ）を拒否
+    - 30日超前 / captured_at より14日超前の日時（年/月タイプミス）を拒否（allow_old_since=True で解除可）
+    """
+    s = (since_iso or "").strip()
+    if not s:
+        raise ValueError("事前エクスポート開始時刻 (--since) が未指定です。人がエクスポート操作を開始した時刻を明示指定してください。")
+    if "T" not in s and " " not in s:
+        raise ValueError(f"--since には時刻とタイムゾーンを含めてください (例: 2026-07-09T09:50:00+09:00): {s}")
+    try:
+        parsed = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception as e:
+        raise ValueError(f"--since の ISO 8601 形式が不正です ({s}): {e}") from e
+    if parsed.tzinfo is None:
+        raise ValueError(
+            f"--since にはタイムゾーン (Z または +09:00 等) を必ず指定してください: {s}"
+        )
+
+    since_dt = parsed.astimezone(datetime.timezone.utc)
+    now = (now_utc or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+
+    if since_dt > now:
+        raise ValueError(
+            f"--since ({since_dt.isoformat()}) が現在時刻 ({now.isoformat()}) より未来になっています。"
+        )
+
+    cap_raw = str((prev_snapshot or {}).get("captured_at") or "").strip()
+    cap_dt = _parse_iso_dt(cap_raw) if cap_raw else None
+    if cap_dt is not None and since_dt > cap_dt:
+        raise ValueError(
+            f"--since ({since_dt.isoformat()}) が事前転送スナップショット記録時刻 ({cap_dt.isoformat()}) より後になっています。"
+            "エクスポート開始〜事前転送実行の間の更新が漏れるため実行できません。"
+        )
+
+    if not allow_old_since:
+        if (now - since_dt) > datetime.timedelta(days=max_age_days):
+            raise ValueError(
+                f"--since ({since_dt.isoformat()}) が現在時刻より {max_age_days} 日以上前です（年月の誤入力防止）。"
+                "意図した指定の場合は --allow-old-since を併用してください。"
+            )
+        if cap_dt is not None and (cap_dt - since_dt) > datetime.timedelta(days=max_before_snapshot_days):
+            raise ValueError(
+                f"--since ({since_dt.isoformat()}) が事前転送時刻 ({cap_dt.isoformat()}) より {max_before_snapshot_days} 日以上前です。"
+                "意図した指定の場合は --allow-old-since を併用してください。"
+            )
+
+    return since_dt
+
+
+def _extract_parent_id(obj: Dict[str, Any]) -> Tuple[str, str]:
+    parent = obj.get("parent") or {}
+    ptype = str(parent.get("type") or "")
+    if ptype == "page_id":
+        return "page", normalize_notion_id(parent.get("page_id") or "")
+    if ptype == "database_id":
+        return "database", normalize_notion_id(parent.get("database_id") or "")
+    if ptype == "block_id":
+        return "block", normalize_notion_id(parent.get("block_id") or "")
+    return ptype, ""
+
+
+def _extract_obj_title(obj: Dict[str, Any]) -> str:
+    if obj.get("object") == "database":
+        return "".join(t.get("plain_text", "") for t in (obj.get("title") or [])) or "Untitled Database"
+    props = obj.get("properties") or {}
+    for prop in props.values():
+        if isinstance(prop, dict) and prop.get("type") == "title":
+            tlist = prop.get("title") or []
+            if tlist:
+                return "".join(t.get("plain_text", "") for t in tlist)
+    return "Untitled Page"
+
+
+@dataclass
+class ApiDeltaResult:
+    since_iso: str
+    modified_page_ids: List[str] = field(default_factory=list)
+    added_pages: List[Dict[str, str]] = field(default_factory=list)
+    modified_db_row_ids_by_db: Dict[str, List[str]] = field(default_factory=dict)
+    added_db_row_ids_by_db: Dict[str, List[str]] = field(default_factory=dict)
+    deleted_db_row_ids_by_db: Dict[str, List[str]] = field(default_factory=dict)
+    new_databases: List[Dict[str, str]] = field(default_factory=list)
+    search_api_calls: int = 0
+    db_query_api_calls: int = 0
+
+    def summary_dict(self) -> Dict[str, Any]:
+        return {
+            "since_iso": self.since_iso,
+            "modified_pages": len(self.modified_page_ids),
+            "added_pages": len(self.added_pages),
+            "databases_with_row_changes": len(
+                set(self.modified_db_row_ids_by_db.keys())
+                | set(self.added_db_row_ids_by_db.keys())
+                | set(self.deleted_db_row_ids_by_db.keys())
+            ),
+            "new_databases": len(self.new_databases),
+            "search_api_calls": self.search_api_calls,
+            "db_query_api_calls": self.db_query_api_calls,
+        }
+
+
+def find_notion_api_updates_since(
+    notion_token: str,
+    since_iso: str,
+    prev_snapshot: Optional[Dict[str, Any]],
+    root_ids: Optional[Set[str]] = None,
+    notion_version: str = "2022-06-28",
+) -> ApiDeltaResult:
+    """
+    Notion API (`/v1/search` の last_edited_time 降順ソート + Early Stop および
+    既存 DB への `/v1/databases/{id}/query` 時刻フィルタ) を使って、
+    since_iso 以降に更新・追加されたページ・DB行および新規データベースを高速検出する。
+    """
+    since_dt = _parse_iso_dt(since_iso)
+    if since_dt is None:
+        raise ValueError(f"Invalid ISO timestamp for since_iso: {since_iso}")
+    since_utc_iso = since_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    prev_nodes = (prev_snapshot or {}).get("nodes") or {}
+    known_ids: Set[str] = {normalize_notion_id(k) or k for k in prev_nodes.keys()}
+    known_db_ids: Set[str] = {
+        normalize_notion_id(k) or k
+        for k, v in prev_nodes.items()
+        if (v or {}).get("node_type") == "database"
+    }
+    anchor_ids: Set[str] = set(known_ids)
+    for rid in (root_ids or ()):
+        nr = normalize_notion_id(rid)
+        if nr:
+            anchor_ids.add(nr)
+
+    headers = {
+        "Authorization": f"Bearer {notion_token}",
+        "Notion-Version": notion_version,
+        "Content-Type": "application/json",
+    }
+
+    result = ApiDeltaResult(since_iso=since_utc_iso)
+    parent_cache: Dict[str, Tuple[str, str]] = {}
+
+    def _get_parent_via_api(nid: str) -> Tuple[str, str]:
+        if nid in parent_cache:
+            return parent_cache[nid]
+        u = _hyphen_uuid(nid)
+        for ep in ("pages", "databases", "blocks"):
+            r = requests.get(f"https://api.notion.com/v1/{ep}/{u}", headers=headers, timeout=15)
+            if r.ok:
+                pt, pid = _extract_parent_id(r.json() or {})
+                parent_cache[nid] = (pt, pid)
+                return pt, pid
+            if r.status_code != 404:
+                break
+        parent_cache[nid] = ("", "")
+        return "", ""
+
+    def _resolves_to_anchor(start_parent_id: str, extra_new_db_ids: Set[str]) -> Optional[str]:
+        cur = normalize_notion_id(start_parent_id)
+        visited: Set[str] = set()
+        for _ in range(12):
+            if not cur or cur in visited:
+                return None
+            if cur in anchor_ids or cur in extra_new_db_ids:
+                return cur
+            visited.add(cur)
+            _, nxt = _get_parent_via_api(cur)
+            cur = nxt
+        return None
+
+    # 1. /v1/search (last_edited_time 降順 + Early Stop)
+    search_hits: List[Dict[str, Any]] = []
+    start_cursor: Optional[str] = None
+    while True:
+        payload: Dict[str, Any] = {
+            "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+            "page_size": 100,
+        }
+        if start_cursor:
+            payload["start_cursor"] = start_cursor
+        res = requests.post("https://api.notion.com/v1/search", headers=headers, json=payload, timeout=30)
+        result.search_api_calls += 1
+        if not res.ok:
+            raise RuntimeError(f"Notion /v1/search failed: HTTP {res.status_code} - {res.text[:200]}")
+        data = res.json() or {}
+        items = data.get("results") or []
+        reached_older = False
+        for item in items:
+            edited_dt = _parse_iso_dt(item.get("last_edited_time") or "")
+            if edited_dt is not None and edited_dt < since_dt:
+                reached_older = True
+                break
+            search_hits.append(item)
+            nid = normalize_notion_id(item.get("id") or "")
+            if nid:
+                parent_cache[nid] = _extract_parent_id(item)
+        if reached_older or not data.get("has_more") or not data.get("next_cursor"):
+            break
+        start_cursor = str(data["next_cursor"])
+
+    # 新規DBを先に収集し、その配下レコードを自動作成から除外できるようにする
+    new_db_ids: Set[str] = set()
+    mod_page_seen: Set[str] = set()
+    added_page_seen: Set[str] = set()
+    mod_rows: Dict[str, Set[str]] = {}
+    add_rows: Dict[str, Set[str]] = {}
+
+    for item in search_hits:
+        if item.get("object") != "database":
+            continue
+        nid = normalize_notion_id(item.get("id") or "")
+        if not nid or nid in known_ids:
+            continue
+        _, pid = _extract_parent_id(item)
+        if _resolves_to_anchor(pid, new_db_ids):
+            new_db_ids.add(nid)
+            result.new_databases.append({
+                "notion_id": nid,
+                "title": _extract_obj_title(item),
+                "parent_notion_id": pid,
+                "url": str(item.get("url") or ""),
+                "last_edited_time": str(item.get("last_edited_time") or ""),
+            })
+
+    for item in search_hits:
+        if item.get("object") != "page":
+            continue
+        nid = normalize_notion_id(item.get("id") or "")
+        if not nid:
+            continue
+        ptype, pid = _extract_parent_id(item)
+
+        # 新規DB配下のレコードは新規DBの個別対応時にまとめて移行するためスキップ
+        if ptype == "database" and pid in new_db_ids:
+            continue
+
+        if ptype == "database" and pid in known_db_ids:
+            prev_db_rows = (prev_nodes.get(pid) or {}).get("rows") or {}
+            if nid in prev_db_rows or nid in known_ids:
+                mod_rows.setdefault(pid, set()).add(nid)
+            else:
+                add_rows.setdefault(pid, set()).add(nid)
+            continue
+
+        if nid in known_ids:
+            prev_type = (prev_nodes.get(nid) or {}).get("node_type")
+            if prev_type != "database" and nid not in mod_page_seen:
+                mod_page_seen.add(nid)
+                result.modified_page_ids.append(nid)
+            continue
+
+        if _resolves_to_anchor(pid, new_db_ids) and nid not in added_page_seen:
+            # 祖先が新規DB配下でないか確認
+            if pid not in new_db_ids:
+                added_page_seen.add(nid)
+                result.added_pages.append({
+                    "notion_id": nid,
+                    "parent_notion_id": pid,
+                    "title": _extract_obj_title(item),
+                    "last_edited_time": str(item.get("last_edited_time") or ""),
+                })
+
+    # 2. 既存 DB に対する /v1/databases/{id}/query 時刻フィルタで検索インデックス遅延を補完
+    for db_id in sorted(known_db_ids):
+        db_uuid = _hyphen_uuid(db_id)
+        prev_db_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+        cursor: Optional[str] = None
+        while True:
+            q_payload: Dict[str, Any] = {
+                "filter": {
+                    "timestamp": "last_edited_time",
+                    "last_edited_time": {"on_or_after": since_utc_iso},
+                },
+                "page_size": 100,
+            }
+            if cursor:
+                q_payload["start_cursor"] = cursor
+            r_q = requests.post(
+                f"https://api.notion.com/v1/databases/{db_uuid}/query",
+                headers=headers,
+                json=q_payload,
+                timeout=30,
+            )
+            result.db_query_api_calls += 1
+            if not r_q.ok:
+                logger.warning(f"Notion DB query delta check failed for {db_id}: HTTP {r_q.status_code}")
+                break
+            q_data = r_q.json() or {}
+            for row_obj in (q_data.get("results") or []):
+                rnid = normalize_notion_id(row_obj.get("id") or "")
+                if not rnid:
+                    continue
+                if rnid in prev_db_rows or rnid in known_ids:
+                    mod_rows.setdefault(db_id, set()).add(rnid)
+                else:
+                    add_rows.setdefault(db_id, set()).add(rnid)
+            if not q_data.get("has_more") or not q_data.get("next_cursor"):
+                break
+            cursor = str(q_data["next_cursor"])
+
+    result.modified_db_row_ids_by_db = {k: sorted(v) for k, v in mod_rows.items() if v}
+    result.added_db_row_ids_by_db = {k: sorted(v) for k, v in add_rows.items() if v}
+    return result

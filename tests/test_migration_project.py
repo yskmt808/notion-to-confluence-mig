@@ -14,8 +14,10 @@ from src.delta_planner import (
     build_tree_snapshot,
     compute_node_content_hash,
     compute_tree_delta,
+    find_notion_api_updates_since,
     load_snapshot,
     save_snapshot,
+    validate_since_timestamp,
 )
 from src.extractor import PageNode
 from src.notion_marker import (
@@ -296,6 +298,145 @@ class TestDeltaPlanner(unittest.TestCase):
         ok2, info2 = apply_database_row_level_delta(client, converter, db_node, "db-123", rd_schema)
         self.assertFalse(ok2)
         self.assertEqual(info2["reason"], "schema_changed")
+
+    @patch("src.delta_planner.requests.post")
+    def test_find_notion_api_updates_since_early_stop_and_new_db(self, mock_post):
+        known_page = _mk_uuid("1")
+        known_db = _mk_uuid("2")
+        known_row = _mk_uuid("3")
+        new_page = _mk_uuid("4")
+        new_db = _mk_uuid("5")
+        new_db_row = _mk_uuid("6")
+        old_page = _mk_uuid("7")
+
+        prev_snap = {
+            "version": 1,
+            "captured_at": "2026-12-01T00:00:00Z",
+            "nodes": {
+                known_page: {"notion_id": known_page, "node_type": "page", "title": "KnownPage"},
+                known_db: {
+                    "notion_id": known_db,
+                    "node_type": "database",
+                    "title": "KnownDB",
+                    "rows": {known_row: {"notion_id": known_row, "title": "KnownRow"}},
+                },
+                known_row: {"notion_id": known_row, "node_type": "database_row", "title": "KnownRow"},
+            },
+        }
+
+        def _post_side_effect(url, **kwargs):
+            if url.endswith("/v1/search"):
+                return SimpleNamespace(
+                    ok=True,
+                    status_code=200,
+                    json=lambda: {
+                        "has_more": True,
+                        "next_cursor": "cur_2",
+                        "results": [
+                            {
+                                "object": "database",
+                                "id": new_db,
+                                "parent": {"type": "page_id", "page_id": known_page},
+                                "title": [{"plain_text": "NewDB"}],
+                                "url": "https://notion.so/newdb",
+                                "last_edited_time": "2026-12-02T10:00:00.000Z",
+                            },
+                            {
+                                "object": "page",
+                                "id": new_db_row,
+                                "parent": {"type": "database_id", "database_id": new_db},
+                                "properties": {"Name": {"type": "title", "title": [{"plain_text": "RowInNewDB"}]}},
+                                "last_edited_time": "2026-12-02T09:50:00.000Z",
+                            },
+                            {
+                                "object": "page",
+                                "id": new_page,
+                                "parent": {"type": "page_id", "page_id": known_page},
+                                "properties": {"Name": {"type": "title", "title": [{"plain_text": "NewPage"}]}},
+                                "last_edited_time": "2026-12-02T09:00:00.000Z",
+                            },
+                            {
+                                "object": "page",
+                                "id": known_page,
+                                "parent": {"type": "workspace", "workspace": True},
+                                "properties": {"Name": {"type": "title", "title": [{"plain_text": "KnownPage"}]}},
+                                "last_edited_time": "2026-12-02T08:00:00.000Z",
+                            },
+                            {
+                                # Older than since -> triggers early stop!
+                                "object": "page",
+                                "id": old_page,
+                                "parent": {"type": "workspace", "workspace": True},
+                                "last_edited_time": "2026-11-30T23:59:00.000Z",
+                            },
+                        ],
+                    },
+                )
+            # /v1/databases/{id}/query
+            return SimpleNamespace(
+                ok=True,
+                status_code=200,
+                json=lambda: {
+                    "has_more": False,
+                    "results": [
+                        {"object": "page", "id": known_row, "last_edited_time": "2026-12-02T07:00:00.000Z"},
+                    ],
+                },
+            )
+
+        mock_post.side_effect = _post_side_effect
+        res = find_notion_api_updates_since("tok", "2026-12-01T00:00:00Z", prev_snap)
+        self.assertEqual(res.search_api_calls, 1)  # Early stop prevented 2nd page despite has_more=True
+        self.assertEqual(res.db_query_api_calls, 1)
+        self.assertEqual(res.modified_page_ids, [known_page])
+        self.assertEqual([p["notion_id"] for p in res.added_pages], [new_page])
+        self.assertEqual([d["notion_id"] for d in res.new_databases], [new_db])
+        self.assertEqual(res.modified_db_row_ids_by_db.get(known_db), [known_row])
+
+    def test_validate_since_timestamp_foolproofs(self):
+        import datetime
+
+        now = datetime.datetime(2026, 7, 10, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        snap = {"captured_at": "2026-07-09T12:00:00+00:00", "nodes": {}}
+
+        # 1. 空文字は拒否
+        with self.assertRaises(ValueError):
+            validate_since_timestamp("", prev_snapshot=snap, now_utc=now)
+        # 2. タイムゾーン無しは拒否
+        with self.assertRaises(ValueError):
+            validate_since_timestamp("2026-07-09T10:00:00", prev_snapshot=snap, now_utc=now)
+        # 3. 日付のみは拒否
+        with self.assertRaises(ValueError):
+            validate_since_timestamp("2026-07-09", prev_snapshot=snap, now_utc=now)
+        # 4. 現在時刻より未来は拒否
+        with self.assertRaises(ValueError):
+            validate_since_timestamp("2026-07-11T00:00:00Z", prev_snapshot=snap, now_utc=now)
+        # 5. スナップショット記録時刻より後は拒否
+        with self.assertRaises(ValueError):
+            validate_since_timestamp("2026-07-09T13:00:00Z", prev_snapshot=snap, now_utc=now)
+        # 6. 30日超前は拒否（allow_old_since=Trueで許可）
+        with self.assertRaises(ValueError):
+            validate_since_timestamp("2026-05-01T00:00:00Z", prev_snapshot=snap, now_utc=now)
+        dt_old = validate_since_timestamp("2026-05-01T00:00:00Z", prev_snapshot=snap, now_utc=now, allow_old_since=True)
+        self.assertEqual(dt_old.month, 5)
+        # 7. 正常 (JST +09:00 -> UTC変換)
+        dt_ok = validate_since_timestamp("2026-07-09T18:00:00+09:00", prev_snapshot=snap, now_utc=now)
+        self.assertEqual(dt_ok, datetime.datetime(2026, 7, 9, 9, 0, 0, tzinfo=datetime.timezone.utc))
+
+    def test_project_run_via_api_requires_valid_since(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_via", base_dir=tmp, prod_space_key="PROD")
+            add_group(proj_dir, group_id="g1", group_name="G1")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            save_snapshot(paths["snapshot"], {"version": 1, "captured_at": "2026-07-09T12:00:00+00:00", "nodes": {}})
+
+            with patch.dict(os.environ, {"NOTION_TOKEN": "tok"}):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    # --since 未指定でエラー停止すること
+                    rc = project_cli.main(["--base-dir", tmp, "run", "p_via", "g1", "--env", "prod", "--phase", "final", "--via-api", "--dry-run"])
+                self.assertEqual(rc, 1)
+                self.assertIn("未指定", buf.getvalue())
 
 
 class TestNotionMarker(unittest.TestCase):

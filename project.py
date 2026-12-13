@@ -23,14 +23,17 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from dotenv import load_dotenv
 
 from src.delta_planner import (
+    DatabaseRowDelta,
     apply_database_row_level_delta,
     build_tree_snapshot,
     compute_node_content_hash,
     compute_tree_delta,
+    find_notion_api_updates_since,
     load_snapshot,
     save_snapshot,
+    validate_since_timestamp,
 )
-from src.extractor import extract_subtrees_container, normalize_notion_id
+from src.extractor import NotionExtractor, extract_subtrees_container, normalize_notion_id
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
 from src.notion_marker import NotionMigrationMarker, select_nodes_for_notion_mark
 from src.project_manager import (
@@ -219,6 +222,7 @@ def cmd_add_group(args: argparse.Namespace) -> int:
         group_id=args.group_id,
         group_name=args.name or args.group_id,
         planned_date=args.planned_date or "",
+        pre_exported_at=args.pre_exported_at or "",
         source_type=args.source_type,
         pre_source_path=args.pre_source or "",
         final_source_path=args.final_source or "",
@@ -260,6 +264,260 @@ def cmd_triage(args: argparse.Namespace) -> int:
     return int(proc.returncode)
 
 
+def _resolve_env_space_and_parent(cfg: Dict[str, Any], group: Dict[str, str], env: str) -> Tuple[str, str, str]:
+    env_cfg = (cfg.get("environments") or {}).get(env) or {}
+    if env == "test":
+        space_key = (group.get("test_confluence_space_key") or env_cfg.get("confluence_space_key") or "").strip()
+        parent_id = (group.get("test_confluence_parent_id") or env_cfg.get("confluence_parent_id") or "").strip()
+    else:
+        space_key = (group.get("confluence_space_key") or env_cfg.get("confluence_space_key") or "").strip()
+        parent_id = (group.get("confluence_parent_id") or env_cfg.get("confluence_parent_id") or "").strip()
+    title_prefix = str(env_cfg.get("title_prefix") or "")
+    return space_key, parent_id, title_prefix
+
+
+def _run_final_via_api(
+    args: argparse.Namespace,
+    proj_dir: str,
+    cfg: Dict[str, Any],
+    group: Dict[str, str],
+    paths: Dict[str, str],
+) -> int:
+    """
+    最終差分移行 (--phase final --via-api):
+    最終エクスポートZIPを取り直さず、Notion API (/v1/search 降順 + /v1/databases/{id}/query) で
+    事前スナップショット以降の更新・追加のみを検出して転送する。
+    新規作成されたデータベースは個別対応対象として警告一覧に出力し、事後再エクスポートを案内する。
+    """
+    notion_token = os.getenv("NOTION_TOKEN", "").strip()
+    if not notion_token:
+        print("❌ エラー: --via-api 実行には .env への NOTION_TOKEN 設定が必要です。")
+        return 1
+
+    prev_snapshot = load_snapshot(paths["snapshot"])
+    since_iso = (getattr(args, "since", "") or "").strip() or str(group.get("pre_exported_at") or "").strip()
+    try:
+        since_dt = validate_since_timestamp(
+            since_iso=since_iso,
+            prev_snapshot=prev_snapshot,
+            allow_old_since=bool(getattr(args, "allow_old_since", False)),
+        )
+    except ValueError as e:
+        print(f"❌ エラー: {e}")
+        return 1
+    since_iso = since_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    subtree_raw = (group.get("subtree_ids") or "").strip()
+    root_ids: Set[str] = {normalize_notion_id(s.strip()) for s in subtree_raw.split(",") if s.strip() and normalize_notion_id(s.strip())}
+
+    t0 = time.time()
+    print(f"🔎 Notion API で {since_iso} 以降の差分を検索中...")
+    api_delta = find_notion_api_updates_since(
+        notion_token=notion_token,
+        since_iso=since_iso,
+        prev_snapshot=prev_snapshot,
+        root_ids=root_ids or None,
+    )
+    ds = api_delta.summary_dict()
+    print(
+        f"📊 API差分サマリ [{args.group_id}] (since={ds['since_iso']}): "
+        f"更新ページ={ds['modified_pages']}, 新規ページ={ds['added_pages']}, "
+        f"行差分DB={ds['databases_with_row_changes']}, 新規DB(個別対応)={ds['new_databases']} "
+        f"[API呼出: search={ds['search_api_calls']}, db_query={ds['db_query_api_calls']}]"
+    )
+    if api_delta.new_databases:
+        print("⚠️ [要個別対応] 事前転送後に新規作成されたデータベースが検出されました（自動作成はスキップします）:")
+        for ndb in api_delta.new_databases:
+            print(f"   - [{ndb['title']}] Notion ID={ndb['notion_id']} (parent={ndb['parent_notion_id']}) {ndb['url']}")
+        print("   👉 該当DBを含むサブツリーを事後的に再エクスポートし、個別移行（--only-unmigrated 等）を実施してください。")
+
+    if args.dry_run:
+        print("🛑 --dry-run 指定のため、API差分サマリ出力のみで終了します。")
+        return 0
+
+    from src.cancellation import CancellationManager
+    from src.checkpoint import MigrationCheckpoint
+    from src.converter import NotionToConfluenceConverter
+    from src.importer import ConfluenceImporter
+    from src.telemetry import SanitizedTelemetry
+
+    space_key, default_parent_id, title_prefix = _resolve_env_space_and_parent(cfg, group, args.env)
+    conf_url = os.getenv("CONFLUENCE_URL", "").strip()
+    conf_api_url = os.getenv("CONFLUENCE_API_URL", "").strip()
+    scoped_user = os.getenv("CONFLUENCE_SCOPED_USERNAME", "").strip()
+    scoped_token = os.getenv("CONFLUENCE_SCOPED_API_TOKEN", "").strip()
+    conf_user = scoped_user or os.getenv("CONFLUENCE_USERNAME", "").strip()
+    conf_token = scoped_token or os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+    db_put_user = os.getenv("CONFLUENCE_USERNAME", "").strip()
+    db_put_token = os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+
+    checkpoint = MigrationCheckpoint(paths["checkpoint"])
+    cancel_mgr = CancellationManager()
+    telemetry = SanitizedTelemetry()
+    importer = ConfluenceImporter(
+        url=conf_url,
+        username=conf_user,
+        token=conf_token,
+        space_key=space_key,
+        checkpoint=checkpoint,
+        cancel_manager=cancel_mgr,
+        telemetry=telemetry,
+        title_prefix=title_prefix,
+        registry_path=paths["registry"],
+        api_url=conf_api_url or None,
+        **({"db_put_url": conf_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token and conf_url) else {}),
+    )
+    extractor = NotionExtractor(notion_token)
+    converter = NotionToConfluenceConverter()
+
+    reg_data = load_registry_file(paths["registry"]) if os.path.exists(paths["registry"]) else {"version": 1, "nodes": {}}
+    reg_nodes = reg_data.get("nodes") or {}
+    prev_nodes = (prev_snapshot or {}).get("nodes") or {}
+
+    warnings_list: List[str] = []
+    errors_count = 0
+    created_nodes: List[Dict[str, Any]] = []
+    transferred_map: Dict[str, Dict[str, Any]] = {}
+
+    for ndb in api_delta.new_databases:
+        warnings_list.append(
+            f"New database requires manual post-export migration: [{ndb['title']}] ({ndb['notion_id']})"
+        )
+
+    # 1. 既存DBの行追加・更新を Confluence Databases v2 PUT で反映
+    row_delta_dbs = sorted(
+        set(api_delta.modified_db_row_ids_by_db.keys()) | set(api_delta.added_db_row_ids_by_db.keys())
+    )
+    for db_id in row_delta_dbs:
+        db_conf_id = str((reg_nodes.get(db_id) or {}).get("confluence_id") or "").strip()
+        if not db_conf_id:
+            warnings_list.append(f"Database [{db_id}] has row changes but no confluence_id in registry.")
+            continue
+        try:
+            db_uuid = f"{db_id[:8]}-{db_id[8:12]}-{db_id[12:16]}-{db_id[16:20]}-{db_id[20:]}" if len(db_id) == 32 else db_id
+            db_node = extractor._extract_database(db_uuid)
+            rd = DatabaseRowDelta(
+                db_id=db_id,
+                db_title=db_node.title,
+                schema_changed=False,
+                added_row_ids=api_delta.added_db_row_ids_by_db.get(db_id, []),
+                modified_row_ids=api_delta.modified_db_row_ids_by_db.get(db_id, []),
+            )
+            prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+            ok, info = apply_database_row_level_delta(
+                client=importer.client,
+                converter=converter,
+                db_node=db_node,
+                db_conf_id=db_conf_id,
+                row_delta=rd,
+                prev_snapshot_rows=prev_rows,
+            )
+            if ok:
+                print(f"   ✅ API DB行差分更新成功 [{db_node.title}]: add={info.get('added', 0)}, update={info.get('updated', 0)}")
+            else:
+                w = f"DB row delta fallback required [{db_node.title}] ({db_id}): {info.get('reason')}"
+                warnings_list.append(w)
+                print(f"   ⚠️ {w}")
+        except Exception as e:
+            errors_count += 1
+            warnings_list.append(f"Failed API DB row delta for {db_id}: {e}")
+
+    # 2. 更新ページ + 新規ページの転送
+    created_conf_by_nid: Dict[str, str] = {}
+    for nid in api_delta.modified_page_ids:
+        try:
+            p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
+            p_node = extractor.extract_single_page(p_uuid)
+            cid = importer._import_node_recursive(p_node, parent_id=default_parent_id or None, overwrite=True, allow_sub_parallel=False)
+            if cid:
+                minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
+                transferred_map[nid] = minfo
+                created_conf_by_nid[nid] = str(cid)
+        except Exception as e:
+            errors_count += 1
+            warnings_list.append(f"Failed API update for page {nid}: {e}")
+
+    for added in api_delta.added_pages:
+        nid = added["notion_id"]
+        pid = added.get("parent_notion_id") or ""
+        target_parent = (
+            created_conf_by_nid.get(pid)
+            or str((reg_nodes.get(pid) or {}).get("confluence_id") or "").strip()
+            or default_parent_id
+            or None
+        )
+        try:
+            p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
+            p_node = extractor.extract_single_page(p_uuid)
+            cid = importer._import_node_recursive(p_node, parent_id=target_parent, overwrite=True, allow_sub_parallel=False)
+            if cid:
+                minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
+                transferred_map[nid] = minfo
+                created_conf_by_nid[nid] = str(cid)
+                created_nodes.append({
+                    "notion_id": nid,
+                    "confluence_id": str(cid),
+                    "title": str(minfo.get("title") or p_node.title),
+                    "node_type": str(minfo.get("node_type") or p_node.node_type),
+                    "url": str(minfo.get("url") or ""),
+                })
+        except Exception as e:
+            errors_count += 1
+            warnings_list.append(f"Failed API create for page {nid} ({added.get('title')}): {e}")
+
+    elapsed_sec = time.time() - t0
+    manifest_path = save_run_manifest(
+        project_dir=proj_dir,
+        env=args.env,
+        group_id=args.group_id,
+        phase="final",
+        created_nodes=created_nodes,
+        elapsed_sec=elapsed_sec,
+        errors_count=errors_count,
+        warnings_count=len(warnings_list),
+        warnings_list=warnings_list,
+        delta_summary=ds,
+    )
+    print(f"📝 API差分実行マニフェストを保存しました: {manifest_path} (新規作成={len(created_nodes)}件, 所要={elapsed_sec:.1f}s)")
+
+    # 3. Notion 移行済みコールアウト付与（--no-notion-mark 時はスキップ）
+    nm_cfg = cfg.get("notion_mark") or {}
+    if bool(nm_cfg.get("enabled_on_final", True)) and not bool(args.no_notion_mark):
+        mark_targets: List[Dict[str, str]] = []
+        seen_mark: Set[str] = set()
+        for nid, pinfo in prev_nodes.items():
+            if (pinfo or {}).get("node_type") in ("page", "database") and (pinfo or {}).get("url"):
+                seen_mark.add(nid)
+                mark_targets.append({
+                    "notion_id": nid,
+                    "title": str(pinfo.get("title") or ""),
+                    "confluence_url": str(pinfo.get("url") or ""),
+                })
+        for nid, tinfo in transferred_map.items():
+            if nid not in seen_mark and (tinfo or {}).get("url"):
+                seen_mark.add(nid)
+                mark_targets.append({
+                    "notion_id": nid,
+                    "title": str(tinfo.get("title") or ""),
+                    "confluence_url": str(tinfo.get("url") or ""),
+                })
+        marker = NotionMigrationMarker(
+            notion_token=notion_token,
+            ledger_path=paths["notion_marked"],
+            callout_template=str(nm_cfg.get("callout_template") or ""),
+            rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
+        )
+        stats = marker.mark_nodes(mark_targets, group_id=args.group_id, dry_run=False)
+        print(
+            f"🏷️ Notion 移行済みコールアウト付与完了: "
+            f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, 失敗={stats['failed']}"
+        )
+
+    if args.env == "prod":
+        update_group_fields(proj_dir, args.group_id, {"phase_status": "finalized"})
+    return 0 if errors_count == 0 else 1
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
     cfg = load_project_config(proj_dir)
@@ -267,6 +525,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     paths = get_env_paths(proj_dir, args.env, args.group_id)
 
     phase = args.phase or ("pre" if args.env == "test" else "pre")
+    if phase == "final" and getattr(args, "via_api", False):
+        return _run_final_via_api(args, proj_dir, cfg, group, paths)
     extra_args: List[str] = list(args.extra_args or [])
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]
@@ -532,6 +792,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("group_id", help="グループID (例: grp_sales)")
     p_add.add_argument("--name", default="", help="グループ表示名")
     p_add.add_argument("--planned-date", default="", help="本番移行予定日 (YYYY-MM-DD)")
+    p_add.add_argument("--pre-exported-at", default="", help="事前エクスポート開始時刻 (ISO 8601 例: 2026-07-09T09:50:00+09:00)")
     p_add.add_argument("--source-type", choices=["zip_dir", "zip"], default="zip_dir", help="ソース種別")
     p_add.add_argument("--pre-source", default="", help="事前転送用ZIP/ディレクトリ相対パス")
     p_add.add_argument("--final-source", default="", help="最終転送用ZIP/ディレクトリ相対パス")
@@ -576,6 +837,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply-triage-suggestions",
         action="store_true",
         help="テスト移行で413縮小DBを検知した場合、db_triage.csvへ推奨注記を自動追記",
+    )
+    p_run.add_argument(
+        "--via-api",
+        action="store_true",
+        help="最終移行時に最終ZIPを再取得せず、Notion API の更新時刻検索で差分のみ転送する（新規DBは個別対応警告として一覧表示）",
+    )
+    p_run.add_argument(
+        "--since",
+        default="",
+        help="--via-api 時の事前エクスポート開始時刻 (ISO 8601 例: 2026-07-09T09:50:00+09:00。groups.csvのpre_exported_at未入力時は必須)",
+    )
+    p_run.add_argument(
+        "--allow-old-since",
+        action="store_true",
+        help="--since が30日以上前（または事前転送より14日以上前）の場合の安全停止を解除する",
     )
     p_run.set_defaults(func=cmd_run)
 

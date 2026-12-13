@@ -1113,7 +1113,7 @@ class NotionExtractor:
         self.token = token
         self.notion = Client(auth=token, notion_version="2022-06-28")
 
-    def extract_tree(self, root_page_id: str) -> PageNode:
+    def extract_tree(self, root_page_id: str, recursive_children: bool = True) -> PageNode:
         """指定されたルートページから配下の全ページ・ブロック・DBを再帰的に抽出する。"""
         logger.info(f"Extracting Notion page: {root_page_id}")
         page_info = _retry_notion_call(lambda: self.notion.pages.retrieve(page_id=root_page_id))
@@ -1151,8 +1151,15 @@ class NotionExtractor:
             logger.debug(f"  Could not extract comments for page {root_page_id}: {e}")
 
         # ブロックツリーと子ページの抽出
-        root_node.blocks, root_node.children = self._extract_blocks_and_children(root_page_id)
+        root_node.blocks, root_node.children = self._extract_blocks_and_children(
+            root_page_id,
+            recursive_children=recursive_children,
+        )
         return root_node
+
+    def extract_single_page(self, page_id: str) -> PageNode:
+        """単一ページ（子ページ/子DBへの再帰なし）を API から抽出する（差分移行用）。"""
+        return self.extract_tree(page_id, recursive_children=False)
 
     def _get_page_title(self, page_info: Dict[str, Any]) -> str:
         props = page_info.get("properties", {})
@@ -1169,7 +1176,12 @@ class NotionExtractor:
             return "".join(t.get("plain_text", "") for t in title_list)
         return "Untitled Database"
 
-    def _extract_blocks_and_children(self, block_id: str, visited_synced: Optional[Set[str]] = None):
+    def _extract_blocks_and_children(
+        self,
+        block_id: str,
+        visited_synced: Optional[Set[str]] = None,
+        recursive_children: bool = True,
+    ):
         """ブロック直下の子ブロック群をページネーション対応で全件取得し、
         child_page / child_database を子ノードとして再帰抽出する。"""
         if visited_synced is None:
@@ -1189,14 +1201,18 @@ class NotionExtractor:
                     # 子ページを発見
                     child_id = b["id"]
                     child_title = b.get("child_page", {}).get("title", "Untitled Page")
-                    logger.info(f"  Found child page: [{child_title}] ({child_id})")
-                    child_node = self.extract_tree(child_id)
-                    child_nodes.append(child_node)
+                    if recursive_children:
+                        logger.info(f"  Found child page: [{child_title}] ({child_id})")
+                        child_node = self.extract_tree(child_id, recursive_children=True)
+                        child_nodes.append(child_node)
                     # 本文内のリンクブロックとしても保持する
                     blocks.append(b)
 
                 elif b_type == "child_database":
                     db_id = b["id"]
+                    if not recursive_children:
+                        blocks.append(b)
+                        continue
                     try:
                         # 1. 通常のデータベース取得を試行 (2022-06-28)
                         db_node = self._extract_database(db_id)
@@ -1253,7 +1269,9 @@ class NotionExtractor:
                     if target_id not in visited_synced:
                         new_visited = set(visited_synced)
                         new_visited.add(target_id)
-                        nested_blocks, nested_children = self._extract_blocks_and_children(target_id, new_visited)
+                        nested_blocks, nested_children = self._extract_blocks_and_children(
+                            target_id, new_visited, recursive_children=recursive_children
+                        )
                         b["children_blocks"] = nested_blocks
                         child_nodes.extend(nested_children)
                     else:
@@ -1265,7 +1283,9 @@ class NotionExtractor:
                     # 通常のブロック
                     # ネストされたブロック（toggle, bulleted_list等）があれば再帰的に取得
                     if b.get("has_children"):
-                        nested_blocks, nested_children = self._extract_blocks_and_children(b["id"], visited_synced)
+                        nested_blocks, nested_children = self._extract_blocks_and_children(
+                            b["id"], visited_synced, recursive_children=recursive_children
+                        )
                         b["children_blocks"] = nested_blocks
                         child_nodes.extend(nested_children)
                     normalize_notion_block(b)

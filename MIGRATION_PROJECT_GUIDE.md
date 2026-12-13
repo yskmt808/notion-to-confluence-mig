@@ -179,19 +179,31 @@ python project.py run fy2026_mig grp_sales --env prod --phase pre
 2. 移行用インテグレーションが接続されたままであることを確認する。
 3. （任意）チャット等で「これより `<グループ名>` の Notion を閲覧専用に切り替え、最終移行を開始します」と通知する。
 
-#### Step 3: 最終エクスポート ZIP の取得・配置
-1. **書き込み禁止に切り替えた後** に、Notion から対象サブツリーの最終エクスポート（HTML + サブページ含む）を取得する。
-2. 取得した ZIP を `projects/<project_id>/sources/final/<group_id>/` に配置する。
+#### Step 3: 最終エクスポート ZIP の取得・配置（または `--via-api` による ZIP 省略）
+- **方法 A（ZIP 差分方式・全機能対応）**:
+  1. **書き込み禁止に切り替えた後** に、Notion から対象サブツリーの最終エクスポート（HTML + サブページ含む）を取得する。
+  2. 取得した ZIP を `projects/<project_id>/sources/final/<group_id>/` に配置する。
+- **方法 B（`--via-api` 方式・再エクスポート待ち時間ゼロ）**:
+  - 最終 ZIP を取得せず、`--via-api` オプションで Notion API の更新時刻ベース差分抽出を使用します（事前転送後に新規作成された DB がある場合は警告一覧に出力されるため、その DB を含むサブツリーのみ事後的に再エクスポートして個別移行します）。
+  - **重要（`--since` の必須入力とフールプルーフ）**: 事前エクスポートを開始した正確な時刻は自動推定できないため、`--since <ISO時刻>`（例：`2026-07-09T09:50:00+09:00`）または `groups.csv` の `pre_exported_at` への**明示入力が必須**です。タイムゾーン未指定・未来時刻・事前スナップショット完了時刻 (`captured_at`) より後の時刻・30日超前の異常値はエラーで安全停止します。
 
 #### Step 4: 差分ドライランで変更件数を確認
 ```bash
+# ZIP 差分方式の場合
 python project.py run fy2026_mig grp_sales --env prod --phase final --dry-run
+
+# API 差分方式（最終ZIP不要・事前エクスポート開始時刻を明示指定）の場合
+python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --since 2026-07-09T09:50:00+09:00 --dry-run
 ```
-出力されるサマリ（`追加 / 更新 / 変更なし / 削除検知 / 行差分DB`）を確認し、想定外の大規模変更がないかチェックします。
+出力されるサマリ（`追加 / 更新 / 変更なし / 行差分DB / 新規DB(個別対応)`）を確認し、想定外の大規模変更がないかチェックします。
 
 #### Step 5: 最終差分転送 ＋ Notion 移行済みコールアウト付与
 ```bash
+# ZIP 差分方式の場合
 python project.py run fy2026_mig grp_sales --env prod --phase final
+
+# API 差分方式（最終ZIP不要）の場合
+python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --since 2026-07-09T09:50:00+09:00
 ```
 このコマンドにより以下が順次実行されます：
 1. 変更のあった DB について、スキーマ変更がなければ Confluence Databases v2 API による **レコード単位の差分更新** を試行（スキーマ変更時等は安全にフォールバック）。
@@ -232,7 +244,12 @@ python project.py rollback fy2026_mig grp_sales --env prod --phase final --apply
 ```
 
 ### 7.2 演習パターン B: 書き込み禁止＋Notion コールアウト付与まで一気通貫で演習する
-本番と同じ手順を小規模な演習用サブツリーで検証する場合は、以下を行います：
+
+> [!CAUTION]
+> **コールアウトの付与・削除を含む練習移行は、必ず本番データとは分離された「練習用サブツリー（テスト複製ページ等）」のみで行ってください。**
+> 本番サブツリーに対してコールアウト追記→ロールバックを実行すると、全対象ページの Notion 側 `last_edited_time` が書き換わるほか、API による更新時刻ベースの差分検出でも「更新あり」と誤判定される原因になります。本番サブツリー上でリハーサルする場合は必ず **パターン A（`--no-notion-mark`）** を使用してください。
+
+本番と同じ手順を練習用サブツリーで検証する場合は、以下を行います：
 1. 演習用サブツリーで一般利用者を「閲覧のみ」に変更。
 2. `python project.py run <project_id> <group_id> --env prod --phase final` を実行し、コールアウト追記まで確認。
 3. 確認後、ロールバックを実行：
