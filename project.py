@@ -25,6 +25,7 @@ from dotenv import load_dotenv
 from src.delta_planner import (
     apply_database_row_level_delta,
     build_tree_snapshot,
+    compute_node_content_hash,
     compute_tree_delta,
     load_snapshot,
     save_snapshot,
@@ -280,6 +281,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     delta_summary: Optional[Dict[str, Any]] = None
     final_tree = None
+    delta_skip_ids: Set[str] = set()
 
     # 最終差分移行 (phase=final) の場合、事前スナップショットと差分比較を行う
     if phase == "final":
@@ -288,6 +290,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"⚠️ 事前転送スナップショットが見つかりません ({paths['snapshot']})。全件を新規扱いとして差分計画を作成します。")
         final_tree = _extract_group_tree(proj_dir, group, phase="final")
         plan = compute_tree_delta(final_tree, prev_snapshot)
+        delta_skip_ids = set(plan.unchanged_ids)
         delta_summary = plan.summary_dict()
         print(
             f"📊 最終差分サマリ [{args.group_id}]: "
@@ -337,6 +340,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                             f"   ✅ DB行差分更新成功 [{rd.db_title}]: "
                             f"add={info.get('added', 0)}, update={info.get('updated', 0)}, delete={info.get('deleted', 0)}"
                         )
+                        # DB本体のメタデータが変わっていなければ後続migrate.pyでのDB本体再処理をスキップ
+                        prev_db_hash = (prev_nodes.get(db_id) or {}).get("content_hash")
+                        if prev_db_hash and compute_node_content_hash(node_by_id[db_id]) == prev_db_hash:
+                            delta_skip_ids.add(db_id)
                     else:
                         print(f"   ⚠️ DB行差分更新フォールバック [{rd.db_title}]: {info.get('reason')}")
 
@@ -345,6 +352,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     report_dir = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_reports")
     os.makedirs(report_dir, exist_ok=True)
     extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
+    if phase == "final" and delta_skip_ids:
+        skip_file_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_final_skip_ids.json")
+        os.makedirs(paths["runs_dir"], exist_ok=True)
+        with open(skip_file_path, "w", encoding="utf-8") as sf:
+            json.dump({"unchanged_ids": sorted(delta_skip_ids)}, sf, ensure_ascii=False, indent=2)
+        extra_with_report.extend(["--skip-notion-ids-file", skip_file_path])
 
     cli_args = build_migrate_cli_args(
         project_dir=proj_dir,
@@ -564,7 +577,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="テスト移行で413縮小DBを検知した場合、db_triage.csvへ推奨注記を自動追記",
     )
-    p_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="migrate.py へそのまま渡す追加オプション")
     p_run.set_defaults(func=cmd_run)
 
     # rollback
@@ -581,7 +593,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        if getattr(args, "command", None) == "run":
+            args.extra_args = unknown
+        else:
+            parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+    elif not hasattr(args, "extra_args"):
+        args.extra_args = []
     return int(args.func(args))
 
 

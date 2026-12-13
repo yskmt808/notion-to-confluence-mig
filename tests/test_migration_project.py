@@ -506,6 +506,117 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertIn("grp_a", out)
             self.assertIn("DRY-RUN", out)
 
+    def test_importer_skip_notion_ids_skips_unchanged_and_updates_modified_child(self):
+        from src.importer import ConfluenceImporter
+
+        n_unchanged_parent = _mk_page(_mk_uuid("a"), "UnchangedParent")
+        n_modified_child = _mk_page(_mk_uuid("b"), "ModifiedChild", blocks=[{"type": "paragraph", "text": "updated"}])
+        n_unchanged_parent.children = [n_modified_child]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "registry.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    _mk_uuid("a"): {"confluence_id": "1001", "title": "UnchangedParent", "node_type": "page", "url": "https://conf/1001"},
+                    _mk_uuid("b"): {"confluence_id": "1002", "title": "ModifiedChild", "node_type": "page", "url": "https://conf/1002"},
+                },
+            })
+            checkpoint = MagicMock()
+            checkpoint.get_migration_map.return_value = {}
+            checkpoint.is_migrated.return_value = False
+            checkpoint.is_pass1_done.return_value = False
+            checkpoint.is_pass2_done.return_value = False
+            checkpoint.mark_pass2_done = MagicMock()
+            cancel_mgr = MagicMock()
+            cancel_mgr.check_cancelled = MagicMock()
+            telemetry = MagicMock()
+            telemetry.errors = []
+            telemetry.warnings = []
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=checkpoint,
+                cancel_manager=cancel_mgr,
+                telemetry=telemetry,
+                registry_path=reg_path,
+                skip_notion_ids={_mk_uuid("a")},
+            )
+            importer.client = MagicMock()
+            importer.client.get_space_id.return_value = "sp-1"
+            importer.client.get_page_by_title.return_value = {"id": "1002", "title": "ModifiedChild", "version": {"number": 1}, "_links": {"webui": "/pages/1002"}}
+            importer.client.get_page_by_id.return_value = {"id": "1002", "title": "ModifiedChild", "version": {"number": 1}, "_links": {"webui": "/pages/1002"}}
+            importer.client.update_page.return_value = {"id": "1002", "title": "ModifiedChild", "version": {"number": 2}, "_links": {"webui": "/pages/1002"}}
+
+            importer._import_node_recursive(n_unchanged_parent, parent_id="999", overwrite=True, allow_sub_parallel=False)
+
+            # UnchangedParent (1001) はスキップされ、ModifiedChild (1002) のみ更新される
+            updated_ids = [
+                c.kwargs.get("page_id") or (c.args[0] if c.args else None)
+                for c in importer.client.update_page.call_args_list
+            ]
+            self.assertNotIn("1001", updated_ids)
+            self.assertIn("1002", updated_ids)
+            importer.client.create_page.assert_not_called()
+
+    @patch("project.subprocess.run")
+    def test_project_run_final_passes_skip_notion_ids_file(self, mock_run):
+        import zipfile
+
+        mock_run.return_value = SimpleNamespace(returncode=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_delta", base_dir=tmp, prod_space_key="PROD", prod_parent_id="999")
+            add_group(proj_dir, group_id="g1", group_name="G1", source_type="zip", final_source_path="sources/final/g1.zip", enrich_via_api=False)
+            paths = get_env_paths(proj_dir, "prod", "g1")
+
+            # Create a tiny valid export zip
+            n_keep_id = _mk_uuid("a")
+            n_mod_id = _mk_uuid("b")
+            final_zip = os.path.join(proj_dir, "sources", "final", "g1.zip")
+            os.makedirs(os.path.dirname(final_zip), exist_ok=True)
+            with zipfile.ZipFile(final_zip, "w") as zf:
+                zf.writestr(
+                    f"Keep {n_keep_id}.html",
+                    f"<html><head><title>Keep</title></head><body><article><h1 class='page-title'>Keep</h1><div class='page-body'><p>same</p></div></article></body></html>",
+                )
+                zf.writestr(
+                    f"Mod {n_mod_id}.html",
+                    f"<html><head><title>Mod</title></head><body><article><h1 class='page-title'>Mod</h1><div class='page-body'><p>new text</p></div></article></body></html>",
+                )
+
+            # Extract once to get exact hash for Keep, and a stale hash for Mod
+            from src.html_extractor import HtmlZipExtractor
+            from src.delta_planner import compute_node_content_hash
+            t = HtmlZipExtractor(final_zip).extract_tree()
+            keep_hash = ""
+            for c in ([t] if not getattr(t, "_is_virtual_container", False) else t.children):
+                if (c.id or "").replace("-", "") == n_keep_id:
+                    keep_hash = compute_node_content_hash(c)
+            save_snapshot(paths["snapshot"], {
+                "version": 1,
+                "nodes": {
+                    n_keep_id: {"notion_id": n_keep_id, "node_type": "page", "title": "Keep", "content_hash": keep_hash},
+                    n_mod_id: {"notion_id": n_mod_id, "node_type": "page", "title": "Mod", "content_hash": "old_hash"},
+                },
+            })
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = project_cli.main([
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "final", "--no-notion-mark"
+                ])
+            self.assertEqual(rc, 0)
+            called_cmd = mock_run.call_args.args[0]
+            self.assertIn("--skip-notion-ids-file", called_cmd)
+            skip_path = called_cmd[called_cmd.index("--skip-notion-ids-file") + 1]
+            with open(skip_path, "r", encoding="utf-8") as sf:
+                skip_data = json.load(sf)
+            self.assertIn(n_keep_id, skip_data["unchanged_ids"])
+            self.assertNotIn(n_mod_id, skip_data["unchanged_ids"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1865,6 +1865,12 @@ def _main_cli():
         help="--registry 等に既に登録されている移行済みノードをスキップし、未移行の残りノード／サブツリーのみを一括移行します",
     )
     parser.add_argument(
+        "--skip-notion-ids-file",
+        type=str,
+        default=None,
+        help="最終差分移行等でスキップする未変更 Notion ID 一覧ファイル (JSON配列または改行区切り) のパス",
+    )
+    parser.add_argument(
         "--step1-cache",
         type=str,
         default=None,
@@ -2590,6 +2596,43 @@ def _main_cli():
             sys.exit(1)
 
     skip_notion_id_map: Dict[str, str] = {}
+    skip_notion_ids_explicit: Set[str] = set()
+    if getattr(args, "skip_notion_ids_file", None):
+        from src.registry import load_external_registry_maps, normalize_notion_id as _norm_nid_skip
+        skip_file_path = args.skip_notion_ids_file
+        if not os.path.exists(skip_file_path):
+            print(f"❌ エラー: --skip-notion-ids-file が見つかりません: {skip_file_path}")
+            sys.exit(1)
+        with open(skip_file_path, "r", encoding="utf-8") as sf:
+            raw_txt = sf.read().strip()
+        if raw_txt:
+            try:
+                parsed_skip = json.loads(raw_txt)
+                if isinstance(parsed_skip, dict):
+                    raw_ids = parsed_skip.get("skip_ids") or parsed_skip.get("unchanged_ids") or []
+                elif isinstance(parsed_skip, list):
+                    raw_ids = parsed_skip
+                else:
+                    raw_ids = []
+            except json.JSONDecodeError:
+                raw_ids = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
+            for rid in raw_ids:
+                nk = _norm_nid_skip(str(rid))
+                if nk:
+                    skip_notion_ids_explicit.add(nk)
+        reg_paths_for_skip: List[str] = []
+        if getattr(args, "registry", None):
+            reg_paths_for_skip.append(args.registry)
+        if getattr(args, "link_registry", None):
+            reg_paths_for_skip.extend(args.link_registry)
+        if reg_paths_for_skip and skip_notion_ids_explicit:
+            loaded_skip_map, _ = load_external_registry_maps(reg_paths_for_skip, default_space_key=conf_space or "")
+            for nk in skip_notion_ids_explicit:
+                v = loaded_skip_map.get(nk)
+                if isinstance(v, dict) and v.get("confluence_id"):
+                    skip_notion_id_map[nk] = str(v["confluence_id"])
+        print(f"⏭️ 差分移行スキップ対象 (--skip-notion-ids-file): 未変更 {len(skip_notion_ids_explicit)} ノードをスキップします")
+
     if getattr(args, "only_unmigrated", False):
         from src.registry import load_external_registry_maps, normalize_notion_id as _norm_nid_skip
         skip_reg_paths: List[str] = []
@@ -2620,7 +2663,7 @@ def _main_cli():
         db_mode_overrides=db_mode_overrides,
         aggregate_row_subpages=bool(getattr(args, "aggregate_row_subpages", False)),
         row_subpage_max_blocks=int(getattr(args, "row_subpage_max_blocks", 50) or 50),
-        skip_notion_ids=(set(skip_notion_id_map.keys()) if getattr(args, "only_unmigrated", False) else None),
+        skip_notion_ids=(set(skip_notion_id_map.keys()) if (getattr(args, "only_unmigrated", False) or skip_notion_ids_explicit) else None),
     )
 
     if args.debug_create_db:
@@ -2712,7 +2755,7 @@ def _main_cli():
         if getattr(args, "aggregate_row_subpages", False):
             verifier_kwargs["aggregate_row_subpages"] = True
             verifier_kwargs["row_subpage_max_blocks"] = int(getattr(args, "row_subpage_max_blocks", 50) or 50)
-        if getattr(args, "only_unmigrated", False) and skip_notion_id_map:
+        if (getattr(args, "only_unmigrated", False) or skip_notion_ids_explicit) and skip_notion_id_map:
             verifier_kwargs["skip_notion_ids"] = skip_notion_id_map
         verifier = MigrationVerifier(
             confluence_client,
@@ -2935,6 +2978,7 @@ def _main_cli():
         **({"link_registry_paths": args.link_registry} if getattr(args, "link_registry", None) else {}),
         **({"fallback_db_view_table": True} if getattr(args, "fallback_db_view_table", False) else {}),
         **({"only_unmigrated": True} if getattr(args, "only_unmigrated", False) else {}),
+        **({"skip_notion_ids": skip_notion_ids_explicit} if skip_notion_ids_explicit else {}),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
     )
 

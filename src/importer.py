@@ -1606,6 +1606,7 @@ class ConfluenceImporter:
         db_put_token: Optional[str] = None,
         max_db_create_cells: Optional[int] = None,
         db_max_cells_overrides: Optional[Dict[str, int]] = None,
+        skip_notion_ids: Optional[Set[str]] = None,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -1640,6 +1641,9 @@ class ConfluenceImporter:
             self.link_registry_paths = list(link_registry_paths) if link_registry_paths else []
         self.fallback_db_view_table: bool = bool(fallback_db_view_table)
         self.only_unmigrated: bool = bool(only_unmigrated)
+        self.skip_notion_ids: Set[str] = {
+            normalize_notion_id(x) for x in (skip_notion_ids or ()) if x and normalize_notion_id(x)
+        }
         self._skipped_existing_ids: Set[str] = set()
         self.external_migration_map: Dict[str, Dict[str, Any]] = {}
         self._external_db_updates: Dict[str, Dict[str, Any]] = {}
@@ -2874,13 +2878,16 @@ class ConfluenceImporter:
 
         # ダッシュボードの開始 (Task B.10)
         # 実際に作成されるノード数（skip_child_pages / 1ページ集約 / 個別上書き / 空DB行を反映）を母数とする
+        _count_skip_ids: Set[str] = set(self.skip_notion_ids)
+        if self.only_unmigrated:
+            _count_skip_ids.update(self.external_migration_map.keys())
         total_nodes = count_migratable_nodes(
             root_node,
             individual_db_child_threshold=self.individual_db_child_threshold,
             db_mode_overrides=self.db_mode_overrides,
             aggregate_row_subpages=self.aggregate_row_subpages,
             row_subpage_max_blocks=self.row_subpage_max_blocks,
-            skip_notion_ids=(set(self.external_migration_map.keys()) if self.only_unmigrated else None),
+            skip_notion_ids=(_count_skip_ids or None),
         )
         if self.dashboard:
             self.dashboard.start(total_nodes)
@@ -4385,7 +4392,7 @@ class ConfluenceImporter:
             all_nodes.append(n)
 
         def _collect(n: PageNode):
-            if self.only_unmigrated and normalize_notion_id(n.id) in self._skipped_existing_ids:
+            if (self.only_unmigrated or self.skip_notion_ids) and normalize_notion_id(n.id) in self._skipped_existing_ids:
                 for c in n.children:
                     _collect(c)
                 return
@@ -5619,8 +5626,9 @@ class ConfluenceImporter:
             logger.info(f"Skipping empty database row page creation: [{node.title}] (ID: {node.id})")
             return None
 
-        # --only-unmigrated: レジストリに既に存在する移行済みノードはスキップし、配下の未移行子ノードのみ処理
-        if self.only_unmigrated:
+        # --only-unmigrated / --skip-notion-ids-file: 既存・変更なしノードはスキップし、配下の未移行・更新子ノードのみ処理
+        _norm_node_id = normalize_notion_id(node.id)
+        if self.only_unmigrated or (_norm_node_id and _norm_node_id in self.skip_notion_ids):
             ext_existing = self._lookup_external_entry(
                 [node.id],
                 allowed_types=("page", "database", "database_row"),
