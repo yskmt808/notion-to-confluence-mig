@@ -1608,6 +1608,13 @@ def _main_cli():
         help="既存のツリーに依存せず、Confluenceスペース直下に完全に新しい親ツリーを作成して移行する",
     )
     parser.add_argument(
+        "--confluence-space", "--space",
+        dest="confluence_space",
+        type=str,
+        default=None,
+        help="Confluence移行先のスペースキー (未指定時は .env の CONFLUENCE_SPACE_KEY)",
+    )
+    parser.add_argument(
         "--confluence-parent-id",
         type=str,
         default=None,
@@ -2034,7 +2041,7 @@ def _main_cli():
     else:
         conf_user = non_scoped_user
         conf_token = non_scoped_token
-    conf_space = os.getenv("CONFLUENCE_SPACE_KEY")
+    conf_space = (getattr(args, "confluence_space", None) or "").strip() or os.getenv("CONFLUENCE_SPACE_KEY")
 
     # Confluence移行先の親ページIDの決定
     # 優先順位: 1. CLI引数 (--confluence-parent-id) -> 2. .env (CONFLUENCE_PARENT_PAGE_ID) ※--new-tree 指定時を除く

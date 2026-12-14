@@ -111,6 +111,27 @@ class TestProjectManager(unittest.TestCase):
             self.assertIn("grp_sales", table)
             self.assertIn("営業部", table)
 
+    def test_all_generated_migrate_flags_exist_in_migrate_py(self):
+        import re
+        with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "migrate.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        parser_block = src[src.index("def main("):src.index("args = parser.parse_args()")]
+        parser_flags = set(re.findall(r'"(--[a-z0-9-]+)"', parser_block))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = init_project("chk", base_dir=tmp, test_space_key="TS", prod_space_key="PS", test_parent_id="1", prod_parent_id="2")
+            add_group(pdir, "g_dir", source_type="zip_dir", subtree_ids="aaaa", exclude_child_subtrees=True, enrich_via_api=True, page_workers=4, max_db_create_cells=5000)
+            add_group(pdir, "g_zip", source_type="zip", pre_source_path="sources/pre/g.zip", subtree_ids="bbbb")
+            open(os.path.join(pdir, "triage", "g_dir_db_triage.csv"), "w").close()
+
+            used_flags = {"--debug-report-dir", "--skip-notion-ids-file"}
+            for gid in ("g_dir", "g_zip"):
+                for kwargs in (dict(env="test", phase="pre", triage_only=True), dict(env="prod", phase="final", dry_run=True)):
+                    for token in build_migrate_cli_args(pdir, gid, **kwargs):
+                        if token.startswith("--"):
+                            used_flags.add(token)
+            self.assertEqual(sorted(used_flags - parser_flags), [])
+
     def test_per_group_confluence_space_and_parent_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             proj_dir = init_project(
