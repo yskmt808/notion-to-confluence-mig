@@ -21,6 +21,7 @@ from src.extractor import (
     is_substanceless_unsupported_block,
     normalize_db_title,
 )
+from src.user_mapper import DELETED_USER_LABEL, resolve_fallback_user_label
 
 logger = logging.getLogger(__name__)
 
@@ -634,7 +635,16 @@ class NotionToConfluenceConverter:
                     u_email = u.get("person", {}).get("email") if isinstance(u.get("person"), dict) else None
                     badges.append(self.user_mapper.format_mention(user_id=u_id, email=u_email, name=u_name))
                 return "👤 " + ", ".join(badges)
-            names = [u.get("name") for u in users if u.get("name")]
+            names = [
+                resolve_fallback_user_label(
+                    name=u.get("name"),
+                    email=(u.get("person") or {}).get("email") if isinstance(u.get("person"), dict) else None,
+                    user_id=u.get("id"),
+                )
+                for u in users
+                if isinstance(u, dict)
+            ]
+            names = [n for n in names if n]
             return "👤 " + ", ".join(html.escape(n) for n in names) if names else "-"
 
         elif p_type == "relation":
@@ -858,7 +868,8 @@ class NotionToConfluenceConverter:
                         mention_html = self.user_mapper.format_mention(user_id=user_id, email=user_email, name=user_name)
                         result.append(mention_html)
                     else:
-                        escaped_name = html.escape(user_name if user_name else "ユーザー")
+                        disp_name = resolve_fallback_user_label(name=user_name, email=user_email, user_id=user_id) or DELETED_USER_LABEL
+                        escaped_name = html.escape(disp_name)
                         result.append(f'<strong>@{escaped_name}</strong>')
                     continue
 
@@ -2487,12 +2498,18 @@ class NotionToConfluenceConverter:
             u_id = u.get("id")
             u_name = u.get("name")
             u_email = u.get("person", {}).get("email") if isinstance(u.get("person"), dict) else None
+            m = None
             if has_mapper:
                 m = self.user_mapper.resolve_user(user_id=u_id, email=u_email, name=u_name)
                 if m and m.is_resolved():
                     acc_ids.append(m.confluence_account_id)
                     continue
-            label = (u_name or u_email or u_id or "").strip()
+            label = resolve_fallback_user_label(
+                name=u_name,
+                email=u_email,
+                user_id=u_id,
+                mapped_notion_name=(m.notion_name if m else None),
+            )
             if label:
                 unresolved_names.append(label)
         return "|".join(acc_ids), ", ".join(unresolved_names)

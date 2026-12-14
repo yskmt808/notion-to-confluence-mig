@@ -1642,6 +1642,45 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(len(reg_after["resolved_references"]), 0)
             self.assertEqual(len(reg_after["unresolved_references"]), 1)
 
+    def test_deleted_uuid_user_renders_as_deleted_user_label(self):
+        import zipfile
+        from src.converter import NotionToConfluenceConverter
+        from src.html_extractor import HtmlZipExtractor
+        from src.user_mapper import UserMappingManager
+
+        deleted_uid = "11112222-3333-4444-5555-666677778888"
+        db_id = _mk_uuid("d")
+        row_id = _mk_uuid("1")
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = os.path.join(tmp, "del_user.zip")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr(f"Tasks {db_id}.html", '<html><head><title>Tasks</title></head><body><article><h1 class="page-title">Tasks</h1></article></body></html>')
+                zf.writestr(f"Tasks {db_id}.csv", f"Name,Owner\nTask A,{deleted_uid}\n")
+                zf.writestr(
+                    f"Tasks {db_id}/Task A {row_id}.html",
+                    '<html><head><title>Task A</title></head><body><article>'
+                    '<h1 class="page-title">Task A</h1>'
+                    '<table class="properties"><tbody>'
+                    f'<tr class="property-row-people"><th>Owner</th><td><span class="user">@{deleted_uid}</span></td></tr>'
+                    '</tbody></table>'
+                    '<div class="page-body"><p>body</p></div>'
+                    '</article></body></html>',
+                )
+            tree = HtmlZipExtractor(zp).extract_tree()
+            db_node = tree.children[0] if tree.node_type != "database" else tree
+            conv = NotionToConfluenceConverter(metadata_template="")
+            csv_out = conv.generate_database_csv(db_node, {}, use_text_title=True)
+            self.assertIn("削除済みユーザー", csv_out)
+            self.assertNotIn(deleted_uid, csv_out)
+
+            # user_mapper 未解決時も @削除済みユーザー になること
+            um = UserMappingManager()
+            conv_um = NotionToConfluenceConverter(user_mapper=um, metadata_template="")
+            self.assertEqual(um.format_mention(user_id=deleted_uid, name=deleted_uid), "@削除済みユーザー")
+            prop_html = conv_um.format_property_for_confluence({"type": "people", "users": [{"id": deleted_uid, "name": "Unknown User"}]})
+            self.assertIn("@削除済みユーザー", prop_html)
+            self.assertNotIn(deleted_uid, prop_html)
+
 
 if __name__ == "__main__":
     unittest.main()

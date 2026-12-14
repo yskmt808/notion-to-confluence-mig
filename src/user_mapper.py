@@ -3,6 +3,7 @@ NotionユーザーとConfluence（Atlassian Account ID）のユーザーマッ�
 """
 
 import os
+import re
 import csv
 import html
 import json
@@ -10,6 +11,36 @@ import logging
 from typing import Dict, Any, List, Optional, Tuple, Set
 
 logger = logging.getLogger(__name__)
+
+DELETED_USER_LABEL = "削除済みユーザー"
+_UUID_LIKE_USER_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$"
+)
+
+
+def is_uuid_like_user_label(value: Optional[str]) -> bool:
+    """ユーザー表示名やトークンがUUID文字列そのものであるかを判定する。"""
+    s = str(value or "").strip()
+    return bool(s and _UUID_LIKE_USER_RE.match(s))
+
+
+def resolve_fallback_user_label(
+    name: Optional[str] = None,
+    email: Optional[str] = None,
+    user_id: Optional[str] = None,
+    mapped_notion_name: Optional[str] = None,
+) -> str:
+    """未解決ユーザー（削除済みアカウント等）のフォールバック表示名を返す。生UUIDは返さない。"""
+    for cand in (mapped_notion_name, name):
+        s = str(cand or "").strip()
+        if s and s != "Unknown User" and not is_uuid_like_user_label(s):
+            return s
+    em = str(email or "").strip()
+    if em:
+        return em
+    if user_id or name:
+        return DELETED_USER_LABEL
+    return ""
 
 
 class UserMapping:
@@ -134,9 +165,14 @@ class UserMappingManager:
         マッピングが存在する場合は <ri:user ri:account-id="..." />、未解決の場合は @表示名 を返す。
         """
         m = self.resolve_user(user_id=user_id, email=email, name=name)
-        display = name or (m.notion_name if m else "") or "User"
         if m and m.is_resolved():
             return f'<ac:link><ri:user ri:account-id="{html.escape(m.confluence_account_id)}" /></ac:link>'
+        display = resolve_fallback_user_label(
+            name=name,
+            email=email,
+            user_id=user_id,
+            mapped_notion_name=(m.notion_name if m else None),
+        ) or DELETED_USER_LABEL
         return f"@{html.escape(display)}"
 
     @staticmethod

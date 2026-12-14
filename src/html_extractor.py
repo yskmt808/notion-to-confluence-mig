@@ -19,6 +19,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Union
 from bs4 import BeautifulSoup, NavigableString, Tag
+from src.user_mapper import DELETED_USER_LABEL, is_uuid_like_user_label
 
 try:
     import lxml  # noqa: F401
@@ -1472,11 +1473,19 @@ class HtmlZipExtractor:
                         "value": clean_val,
                     }
                 elif ctype in ("people", "created_by", "last_edited_by"):
-                    users_csv = [{"name": n.strip().lstrip("@")} for n in clean_val.split(",") if n.strip()]
+                    users_csv: List[Dict[str, Any]] = []
+                    for raw_n in clean_val.split(","):
+                        tok = raw_n.strip().lstrip("@").strip()
+                        if not tok:
+                            continue
+                        if is_uuid_like_user_label(tok):
+                            users_csv.append({"id": normalize_id(tok)})
+                        else:
+                            users_csv.append({"name": tok})
                     prop_u_csv: Dict[str, Any] = {
                         "type": ctype,
                         "users": users_csv,
-                        "value": ", ".join(u["name"] for u in users_csv),
+                        "value": ", ".join((u.get("name") or DELETED_USER_LABEL) for u in users_csv),
                     }
                     if ctype in ("created_by", "last_edited_by") and users_csv:
                         prop_u_csv[ctype] = users_csv[0]
@@ -1637,7 +1646,11 @@ class HtmlZipExtractor:
                         raw_uname = (b_tag.get_text(strip=True) if b_tag else u_el.get_text(strip=True)).lstrip("@").strip()
                         if not raw_uname:
                             continue
-                        u_obj: Dict[str, Any] = {"name": raw_uname}
+                        u_obj: Dict[str, Any] = {}
+                        if is_uuid_like_user_label(raw_uname):
+                            u_obj["id"] = normalize_id(raw_uname)
+                        else:
+                            u_obj["name"] = raw_uname
                         u_id = u_el.get("data-notion-user-id") or u_el.get("data-user-id")
                         u_email = u_el.get("data-email")
                         if u_id:
@@ -1654,12 +1667,15 @@ class HtmlZipExtractor:
                         raw_names = [x.strip().lstrip("@").strip() for x in raw_txt.split(",") if x.strip()] if raw_txt else []
                     for rn in raw_names:
                         if rn:
-                            users_list.append({"name": rn})
+                            if is_uuid_like_user_label(rn):
+                                users_list.append({"id": normalize_id(rn)})
+                            else:
+                                users_list.append({"name": rn})
                 if users_list:
                     prop_u: Dict[str, Any] = {
                         "type": detected_type,
                         "users": users_list,
-                        "value": ", ".join(u["name"] for u in users_list if u.get("name")),
+                        "value": ", ".join((u.get("name") or DELETED_USER_LABEL) for u in users_list),
                     }
                     if detected_type in ("created_by", "last_edited_by"):
                         prop_u[detected_type] = users_list[0]
