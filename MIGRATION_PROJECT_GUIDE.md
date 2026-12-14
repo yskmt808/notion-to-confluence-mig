@@ -147,6 +147,15 @@ python project.py run fy2026_mig grp_sales --env prod --phase pre
 
 > **ヒント**: 事前転送を済ませておくことで、本番切替当日の転送対象が「事前転送以降に追加・変更された差分のみ」に絞られ、一般利用者への書き込み禁止時間を最小化できます。また、**`--phase pre` 自体も 2 回目以降の実行では前回のスナップショットとの差分のみを自動転送する** ため、最終切替の前に何度でも事前同期して `final` の差分を小さく保てます（全件を再転送したい場合のみ `--full` を指定します）。
 
+### 5.1 2 回目以降の `--phase pre` を行う場合の ZIP 配置手順
+`final` の差分を小さく保つために事前転送を複数回実行する場合は、**古い ZIP を残さず新しい ZIP へ置き換えてから** コマンドを再実行してください（前回の状態はすでに `prod/snapshots/<group_id>_pre_snapshot.json` に保存されているため、古い ZIP を削除しても差分判定には影響しません）。
+
+1. **`source_type = zip_dir`（デフォルト）の場合**:
+   - `sources/pre/<group_id>/` 配下の `*.zip` はすべて読み込まれるため、**既存の古い ZIP を削除（または別フォルダへ退避）してから、新しく取得した ZIP のみを配置** する。
+2. **`source_type = zip` の場合**:
+   - `groups.csv` の `pre_source_path` が指す ZIP ファイルを上書き配置する（または `pre_source_path` を新しい ZIP のパスへ更新する）。
+3. 再度 `python project.py run <project_id> <group_id> --env prod --phase pre` を実行する（前回の `pre_snapshot.json` との差分のみが転送され、スナップショットも最新化されます）。
+
 ---
 
 ## 6. Phase 4: 本番 最終切替（Notion 書き込み禁止の運用段取り）
