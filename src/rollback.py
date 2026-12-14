@@ -197,6 +197,126 @@ def _replace_resolved_in_storage(
     return updated, changed
 
 
+def revert_resolved_references_in_registry(
+    reg_data: Dict[str, Any],
+    rollback_nids: Set[str],
+    deleted_conf_ids: Set[str],
+    confluence_client: Optional[Any] = None,
+    default_space_key: str = "",
+    deleted_titles: Optional[Set[str]] = None,
+    deleted_urls: Optional[Set[str]] = None,
+    extra_refs_by_page: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    dry_run: bool = False,
+) -> Dict[str, int]:
+    """
+    残存ページ上の解決済み参照（resolved_references）を未展開ブロックへ差し戻し、
+    reg_data の nodes / resolved_references / unresolved_references を更新する共通ヘルパー。
+    """
+    reg_nodes = reg_data.get("nodes") or {}
+    resolved_list = list(reg_data.get("resolved_references") or [])
+    unresolved_list = list(reg_data.get("unresolved_references") or [])
+    remaining_resolved: List[Dict[str, Any]] = []
+    refs_to_revert_by_page: Dict[str, List[Dict[str, Any]]] = {}
+
+    eff_titles: Set[str] = set(deleted_titles or set())
+    eff_urls: Set[str] = set(deleted_urls or set())
+    for k, v in reg_nodes.items():
+        nk = normalize_notion_id(k) or k
+        vcid = str((v or {}).get("confluence_id") or "")
+        if nk in rollback_nids or k in rollback_nids or (vcid and vcid in deleted_conf_ids):
+            if isinstance(v, dict):
+                if v.get("title"):
+                    eff_titles.add(str(v["title"]))
+                if v.get("url"):
+                    eff_urls.add(str(v["url"]))
+
+    for ref in resolved_list:
+        src_cid = str(ref.get("source_confluence_id") or "")
+        if src_cid in deleted_conf_ids:
+            continue  # 参照元ページ自体が削除対象なら履歴からも除去
+        tgt_nid = normalize_notion_id(ref.get("target_notion_id"))
+        res_cid = str(ref.get("resolved_confluence_id") or "")
+        if (tgt_nid and tgt_nid in rollback_nids) or (res_cid and res_cid in deleted_conf_ids):
+            if src_cid:
+                refs_to_revert_by_page.setdefault(src_cid, []).append(ref)
+            else:
+                unresolved_list.append(ref)
+        else:
+            remaining_resolved.append(ref)
+
+    for src_cid, extra_refs in (extra_refs_by_page or {}).items():
+        if src_cid not in deleted_conf_ids and src_cid not in refs_to_revert_by_page:
+            refs_to_revert_by_page[src_cid] = list(extra_refs)
+
+    planned_count = sum(len(v) for v in refs_to_revert_by_page.values())
+    reverted_count = 0
+    if not dry_run:
+        if confluence_client is not None:
+            for src_cid, refs in refs_to_revert_by_page.items():
+                try:
+                    page_obj = confluence_client.get_page_by_id(src_cid, expand="body.storage,version,title,space")
+                    if not page_obj:
+                        continue
+                    body_val = ((page_obj.get("body") or {}).get("storage") or {}).get("value") or ""
+                    cur_ver = (page_obj.get("version") or {}).get("number", 1)
+                    p_title = page_obj.get("title") or ""
+                    p_space = ((page_obj.get("space") or {}).get("key")) or default_space_key
+
+                    updated_body = body_val
+                    page_changed = False
+                    for ref in refs:
+                        is_synth = ref.pop("_synthetic_parent_revert", False)
+                        new_body, did_replace = _replace_resolved_in_storage(
+                            updated_body, ref, deleted_titles=eff_titles, deleted_urls=eff_urls
+                        )
+                        if did_replace:
+                            updated_body = new_body
+                            page_changed = True
+                            ref.pop("resolved_at", None)
+                            ref.pop("resolved_confluence_id", None)
+                            ref.pop("resolved_url", None)
+                            unresolved_list.append(ref)
+                            reverted_count += 1
+                        elif not is_synth:
+                            ref.pop("resolved_at", None)
+                            ref.pop("resolved_confluence_id", None)
+                            ref.pop("resolved_url", None)
+                            unresolved_list.append(ref)
+
+                    if page_changed and updated_body != body_val:
+                        confluence_client.update_page(
+                            page_id=src_cid,
+                            space_key=p_space,
+                            title=p_title,
+                            body=updated_body,
+                            current_version=cur_ver,
+                        )
+                        logger.info(f"[Rollback] Restored unresolved block(s) on remaining page [{p_title}] (ID: {src_cid})")
+                except Exception as e:
+                    logger.warning(f"[Rollback] Failed to restore unresolved block(s) on page {src_cid}: {e}")
+
+        cleaned_nodes = {
+            k: v
+            for k, v in reg_nodes.items()
+            if normalize_notion_id(k) not in rollback_nids
+            and k not in rollback_nids
+            and str((v or {}).get("confluence_id") or "") not in deleted_conf_ids
+        }
+        cleaned_unresolved = [
+            r for r in unresolved_list
+            if str(r.get("source_confluence_id") or "") not in deleted_conf_ids
+        ]
+        reg_data["nodes"] = cleaned_nodes
+        reg_data["resolved_references"] = remaining_resolved
+        reg_data["unresolved_references"] = cleaned_unresolved
+
+    return {
+        "reverted_references": reverted_count,
+        "planned_reference_reverts": planned_count,
+        "revert_pages_count": len(refs_to_revert_by_page),
+    }
+
+
 def rollback_subtree_migration(
     target_node: Any,
     registry_path: str,
@@ -304,38 +424,19 @@ def _rollback_subtree_impl(
             except Exception as e:
                 failed_deletes.append({"confluence_id": cid, "title": t["title"], "reason": str(e)})
 
-    # 残存ページ上で解決済みだった参照を特定して未展開ブロックへ戻す
-    resolved_list = list(reg_data.get("resolved_references") or [])
-    unresolved_list = list(reg_data.get("unresolved_references") or [])
-    remaining_resolved: List[Dict[str, Any]] = []
-    refs_to_revert_by_page: Dict[str, List[Dict[str, Any]]] = {}
-
-    for ref in resolved_list:
-        src_cid = str(ref.get("source_confluence_id") or "")
-        if src_cid in deleted_conf_ids:
-            continue  # 参照元ページ自体が削除対象なら履歴からも除去
-        tgt_nid = normalize_notion_id(ref.get("target_notion_id"))
-        res_cid = str(ref.get("resolved_confluence_id") or "")
-        if (tgt_nid and tgt_nid in rollback_nids) or (res_cid and res_cid in deleted_conf_ids):
-            if src_cid:
-                refs_to_revert_by_page.setdefault(src_cid, []).append(ref)
-            else:
-                unresolved_list.append(ref)
-        else:
-            remaining_resolved.append(ref)
-
     # もし ZIP上の親ページが残存していて resolved_references に無くても直接リンクを持っていた場合の検出用
+    extra_refs_by_page: Dict[str, List[Dict[str, Any]]] = {}
     if parent_node is not None:
         p_nid = normalize_notion_id(getattr(parent_node, "id", ""))
         p_info = reg_nodes.get(p_nid) or reg_nodes.get(str(getattr(parent_node, "id", "")))
         if isinstance(p_info, dict) and p_info.get("confluence_id"):
             p_cid = str(p_info["confluence_id"])
-            if p_cid not in deleted_conf_ids and p_cid not in refs_to_revert_by_page:
+            if p_cid not in deleted_conf_ids:
                 t_nid = normalize_notion_id(getattr(target_node, "id", ""))
                 t_type = getattr(target_node, "node_type", "page")
                 t_title = getattr(target_node, "title", "")
                 t_info = reg_nodes.get(t_nid) or {}
-                refs_to_revert_by_page[p_cid] = [{
+                extra_refs_by_page[p_cid] = [{
                     "id": "u-" + hashlib.sha1(f"{p_nid}|rollback|{t_nid}".encode("utf-8")).hexdigest()[:12],
                     "marker_id": "u-" + hashlib.sha1(f"{p_nid}|rollback|{t_nid}".encode("utf-8")).hexdigest()[:12],
                     "ref_type": "link_to_page_db" if t_type == "database" else "link_to_page",
@@ -350,66 +451,19 @@ def _rollback_subtree_impl(
                     "_synthetic_parent_revert": True,
                 }]
 
-    reverted_count = 0
+    ref_res = revert_resolved_references_in_registry(
+        reg_data=reg_data,
+        rollback_nids=rollback_nids,
+        deleted_conf_ids=deleted_conf_ids,
+        confluence_client=delete_client,
+        default_space_key=space_key,
+        deleted_titles=deleted_titles,
+        deleted_urls=deleted_urls,
+        extra_refs_by_page=extra_refs_by_page,
+        dry_run=dry_run,
+    )
+    reverted_count = ref_res["reverted_references"]
     if not dry_run:
-        for src_cid, refs in refs_to_revert_by_page.items():
-            try:
-                page_obj = delete_client.get_page_by_id(src_cid, expand="body.storage,version,title,space")
-                if not page_obj:
-                    continue
-                body_val = ((page_obj.get("body") or {}).get("storage") or {}).get("value") or ""
-                cur_ver = (page_obj.get("version") or {}).get("number", 1)
-                p_title = page_obj.get("title") or ""
-                p_space = ((page_obj.get("space") or {}).get("key")) or space_key
-
-                updated_body = body_val
-                page_changed = False
-                for ref in refs:
-                    is_synth = ref.pop("_synthetic_parent_revert", False)
-                    new_body, did_replace = _replace_resolved_in_storage(
-                        updated_body, ref, deleted_titles=deleted_titles, deleted_urls=deleted_urls
-                    )
-                    if did_replace:
-                        updated_body = new_body
-                        page_changed = True
-                        ref.pop("resolved_at", None)
-                        ref.pop("resolved_confluence_id", None)
-                        ref.pop("resolved_url", None)
-                        unresolved_list.append(ref)
-                        reverted_count += 1
-                    elif not is_synth:
-                        ref.pop("resolved_at", None)
-                        ref.pop("resolved_confluence_id", None)
-                        ref.pop("resolved_url", None)
-                        unresolved_list.append(ref)
-
-                if page_changed and updated_body != body_val:
-                    delete_client.update_page(
-                        page_id=src_cid,
-                        space_key=p_space,
-                        title=p_title,
-                        body=updated_body,
-                        current_version=cur_ver,
-                    )
-                    logger.info(f"[Rollback] Restored unresolved block(s) on remaining page [{p_title}] (ID: {src_cid})")
-            except Exception as e:
-                logger.warning(f"[Rollback] Failed to restore unresolved block(s) on page {src_cid}: {e}")
-
-        # レジストリから削除済みノードと削除済みソースの未解決参照を除去して保存
-        cleaned_nodes = {
-            k: v
-            for k, v in reg_nodes.items()
-            if normalize_notion_id(k) not in rollback_nids
-            and k not in rollback_nids
-            and str((v or {}).get("confluence_id") or "") not in deleted_conf_ids
-        }
-        cleaned_unresolved = [
-            r for r in unresolved_list
-            if str(r.get("source_confluence_id") or "") not in deleted_conf_ids
-        ]
-        reg_data["nodes"] = cleaned_nodes
-        reg_data["resolved_references"] = remaining_resolved
-        reg_data["unresolved_references"] = cleaned_unresolved
         save_registry_file(registry_path, reg_data)
 
         if cp_data is not None and checkpoint_path:
@@ -445,6 +499,6 @@ def _rollback_subtree_impl(
         "delete_targets": delete_targets,
         "deleted_count": deleted_count,
         "failed_deletes": failed_deletes,
-        "revert_pages_count": len(refs_to_revert_by_page),
+        "revert_pages_count": ref_res["revert_pages_count"],
         "reverted_refs_count": reverted_count,
     }

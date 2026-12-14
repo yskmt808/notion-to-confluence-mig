@@ -1577,6 +1577,71 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertEqual(st_ind["individual_synced"], 1)
         self.assertEqual(reg_ind[row_new_id]["confluence_id"], "row-conf-55")
 
+    def test_project_rollback_all_reverts_cross_group_resolved_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_rb_ref", base_dir=tmp, prod_space_key="SP1")
+            add_group(proj_dir, group_id="g1", group_name="Group1")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+
+            n_db = _mk_uuid("2")
+            n_other = _mk_uuid("9")
+            save_registry_file(
+                paths["registry"],
+                {
+                    "version": 1,
+                    "nodes": {
+                        n_db: {"confluence_id": "200", "title": "ChildDB", "node_type": "database", "url": "https://x/spaces/SP1/database/200"},
+                        n_other: {"confluence_id": "900", "title": "OtherPage", "node_type": "page", "url": "https://x/spaces/SP2/pages/900"},
+                    },
+                    "resolved_references": [
+                        {
+                            "id": "u-abc123",
+                            "marker_id": "u-abc123",
+                            "ref_type": "db_view",
+                            "source_confluence_id": "900",
+                            "source_notion_id": n_other,
+                            "source_title": "OtherPage",
+                            "target_notion_id": n_db,
+                            "target_raw_title": "ChildDB",
+                            "resolved_confluence_id": "200",
+                            "resolved_url": "https://x/spaces/SP1/database/200",
+                        }
+                    ],
+                    "unresolved_references": [],
+                },
+            )
+            save_run_manifest(
+                proj_dir,
+                env="prod",
+                group_id="g1",
+                phase="pre",
+                created_nodes=[
+                    {"notion_id": n_db, "confluence_id": "200", "title": "ChildDB", "node_type": "database", "url": "https://x/spaces/SP1/database/200"},
+                ],
+            )
+            conf_client = MagicMock()
+            conf_client.delete_database.return_value = True
+            conf_client.get_page_by_id.return_value = {
+                "id": "900",
+                "title": "OtherPage",
+                "space": {"key": "SP2"},
+                "version": {"number": 3},
+                "body": {
+                    "storage": {
+                        "value": '<p><ac:structured-macro ac:name="native-embed:database"><ac:parameter ac:name="url">https://x/spaces/SP1/database/200</ac:parameter></ac:structured-macro></p>'
+                    }
+                },
+            }
+
+            res = rollback_group(proj_dir, env="prod", group_id="g1", phase="all", apply=True, confluence_client=conf_client)
+            self.assertEqual(res["reverted_references"], 1)
+            conf_client.update_page.assert_called_once()
+            self.assertEqual(conf_client.update_page.call_args.kwargs["space_key"], "SP2")
+            self.assertIn("unresolved-start:u-abc123", conf_client.update_page.call_args.kwargs["body"])
+            reg_after = load_registry_file(paths["registry"])
+            self.assertEqual(len(reg_after["resolved_references"]), 0)
+            self.assertEqual(len(reg_after["unresolved_references"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

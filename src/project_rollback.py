@@ -23,6 +23,7 @@ from src.project_manager import (
     update_group_fields,
 )
 from src.registry import load_registry_file, save_registry_file
+from src.rollback import revert_resolved_references_in_registry
 
 logger = logging.getLogger(__name__)
 
@@ -98,20 +99,36 @@ def rollback_group(
             else:
                 conf_failed.append(item)
 
-    # 4. レジストリ・チェックポイント・スナップショット・groups.csv の復元
+    # 4. 残存ページ参照の未展開差し戻し（phase="all"）＋レジストリ・チェックポイント・スナップショット・groups.csv の復元
     registry_backup_path: Optional[str] = None
     registry_removed_count = 0
-    if os.path.exists(paths["registry"]) and rolled_back_notion_ids:
+    reverted_references = 0
+    if os.path.exists(paths["registry"]) and (rolled_back_notion_ids or seen_conf_ids):
         reg = load_registry_file(paths["registry"])
         nodes_map = reg.get("nodes") or {}
-        to_remove = [k for k in list(nodes_map.keys()) if (normalize_notion_id(k) or k) in rolled_back_notion_ids]
+        to_remove = [
+            k for k in list(nodes_map.keys())
+            if (normalize_notion_id(k) or k) in rolled_back_notion_ids
+            or str((nodes_map.get(k) or {}).get("confluence_id") or "") in seen_conf_ids
+        ]
         registry_removed_count = len(to_remove)
-        if apply and to_remove:
+        deleted_titles = {str(t.get("title") or "") for t in conf_targets if t.get("title")}
+        deleted_urls = {str(t.get("url") or "") for t in conf_targets if t.get("url")}
+        if apply:
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             registry_backup_path = f"{paths['registry']}.bak_{ts}"
             shutil.copy2(paths["registry"], registry_backup_path)
-            for k in to_remove:
-                nodes_map.pop(k, None)
+            ref_res = revert_resolved_references_in_registry(
+                reg_data=reg,
+                rollback_nids=rolled_back_notion_ids,
+                deleted_conf_ids=seen_conf_ids,
+                confluence_client=confluence_client,
+                default_space_key=(group.get("confluence_space_key") or ""),
+                deleted_titles=deleted_titles,
+                deleted_urls=deleted_urls,
+                dry_run=False,
+            )
+            reverted_references = ref_res["reverted_references"]
             save_registry_file(paths["registry"], reg)
 
     removed_files: List[str] = []
@@ -145,5 +162,6 @@ def rollback_group(
         "notion_unmark": notion_summary,
         "registry_removed_count": registry_removed_count,
         "registry_backup_path": registry_backup_path,
+        "reverted_references": reverted_references,
         "removed_files": removed_files,
     }
