@@ -2602,6 +2602,10 @@ class NotionToConfluenceConverter:
                     m = self.migration_map.get(t_id) or self.migration_map.get(norm_id)
                     if m:
                         t_title = m.get("title")
+                if not t_title and getattr(self, "external_migration_map", None):
+                    em = self.external_migration_map.get(t_id) or self.external_migration_map.get(norm_id)
+                    if em:
+                        t_title = em.get("title")
                 titles.append(t_title if t_title else (r.get("text") or (t_id[:8] if t_id else "")))
             return ", ".join(t for t in titles if t)
         elif p_type == "rollup":

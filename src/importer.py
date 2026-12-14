@@ -1609,6 +1609,38 @@ class ConfluenceClient:
             logger.debug(f"search_users error with cql '{cql}': {e}")
         return []
 
+    def search_pages_containing_text(
+        self,
+        space_key: str,
+        text: str,
+        limit: int = 50,
+        space_keys: Optional[List[str]] = None,
+    ) -> List[str]:
+        """対象スペース群内で指定文字列（旧DB ID 等）を本文に含むページID一覧を CQL 検索で返す。"""
+        spaces = list(dict.fromkeys(str(s).strip() for s in (space_keys or [space_key]) if str(s or "").strip()))
+        if not spaces or not text:
+            return []
+        safe_text = str(text).replace('"', '\\"')
+        if len(spaces) == 1:
+            safe_space = spaces[0].replace('"', '\\"')
+            space_clause = f'space = "{safe_space}"'
+        else:
+            quoted = ", ".join('"' + s.replace('"', '\\"') + '"' for s in spaces)
+            space_clause = f"space IN ({quoted})"
+        cql = f'{space_clause} AND type = "page" AND text ~ "{safe_text}"'
+        url = f"{self.base_url}/rest/api/content/search"
+        page_ids: List[str] = []
+        try:
+            res = requests.get(url, params={"cql": cql, "limit": limit}, auth=self.auth, timeout=20)
+            if res.ok:
+                for item in res.json().get("results", []) or []:
+                    pid = str(item.get("id") or "").strip()
+                    if pid and pid not in page_ids:
+                        page_ids.append(pid)
+        except Exception as e:
+            logger.debug(f"search_pages_containing_text error ({spaces}, {text}): {e}")
+        return page_ids
+
     def get_current_user(self) -> Optional[Dict[str, Any]]:
         """現在のAPI認証ユーザー情報を取得する。"""
         url = f"{self.base_url}/rest/api/user/current"

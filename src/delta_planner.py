@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -492,11 +493,21 @@ def recreate_database_for_delta(
     parent_id: Optional[str] = None,
     title_prefix: str = "",
     child_link_map: Optional[Dict[str, str]] = None,
+    triage_mode: Optional[str] = None,
+    extra_ref_page_ids: Optional[List[str]] = None,
+    project_space_keys: Optional[List[str]] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     案Aフォールバック: PUT /api/v2/databases/{id} で行追加等が反映されない場合、
-    旧DBを削除して最新全行のCSVでDBを再作成し、親ページの埋め込みDBリンクがあれば新IDへ張り替える。
+    旧DBを削除して最新全行のCSVでDBを再作成し、列オプション・ビュー・参照ページの埋め込みDBリンクを最新化する。
     """
+    from src.importer import (
+        MAX_CONFLUENCE_DB_CREATE_CELLS,
+        MAX_CONFLUENCE_DB_CREATE_ROWS,
+        MAX_CONFLUENCE_DB_CREATE_VIEWS,
+        _split_database_csv_for_row_limit,
+    )
+
     old_meta = client.get_database_by_id(old_db_conf_id) if hasattr(client, "get_database_by_id") else None
     eff_parent_id = (
         str((old_meta or {}).get("parentId") or "").strip()
@@ -509,7 +520,17 @@ def recreate_database_for_delta(
 
     eff_use_text_title = True
     eff_add_hidden_link_col = False
-    if hasattr(client, "get_database_fields"):
+    norm_triage_mode = (triage_mode or "").strip().lower()
+    if norm_triage_mode in ("aggregated", "aggregated_page"):
+        eff_use_text_title = True
+        eff_add_hidden_link_col = True
+    elif norm_triage_mode == "csv_only":
+        eff_use_text_title = True
+        eff_add_hidden_link_col = False
+    elif norm_triage_mode == "individual":
+        eff_use_text_title = False
+        eff_add_hidden_link_col = False
+    elif hasattr(client, "get_database_fields"):
         try:
             remote_fields = client.get_database_fields(old_db_conf_id)
             if isinstance(remote_fields, list) and remote_fields and isinstance(remote_fields[0], dict):
@@ -520,16 +541,56 @@ def recreate_database_for_delta(
         except Exception:
             pass
 
+    # 削除前に旧DBのカスタムビュー一覧を控え、再作成時に引き継ぐ
+    old_view_id_to_name: Dict[str, str] = {}
+    extra_views: List[Dict[str, Any]] = []
+    if hasattr(client, "get_database_views"):
+        try:
+            old_views = client.get_database_views(old_db_conf_id, retries=1, delay=0.5)
+            if isinstance(old_views, list):
+                for idx_v, v in enumerate(old_views):
+                    if not isinstance(v, dict):
+                        continue
+                    vid = str(v.get("id") or "").strip()
+                    vname = str(v.get("name") or "").strip()
+                    vtype = str(v.get("type") or "table").strip().lower()
+                    if vid and vname:
+                        old_view_id_to_name[vid] = vname
+                    # 先頭/デフォルトビュー以外をカスタムビューとして引き継ぐ
+                    if idx_v > 0 and vname and "すべてのデータ" not in vname and vname.lower() != "default":
+                        layout = vtype if vtype in ("table", "board", "gallery", "card") else "table"
+                        if layout == "gallery":
+                            layout = "card"
+                        extra_views.append({"name": vname, "layout": layout})
+        except Exception:
+            pass
+
+    max_extra_on_create = max(0, MAX_CONFLUENCE_DB_CREATE_VIEWS - 1)
+    post_extra_views = extra_views[:max_extra_on_create]
+
     space_id = client.get_space_id(space_key)
     if not space_id:
         return False, {"reason": f"space_id_not_found:{space_key}"}
 
+    csv_kwargs: Dict[str, Any] = {
+        "use_text_title": eff_use_text_title,
+        "add_hidden_link_col": eff_add_hidden_link_col,
+    }
+    if post_extra_views:
+        csv_kwargs["extra_views"] = post_extra_views
+
     csv_body = converter.generate_database_csv(
         db_node,
         child_link_map or {},
-        use_text_title=eff_use_text_title,
-        add_hidden_link_col=eff_add_hidden_link_col,
+        **csv_kwargs,
     )
+    create_csv_body, overflow_plain_csv, total_data_rows = _split_database_csv_for_row_limit(
+        csv_body,
+        max_rows=MAX_CONFLUENCE_DB_CREATE_ROWS,
+        max_cells=MAX_CONFLUENCE_DB_CREATE_CELLS,
+    )
+    overflow_rows = max(0, len(overflow_plain_csv.splitlines()) - 1) if overflow_plain_csv else 0
+    created_rows = max(0, total_data_rows - overflow_rows)
 
     if not client.delete_database(old_db_conf_id):
         return False, {"reason": f"delete_old_database_failed:{old_db_conf_id}"}
@@ -538,41 +599,399 @@ def recreate_database_for_delta(
         space_id=space_id,
         title=eff_title,
         parent_id=eff_parent_id,
-        csv_body=csv_body,
+        csv_body=create_csv_body,
     )
     new_db_id = str((created or {}).get("id") or "").strip()
     if not new_db_id:
         return False, {"reason": "create_database_returned_empty_id"}
 
+    # 単一選択・複数選択の列オプション設定を反映
+    single_props: List[str] = []
+    multi_props: List[str] = []
+    if hasattr(converter, "get_select_field_configurations") and hasattr(client, "update_database_field_options"):
+        try:
+            res_cfg = converter.get_select_field_configurations(db_node)
+            if isinstance(res_cfg, tuple) and len(res_cfg) == 2:
+                single_props, multi_props = res_cfg
+            if single_props or multi_props:
+                client.update_database_field_options(
+                    new_db_id,
+                    single_select_fields=single_props,
+                    multi_select_fields=multi_props,
+                )
+        except Exception as e:
+            logger.warning(f"Failed to apply select field options on recreated DB {new_db_id}: {e}")
+
+    # 作成後のビュー一覧取得および HTTP 413 時の行数半減リトライ
+    new_views_list: List[Dict[str, Any]] = []
+    shrunk_on_413 = False
+    if hasattr(client, "get_database_views"):
+        try:
+            new_views_list = client.get_database_views(new_db_id) or []
+        except Exception:
+            new_views_list = []
+        if getattr(client, "last_views_error_status", None) == 413 and created_rows > 1:
+            cur_rows = created_rows
+            for _attempt in range(3):
+                next_rows = max(1, cur_rows // 2)
+                if next_rows >= cur_rows:
+                    break
+                cur_rows = next_rows
+                shrunk_csv, shrunk_overflow, _ = _split_database_csv_for_row_limit(
+                    csv_body,
+                    max_rows=cur_rows,
+                    max_cells=MAX_CONFLUENCE_DB_CREATE_CELLS,
+                )
+                try:
+                    client.delete_database(new_db_id)
+                except Exception:
+                    pass
+                created = client.create_database(
+                    space_id=space_id,
+                    title=eff_title,
+                    parent_id=eff_parent_id,
+                    csv_body=shrunk_csv,
+                )
+                new_db_id = str((created or {}).get("id") or "").strip()
+                if not new_db_id:
+                    return False, {"reason": "create_database_413_retry_returned_empty_id"}
+                if (single_props or multi_props) and hasattr(client, "update_database_field_options"):
+                    try:
+                        client.update_database_field_options(
+                            new_db_id,
+                            single_select_fields=single_props,
+                            multi_select_fields=multi_props,
+                        )
+                    except Exception:
+                        pass
+                overflow_plain_csv = shrunk_overflow
+                overflow_rows = max(0, len(overflow_plain_csv.splitlines()) - 1) if overflow_plain_csv else 0
+                created_rows = cur_rows
+                shrunk_on_413 = True
+                try:
+                    new_views_list = client.get_database_views(new_db_id) or []
+                except Exception:
+                    new_views_list = []
+                if getattr(client, "last_views_error_status", None) != 413:
+                    break
+
+    # 上限超過・413縮小で入りきらなかった残余行CSVをローカル保存＋親ページ添付（ベストエフォート）
+    overflow_csv_path = ""
+    if overflow_plain_csv and overflow_rows > 0:
+        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", (eff_title or "database")).strip() or "database"
+        csv_filename = f"{safe_name}_delta_remaining_{overflow_rows}rows.csv"
+        try:
+            os.makedirs("reports", exist_ok=True)
+            overflow_csv_path = os.path.join("reports", csv_filename)
+            with open(overflow_csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(overflow_plain_csv)
+        except Exception as e:
+            logger.warning(f"Failed to save overflow CSV {csv_filename}: {e}")
+        if eff_parent_id and hasattr(client, "upload_attachment"):
+            try:
+                client.upload_attachment(
+                    page_id=eff_parent_id,
+                    filename=csv_filename,
+                    data=overflow_plain_csv.encode("utf-8-sig"),
+                    mime_type="text/csv",
+                )
+            except Exception as e:
+                logger.warning(f"Failed to attach overflow CSV {csv_filename} to page {eff_parent_id}: {e}")
+
+    new_views_map: Dict[str, str] = {}
+    new_views_info: List[Dict[str, Any]] = []
+    if isinstance(new_views_list, list):
+        for v in new_views_list:
+            if isinstance(v, dict) and v.get("id"):
+                vname = str(v.get("name") or "").strip()
+                vid = str(v.get("id")).strip()
+                if vname:
+                    new_views_map[vname] = vid
+                new_views_info.append({"id": vid, "name": vname, "type": v.get("type", "table")})
+
+    old_to_new_view_id: Dict[str, str] = {}
+    for old_vid, vname in old_view_id_to_name.items():
+        if vname in new_views_map:
+            old_to_new_view_id[old_vid] = new_views_map[vname]
+
     webui = ((created or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/database/{new_db_id}"
     web_base = getattr(client, "web_url", None) or getattr(client, "base_url", "")
     new_url = f"{str(web_base).rstrip('/')}{webui}"
 
-    # 親ページ（ラッパーページ等）に旧DB IDの埋め込みリンクが含まれていれば新DB IDへ張り替え
-    if eff_parent_id and hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+    # 親ページ（ラッパーページ等）およびスペース内の他ページにある旧DB ID・旧savedViewId参照を一括張り替え
+    candidate_ref_pages: List[str] = []
+    for pid in [eff_parent_id, *(extra_ref_page_ids or [])]:
+        pid_s = str(pid or "").strip()
+        if pid_s and pid_s not in candidate_ref_pages:
+            candidate_ref_pages.append(pid_s)
+    if hasattr(client, "search_pages_containing_text"):
         try:
-            p_obj = client.get_page_by_id(eff_parent_id, expand="body.storage,version,title")
-            p_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
-            if old_db_conf_id in p_body:
+            for found_pid in client.search_pages_containing_text(
+                space_key,
+                old_db_conf_id,
+                space_keys=project_space_keys,
+            ) or []:
+                found_s = str(found_pid or "").strip()
+                if found_s and found_s not in candidate_ref_pages:
+                    candidate_ref_pages.append(found_s)
+        except Exception:
+            pass
+
+    updated_ref_pages: List[str] = []
+    if hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+        for ref_pid in candidate_ref_pages:
+            try:
+                p_obj = client.get_page_by_id(ref_pid, expand="space,body.storage,version,title")
+                p_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+                if old_db_conf_id not in p_body:
+                    continue
                 new_body = p_body.replace(old_db_conf_id, new_db_id)
+                for old_vid, new_vid in old_to_new_view_id.items():
+                    new_body = new_body.replace(f"savedViewId={old_vid}", f"savedViewId={new_vid}")
+                for old_vid in old_view_id_to_name:
+                    if old_vid not in old_to_new_view_id:
+                        new_body = new_body.replace(f"?savedViewId={old_vid}", "")
+                        new_body = new_body.replace(f"&amp;savedViewId={old_vid}", "")
+                        new_body = new_body.replace(f"&savedViewId={old_vid}", "")
                 cur_v = ((p_obj or {}).get("version") or {}).get("number") or 1
                 p_title = str((p_obj or {}).get("title") or "")
+                ref_space_key = str(((p_obj or {}).get("space") or {}).get("key") or space_key).strip() or space_key
                 client.update_page(
-                    page_id=eff_parent_id,
-                    space_key=space_key,
+                    page_id=ref_pid,
+                    space_key=ref_space_key,
                     title=p_title,
                     body=new_body,
                     current_version=cur_v,
                 )
-        except Exception as e:
-            logger.warning(f"Failed to update parent page {eff_parent_id} embedded DB ref {old_db_conf_id} -> {new_db_id}: {e}")
+                updated_ref_pages.append(ref_pid)
+            except Exception as e:
+                logger.warning(f"Failed to update page {ref_pid} embedded DB ref {old_db_conf_id} -> {new_db_id}: {e}")
 
     return True, {
         "old_db_id": old_db_conf_id,
         "new_db_id": new_db_id,
         "new_url": new_url,
         "title": eff_title,
-        "rows": len(getattr(db_node, "children", None) or []),
+        "rows": created_rows or len(getattr(db_node, "children", None) or []),
+        "total_rows": total_data_rows,
+        "overflow_rows": overflow_rows,
+        "overflow_csv_path": overflow_csv_path,
+        "shrunk_on_413": shrunk_on_413,
+        "views": new_views_map,
+        "views_info": new_views_info,
+        "updated_ref_pages": updated_ref_pages,
+    }
+
+
+def upsert_aggregated_detail_page_sections(
+    client: Any,
+    converter: Any,
+    db_node: Any,
+    db_web_url: str,
+    agg_page_id: str,
+    space_key: str,
+    updated_rows: List[Any],
+    importer: Optional[Any] = None,
+) -> Tuple[bool, Dict[str, int]]:
+    """
+    aggregated モードの集約詳細ページに対し、更新・追加されたDB行のセクションのみを差し替え／追記する。
+    """
+    import html as _html
+    from src.converter import make_aggregated_row_anchor_id
+
+    if not updated_rows or not agg_page_id:
+        return True, {"replaced": 0, "appended": 0}
+    if not hasattr(client, "get_page_by_id") or not hasattr(client, "update_page"):
+        return False, {"replaced": 0, "appended": 0}
+
+    if importer is not None and hasattr(importer, "_process_aggregated_attachments"):
+        try:
+            importer._process_aggregated_attachments(updated_rows, agg_page_id)
+        except Exception as e:
+            logger.warning(f"Failed uploading attachments for aggregated detail page {agg_page_id}: {e}")
+
+    p_obj = client.get_page_by_id(agg_page_id, expand="space,body.storage,version,title")
+    cur_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+    cur_ver = ((p_obj or {}).get("version") or {}).get("number") or 1
+    p_title = str((p_obj or {}).get("title") or f"{getattr(db_node, 'title', '')} - 詳細ページ一覧")
+    ref_space_key = str(((p_obj or {}).get("space") or {}).get("key") or space_key).strip() or space_key
+
+    replaced = 0
+    appended = 0
+    new_body = cur_body
+    for row_node in updated_rows:
+        r_id = getattr(row_node, "id", None)
+        r_title = getattr(row_node, "title", None) or "(無題)"
+        anchor_id = make_aggregated_row_anchor_id(r_id, r_title)
+        entry_id = getattr(row_node, "entry_id", None)
+
+        rendered_full = converter.generate_aggregated_database_details_html(
+            db_node,
+            db_web_url,
+            [(row_node, entry_id)],
+        )
+        section_html = rendered_full.split("<hr />", 1)[1].lstrip("\n") if "<hr />" in rendered_full else rendered_full
+
+        sec_pat = re.compile(
+            rf"<h2>\s*<ac:structured-macro[^>]*ac:name=[\"']anchor[\"'][^>]*>\s*"
+            rf"<ac:parameter[^>]*>\s*{re.escape(anchor_id)}\s*</ac:parameter>\s*"
+            rf"</ac:structured-macro>.*?<hr\s*/?>",
+            re.DOTALL | re.IGNORECASE,
+        )
+        if sec_pat.search(new_body):
+            new_body = sec_pat.sub(lambda _m: section_html, new_body, count=1)
+            replaced += 1
+        else:
+            toc_li = (
+                f'<li><ac:link ac:anchor="{_html.escape(anchor_id)}">'
+                f'<ac:link-body>{_html.escape(r_title)}</ac:link-body></ac:link></li>'
+            )
+            if "</ul>" in new_body:
+                new_body = new_body.replace("</ul>", f"{toc_li}</ul>", 1)
+            new_body = (new_body.rstrip("\n") + "\n" + section_html) if new_body else rendered_full
+            appended += 1
+
+    if replaced or appended:
+        client.update_page(
+            page_id=agg_page_id,
+            space_key=ref_space_key,
+            title=p_title,
+            body=new_body,
+            current_version=cur_ver,
+        )
+    return True, {"replaced": replaced, "appended": appended}
+
+
+def sync_db_row_bodies_for_delta(
+    extractor: Any,
+    importer: Any,
+    converter: Any,
+    db_id: str,
+    db_node: Any,
+    changed_row_ids: List[str],
+    reg_nodes: Dict[str, Any],
+    space_key: str,
+    db_conf_id: str,
+    db_url: str,
+    default_parent_id: Optional[str] = None,
+    triage_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    --via-api 差分転送で変更・追加された DB 行の本文ブロックを取得し、
+    individual 子ページ更新/作成、または aggregated 集約詳細ページの該当セクション差し替え・追記を行う。
+    """
+    from src.extractor import database_row_has_substantive_body
+
+    unique_rids = list(dict.fromkeys(str(r).strip() for r in (changed_row_ids or []) if str(r or "").strip()))
+    if not unique_rids:
+        return {"individual_synced": 0, "agg_replaced": 0, "agg_appended": 0, "agg_created": False}
+
+    db_reg = reg_nodes.get(db_id) if isinstance(reg_nodes.get(db_id), dict) else {}
+    norm_mode = (triage_mode or "").strip().lower()
+    is_individual_mode = norm_mode == "individual"
+    is_aggregated_mode = norm_mode in ("aggregated", "aggregated_page") or (
+        not norm_mode and bool(db_reg.get("aggregated_detail_page_id"))
+    )
+
+    individual_synced = 0
+    agg_rows: List[Any] = []
+    parent_for_child = str(
+        db_reg.get("wrapper_page_id")
+        or db_reg.get("parent_id")
+        or default_parent_id
+        or db_conf_id
+        or ""
+    ).strip() or None
+
+    for rid in unique_rids:
+        norm_rid = normalize_notion_id(rid) or rid
+        row_reg = reg_nodes.get(norm_rid) or reg_nodes.get(rid) or {}
+        has_individual_page = isinstance(row_reg, dict) and bool(row_reg.get("confluence_id")) and row_reg.get("node_type") in ("database_row", "page")
+
+        if not (is_individual_mode or has_individual_page or is_aggregated_mode):
+            continue
+
+        row_uuid = _hyphen_uuid(rid)
+        row_page = extractor.extract_single_page(row_uuid)
+        has_body = database_row_has_substantive_body(row_page)
+
+        if is_individual_mode or has_individual_page:
+            if has_body or has_individual_page:
+                cid = importer._import_node_recursive(
+                    row_page,
+                    parent_id=parent_for_child,
+                    overwrite=True,
+                    allow_sub_parallel=False,
+                )
+                if cid:
+                    individual_synced += 1
+                    web_base = getattr(importer.client, "web_url", None) or getattr(importer.client, "base_url", "")
+                    row_url = f"{str(web_base).rstrip('/')}/spaces/{space_key}/pages/{cid}"
+                    if hasattr(importer, "checkpoint") and importer.checkpoint:
+                        cinfo = importer.checkpoint.get_node_info(row_page.id)
+                        if isinstance(cinfo, dict) and cinfo.get("url"):
+                            row_url = str(cinfo["url"])
+                    reg_nodes[norm_rid] = {
+                        **(row_reg if isinstance(row_reg, dict) else {}),
+                        "confluence_id": str(cid),
+                        "title": row_page.title,
+                        "node_type": "database_row",
+                        "url": row_url,
+                    }
+        elif is_aggregated_mode and has_body:
+            agg_rows.append(row_page)
+
+    agg_replaced = 0
+    agg_appended = 0
+    agg_created = False
+    if agg_rows:
+        agg_page_id = str(db_reg.get("aggregated_detail_page_id") or "").strip()
+        if agg_page_id:
+            _, st = upsert_aggregated_detail_page_sections(
+                client=importer.client,
+                converter=converter,
+                db_node=db_node,
+                db_web_url=db_url,
+                agg_page_id=agg_page_id,
+                space_key=space_key,
+                updated_rows=agg_rows,
+                importer=importer,
+            )
+            agg_replaced = st["replaced"]
+            agg_appended = st["appended"]
+        elif hasattr(importer.client, "create_page"):
+            agg_title = f"{getattr(db_node, 'title', '')} - 詳細ページ一覧"
+            row_entries = [(r, getattr(r, "entry_id", None)) for r in agg_rows]
+            agg_html = converter.generate_aggregated_database_details_html(db_node, db_url, row_entries)
+            created_agg = importer.client.create_page(
+                space_key=space_key,
+                title=agg_title,
+                body=agg_html,
+                parent_id=parent_for_child,
+            )
+            new_agg_id = str((created_agg or {}).get("id") or "").strip()
+            if new_agg_id:
+                if hasattr(importer, "_process_aggregated_attachments"):
+                    try:
+                        importer._process_aggregated_attachments(agg_rows, new_agg_id)
+                    except Exception:
+                        pass
+                webui = ((created_agg or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/pages/{new_agg_id}"
+                web_base = getattr(importer.client, "web_url", None) or getattr(importer.client, "base_url", "")
+                new_agg_url = f"{str(web_base).rstrip('/')}{webui}"
+                if isinstance(db_reg, dict):
+                    db_reg["aggregated_detail_page_id"] = new_agg_id
+                    db_reg["aggregated_detail_page_title"] = agg_title
+                    db_reg["aggregated_detail_page_url"] = new_agg_url
+                    reg_nodes[db_id] = db_reg
+                agg_created = True
+                agg_appended = len(agg_rows)
+
+    return {
+        "individual_synced": individual_synced,
+        "agg_replaced": agg_replaced,
+        "agg_appended": agg_appended,
+        "agg_created": agg_created,
     }
 
 

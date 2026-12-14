@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
+from src.db_triage import apply_db_consolidations, load_db_triage_config
 from src.delta_planner import (
     DatabaseRowDelta,
     apply_database_row_level_delta,
@@ -33,9 +34,10 @@ from src.delta_planner import (
     load_snapshot,
     recreate_database_for_delta,
     save_snapshot,
+    sync_db_row_bodies_for_delta,
     validate_since_timestamp,
 )
-from src.extractor import NotionExtractor, extract_subtrees_container, normalize_notion_id
+from src.extractor import NotionExtractor, PageNode, extract_subtrees_container, normalize_notion_id
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
 from src.notion_marker import NotionMigrationMarker, estimate_notion_mark_targets, select_nodes_for_notion_mark
 from src.project_manager import (
@@ -45,6 +47,7 @@ from src.project_manager import (
     get_env_paths,
     get_group,
     init_project,
+    load_groups,
     load_project_config,
     record_test_run_feedback,
     resolve_group_source,
@@ -413,6 +416,18 @@ def _run_final_via_api_inner(
     checkpoint = MigrationCheckpoint(paths["checkpoint"])
     cancel_mgr = CancellationManager()
     telemetry = SanitizedTelemetry()
+    tz_name = str(cfg.get("timezone") or "Asia/Tokyo").strip() or "Asia/Tokyo"
+    user_mapper = None
+    user_map_csv = str(cfg.get("user_mapping_csv") or "").strip()
+    if user_map_csv:
+        cand_csv = user_map_csv if os.path.isabs(user_map_csv) else os.path.join(proj_dir, user_map_csv)
+        if os.path.exists(cand_csv):
+            try:
+                from src.user_mapper import UserMapper
+                user_mapper = UserMapper(cand_csv)
+            except Exception as e:
+                run_log.warning(f"user_mapping_csv の読み込みをスキップしました ({cand_csv}): {e}")
+
     importer = ConfluenceImporter(
         url=conf_url,
         username=conf_user,
@@ -421,6 +436,8 @@ def _run_final_via_api_inner(
         checkpoint=checkpoint,
         cancel_manager=cancel_mgr,
         telemetry=telemetry,
+        timezone=tz_name,
+        user_mapper=user_mapper,
         title_prefix=title_prefix,
         metadata_template="",
         registry_path=paths["registry"],
@@ -428,12 +445,33 @@ def _run_final_via_api_inner(
         **({"db_put_url": conf_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token and conf_url) else {}),
     )
     extractor = NotionExtractor(notion_token)
-    converter = NotionToConfluenceConverter()
     importer.converter.migration_map = importer.migration_map
+    converter = importer.converter
 
     reg_data = load_registry_file(paths["registry"]) if os.path.exists(paths["registry"]) else {"version": 1, "nodes": {}}
     reg_nodes = reg_data.get("nodes") or {}
     prev_nodes = (prev_snapshot or {}).get("nodes") or {}
+
+    # リレーション列のタイトル解決用に registry / snapshot の全ノード・全DB行タイトルを converter へ補完
+    if not getattr(converter, "id_to_title_map", None):
+        converter.id_to_title_map = {}
+    for rn_id, rn_info in reg_nodes.items():
+        if isinstance(rn_info, dict) and rn_info.get("title"):
+            norm_rn = normalize_notion_id(rn_id) or rn_id
+            converter.id_to_title_map.setdefault(rn_id, rn_info["title"])
+            converter.id_to_title_map.setdefault(norm_rn, rn_info["title"])
+    for pn_id, pn_info in prev_nodes.items():
+        if not isinstance(pn_info, dict):
+            continue
+        if pn_info.get("title"):
+            norm_pn = normalize_notion_id(pn_id) or pn_id
+            converter.id_to_title_map.setdefault(pn_id, pn_info["title"])
+            converter.id_to_title_map.setdefault(norm_pn, pn_info["title"])
+        for r_id, r_info in (pn_info.get("rows") or {}).items():
+            if isinstance(r_info, dict) and r_info.get("title"):
+                norm_r = normalize_notion_id(r_id) or r_id
+                converter.id_to_title_map.setdefault(r_id, r_info["title"])
+                converter.id_to_title_map.setdefault(norm_r, r_info["title"])
 
     warnings_list: List[str] = []
     errors_count = 0
@@ -445,10 +483,59 @@ def _run_final_via_api_inner(
             f"New database requires manual post-export migration: [{ndb['title']}] ({ndb['notion_id']})"
         )
 
-    # 1. 既存DBの行追加・更新を Confluence Databases v2 PUT で反映
-    row_delta_dbs = sorted(
+    triage_overrides: Dict[str, str] = {}
+    triage_consolidations: Dict[str, str] = {}
+    triage_path = paths.get("db_triage")
+    if triage_path and os.path.exists(triage_path):
+        try:
+            triage_overrides, triage_consolidations = load_db_triage_config(triage_path)
+        except Exception as e:
+            run_log.warning(f"db_triage.csv の読み込みをスキップしました ({triage_path}): {e}")
+
+    def _resolve_consolidation_root(nid: str) -> str:
+        cur = nid
+        seen = {cur}
+        while cur in triage_consolidations and triage_consolidations[cur] not in seen:
+            cur = triage_consolidations[cur]
+            seen.add(cur)
+        return cur
+
+    target_to_sources: Dict[str, List[str]] = {}
+    for src_nid in triage_consolidations:
+        root_tgt = _resolve_consolidation_root(src_nid)
+        if root_tgt != src_nid:
+            target_to_sources.setdefault(root_tgt, [])
+            if src_nid not in target_to_sources[root_tgt]:
+                target_to_sources[root_tgt].append(src_nid)
+
+    def _to_uuid(nid: str) -> str:
+        return f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
+
+    project_space_keys: List[str] = [s for s in [space_key] if s]
+    try:
+        for g_row in load_groups(proj_dir):
+            g_sp, _, _ = _resolve_env_space_and_parent(cfg, g_row, args.env)
+            if g_sp and g_sp not in project_space_keys:
+                project_space_keys.append(g_sp)
+    except Exception:
+        pass
+
+    # 1. 既存DBの行追加・更新を Confluence Databases v2 PUT（または案A再作成）で反映
+    raw_row_delta_dbs = sorted(
         set(api_delta.modified_db_row_ids_by_db.keys()) | set(api_delta.added_db_row_ids_by_db.keys())
     )
+    row_delta_dbs: List[str] = []
+    for raw_db_id in raw_row_delta_dbs:
+        if triage_overrides.get(raw_db_id) == "skip":
+            run_log.info(f"[Step 2/4] スキップ (db_triage=skip): {raw_db_id}")
+            continue
+        eff_db_id = _resolve_consolidation_root(raw_db_id)
+        if triage_overrides.get(eff_db_id) == "skip":
+            run_log.info(f"[Step 2/4] スキップ (統合先 db_triage=skip): {raw_db_id} -> {eff_db_id}")
+            continue
+        if eff_db_id not in row_delta_dbs:
+            row_delta_dbs.append(eff_db_id)
+
     if row_delta_dbs:
         run_log.info(f"[Step 2/4] 既存DB 行差分更新開始: 対象 {len(row_delta_dbs)} DB")
     for idx, db_id in enumerate(row_delta_dbs, start=1):
@@ -459,35 +546,120 @@ def _run_final_via_api_inner(
             run_log.warning(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] スキップ: {w}")
             continue
         try:
-            db_uuid = f"{db_id[:8]}-{db_id[8:12]}-{db_id[12:16]}-{db_id[16:20]}-{db_id[20:]}" if len(db_id) == 32 else db_id
+            db_uuid = _to_uuid(db_id)
+            consolidated_srcs = target_to_sources.get(db_id, [])
             db_node = extractor.extract_database_rows_for_delta(db_uuid)
-            run_log.info(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
-            rd = DatabaseRowDelta(
-                db_id=db_id,
-                db_title=db_node.title,
-                schema_changed=False,
-                added_row_ids=api_delta.added_db_row_ids_by_db.get(db_id, []),
-                modified_row_ids=api_delta.modified_db_row_ids_by_db.get(db_id, []),
-            )
-            prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
-            ok, info = apply_database_row_level_delta(
-                client=importer.client,
-                converter=converter,
-                db_node=db_node,
-                db_conf_id=db_conf_id,
-                row_delta=rd,
-                prev_snapshot_rows=prev_rows,
-            )
+
+            changed_row_ids: List[str] = []
+            for src_or_tgt in [db_id, *consolidated_srcs]:
+                changed_row_ids.extend(api_delta.added_db_row_ids_by_db.get(src_or_tgt, []))
+                changed_row_ids.extend(api_delta.modified_db_row_ids_by_db.get(src_or_tgt, []))
+            cur_db_url = str((reg_nodes.get(db_id) or {}).get("url") or f"{conf_url.rstrip('/')}/spaces/{space_key}/database/{db_conf_id}")
+            if changed_row_ids:
+                body_sync_st = sync_db_row_bodies_for_delta(
+                    extractor=extractor,
+                    importer=importer,
+                    converter=converter,
+                    db_id=db_id,
+                    db_node=db_node,
+                    changed_row_ids=changed_row_ids,
+                    reg_nodes=reg_nodes,
+                    space_key=space_key,
+                    db_conf_id=db_conf_id,
+                    db_url=cur_db_url,
+                    default_parent_id=default_parent_id or None,
+                    triage_mode=triage_overrides.get(db_id),
+                )
+                if any(body_sync_st.values()):
+                    reg_data["nodes"] = reg_nodes
+                    save_registry_file(paths["registry"], reg_data)
+                    if body_sync_st.get("agg_created"):
+                        db_reg_now = reg_nodes.get(db_id) or {}
+                        agg_cid = str(db_reg_now.get("aggregated_detail_page_id") or "").strip()
+                        if agg_cid:
+                            created_nodes.append({
+                                "notion_id": f"{db_id}__details",
+                                "confluence_id": agg_cid,
+                                "title": str(db_reg_now.get("aggregated_detail_page_title") or f"{db_node.title} - 詳細ページ一覧"),
+                                "node_type": "page",
+                                "url": str(db_reg_now.get("aggregated_detail_page_url") or ""),
+                            })
+                    run_log.info(
+                        f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行本文同期 [{db_node.title}]: "
+                        f"individual={body_sync_st['individual_synced']}, "
+                        f"agg_replaced={body_sync_st['agg_replaced']}, "
+                        f"agg_appended={body_sync_st['agg_appended']}"
+                    )
+
+            if consolidated_srcs:
+                src_nodes = [extractor.extract_database_rows_for_delta(_to_uuid(s)) for s in consolidated_srcs]
+                tmp_container = PageNode(
+                    id="__consolidate_delta__",
+                    title="__consolidate_delta__",
+                    node_type="page",
+                    children=[db_node, *src_nodes],
+                )
+                apply_db_consolidations(tmp_container, {s: db_id for s in consolidated_srcs})
+                run_log.info(
+                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] consolidate統合先DB再作成中: "
+                    f"[{db_node.title}] ({db_id} <- {len(consolidated_srcs)} 統合元DB, 現ID={db_conf_id})"
+                )
+                ok, info = False, {"reason": "consolidated_merge_recreate"}
+            else:
+                run_log.info(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
+                rd = DatabaseRowDelta(
+                    db_id=db_id,
+                    db_title=db_node.title,
+                    schema_changed=False,
+                    added_row_ids=api_delta.added_db_row_ids_by_db.get(db_id, []),
+                    modified_row_ids=api_delta.modified_db_row_ids_by_db.get(db_id, []),
+                )
+                prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+                ok, info = apply_database_row_level_delta(
+                    client=importer.client,
+                    converter=converter,
+                    db_node=db_node,
+                    db_conf_id=db_conf_id,
+                    row_delta=rd,
+                    prev_snapshot_rows=prev_rows,
+                )
+
             if ok:
                 run_log.info(
                     f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新完了 [{db_node.title}]: "
                     f"add={info.get('added', 0)}, update={info.get('updated', 0)}"
                 )
             else:
-                run_log.warning(
-                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分PUT未反映のため案A(再作成)を実行します "
-                    f"[{db_node.title}] ({db_id}): {info.get('reason')}"
-                )
+                if not consolidated_srcs:
+                    run_log.warning(
+                        f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分PUT未反映のため案A(再作成)を実行します "
+                        f"[{db_node.title}] ({db_id}): {info.get('reason')}"
+                    )
+                # 既存レコード子ページ・集約詳細ページへのリンクマップを registry から構築
+                child_link_map: Dict[str, str] = {}
+                for row_c in getattr(db_node, "children", None) or []:
+                    r_id = getattr(row_c, "id", "")
+                    r_norm = normalize_notion_id(r_id) or r_id
+                    r_reg = reg_nodes.get(r_norm) or reg_nodes.get(r_id) or {}
+                    if isinstance(r_reg, dict):
+                        r_url = str(r_reg.get("url") or "").strip()
+                        if r_url:
+                            child_link_map[r_id] = r_url
+                            child_link_map[r_norm] = r_url
+                    r_title = (getattr(row_c, "title", "") or "").strip()
+                    if r_title:
+                        converter.id_to_title_map.setdefault(r_id, r_title)
+                        converter.id_to_title_map.setdefault(r_norm, r_title)
+                db_reg_entry = reg_nodes.get(db_id) or {}
+                agg_detail_url = str(db_reg_entry.get("aggregated_detail_page_url") or "").strip()
+                if agg_detail_url:
+                    for row_c in getattr(db_node, "children", None) or []:
+                        r_id = getattr(row_c, "id", "")
+                        r_norm = normalize_notion_id(r_id) or r_id
+                        if r_id not in child_link_map and r_norm not in child_link_map:
+                            child_link_map[r_id] = agg_detail_url
+                            child_link_map[r_norm] = agg_detail_url
+
                 rec_ok, rec_info = recreate_database_for_delta(
                     client=importer.client,
                     converter=converter,
@@ -496,20 +668,54 @@ def _run_final_via_api_inner(
                     space_key=space_key,
                     parent_id=default_parent_id or None,
                     title_prefix=title_prefix,
+                    child_link_map=child_link_map,
+                    triage_mode=triage_overrides.get(db_id),
+                    project_space_keys=project_space_keys,
                 )
                 if rec_ok:
                     new_id = rec_info["new_db_id"]
                     new_url = rec_info["new_url"]
+                    new_views = rec_info.get("views") or {}
+                    new_views_info = rec_info.get("views_info") or []
                     if db_id in reg_nodes and isinstance(reg_nodes[db_id], dict):
                         reg_nodes[db_id]["confluence_id"] = new_id
                         reg_nodes[db_id]["url"] = new_url
+                        if new_views:
+                            reg_nodes[db_id]["views"] = new_views
+                        if new_views_info:
+                            reg_nodes[db_id]["views_info"] = new_views_info
                     else:
                         reg_nodes[db_id] = {
                             "confluence_id": new_id,
                             "title": rec_info.get("title") or db_node.title,
                             "node_type": "database",
                             "url": new_url,
+                            **({"views": new_views} if new_views else {}),
+                            **({"views_info": new_views_info} if new_views_info else {}),
                         }
+                    for src_nid in consolidated_srcs:
+                        src_entry = dict(reg_nodes.get(src_nid) or {})
+                        src_entry["confluence_id"] = new_id
+                        src_entry["url"] = new_url
+                        src_entry.setdefault("node_type", "database")
+                        src_entry["is_consolidated_alias"] = True
+                        src_entry["consolidated_from_id"] = src_nid
+                        if new_views:
+                            src_entry["views"] = new_views
+                        if new_views_info:
+                            src_entry["views_info"] = new_views_info
+                        reg_nodes[src_nid] = src_entry
+                        transferred_map[src_nid] = dict(src_entry)
+                        for key_cand in (src_nid, _to_uuid(src_nid)):
+                            importer.migration_map[key_cand] = dict(src_entry)
+                            if key_cand in importer.external_migration_map:
+                                importer.external_migration_map[key_cand] = {
+                                    **importer.external_migration_map[key_cand],
+                                    "confluence_id": new_id,
+                                    "url": new_url,
+                                    **({"views": new_views} if new_views else {}),
+                                    **({"views_info": new_views_info} if new_views_info else {}),
+                                }
                     reg_data["nodes"] = reg_nodes
                     save_registry_file(paths["registry"], reg_data)
                     transferred_map[db_id] = dict(reg_nodes[db_id])
@@ -522,7 +728,18 @@ def _run_final_via_api_inner(
                                 **importer.external_migration_map[key_cand],
                                 "confluence_id": new_id,
                                 "url": new_url,
+                                **({"views": new_views} if new_views else {}),
+                                **({"views_info": new_views_info} if new_views_info else {}),
                             }
+                    if rec_info.get("shrunk_on_413") or (rec_info.get("overflow_rows") or 0) > 0:
+                        w_over = (
+                            f"Database [{db_node.title}] ({db_id} -> {new_id}) recreated with "
+                            f"{rec_info.get('rows', 0)}/{rec_info.get('total_rows', 0)} rows "
+                            f"(overflow={rec_info.get('overflow_rows', 0)}, 413_shrunk={bool(rec_info.get('shrunk_on_413'))}, "
+                            f"csv={rec_info.get('overflow_csv_path') or 'N/A'})."
+                        )
+                        warnings_list.append(w_over)
+                        run_log.warning(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {w_over}")
                     created_nodes.append({
                         "notion_id": db_id,
                         "confluence_id": new_id,
@@ -532,7 +749,8 @@ def _run_final_via_api_inner(
                     })
                     run_log.info(
                         f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB再作成完了 [{db_node.title}]: "
-                        f"{db_conf_id} -> {new_id} ({rec_info.get('rows', 0)}行)"
+                        f"{db_conf_id} -> {new_id} ({rec_info.get('rows', 0)}行, "
+                        f"参照ページ更新={len(rec_info.get('updated_ref_pages') or [])}件)"
                     )
                 else:
                     w = f"DB recreate fallback failed [{db_node.title}] ({db_id}): {rec_info.get('reason')}"
@@ -658,7 +876,12 @@ def _run_final_via_api_inner(
         seen_mark: Set[str] = set()
         for nid, pinfo in prev_nodes.items():
             ntype = str((pinfo or {}).get("node_type") or "")
-            target_url = str((pinfo or {}).get("wrapper_url") or (pinfo or {}).get("url") or "") if ntype == "database" else str((pinfo or {}).get("url") or "")
+            fresh_url = str((transferred_map.get(nid) or {}).get("url") or "")
+            target_url = (
+                str((pinfo or {}).get("wrapper_url") or fresh_url or (pinfo or {}).get("url") or "")
+                if ntype == "database"
+                else str(fresh_url or (pinfo or {}).get("url") or "")
+            )
             if ntype in ("page", "database") and target_url:
                 seen_mark.add(nid)
                 mark_targets.append({

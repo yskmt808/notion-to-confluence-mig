@@ -665,7 +665,36 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 ],
             )
 
-            # 1. DRY-RUN
+            # 0. phase="final" は Notion マークと status のみ取り消し、Confluence / registry / checkpoint / snapshot は維持すること
+            res_final_rb = rollback_group(
+                proj_dir,
+                env="prod",
+                group_id="g1",
+                phase="final",
+                apply=True,
+                confluence_client=MagicMock(),
+                notion_token="tok",
+            )
+            self.assertEqual(res_final_rb["confluence_planned"], 0)
+            self.assertEqual(res_final_rb["confluence_deleted"], 0)
+            self.assertEqual(res_final_rb["registry_removed_count"], 0)
+            self.assertEqual(res_final_rb["notion_unmark"]["deleted"], 1)
+            self.assertTrue(os.path.exists(paths["checkpoint"]))
+            self.assertTrue(os.path.exists(paths["snapshot"]))
+            self.assertEqual(get_group(proj_dir, "g1")["phase_status"], "pre_transferred")
+
+            # 再マーク用に notion_marked.json を戻して phase="all" を検証
+            with open(paths["notion_marked"], "w", encoding="utf-8") as f:
+                json.dump({
+                    n_parent: {
+                        "notion_id": n_parent,
+                        "group_id": "g1",
+                        "title": "Parent",
+                        "callout_block_id": "blk-parent",
+                    }
+                }, f)
+
+            # 1. DRY-RUN (phase="all")
             res_dry = rollback_group(proj_dir, env="prod", group_id="g1", phase="all", apply=False)
             self.assertTrue(res_dry["dry_run"])
             self.assertEqual(res_dry["confluence_planned"], 2)
@@ -1148,6 +1177,405 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             tree = HtmlZipExtractor(zp).extract_tree()
             xhtml = NotionToConfluenceConverter().blocks_to_storage_format(tree.blocks)
             self.assertIn("<u>下線テスト</u>", xhtml)
+
+    def test_recreate_database_for_delta_respects_triage_mode(self):
+        r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1])
+        client = MagicMock()
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.get_database_by_id.return_value = {"id": "old-db-1", "parentId": "wrap-1", "title": "Tasks"}
+        client.get_space_id.return_value = "sp-1"
+        client.delete_database.return_value = True
+        client.create_database.return_value = {"id": "new-db-2", "_links": {"webui": "/spaces/SP/database/new-db-2"}}
+        client.get_page_by_id.return_value = {"id": "wrap-1", "title": "Tasks", "version": {"number": 1}, "body": {"storage": {"value": ""}}}
+        converter = MagicMock()
+        converter.generate_database_csv.return_value = "<data>\nTitle\nRow1\n</data>"
+
+        ok, _ = recreate_database_for_delta(
+            client, converter, db_node, "old-db-1", "SP", triage_mode="aggregated"
+        )
+        self.assertTrue(ok)
+        self.assertTrue(converter.generate_database_csv.call_args.kwargs["use_text_title"])
+        self.assertTrue(converter.generate_database_csv.call_args.kwargs["add_hidden_link_col"])
+
+    def test_run_final_via_api_consolidates_and_skips_from_db_triage(self):
+        import argparse
+        import csv
+        import logging
+        import project as proj_cli
+        from src.delta_planner import ApiDeltaResult
+        from src.registry import load_registry_file, save_registry_file
+
+        tgt_id = _mk_uuid("a")
+        src_id = _mk_uuid("b")
+        skip_id = _mk_uuid("c")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            triage_csv = os.path.join(tmp, "db_triage.csv")
+            with open(triage_csv, "w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["db_id", "db_title", "migration_mode", "consolidate_target"])
+                w.writeheader()
+                w.writerow({"db_id": tgt_id, "db_title": "TargetDB", "migration_mode": "aggregated", "consolidate_target": ""})
+                w.writerow({"db_id": src_id, "db_title": "SourceDB", "migration_mode": "consolidate", "consolidate_target": tgt_id})
+                w.writerow({"db_id": skip_id, "db_title": "SkipDB", "migration_mode": "skip", "consolidate_target": ""})
+
+            reg_path = os.path.join(tmp, "registry.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "version": 1,
+                    "nodes": {
+                        tgt_id: {"confluence_id": "conf-tgt-1", "title": "TargetDB", "node_type": "database", "url": "https://x/database/conf-tgt-1"},
+                        src_id: {
+                            "confluence_id": "conf-tgt-1",
+                            "title": "SourceDB",
+                            "node_type": "database",
+                            "url": "https://x/database/conf-tgt-1",
+                            "is_consolidated_alias": True,
+                            "consolidated_from_id": src_id,
+                        },
+                        skip_id: {"confluence_id": "conf-skip-1", "title": "SkipDB", "node_type": "database", "url": "https://x/database/conf-skip-1"},
+                    },
+                },
+            )
+            paths = {
+                "registry": reg_path,
+                "checkpoint": os.path.join(tmp, "cp.json"),
+                "db_triage": triage_csv,
+                "runs_dir": os.path.join(tmp, "runs"),
+            }
+            api_delta = ApiDeltaResult(
+                since_iso="2026-12-01T00:00:00.000Z",
+                modified_db_row_ids_by_db={src_id: ["r-src-1"], skip_id: ["r-skip-1"]},
+            )
+
+            tgt_row = _mk_page(_mk_uuid("1"), "RowTarget", node_type="database_row")
+            src_row = _mk_page(_mk_uuid("2"), "RowSource", node_type="database_row")
+            tgt_db = _mk_page(tgt_id, "TargetDB", node_type="database", children=[tgt_row])
+            src_db = _mk_page(src_id, "SourceDB", node_type="database", children=[src_row])
+
+            mock_ext = MagicMock()
+            mock_ext.extract_database_rows_for_delta.side_effect = (
+                lambda uid: tgt_db if uid.replace("-", "") == tgt_id else src_db
+            )
+            mock_imp = MagicMock()
+            mock_imp.migration_map = {}
+            mock_imp.external_migration_map = {}
+            mock_imp.converter = MagicMock()
+
+            def _fake_recreate(**kwargs):
+                merged_titles = [c.title for c in kwargs["db_node"].children]
+                self.assertEqual(kwargs["old_db_conf_id"], "conf-tgt-1")
+                self.assertIn("RowTarget", merged_titles)
+                self.assertIn("RowSource", merged_titles)
+                self.assertEqual(kwargs.get("triage_mode"), "aggregated")
+                return True, {
+                    "old_db_id": "conf-tgt-1",
+                    "new_db_id": "conf-tgt-99",
+                    "new_url": "https://x/database/conf-tgt-99",
+                    "title": "TargetDB",
+                    "rows": len(merged_titles),
+                }
+
+            args = argparse.Namespace(
+                group_id="g1",
+                env="prod",
+                dry_run=False,
+                no_notion_mark=True,
+                since="2026-12-01T00:00:00.000Z",
+            )
+            with patch.dict(os.environ, {
+                "CONFLUENCE_URL": "https://x/wiki",
+                "CONFLUENCE_USERNAME": "u",
+                "CONFLUENCE_API_TOKEN": "t",
+            }), \
+                 patch("project.find_notion_api_updates_since", return_value=api_delta), \
+                 patch("project.NotionExtractor", return_value=mock_ext), \
+                 patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
+                 patch("project.update_group_fields"), \
+                 patch("project.recreate_database_for_delta", side_effect=_fake_recreate) as mock_rec:
+                res = proj_cli._run_final_via_api_inner(
+                    args=args,
+                    proj_dir=tmp,
+                    cfg={},
+                    group={"id": "g1"},
+                    paths=paths,
+                    notion_token="ntn",
+                    since_iso="2026-12-01T00:00:00.000Z",
+                    root_ids={tgt_id, src_id, skip_id},
+                    prev_snapshot={"nodes": {}},
+                    log_path=os.path.join(tmp, "run.log"),
+                    run_log=logging.getLogger("test_consolidate"),
+                )
+
+            self.assertEqual(res, 0)
+            self.assertEqual(mock_rec.call_count, 1)
+            reg_after = load_registry_file(reg_path)["nodes"]
+            self.assertEqual(reg_after[tgt_id]["confluence_id"], "conf-tgt-99")
+            self.assertEqual(reg_after[src_id]["confluence_id"], "conf-tgt-99")
+            self.assertEqual(reg_after[skip_id]["confluence_id"], "conf-skip-1")
+
+    def test_recreate_database_for_delta_relations_views_options_and_all_ref_pages(self):
+        from src.converter import NotionToConfluenceConverter
+
+        other_row_id = _mk_uuid("9")
+        r1 = _mk_page(
+            _mk_uuid("1"),
+            "Row1",
+            node_type="database_row",
+            properties={
+                "Status": {"type": "select", "value": "進行中"},
+                "Ref": {"type": "relation", "relations": [{"id": other_row_id}]},
+            },
+        )
+        db_node = _mk_page(
+            _mk_uuid("d"),
+            "Tasks",
+            node_type="database",
+            properties={
+                "schema": {
+                    "Name": {"type": "title"},
+                    "Status": {"type": "select"},
+                    "Ref": {"type": "relation"},
+                }
+            },
+            children=[r1],
+        )
+        conv = NotionToConfluenceConverter()
+        conv.external_migration_map = {other_row_id: {"title": "別DB参照レコード", "node_type": "database_row"}}
+
+        client = MagicMock()
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.last_views_error_status = None
+        client.get_database_by_id.return_value = {"id": "old-db-1", "parentId": "wrap-1", "title": "Tasks"}
+        client.get_database_fields.return_value = [{"name": "Name", "type": "text"}]
+        client.get_database_views.side_effect = [
+            [
+                {"id": "ov-def", "name": "すべてのデータ", "type": "table"},
+                {"id": "ov-board", "name": "カンバン", "type": "board"},
+            ],
+            [
+                {"id": "nv-def", "name": "すべてのデータ", "type": "table"},
+                {"id": "nv-board", "name": "カンバン", "type": "board"},
+            ],
+        ]
+        client.get_space_id.return_value = "sp-1"
+        client.delete_database.return_value = True
+        client.create_database.return_value = {"id": "new-db-2", "_links": {"webui": "/spaces/SP/database/new-db-2"}}
+        client.search_pages_containing_text.return_value = ["other-page-7"]
+        client.get_page_by_id.side_effect = lambda pid, expand=None: {
+            "wrap-1": {
+                "id": "wrap-1",
+                "title": "Wrap",
+                "version": {"number": 2},
+                "body": {"storage": {"value": "<p>https://x/database/old-db-1?savedViewId=ov-def</p>"}},
+            },
+            "other-page-7": {
+                "id": "other-page-7",
+                "title": "Other",
+                "version": {"number": 5},
+                "body": {"storage": {"value": "<p>https://x/database/old-db-1?savedViewId=ov-board</p>"}},
+            },
+        }[pid]
+
+        ok, info = recreate_database_for_delta(client, conv, db_node, "old-db-1", "SP")
+        self.assertTrue(ok)
+        # 1. リレーション列に別DBレコードのタイトルが解決されていること
+        created_csv = client.create_database.call_args.kwargs["csv_body"]
+        self.assertIn("別DB参照レコード", created_csv)
+        self.assertNotIn(other_row_id[:8], created_csv)
+        # 2. カスタムビュー（カンバン）がCSVに含まれていること
+        self.assertIn("カンバン", created_csv)
+        # 3. 単一選択フィールドオプションが反映されていること
+        client.update_database_field_options.assert_called_once_with(
+            "new-db-2",
+            single_select_fields=["Status"],
+            multi_select_fields=[],
+        )
+        # 4. 親ページと別ページの両方で DB ID と savedViewId が新IDへ張り替えられていること
+        self.assertEqual(info["updated_ref_pages"], ["wrap-1", "other-page-7"])
+        bodies_by_pid = {c.kwargs["page_id"]: c.kwargs["body"] for c in client.update_page.call_args_list}
+        self.assertIn("new-db-2?savedViewId=nv-def", bodies_by_pid["wrap-1"])
+        self.assertIn("new-db-2?savedViewId=nv-board", bodies_by_pid["other-page-7"])
+        self.assertEqual(info["views"], {"すべてのデータ": "nv-def", "カンバン": "nv-board"})
+
+    def test_recreate_database_for_delta_shrinks_on_413(self):
+        rows = [_mk_page(_mk_uuid(str(i)), f"Row{i}", node_type="database_row") for i in range(1, 5)]
+        db_node = _mk_page(_mk_uuid("d"), "BigDB", node_type="database", children=rows)
+        client = MagicMock()
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.get_database_by_id.return_value = {"id": "old-db-1", "parentId": "wrap-1", "title": "BigDB"}
+        client.get_database_fields.return_value = [{"name": "Title", "type": "text"}]
+        client.get_space_id.return_value = "sp-1"
+        client.delete_database.return_value = True
+        client.create_database.side_effect = [
+            {"id": "new-db-413", "_links": {"webui": "/spaces/SP/database/new-db-413"}},
+            {"id": "new-db-ok", "_links": {"webui": "/spaces/SP/database/new-db-ok"}},
+        ]
+        client.search_pages_containing_text.return_value = []
+        client.get_page_by_id.return_value = {"id": "wrap-1", "title": "W", "version": {"number": 1}, "body": {"storage": {"value": ""}}}
+
+        views_calls = {"n": 0}
+        def _views_side_effect(db_id, **kwargs):
+            views_calls["n"] += 1
+            if views_calls["n"] == 1:
+                client.last_views_error_status = None
+                return []
+            if views_calls["n"] == 2:
+                client.last_views_error_status = 413
+                return []
+            client.last_views_error_status = None
+            return [{"id": "nv-1", "name": "すべてのデータ", "type": "table"}]
+
+        client.get_database_views.side_effect = _views_side_effect
+        converter = MagicMock()
+        converter.generate_database_csv.return_value = "<fields>\nTitle,text,\n</fields>\n<data>\nTitle\nRow1\nRow2\nRow3\nRow4\n</data>"
+        converter.get_select_field_configurations.return_value = ([], [])
+
+        ok, info = recreate_database_for_delta(client, converter, db_node, "old-db-1", "SP")
+        self.assertTrue(ok)
+        self.assertTrue(info["shrunk_on_413"])
+        self.assertEqual(info["new_db_id"], "new-db-ok")
+        self.assertEqual(info["rows"], 2)
+        self.assertEqual(info["overflow_rows"], 2)
+        if info.get("overflow_csv_path") and os.path.exists(info["overflow_csv_path"]):
+            os.remove(info["overflow_csv_path"])
+
+    def test_recreate_database_for_delta_cross_space_within_project_spaces(self):
+        r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1])
+        client = MagicMock()
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.last_views_error_status = None
+        client.get_database_by_id.return_value = {"id": "old-db-1", "parentId": "wrap-1", "title": "Tasks"}
+        client.get_database_fields.return_value = [{"name": "Title", "type": "text"}]
+        client.get_database_views.return_value = []
+        client.get_space_id.return_value = "sp-1"
+        client.delete_database.return_value = True
+        client.create_database.return_value = {"id": "new-db-2", "_links": {"webui": "/spaces/SP1/database/new-db-2"}}
+        client.search_pages_containing_text.return_value = ["cross-page-9"]
+        client.get_page_by_id.side_effect = lambda pid, expand=None: {
+            "wrap-1": {"id": "wrap-1", "title": "W", "space": {"key": "SP1"}, "version": {"number": 1}, "body": {"storage": {"value": ""}}},
+            "cross-page-9": {
+                "id": "cross-page-9",
+                "title": "CrossPage",
+                "space": {"key": "SP2"},
+                "version": {"number": 4},
+                "body": {"storage": {"value": "<p>embed old-db-1</p>"}},
+            },
+        }[pid]
+        converter = MagicMock()
+        converter.generate_database_csv.return_value = "<data>\nTitle\nRow1\n</data>"
+        converter.get_select_field_configurations.return_value = ([], [])
+
+        ok, info = recreate_database_for_delta(
+            client,
+            converter,
+            db_node,
+            "old-db-1",
+            "SP1",
+            project_space_keys=["SP1", "SP2"],
+        )
+        self.assertTrue(ok)
+        client.search_pages_containing_text.assert_called_once_with("SP1", "old-db-1", space_keys=["SP1", "SP2"])
+        self.assertEqual(info["updated_ref_pages"], ["wrap-1", "cross-page-9"][1:])
+        client.update_page.assert_called_once_with(
+            page_id="cross-page-9",
+            space_key="SP2",
+            title="CrossPage",
+            body="<p>embed new-db-2</p>",
+            current_version=4,
+        )
+
+    def test_sync_db_row_bodies_for_delta_aggregated_and_individual(self):
+        from src.converter import NotionToConfluenceConverter, make_aggregated_row_anchor_id
+        from src.delta_planner import sync_db_row_bodies_for_delta
+
+        conv = NotionToConfluenceConverter(metadata_template="")
+        db_id = _mk_uuid("d")
+        row_existing_id = _mk_uuid("1")
+        row_new_id = _mk_uuid("2")
+        db_node = _mk_page(db_id, "Tasks", node_type="database")
+
+        # 既存集約詳細ページHTMLを生成
+        r_old = _mk_page(
+            row_existing_id,
+            "Task 1",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "OLD BODY", "text": {"content": "OLD BODY"}}]}}],
+        )
+        initial_agg_html = conv.generate_aggregated_database_details_html(
+            db_node, "https://x/spaces/SP/database/conf-db", [(r_old, None)]
+        )
+
+        # 更新後の Task 1 + 新規追加 Task 2
+        r_updated = _mk_page(
+            row_existing_id,
+            "Task 1",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "NEW BODY", "text": {"content": "NEW BODY"}}]}}],
+        )
+        r_added = _mk_page(
+            row_new_id,
+            "Task 2",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "ADDED BODY", "text": {"content": "ADDED BODY"}}]}}],
+        )
+        ext = MagicMock()
+        ext.extract_single_page.side_effect = lambda uid: r_updated if uid.replace("-", "") == row_existing_id else r_added
+
+        imp = MagicMock()
+        imp.client = MagicMock()
+        imp.client.web_url = "https://x"
+        imp.client.get_page_by_id.return_value = {
+            "id": "agg-1",
+            "title": "Tasks - 詳細ページ一覧",
+            "space": {"key": "SP"},
+            "version": {"number": 2},
+            "body": {"storage": {"value": initial_agg_html}},
+        }
+        reg_nodes = {
+            db_id: {"confluence_id": "conf-db", "aggregated_detail_page_id": "agg-1", "wrapper_page_id": "wrap-1"}
+        }
+        st = sync_db_row_bodies_for_delta(
+            extractor=ext,
+            importer=imp,
+            converter=conv,
+            db_id=db_id,
+            db_node=db_node,
+            changed_row_ids=[row_existing_id, row_new_id],
+            reg_nodes=reg_nodes,
+            space_key="SP",
+            db_conf_id="conf-db",
+            db_url="https://x/spaces/SP/database/conf-db",
+            triage_mode="aggregated",
+        )
+        self.assertEqual(st, {"individual_synced": 0, "agg_replaced": 1, "agg_appended": 1, "agg_created": False})
+        updated_body = imp.client.update_page.call_args.kwargs["body"]
+        self.assertNotIn("OLD BODY", updated_body)
+        self.assertIn("NEW BODY", updated_body)
+        self.assertIn("ADDED BODY", updated_body)
+        self.assertIn(make_aggregated_row_anchor_id(row_new_id, "Task 2"), updated_body)
+
+        # individual モード: 変更行のみ _import_node_recursive で更新/作成され reg_nodes に登録されること
+        imp._import_node_recursive.return_value = "row-conf-55"
+        imp.checkpoint = None
+        reg_ind = {db_id: {"confluence_id": "conf-db", "wrapper_page_id": "wrap-1"}}
+        st_ind = sync_db_row_bodies_for_delta(
+            extractor=ext,
+            importer=imp,
+            converter=conv,
+            db_id=db_id,
+            db_node=db_node,
+            changed_row_ids=[row_new_id],
+            reg_nodes=reg_ind,
+            space_key="SP",
+            db_conf_id="conf-db",
+            db_url="https://x/spaces/SP/database/conf-db",
+            triage_mode="individual",
+        )
+        self.assertEqual(st_ind["individual_synced"], 1)
+        self.assertEqual(reg_ind[row_new_id]["confluence_id"], "row-conf-55")
 
 
 if __name__ == "__main__":

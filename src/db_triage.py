@@ -332,6 +332,11 @@ def _parse_triage_csv_rows(csv_path: str) -> Tuple[Dict[str, str], Dict[str, str
     return overrides, consolidations
 
 
+def load_db_triage_config(csv_path: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """編集済みトリアージ CSV から (mode_overrides, consolidations) を読み込む。"""
+    return _parse_triage_csv_rows(csv_path)
+
+
 def load_db_triage_overrides(csv_path: str) -> Dict[str, str]:
     """編集済みトリアージ CSV から DB ID -> migration_mode の上書きマップを読み込む。"""
     overrides, _ = _parse_triage_csv_rows(csv_path)
