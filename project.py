@@ -798,6 +798,9 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         f"   Confluence削除: 対象={res['confluence_planned']}, "
         f"削除済={res['confluence_deleted']}, 失敗={len(res['confluence_failed'])}"
     )
+    if res["confluence_failed"]:
+        for cf in res["confluence_failed"][:20]:
+            print(f"     ⚠️ 削除失敗: [{cf.get('node_type')}] {cf.get('title')} (ID: {cf.get('confluence_id')})")
     nm = res["notion_unmark"]
     print(
         f"   Notionコールアウト削除: 対象={nm['planned']}, "

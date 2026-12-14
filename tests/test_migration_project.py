@@ -922,6 +922,22 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         telemetry.record_warning.assert_called_once()
         self.assertIn("TimeoutDB", telemetry.record_warning.call_args.args[0])
 
+    @patch("src.importer.requests.delete")
+    def test_delete_database_falls_back_to_classic_auth_on_403(self, mock_delete):
+        from src.importer import ConfluenceClient
+
+        client = ConfluenceClient("https://api.atlassian.com/ex/confluence/cid/wiki", "scoped_u", "scoped_t")
+        client._db_put_base_url = "https://example.atlassian.net/wiki"
+        client._db_put_auth = ("classic_u", "classic_t")
+        mock_delete.side_effect = [
+            SimpleNamespace(status_code=403, text="Forbidden"),
+            SimpleNamespace(status_code=204, text=""),
+        ]
+        ok = client.delete_database("db-999")
+        self.assertTrue(ok)
+        self.assertEqual(mock_delete.call_count, 2)
+        self.assertEqual(mock_delete.call_args_list[1].kwargs["auth"], ("classic_u", "classic_t"))
+
 
 if __name__ == "__main__":
     unittest.main()
