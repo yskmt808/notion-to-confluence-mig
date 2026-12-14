@@ -486,18 +486,23 @@ def _run_final_via_api(
         mark_targets: List[Dict[str, str]] = []
         seen_mark: Set[str] = set()
         for nid, pinfo in prev_nodes.items():
-            if (pinfo or {}).get("node_type") in ("page", "database") and (pinfo or {}).get("url"):
+            ntype = str((pinfo or {}).get("node_type") or "")
+            target_url = str((pinfo or {}).get("wrapper_url") or (pinfo or {}).get("url") or "") if ntype == "database" else str((pinfo or {}).get("url") or "")
+            if ntype in ("page", "database") and target_url:
                 seen_mark.add(nid)
                 mark_targets.append({
                     "notion_id": nid,
+                    "node_type": ntype,
                     "title": str(pinfo.get("title") or ""),
-                    "confluence_url": str(pinfo.get("url") or ""),
+                    "confluence_url": target_url,
                 })
         for nid, tinfo in transferred_map.items():
+            ntype = str((tinfo or {}).get("node_type") or "page")
             if nid not in seen_mark and (tinfo or {}).get("url"):
                 seen_mark.add(nid)
                 mark_targets.append({
                     "notion_id": nid,
+                    "node_type": ntype,
                     "title": str(tinfo.get("title") or ""),
                     "confluence_url": str(tinfo.get("url") or ""),
                 })
@@ -543,17 +548,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     final_tree = None
     delta_skip_ids: Set[str] = set()
 
-    # 最終差分移行 (phase=final) の場合、事前スナップショットと差分比較を行う
-    if phase == "final":
-        prev_snapshot = load_snapshot(paths["snapshot"])
+    # 差分計画の算出: phase=final または (phase=pre で既存スナップショットがあり --full 未指定時)
+    prev_snapshot = load_snapshot(paths["snapshot"])
+    use_delta_plan = (phase == "final") or (phase == "pre" and prev_snapshot is not None and not getattr(args, "full", False))
+    if use_delta_plan:
         if prev_snapshot is None:
             print(f"⚠️ 事前転送スナップショットが見つかりません ({paths['snapshot']})。全件を新規扱いとして差分計画を作成します。")
-        final_tree = _extract_group_tree(proj_dir, group, phase="final")
+        final_tree = _extract_group_tree(proj_dir, group, phase=phase)
         plan = compute_tree_delta(final_tree, prev_snapshot)
         delta_skip_ids = set(plan.unchanged_ids)
         delta_summary = plan.summary_dict()
+        phase_label = "最終差分サマリ" if phase == "final" else "事前転送差分サマリ"
         print(
-            f"📊 最終差分サマリ [{args.group_id}]: "
+            f"📊 {phase_label} [{args.group_id}]: "
             f"追加={delta_summary['added']}, 更新={delta_summary['modified']}, "
             f"変更なし={delta_summary['unchanged']}, 削除検知={delta_summary['deleted']}, "
             f"行差分DB={delta_summary['databases_with_row_changes']}"
@@ -612,8 +619,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     report_dir = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_reports")
     os.makedirs(report_dir, exist_ok=True)
     extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
-    if phase == "final" and delta_skip_ids:
-        skip_file_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_final_skip_ids.json")
+    if use_delta_plan and delta_skip_ids:
+        skip_file_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_skip_ids.json")
         os.makedirs(paths["runs_dir"], exist_ok=True)
         with open(skip_file_path, "w", encoding="utf-8") as sf:
             json.dump({"unchanged_ids": sorted(delta_skip_ids)}, sf, ensure_ascii=False, indent=2)
@@ -852,6 +859,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-old-since",
         action="store_true",
         help="--since が30日以上前（または事前転送より14日以上前）の場合の安全停止を解除する",
+    )
+    p_run.add_argument(
+        "--full",
+        action="store_true",
+        help="phase=pre で既存スナップショットが存在する場合でも、差分スキップせず全件フル転送を実行する",
     )
     p_run.set_defaults(func=cmd_run)
 

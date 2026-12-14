@@ -177,7 +177,16 @@ def select_nodes_for_notion_mark(
         raw_id = getattr(node, "id", "") or ""
         nid = normalize_notion_id(raw_id) or str(raw_id)
         minfo = norm_mmap.get(nid) or (migration_map or {}).get(raw_id)
-        conf_url = str((minfo or {}).get("url") or "")
+        if ntype == "database":
+            w_info = norm_mmap.get(f"{nid}__wrapper") or (migration_map or {}).get(f"{raw_id}__wrapper") or {}
+            conf_url = str(
+                w_info.get("url")
+                or (minfo or {}).get("wrapper_url")
+                or (minfo or {}).get("url")
+                or ""
+            )
+        else:
+            conf_url = str((minfo or {}).get("url") or "")
 
         is_row_or_desc = (ntype == "database_row") or inside_row
         should_mark = (not is_row_or_desc) or (nid in ext_ref_row_ids)
@@ -257,7 +266,7 @@ class NotionMigrationMarker:
                     pass
             raise
 
-    def _build_callout_block(self, confluence_url: str) -> Dict[str, Any]:
+    def _build_mark_rich_text(self, confluence_url: str, trailing_newline: bool = False) -> List[Dict[str, Any]]:
         prefix_text = self.callout_template.split("{confluence_url}")[0] if "{confluence_url}" in self.callout_template else f"{self.callout_template} "
         rich_text: List[Dict[str, Any]] = []
         if prefix_text:
@@ -269,6 +278,12 @@ class NotionMigrationMarker:
                 "link": {"url": confluence_url},
             },
         })
+        if trailing_newline:
+            rich_text.append({"type": "text", "text": {"content": "\n\n"}})
+        return rich_text
+
+    def _build_callout_block(self, confluence_url: str) -> Dict[str, Any]:
+        rich_text = self._build_mark_rich_text(confluence_url, trailing_newline=False)
         return {
             "object": "block",
             "type": "callout",
@@ -312,6 +327,7 @@ class NotionMigrationMarker:
         self._ledger[nid] = {
             "notion_id": nid,
             "page_id": page_uuid,
+            "mark_type": "page_callout",
             "title": title,
             "group_id": group_id,
             "confluence_url": confluence_url,
@@ -323,26 +339,84 @@ class NotionMigrationMarker:
             time.sleep(self.rate_limit_delay)
         return True, block_id
 
+    def mark_database(
+        self,
+        notion_id: str,
+        confluence_url: str,
+        group_id: str = "",
+        title: str = "",
+        dry_run: bool = False,
+    ) -> Tuple[bool, Optional[str]]:
+        """DB本体の説明欄(description)の先頭に移行済み説明を追記する（既存説明文は維持し、ロールバック用に元のdescriptionを保存）。"""
+        nid = normalize_notion_id(notion_id) or str(notion_id)
+        if nid in self._ledger and self._ledger[nid].get("mark_type") == "db_description":
+            return True, "db_description"
+        if dry_run:
+            return True, None
+
+        db_uuid = _format_hyphenated_uuid(nid)
+        url = f"https://api.notion.com/v1/databases/{db_uuid}"
+        r_get = requests.get(url, headers=self._headers, timeout=30)
+        if not r_get.ok:
+            logger.warning(f"Failed to fetch Notion database {db_uuid} ({title}) for description mark: HTTP {r_get.status_code}")
+            return False, None
+
+        cur_desc = (r_get.json() or {}).get("description") or []
+        if not isinstance(cur_desc, list):
+            cur_desc = []
+        prefix_rt = self._build_mark_rich_text(confluence_url, trailing_newline=bool(cur_desc))
+        # PATCH 送信用に最小限の rich_text 要素へ正規化しつつ元の description も保持
+        new_desc = [*prefix_rt, *cur_desc]
+        r_patch = requests.patch(url, headers=self._headers, json={"description": new_desc}, timeout=30)
+        if not r_patch.ok:
+            logger.warning(f"Failed to update Notion database description {db_uuid} ({title}): HTTP {r_patch.status_code} - {r_patch.text[:200]}")
+            return False, None
+
+        self._ledger[nid] = {
+            "notion_id": nid,
+            "page_id": db_uuid,
+            "mark_type": "db_description",
+            "title": title,
+            "group_id": group_id,
+            "confluence_url": confluence_url,
+            "prev_description": cur_desc,
+            "marked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        self._save_ledger()
+        if self.rate_limit_delay > 0:
+            time.sleep(self.rate_limit_delay)
+        return True, "db_description"
+
     def mark_nodes(
         self,
         targets: List[Dict[str, str]],
         group_id: str = "",
         dry_run: bool = False,
     ) -> Dict[str, int]:
-        """対象ノード群へ冪等に先頭コールアウトを追記する。"""
+        """対象ノード群へ冪等に移行済みマーク（通常ページ=先頭コールアウト、DB=説明欄先頭追記）を付与する。"""
         stats = {"total": len(targets), "marked": 0, "skipped": 0, "failed": 0}
         for item in targets:
             nid = normalize_notion_id(item["notion_id"]) or item["notion_id"]
-            if nid in self._ledger and self._ledger[nid].get("callout_block_id"):
+            existing = self._ledger.get(nid) or {}
+            if existing.get("callout_block_id") or existing.get("mark_type") == "db_description":
                 stats["skipped"] += 1
                 continue
-            ok, _ = self.mark_page(
-                notion_id=nid,
-                confluence_url=item["confluence_url"],
-                group_id=group_id,
-                title=item.get("title", ""),
-                dry_run=dry_run,
-            )
+            if item.get("node_type") == "database":
+                ok, _ = self.mark_database(
+                    notion_id=nid,
+                    confluence_url=item["confluence_url"],
+                    group_id=group_id,
+                    title=item.get("title", ""),
+                    dry_run=dry_run,
+                )
+            else:
+                ok, _ = self.mark_page(
+                    notion_id=nid,
+                    confluence_url=item["confluence_url"],
+                    group_id=group_id,
+                    title=item.get("title", ""),
+                    dry_run=dry_run,
+                )
             if ok:
                 stats["marked"] += 1
             else:
@@ -350,11 +424,12 @@ class NotionMigrationMarker:
         return stats
 
     def unmark_group(self, group_id: str, dry_run: bool = True) -> Dict[str, Any]:
-        """指定グループで付与したコールアウトブロックのみを削除し、台帳から除去する（演習ロールバック用）。"""
+        """指定グループで付与したコールアウトブロック／DB説明欄追記のみを取り消し、台帳から除去する。"""
         targets = [
             (nid, info)
             for nid, info in list(self._ledger.items())
-            if info.get("group_id") == group_id and info.get("callout_block_id")
+            if info.get("group_id") == group_id
+            and (info.get("callout_block_id") or info.get("mark_type") == "db_description")
         ]
         summary: Dict[str, Any] = {
             "planned": len(targets),
@@ -364,6 +439,7 @@ class NotionMigrationMarker:
                 {
                     "notion_id": nid,
                     "title": info.get("title", ""),
+                    "mark_type": info.get("mark_type") or "page_callout",
                     "callout_block_id": info.get("callout_block_id", ""),
                 }
                 for nid, info in targets
@@ -373,14 +449,30 @@ class NotionMigrationMarker:
             return summary
 
         for nid, info in targets:
-            bid = str(info["callout_block_id"])
-            res = requests.delete(f"https://api.notion.com/v1/blocks/{bid}", headers=self._headers, timeout=30)
-            if res.ok or res.status_code == 404:
-                self._ledger.pop(nid, None)
-                summary["deleted"] += 1
+            if info.get("mark_type") == "db_description":
+                db_uuid = str(info.get("page_id") or _format_hyphenated_uuid(nid))
+                prev_desc = info.get("prev_description") if isinstance(info.get("prev_description"), list) else []
+                res = requests.patch(
+                    f"https://api.notion.com/v1/databases/{db_uuid}",
+                    headers=self._headers,
+                    json={"description": prev_desc},
+                    timeout=30,
+                )
+                if res.ok or res.status_code == 404:
+                    self._ledger.pop(nid, None)
+                    summary["deleted"] += 1
+                else:
+                    logger.warning(f"Failed to restore Notion database description {db_uuid} ({nid}): HTTP {res.status_code}")
+                    summary["failed"] += 1
             else:
-                logger.warning(f"Failed to delete Notion callout block {bid} (page {nid}): HTTP {res.status_code}")
-                summary["failed"] += 1
+                bid = str(info["callout_block_id"])
+                res = requests.delete(f"https://api.notion.com/v1/blocks/{bid}", headers=self._headers, timeout=30)
+                if res.ok or res.status_code == 404:
+                    self._ledger.pop(nid, None)
+                    summary["deleted"] += 1
+                else:
+                    logger.warning(f"Failed to delete Notion callout block {bid} (page {nid}): HTTP {res.status_code}")
+                    summary["failed"] += 1
             if self.rate_limit_delay > 0:
                 time.sleep(self.rate_limit_delay)
         self._save_ledger()

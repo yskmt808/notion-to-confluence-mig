@@ -503,6 +503,50 @@ class TestNotionMarker(unittest.TestCase):
             {id_normal, id_db_a, id_db_b, id_row_linked, id_row_grandchild_linked},
         )
 
+    def test_database_wrapper_page_url_is_preferred_for_notion_mark(self):
+        id_db = _mk_uuid("2")
+        db_node = _mk_page(id_db, "WrappedDB", node_type="database")
+        mmap = {
+            id_db: {"confluence_id": "db-1", "url": "https://conf/database/db-1", "wrapper_page_id": "wrap-99"},
+            f"{id_db}__wrapper": {"confluence_id": "wrap-99", "url": "https://conf/pages/wrap-99"},
+        }
+        selected = select_nodes_for_notion_mark(db_node, mmap)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["node_type"], "database")
+        self.assertEqual(selected[0]["confluence_url"], "https://conf/pages/wrap-99")
+
+    @patch("src.notion_marker.requests.patch")
+    @patch("src.notion_marker.requests.get")
+    def test_mark_database_description_and_rollback_restore(self, mock_get, mock_patch):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "notion_marked.json")
+            orig_desc = [{"type": "text", "text": {"content": "既存のDB説明"}}]
+            mock_get.return_value = SimpleNamespace(ok=True, status_code=200, json=lambda: {"description": orig_desc})
+            mock_patch.return_value = SimpleNamespace(ok=True, status_code=200, json=lambda: {})
+
+            marker = NotionMigrationMarker("secret_tok", ledger_path, rate_limit_delay=0.0)
+            targets = [{
+                "notion_id": _mk_uuid("d"),
+                "node_type": "database",
+                "title": "課題DB",
+                "confluence_url": "https://conf/pages/wrap-99",
+            }]
+            stats = marker.mark_nodes(targets, group_id="grp1", dry_run=False)
+            self.assertEqual(stats, {"total": 1, "marked": 1, "skipped": 0, "failed": 0})
+            sent_desc = mock_patch.call_args.kwargs["json"]["description"]
+            self.assertEqual(sent_desc[-1]["text"]["content"], "既存のDB説明")
+            self.assertEqual(sent_desc[1]["text"]["link"]["url"], "https://conf/pages/wrap-99")
+
+            # Idempotent second call
+            stats2 = marker.mark_nodes(targets, group_id="grp1", dry_run=False)
+            self.assertEqual(stats2["skipped"], 1)
+
+            # Rollback restores original description
+            mock_patch.reset_mock()
+            u_apply = marker.unmark_group("grp1", dry_run=False)
+            self.assertEqual(u_apply["deleted"], 1)
+            self.assertEqual(mock_patch.call_args.kwargs["json"]["description"], orig_desc)
+
     @patch("src.notion_marker.requests.delete")
     @patch("src.notion_marker.requests.patch")
     def test_mark_nodes_and_unmark_group(self, mock_patch, mock_delete):
@@ -757,6 +801,31 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 skip_data = json.load(sf)
             self.assertIn(n_keep_id, skip_data["unchanged_ids"])
             self.assertNotIn(n_mod_id, skip_data["unchanged_ids"])
+
+            # phase=pre の2回目実行でもスナップショットがあれば差分スキップが有効になり、--full で無効化できること
+            pre_zip = os.path.join(proj_dir, "sources", "pre", "g1_pre.zip")
+            with zipfile.ZipFile(pre_zip, "w") as zf:
+                zf.writestr(
+                    f"Keep {n_keep_id}.html",
+                    f"<html><head><title>Keep</title></head><body><article><h1 class='page-title'>Keep</h1><div class='page-body'><p>same</p></div></article></body></html>",
+                )
+            update_group_fields(proj_dir, "g1", {"pre_source_path": "sources/pre/g1_pre.zip"})
+
+            mock_run.reset_mock()
+            with redirect_stdout(io.StringIO()):
+                rc_pre_delta = project_cli.main([
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre"
+                ])
+            self.assertEqual(rc_pre_delta, 0)
+            self.assertIn("--skip-notion-ids-file", mock_run.call_args.args[0])
+
+            mock_run.reset_mock()
+            with redirect_stdout(io.StringIO()):
+                rc_pre_full = project_cli.main([
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre", "--full"
+                ])
+            self.assertEqual(rc_pre_full, 0)
+            self.assertNotIn("--skip-notion-ids-file", mock_run.call_args.args[0])
 
 
 if __name__ == "__main__":

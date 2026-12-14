@@ -118,6 +118,11 @@ def build_tree_snapshot(
         }
         if minfo.get("wrapper_page_id"):
             entry["wrapper_page_id"] = str(minfo["wrapper_page_id"])
+            w_info = norm_mmap.get(f"{nid}__wrapper") or {}
+            if w_info.get("url"):
+                entry["wrapper_url"] = str(w_info["url"])
+        if minfo.get("wrapper_url") and "wrapper_url" not in entry:
+            entry["wrapper_url"] = str(minfo["wrapper_url"])
         if ntype == "database":
             entry["schema_keys"] = _extract_db_schema_keys(node)
             rows_snap: Dict[str, Dict[str, Any]] = {}

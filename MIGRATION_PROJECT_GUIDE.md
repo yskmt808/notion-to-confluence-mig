@@ -145,7 +145,7 @@ python project.py run fy2026_mig grp_sales --env prod --phase pre
 - `prod/snapshots/grp_sales_pre_snapshot.json` に全ノード・DB行の `content_hash` スナップショットが保存される。
 - `groups.csv` の `phase_status` が `pre_transferred` に更新される。
 
-> **ヒント**: 事前転送を済ませておくことで、本番切替当日の転送対象が「事前転送以降に追加・変更された差分のみ」に絞られ、一般利用者への書き込み禁止時間を最小化できます。
+> **ヒント**: 事前転送を済ませておくことで、本番切替当日の転送対象が「事前転送以降に追加・変更された差分のみ」に絞られ、一般利用者への書き込み禁止時間を最小化できます。また、**`--phase pre` 自体も 2 回目以降の実行では前回のスナップショットとの差分のみを自動転送する** ため、最終切替の前に何度でも事前同期して `final` の差分を小さく保てます（全件を再転送したい場合のみ `--full` を指定します）。
 
 ---
 
@@ -208,11 +208,12 @@ python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --
 このコマンドにより以下が順次実行されます：
 1. 変更のあった DB について、スキーマ変更がなければ Confluence Databases v2 API による **レコード単位の差分更新** を試行（スキーマ変更時等は安全にフォールバック）。
 2. 新規・更新ノードを Confluence へ転送。
-3. 対象 Notion ページの先頭へ **移行済みコールアウト**（Confluence URL リンク付き）を追記。
+3. 対象 Notion ページへ移行済みマーク（Confluence URL リンク付き）を追記。
    - **タイトルは変更しません**。
-   - 通常ページと DB 本体は常に付与。
-   - DB レコードページおよびその子・孫ページは、**DB レコード以外（通常ページまたは別 DB）から参照がある場合のみ** 付与。
-   - 付与した `callout_block_id` は `prod/notion_marked.json` に記録。
+   - 通常ページ：本文先頭に **移行済みコールアウト** を追記。
+   - DB 本体：ブロック挿入ではなく **DB 説明欄（`description`）の先頭** に移行済み説明を追記（既存の DB 説明は保持、Confluence 側にラッパーページがある場合はラッパーページの URL をリンク先に設定）。
+   - DB レコードページおよびその子・孫ページ：DB レコード以外（通常ページまたは別 DB）から参照がある場合のみ、本文先頭にコールアウトを付与。
+   - 付与履歴（`callout_block_id` / 変更前 `prev_description`）は `prod/notion_marked.json` に記録され、ロールバック時に復元可能。
 4. `groups.csv` の `phase_status` が `finalized` に更新される。
 
 #### Step 6: 検収・動作確認
