@@ -2067,26 +2067,13 @@ class HtmlZipExtractor:
             classes = el.get("class", [])
 
             # 1. 見出し
-            if tag == "h1":
+            if tag in ("h1", "h2", "h3", "h4"):
                 b_color = _get_element_block_color(classes, el)
+                h_type = f"heading_{tag[1]}"
                 blocks.append({
                     "id": el_id,
-                    "type": "heading_1",
-                    "heading_1": {"rich_text": self._parse_inline_rich_text(el, ignore_block_color=True), "color": b_color, "is_toggleable": False},
-                })
-            elif tag == "h2":
-                b_color = _get_element_block_color(classes, el)
-                blocks.append({
-                    "id": el_id,
-                    "type": "heading_2",
-                    "heading_2": {"rich_text": self._parse_inline_rich_text(el, ignore_block_color=True), "color": b_color, "is_toggleable": False},
-                })
-            elif tag == "h3":
-                b_color = _get_element_block_color(classes, el)
-                blocks.append({
-                    "id": el_id,
-                    "type": "heading_3",
-                    "heading_3": {"rich_text": self._parse_inline_rich_text(el, ignore_block_color=True), "color": b_color, "is_toggleable": False},
+                    "type": h_type,
+                    h_type: {"rich_text": self._parse_inline_rich_text(el, ignore_block_color=True), "color": b_color, "is_toggleable": False},
                 })
 
             # 2. 段落

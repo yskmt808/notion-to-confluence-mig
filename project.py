@@ -13,12 +13,13 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
@@ -267,6 +268,39 @@ def cmd_triage(args: argparse.Namespace) -> int:
     return int(proc.returncode)
 
 
+def _setup_project_run_logger(log_path: str) -> Tuple[logging.Logger, Callable[[], None]]:
+    """project.py 直接実行フェーズ（--via-api や Notion マーク付与）の進捗・エラーをファイル＋コンソールへ出力する。"""
+    os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+    root_logger = logging.getLogger()
+    prev_handlers = list(root_logger.handlers)
+    prev_level = root_logger.level
+    root_logger.setLevel(logging.INFO)
+    root_logger.handlers = []
+
+    fh = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    fh.setLevel(logging.INFO)
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    root_logger.addHandler(fh)
+
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+    root_logger.addHandler(ch)
+
+    run_logger = logging.getLogger("project.final")
+
+    def _cleanup() -> None:
+        try:
+            fh.flush()
+            fh.close()
+        except Exception:
+            pass
+        root_logger.handlers = prev_handlers
+        root_logger.setLevel(prev_level)
+
+    return run_logger, _cleanup
+
+
 def _resolve_env_space_and_parent(cfg: Dict[str, Any], group: Dict[str, str], env: str) -> Tuple[str, str, str]:
     env_cfg = (cfg.get("environments") or {}).get(env) or {}
     if env == "test":
@@ -313,8 +347,30 @@ def _run_final_via_api(
     subtree_raw = (group.get("subtree_ids") or "").strip()
     root_ids: Set[str] = {normalize_notion_id(s.strip()) for s in subtree_raw.split(",") if s.strip() and normalize_notion_id(s.strip())}
 
+    run_ts = time.strftime("%Y%m%d_%H%M%S")
+    log_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_final_via_api.log")
+    run_log, cleanup_log = _setup_project_run_logger(log_path)
+    try:
+        return _run_final_via_api_inner(args, proj_dir, cfg, group, paths, notion_token, since_iso, root_ids, prev_snapshot, log_path, run_log)
+    finally:
+        cleanup_log()
+
+
+def _run_final_via_api_inner(
+    args: argparse.Namespace,
+    proj_dir: str,
+    cfg: Dict[str, Any],
+    group: Dict[str, str],
+    paths: Dict[str, str],
+    notion_token: str,
+    since_iso: str,
+    root_ids: Set[str],
+    prev_snapshot: Optional[Dict[str, Any]],
+    log_path: str,
+    run_log: logging.Logger,
+) -> int:
     t0 = time.time()
-    print(f"🔎 Notion API で {since_iso} 以降の差分を検索中...")
+    run_log.info(f"[Step 1/4] Notion API 差分スキャン開始 (group={args.group_id}, since={since_iso})")
     api_delta = find_notion_api_updates_since(
         notion_token=notion_token,
         since_iso=since_iso,
@@ -322,11 +378,10 @@ def _run_final_via_api(
         root_ids=root_ids or None,
     )
     ds = api_delta.summary_dict()
-    print(
-        f"📊 API差分サマリ [{args.group_id}] (since={ds['since_iso']}): "
-        f"更新ページ={ds['modified_pages']}, 新規ページ={ds['added_pages']}, "
+    run_log.info(
+        f"[Step 1/4] 差分スキャン完了: 更新ページ={ds['modified_pages']}, 新規ページ={ds['added_pages']}, "
         f"行差分DB={ds['databases_with_row_changes']}, 新規DB(個別対応)={ds['new_databases']} "
-        f"[API呼出: search={ds['search_api_calls']}, db_query={ds['db_query_api_calls']}]"
+        f"(search={ds['search_api_calls']}, db_query={ds['db_query_api_calls']})"
     )
     if api_delta.new_databases:
         print("⚠️ [要個別対応] 事前転送後に新規作成されたデータベースが検出されました（自動作成はスキップします）:")
@@ -391,14 +446,19 @@ def _run_final_via_api(
     row_delta_dbs = sorted(
         set(api_delta.modified_db_row_ids_by_db.keys()) | set(api_delta.added_db_row_ids_by_db.keys())
     )
-    for db_id in row_delta_dbs:
+    if row_delta_dbs:
+        run_log.info(f"[Step 2/4] 既存DB 行差分更新開始: 対象 {len(row_delta_dbs)} DB")
+    for idx, db_id in enumerate(row_delta_dbs, start=1):
         db_conf_id = str((reg_nodes.get(db_id) or {}).get("confluence_id") or "").strip()
         if not db_conf_id:
-            warnings_list.append(f"Database [{db_id}] has row changes but no confluence_id in registry.")
+            w = f"Database [{db_id}] has row changes but no confluence_id in registry."
+            warnings_list.append(w)
+            run_log.warning(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] スキップ: {w}")
             continue
         try:
             db_uuid = f"{db_id[:8]}-{db_id[8:12]}-{db_id[12:16]}-{db_id[16:20]}-{db_id[20:]}" if len(db_id) == 32 else db_id
             db_node = extractor._extract_database(db_uuid)
+            run_log.info(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
             rd = DatabaseRowDelta(
                 db_id=db_id,
                 db_title=db_node.title,
@@ -416,31 +476,67 @@ def _run_final_via_api(
                 prev_snapshot_rows=prev_rows,
             )
             if ok:
-                print(f"   ✅ API DB行差分更新成功 [{db_node.title}]: add={info.get('added', 0)}, update={info.get('updated', 0)}")
+                run_log.info(
+                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新完了 [{db_node.title}]: "
+                    f"add={info.get('added', 0)}, update={info.get('updated', 0)}"
+                )
             else:
                 w = f"DB row delta fallback required [{db_node.title}] ({db_id}): {info.get('reason')}"
                 warnings_list.append(w)
-                print(f"   ⚠️ {w}")
+                run_log.warning(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {w}")
         except Exception as e:
             errors_count += 1
-            warnings_list.append(f"Failed API DB row delta for {db_id}: {e}")
+            err_msg = f"Failed API DB row delta for {db_id}: {e}"
+            warnings_list.append(err_msg)
+            run_log.error(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {err_msg}")
 
     # 2. 更新ページ + 新規ページの転送
     created_conf_by_nid: Dict[str, str] = {}
+    total_pages = len(api_delta.modified_page_ids) + len(api_delta.added_pages)
+    if total_pages:
+        run_log.info(
+            f"[Step 3/4] ページ差分転送開始: 合計 {total_pages} 件 "
+            f"(更新={len(api_delta.modified_page_ids)}, 新規={len(api_delta.added_pages)})"
+        )
+    page_seq = 0
     for nid in api_delta.modified_page_ids:
+        page_seq += 1
+        prev_err_n = len(getattr(telemetry, "errors", []) or [])
+        prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
         try:
             p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
             p_node = extractor.extract_single_page(p_uuid)
+            run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新ページ転送中: [{p_node.title}] ({nid})")
             cid = importer._import_node_recursive(p_node, parent_id=default_parent_id or None, overwrite=True, allow_sub_parallel=False)
             if cid:
                 minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
                 transferred_map[nid] = minfo
                 created_conf_by_nid[nid] = str(cid)
+                run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新完了: [{p_node.title}] ({nid} -> {cid})")
+            else:
+                w = f"Update returned empty confluence_id for [{p_node.title}] ({nid})"
+                warnings_list.append(w)
+                run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] {w}")
         except Exception as e:
             errors_count += 1
-            warnings_list.append(f"Failed API update for page {nid}: {e}")
+            err_msg = f"Failed API update for page {nid}: {e}"
+            warnings_list.append(err_msg)
+            run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] {err_msg}")
+        finally:
+            cur_errs = (getattr(telemetry, "errors", []) or [])[prev_err_n:]
+            cur_warns = (getattr(telemetry, "warnings", []) or [])[prev_warn_n:]
+            for te in cur_errs:
+                errors_count += 1
+                msg = f"[{nid}] {te}"
+                warnings_list.append(msg)
+                run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Error: {msg}")
+            for tw in cur_warns:
+                msg = f"[{nid}] {tw}"
+                warnings_list.append(msg)
+                run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Warning: {msg}")
 
     for added in api_delta.added_pages:
+        page_seq += 1
         nid = added["notion_id"]
         pid = added.get("parent_notion_id") or ""
         target_parent = (
@@ -449,9 +545,12 @@ def _run_final_via_api(
             or default_parent_id
             or None
         )
+        prev_err_n = len(getattr(telemetry, "errors", []) or [])
+        prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
         try:
             p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
             p_node = extractor.extract_single_page(p_uuid)
+            run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 新規ページ作成中: [{p_node.title}] ({nid}, parent={target_parent})")
             cid = importer._import_node_recursive(p_node, parent_id=target_parent, overwrite=True, allow_sub_parallel=False)
             if cid:
                 minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
@@ -464,9 +563,24 @@ def _run_final_via_api(
                     "node_type": str(minfo.get("node_type") or p_node.node_type),
                     "url": str(minfo.get("url") or ""),
                 })
+                run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 新規作成完了: [{p_node.title}] ({nid} -> {cid})")
         except Exception as e:
             errors_count += 1
-            warnings_list.append(f"Failed API create for page {nid} ({added.get('title')}): {e}")
+            err_msg = f"Failed API create for page {nid} ({added.get('title')}): {e}"
+            warnings_list.append(err_msg)
+            run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] {err_msg}")
+        finally:
+            cur_errs = (getattr(telemetry, "errors", []) or [])[prev_err_n:]
+            cur_warns = (getattr(telemetry, "warnings", []) or [])[prev_warn_n:]
+            for te in cur_errs:
+                errors_count += 1
+                msg = f"[{nid}] {te}"
+                warnings_list.append(msg)
+                run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Error: {msg}")
+            for tw in cur_warns:
+                msg = f"[{nid}] {tw}"
+                warnings_list.append(msg)
+                run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Warning: {msg}")
 
     elapsed_sec = time.time() - t0
     manifest_path = save_run_manifest(
@@ -509,6 +623,7 @@ def _run_final_via_api(
                     "title": str(tinfo.get("title") or ""),
                     "confluence_url": str(tinfo.get("url") or ""),
                 })
+        run_log.info(f"[Step 4/4] Notion 移行済みマーク付与開始: 対象 {len(mark_targets)} 件")
         marker = NotionMigrationMarker(
             notion_token=notion_token,
             ledger_path=paths["notion_marked"],
@@ -516,11 +631,14 @@ def _run_final_via_api(
             rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
         )
         stats = marker.mark_nodes(mark_targets, group_id=args.group_id, dry_run=False)
-        print(
-            f"🏷️ Notion 移行済みコールアウト付与完了: "
+        run_log.info(
+            f"[Step 4/4] Notion 移行済みマーク付与完了: "
             f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, 失敗={stats['failed']}"
         )
 
+    run_log.info(
+        f"完了: エラー={errors_count}件, 警告={len(warnings_list)}件, 詳細ログ={log_path}"
+    )
     if args.env == "prod":
         update_group_fields(proj_dir, args.group_id, {"phase_status": "finalized"})
     return 0 if errors_count == 0 else 1
@@ -756,17 +874,23 @@ def cmd_run(args: argparse.Namespace) -> int:
                         if nk not in merged_map and isinstance(v, dict):
                             merged_map[nk] = v
                 targets = select_nodes_for_notion_mark(mark_tree, merged_map)
-                marker = NotionMigrationMarker(
-                    notion_token=notion_token,
-                    ledger_path=paths["notion_marked"],
-                    callout_template=str(nm_cfg.get("callout_template") or ""),
-                    rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
-                )
-                stats = marker.mark_nodes(targets, group_id=args.group_id, dry_run=False)
-                print(
-                    f"🏷️ Notion 移行済みコールアウト付与完了: "
-                    f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, 失敗={stats['failed']}"
-                )
+                mark_log_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_final_mark.log")
+                mark_log, cleanup_mark_log = _setup_project_run_logger(mark_log_path)
+                try:
+                    mark_log.info(f"Notion 移行済みマーク付与開始: 対象 {len(targets)} 件 (ログ: {mark_log_path})")
+                    marker = NotionMigrationMarker(
+                        notion_token=notion_token,
+                        ledger_path=paths["notion_marked"],
+                        callout_template=str(nm_cfg.get("callout_template") or ""),
+                        rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
+                    )
+                    stats = marker.mark_nodes(targets, group_id=args.group_id, dry_run=False)
+                    mark_log.info(
+                        f"🏷️ Notion 移行済みコールアウト付与完了: "
+                        f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, 失敗={stats['failed']}"
+                    )
+                finally:
+                    cleanup_mark_log()
         elif args.no_notion_mark:
             print("ℹ️ --no-notion-mark 指定のため、Notion 側コールアウト付与をスキップしました（Notion更新時刻を変更しません）。")
 

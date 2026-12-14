@@ -418,11 +418,14 @@ class NotionMigrationMarker:
         targets: List[Dict[str, str]],
         group_id: str = "",
         dry_run: bool = False,
+        progress_interval: int = 10,
     ) -> Dict[str, int]:
         """対象ノード群へ冪等に移行済みマーク（通常ページ=先頭コールアウト、DB=説明欄先頭追記）を付与する。"""
-        stats = {"total": len(targets), "marked": 0, "skipped": 0, "failed": 0}
-        for item in targets:
+        total = len(targets)
+        stats = {"total": total, "marked": 0, "skipped": 0, "failed": 0}
+        for idx, item in enumerate(targets, start=1):
             nid = normalize_notion_id(item["notion_id"]) or item["notion_id"]
+            title = item.get("title", "")
             existing = self._ledger.get(nid) or {}
             if existing.get("callout_block_id") or existing.get("mark_type") == "db_description":
                 stats["skipped"] += 1
@@ -432,7 +435,7 @@ class NotionMigrationMarker:
                     notion_id=nid,
                     confluence_url=item["confluence_url"],
                     group_id=group_id,
-                    title=item.get("title", ""),
+                    title=title,
                     dry_run=dry_run,
                 )
             else:
@@ -440,13 +443,19 @@ class NotionMigrationMarker:
                     notion_id=nid,
                     confluence_url=item["confluence_url"],
                     group_id=group_id,
-                    title=item.get("title", ""),
+                    title=title,
                     dry_run=dry_run,
                 )
             if ok:
                 stats["marked"] += 1
             else:
                 stats["failed"] += 1
+                logger.error(f"[NotionMark {idx}/{total}] Failed: [{title}] ({nid})")
+            if progress_interval > 0 and (idx % progress_interval == 0 or idx == total):
+                logger.info(
+                    f"[NotionMark {idx}/{total}] progress: marked={stats['marked']}, "
+                    f"skipped={stats['skipped']}, failed={stats['failed']}"
+                )
         return stats
 
     def unmark_group(self, group_id: str, dry_run: bool = True) -> Dict[str, Any]:

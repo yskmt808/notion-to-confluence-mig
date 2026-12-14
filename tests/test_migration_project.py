@@ -938,6 +938,69 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertEqual(mock_delete.call_count, 2)
         self.assertEqual(mock_delete.call_args_list[1].kwargs["auth"], ("classic_u", "classic_t"))
 
+    def test_heading_4_converts_to_h4_without_unsupported_warning(self):
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        blocks = [
+            {
+                "id": _mk_uuid("h"),
+                "type": "heading_4",
+                "heading_4": {
+                    "rich_text": [{"type": "text", "text": {"content": "小見出し4"}, "plain_text": "小見出し4"}],
+                    "color": "default",
+                },
+            }
+        ]
+        html_out = conv.blocks_to_storage_format(blocks)
+        self.assertIn("<h4>", html_out)
+        self.assertIn("小見出し4", html_out)
+        self.assertNotIn("未対応ブロック", html_out)
+
+    @patch("project.find_notion_api_updates_since")
+    @patch("project.NotionExtractor")
+    @patch("src.importer.ConfluenceImporter")
+    def test_via_api_final_writes_structured_progress_log(self, mock_imp_cls, mock_ext_cls, mock_find_delta):
+        from src.delta_planner import ApiDeltaResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_log", base_dir=tmp, prod_space_key="PROD", prod_parent_id="999")
+            add_group(proj_dir, group_id="g1", group_name="G1", pre_exported_at="2026-12-01T00:00:00Z")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            save_snapshot(paths["snapshot"], {"version": 1, "captured_at": "2026-12-01T01:00:00Z", "nodes": {}})
+
+            mod_id = _mk_uuid("a")
+            mock_find_delta.return_value = ApiDeltaResult(
+                since_iso="2026-12-01T00:00:00.000Z",
+                modified_page_ids=[mod_id],
+            )
+            mock_ext_cls.return_value.extract_single_page.return_value = _mk_page(mod_id, "UpdatedPage")
+            mock_imp_inst = mock_imp_cls.return_value
+            mock_imp_inst._import_node_recursive.return_value = "conf-123"
+            mock_imp_inst.client = MagicMock()
+
+            env_vars = {
+                "NOTION_TOKEN": "tok",
+                "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                "CONFLUENCE_USERNAME": "u",
+                "CONFLUENCE_API_TOKEN": "t",
+            }
+            buf = io.StringIO()
+            with patch.dict(os.environ, env_vars):
+                with redirect_stdout(buf):
+                    rc = project_cli.main([
+                        "--base-dir", tmp, "run", "p_log", "g1", "--env", "prod", "--phase", "final", "--via-api", "--no-notion-mark"
+                    ])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("[Step 1/4]", out)
+            self.assertIn("[Step 3/4] [1/1] 更新ページ転送中: [UpdatedPage]", out)
+            log_files = [fn for fn in os.listdir(paths["runs_dir"]) if fn.endswith("_final_via_api.log")]
+            self.assertEqual(len(log_files), 1)
+            with open(os.path.join(paths["runs_dir"], log_files[0]), "r", encoding="utf-8") as lf:
+                log_txt = lf.read()
+            self.assertIn("更新完了: [UpdatedPage]", log_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1153,7 +1153,7 @@ class NotionToConfluenceConverter:
                         self.referenced_anchors.add(anchor)
                         self.referenced_anchors.add(anchor.replace("-", "").lower())
 
-            if b_type in ("heading_1", "heading_2", "heading_3"):
+            if b_type in ("heading_1", "heading_2", "heading_3", "heading_4"):
                 rich_texts = data_dict.get("rich_text", [])
                 raw_text = "".join(t.get("plain_text", "") for t in rich_texts).strip()
                 clean_text = re.sub(r"<[^>]+>", "", raw_text).strip()
@@ -1305,7 +1305,7 @@ class NotionToConfluenceConverter:
                 else:
                     output.append(inner_html)
 
-            elif b_type in ("heading_1", "heading_2", "heading_3"):
+            elif b_type in ("heading_1", "heading_2", "heading_3", "heading_4"):
                 h_tag = f"h{b_type[-1]}"
                 h_data = b.get(b_type, {})
                 h_color = h_data.get("color", "default")
