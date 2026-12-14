@@ -428,6 +428,81 @@ class TestNotionExtractor(unittest.TestCase):
         self.assertEqual(parsed["Created"], {"type": "created_time", "value": "2026-01-01T00:00:00Z"})
         self.assertEqual(parsed["EmptyUnknown"], {"type": "unknown", "value": ""})
 
+    def test_extract_single_page_preserves_inline_and_linked_db_metadata(self):
+        ext, notion = self._make_extractor()
+        page_id = "page-single"
+        regular_db_id = "reg-db-1"
+        linked_db_id = "lnk-db-1"
+
+        notion.pages.retrieve.return_value = {
+            "id": page_id,
+            "properties": {"title": {"type": "title", "title": _rt("Single Page")}},
+        }
+        notion.comments.list.return_value = {"results": []}
+        notion.blocks.children.list.return_value = {
+            "results": [
+                {"id": regular_db_id, "type": "child_database"},
+                {"id": linked_db_id, "type": "child_database"},
+            ],
+            "has_more": False,
+        }
+
+        def db_retrieve_side_effect(database_id):
+            if database_id == regular_db_id:
+                return {"id": regular_db_id, "title": _rt("Inline Tracker")}
+            raise RuntimeError("Target is a linked database")
+
+        notion.databases.retrieve.side_effect = db_retrieve_side_effect
+
+        meta_resp = MagicMock(ok=True)
+        meta_resp.json.return_value = {"data_sources": [{"id": "ds-2", "name": "Master Board"}]}
+        views_resp = MagicMock(ok=True)
+        views_resp.json.return_value = {"results": [{"id": "v-2"}]}
+        view_detail_resp = MagicMock(ok=True)
+        view_detail_resp.json.return_value = {
+            "name": "Board",
+            "type": "board",
+            "filter": None,
+            "configuration": {},
+        }
+
+        with patch("src.extractor.requests.get", side_effect=[meta_resp, views_resp, view_detail_resp]):
+            node = ext.extract_single_page(page_id)
+
+        self.assertEqual(len(node.children), 0)
+        self.assertEqual(len(node.blocks), 2)
+        self.assertEqual(node.blocks[0].get("database_title"), "Inline Tracker")
+        self.assertFalse(node.blocks[0].get("is_linked_database", False))
+        self.assertTrue(node.blocks[1].get("is_linked_database"))
+        self.assertEqual(node.blocks[1]["data_sources"][0]["name"], "Master Board")
+        self.assertEqual(node.blocks[1]["views"][0]["name"], "Board")
+        notion.request.assert_not_called()
+
+    def test_converter_renders_inline_child_database_as_embed_when_database_node(self):
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        conv.migration_map = {
+            "db111": {
+                "node_type": "database",
+                "title": "Inline DB",
+                "url": "https://example.atlassian.net/wiki/spaces/S/database/999",
+                "views": {"すべてのデータ": "view-all"},
+            },
+            "pg222": {
+                "node_type": "page",
+                "title": "Fallback DB Page",
+                "url": "https://example.atlassian.net/wiki/spaces/S/pages/888",
+            },
+        }
+        html_out = conv.blocks_to_storage_format([
+            {"id": "db111", "type": "child_database", "database_title": "Inline DB"},
+            {"id": "pg222", "type": "child_database", "database_title": "Fallback DB Page"},
+        ])
+        self.assertIn('ac:name="native-embed:database"', html_out)
+        self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/999?savedViewId=view-all", html_out)
+        self.assertIn('<a href="https://example.atlassian.net/wiki/spaces/S/pages/888" data-card-appearance="inline">', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

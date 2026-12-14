@@ -1784,8 +1784,8 @@ def _main_cli():
     parser.add_argument(
         "--metadata-template",
         type=str,
-        default="default",
-        help="ページ最上部に記載するNotion元情報（作成者、作成日時等）のテンプレート文字列またはファイルパス。空文字 \"\" または none を指定すると非表示になります。(変数: {author}, {created_time}, {last_edited_time}, {last_edited_by}, {title}, {url})",
+        default="",
+        help="ページ最上部に記載するNotion元情報（作成者、作成日時等）のテンプレート文字列またはファイルパス。デフォルトは非表示（標準テンプレートを使う場合は default を指定）。(変数: {author}, {created_time}, {last_edited_time}, {last_edited_by}, {title}, {url})",
     )
     parser.add_argument(
         "--show-all-pages",
@@ -2845,12 +2845,10 @@ def _main_cli():
         repair_start = datetime.now(resolved_tz)
         print(f"🔧 [Repair-Only] Step 2をスキップし、ページ内リンクの事後修復を実行中... (開始: {repair_start.strftime('%H:%M:%S')})")
         meta_tpl = args.metadata_template
-        if use_zip and meta_tpl == "default":
-            meta_tpl = ""
-        elif meta_tpl == "default":
+        if meta_tpl == "default":
             from src.converter import DEFAULT_METADATA_TEMPLATE
             meta_tpl = DEFAULT_METADATA_TEMPLATE
-        elif meta_tpl.lower() in ("none", "false", "off", "0", ""):
+        elif not meta_tpl or meta_tpl.lower() in ("none", "false", "off", "0", ""):
             meta_tpl = ""
 
         repair_importer = ConfluenceImporter(
@@ -2959,13 +2957,10 @@ def _main_cli():
         title_prefix=title_prefix or "",
     )
     meta_tpl = args.metadata_template
-    if use_zip and meta_tpl == "default":
-        # HTMLエクスポート移行時はZIP更新日時の補完等は行わず、メタデータヘッダを出力しない
-        meta_tpl = ""
-    elif meta_tpl == "default":
+    if meta_tpl == "default":
         from src.converter import DEFAULT_METADATA_TEMPLATE
         meta_tpl = DEFAULT_METADATA_TEMPLATE
-    elif meta_tpl.lower() in ("none", "false", "off", "0", ""):
+    elif not meta_tpl or meta_tpl.lower() in ("none", "false", "off", "0", ""):
         meta_tpl = ""
 
     importer = ConfluenceImporter(

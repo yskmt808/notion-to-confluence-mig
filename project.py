@@ -422,12 +422,14 @@ def _run_final_via_api_inner(
         cancel_manager=cancel_mgr,
         telemetry=telemetry,
         title_prefix=title_prefix,
+        metadata_template="",
         registry_path=paths["registry"],
         api_url=conf_api_url or None,
         **({"db_put_url": conf_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token and conf_url) else {}),
     )
     extractor = NotionExtractor(notion_token)
     converter = NotionToConfluenceConverter()
+    importer.converter.migration_map = importer.migration_map
 
     reg_data = load_registry_file(paths["registry"]) if os.path.exists(paths["registry"]) else {"version": 1, "nodes": {}}
     reg_nodes = reg_data.get("nodes") or {}
@@ -511,6 +513,16 @@ def _run_final_via_api_inner(
                     reg_data["nodes"] = reg_nodes
                     save_registry_file(paths["registry"], reg_data)
                     transferred_map[db_id] = dict(reg_nodes[db_id])
+                    updated_entry = dict(reg_nodes[db_id])
+                    updated_entry.setdefault("node_type", "database")
+                    for key_cand in (db_id, db_uuid):
+                        importer.migration_map[key_cand] = dict(updated_entry)
+                        if key_cand in importer.external_migration_map:
+                            importer.external_migration_map[key_cand] = {
+                                **importer.external_migration_map[key_cand],
+                                "confluence_id": new_id,
+                                "url": new_url,
+                            }
                     created_nodes.append({
                         "notion_id": db_id,
                         "confluence_id": new_id,

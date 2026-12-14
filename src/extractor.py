@@ -1176,6 +1176,42 @@ class NotionExtractor:
             return "".join(t.get("plain_text", "") for t in title_list)
         return "Untitled Database"
 
+    def _populate_linked_database_block(self, b: Dict[str, Any], db_id: str) -> bool:
+        """2025-09-03 Views API でリンクドDBのリンク先・ビュー定義を取得し、ブロックに付与する。"""
+        try:
+            headers_v2 = {
+                "Authorization": f"Bearer {self.token}",
+                "Notion-Version": "2025-09-03",
+                "Content-Type": "application/json",
+            }
+            db_meta_res = requests.get(f"https://api.notion.com/v1/databases/{db_id}", headers=headers_v2, timeout=15)
+            if db_meta_res.ok:
+                db_meta = db_meta_res.json()
+                data_sources = db_meta.get("data_sources", [])
+                views_info = []
+                v_res = requests.get(f"https://api.notion.com/v1/views?database_id={db_id}", headers=headers_v2, timeout=15)
+                if v_res.ok:
+                    for v in v_res.json().get("results", []):
+                        vid = v["id"]
+                        v_detail = requests.get(f"https://api.notion.com/v1/views/{vid}", headers=headers_v2, timeout=15)
+                        if v_detail.ok:
+                            vd = v_detail.json()
+                            views_info.append({
+                                "name": vd.get("name"),
+                                "type": vd.get("type"),
+                                "filter": vd.get("filter"),
+                                "configuration": vd.get("configuration", {}),
+                            })
+                b["is_linked_database"] = True
+                b["data_sources"] = data_sources
+                b["views"] = views_info
+                src_name = data_sources[0].get("name") if data_sources else "Unknown"
+                logger.info(f"  Extracted linked view pointing to: [{src_name}] (Views: {[v['name'] for v in views_info]})")
+                return True
+        except Exception as le:
+            logger.warning(f"Error inspecting linked view {db_id}: {le}")
+        return False
+
     def _extract_blocks_and_children(
         self,
         block_id: str,
@@ -1211,6 +1247,17 @@ class NotionExtractor:
                 elif b_type == "child_database":
                     db_id = b["id"]
                     if not recursive_children:
+                        # extract_single_page 等の単一ページ抽出でも、通常DBのタイトル補完および
+                        # リンクドDBの Views API 情報取得は行う（行レコードの再帰抽出のみスキップ）
+                        try:
+                            db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
+                            b["database_title"] = self._get_db_title(db_info)
+                        except Exception as e:
+                            if "linked database" in str(e).lower():
+                                logger.info(f"  Detected linked database view (single-page): ({db_id})")
+                                self._populate_linked_database_block(b, db_id)
+                            else:
+                                logger.warning(f"Error retrieving database metadata {db_id}: {e}")
                         blocks.append(b)
                         continue
                     try:
@@ -1225,38 +1272,8 @@ class NotionExtractor:
                         err_str = str(e)
                         if "linked database" in err_str.lower():
                             logger.info(f"  Detected linked database view: ({db_id})")
-                            try:
-                                headers_v2 = {
-                                    "Authorization": f"Bearer {self.token}",
-                                    "Notion-Version": "2025-09-03",
-                                    "Content-Type": "application/json",
-                                }
-                                db_meta_res = requests.get(f"https://api.notion.com/v1/databases/{db_id}", headers=headers_v2, timeout=15)
-                                if db_meta_res.ok:
-                                    db_meta = db_meta_res.json()
-                                    data_sources = db_meta.get("data_sources", [])
-                                    views_info = []
-                                    v_res = requests.get(f"https://api.notion.com/v1/views?database_id={db_id}", headers=headers_v2, timeout=15)
-                                    if v_res.ok:
-                                        for v in v_res.json().get("results", []):
-                                            vid = v["id"]
-                                            v_detail = requests.get(f"https://api.notion.com/v1/views/{vid}", headers=headers_v2, timeout=15)
-                                            if v_detail.ok:
-                                                vd = v_detail.json()
-                                                views_info.append({
-                                                    "name": vd.get("name"),
-                                                    "type": vd.get("type"),
-                                                    "filter": vd.get("filter"),
-                                                    "configuration": vd.get("configuration", {}),
-                                                })
-                                    b["is_linked_database"] = True
-                                    b["data_sources"] = data_sources
-                                    b["views"] = views_info
-                                    src_name = data_sources[0].get("name") if data_sources else "Unknown"
-                                    logger.info(f"  Extracted linked view pointing to: [{src_name}] (Views: {[v['name'] for v in views_info]})")
-                                    blocks.append(b)
-                            except Exception as le:
-                                logger.warning(f"Error inspecting linked view {db_id}: {le}")
+                            if self._populate_linked_database_block(b, db_id):
+                                blocks.append(b)
                         else:
                             logger.warning(f"Error extracting database {db_id}: {e}")
 

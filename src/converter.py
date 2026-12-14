@@ -1725,8 +1725,24 @@ class NotionToConfluenceConverter:
                         if is_consolidated_alias:
                             # 統合元DBの配置箇所は統合先DBの共通ビュー（未設定時はデフォルトビュー）埋め込みへ転換する
                             output.append(self.generate_database_view_embed(db_url, consolidated_view_id))
+                        elif m_entry and m_entry.get("node_type") == "database":
+                            # 通常のインラインDB配置も Confluence Databases の埋め込みビューとして出力（ZIP版と統一）
+                            conf_views = m_entry.get("views") or {}
+                            target_view_id = None
+                            if conf_views:
+                                target_view_id = next(
+                                    (
+                                        vid
+                                        for name, vid in conf_views.items()
+                                        if "すべてのデータ" in name or "default" in name.lower()
+                                    ),
+                                    None,
+                                )
+                                if not target_view_id:
+                                    target_view_id = next(iter(conf_views.values()), None)
+                            output.append(self.generate_database_view_embed(db_url, target_view_id))
                         else:
-                            # Confluence Databases は page ではなく database オブジェクトのため、スマートリンク（URL）として出力
+                            # フォールバックページ等の場合はインラインのスマートリンク（URL）として出力
                             escaped_db_url = html.escape(db_url)
                             output.append(
                                 f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
