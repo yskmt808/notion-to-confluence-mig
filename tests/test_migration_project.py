@@ -23,6 +23,7 @@ from src.extractor import PageNode
 from src.notion_marker import (
     NotionMigrationMarker,
     collect_external_referenced_row_and_descendant_ids,
+    estimate_notion_mark_targets,
     select_nodes_for_notion_mark,
 )
 from src.project_manager import (
@@ -515,6 +516,11 @@ class TestNotionMarker(unittest.TestCase):
         self.assertEqual(selected[0]["node_type"], "database")
         self.assertEqual(selected[0]["confluence_url"], "https://conf/pages/wrap-99")
 
+        est = estimate_notion_mark_targets(db_node, mmap, rate_limit_delay=0.35, api_latency_sec=0.5)
+        self.assertEqual(est["total"], 1)
+        self.assertEqual(est["databases"], 1)
+        self.assertGreater(est["estimated_seconds"], 0.0)
+
     @patch("src.notion_marker.requests.patch")
     @patch("src.notion_marker.requests.get")
     def test_mark_database_description_and_rollback_restore(self, mock_get, mock_patch):
@@ -818,6 +824,19 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 ])
             self.assertEqual(rc_pre_delta, 0)
             self.assertIn("--skip-notion-ids-file", mock_run.call_args.args[0])
+            # pre 完了時にマーク予定件数・推定時間が groups.csv に記録されること
+            save_registry_file(paths["registry"], {
+                "version": 1,
+                "nodes": {n_keep_id: {"confluence_id": "100", "title": "Keep", "node_type": "page", "url": "https://conf/100"}},
+            })
+            buf_est = io.StringIO()
+            with redirect_stdout(buf_est):
+                rc_pre_est = project_cli.main([
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre"
+                ])
+            self.assertEqual(rc_pre_est, 0)
+            self.assertIn("Notion 移行済みマーク付与予定: 合計 1件", buf_est.getvalue())
+            self.assertEqual(get_group(proj_dir, "g1")["estimated_mark_targets"], "1")
 
             mock_run.reset_mock()
             with redirect_stdout(io.StringIO()):

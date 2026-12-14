@@ -35,7 +35,7 @@ from src.delta_planner import (
 )
 from src.extractor import NotionExtractor, extract_subtrees_container, normalize_notion_id
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
-from src.notion_marker import NotionMigrationMarker, select_nodes_for_notion_mark
+from src.notion_marker import NotionMigrationMarker, estimate_notion_mark_targets, select_nodes_for_notion_mark
 from src.project_manager import (
     add_group,
     build_migrate_cli_args,
@@ -668,6 +668,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"📝 実行マニフェストを保存しました: {manifest_path} (新規作成ノード: {len(created_nodes)}件)")
 
     # スナップショット保存 (pre / final)
+    snap_tree = None
     if phase in ("pre", "final"):
         try:
             snap_tree = final_tree if final_tree is not None else _extract_group_tree(proj_dir, group, phase=phase)
@@ -676,6 +677,39 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"📸 スナップショットを保存しました: {paths['snapshot']} ({len(snapshot['nodes'])}ノード)")
         except Exception as e:
             print(f"⚠️ スナップショット保存に失敗しました: {e}")
+
+    # Notion 移行済みマーク付与予定件数・推定時間の算出と出力 (pre完了時)
+    if phase == "pre" and snap_tree is not None:
+        try:
+            merged_for_est = dict(mapping)
+            if os.path.exists(paths["registry"]):
+                reg_all = load_registry_file(paths["registry"]).get("nodes") or {}
+                for k, v in reg_all.items():
+                    nk = normalize_notion_id(k) or str(k)
+                    if nk not in merged_for_est and isinstance(v, dict):
+                        merged_for_est[nk] = v
+            nm_cfg = cfg.get("notion_mark") or {}
+            est = estimate_notion_mark_targets(
+                snap_tree,
+                merged_for_est,
+                rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
+            )
+            est_min = est["estimated_seconds"] / 60.0
+            print(
+                f"🏷️ Notion 移行済みマーク付与予定: 合計 {est['total']}件 "
+                f"(通常ページ={est['pages']}, DB={est['databases']}, 外部参照DB行等={est['external_ref_rows']}) / "
+                f"推定所要時間: 約 {est['estimated_seconds']:.1f} 秒 (約 {est_min:.1f} 分)"
+            )
+            update_group_fields(
+                proj_dir,
+                args.group_id,
+                {
+                    "estimated_mark_targets": str(est["total"]),
+                    "estimated_mark_sec": f"{est['estimated_seconds']:.1f}",
+                },
+            )
+        except Exception as e:
+            print(f"⚠️ 移行済みマーク予定件数の算出に失敗しました: {e}")
 
     # テスト移行結果の自動フィードバック
     if args.env == "test":

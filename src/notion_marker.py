@@ -209,6 +209,32 @@ def select_nodes_for_notion_mark(
     return selected
 
 
+def estimate_notion_mark_targets(
+    root_node: Any,
+    migration_map: Dict[str, Dict[str, Any]],
+    rate_limit_delay: float = 0.35,
+    api_latency_sec: float = 0.5,
+) -> Dict[str, Any]:
+    """
+    pre/test 完了時点で、final 時に Notion 側へ移行済みマークを付与する予定件数と推定所要時間を算出する。
+    Notion API への通信は一切行わない。
+    """
+    targets = select_nodes_for_notion_mark(root_node, migration_map)
+    pages = sum(1 for t in targets if t.get("node_type") == "page")
+    databases = sum(1 for t in targets if t.get("node_type") == "database")
+    rows = sum(1 for t in targets if t.get("node_type") == "database_row")
+    per_item_sec = max(0.0, float(rate_limit_delay)) + max(0.0, float(api_latency_sec))
+    # DB は GET + PATCH の2リクエストを想定
+    est_sec = (pages + rows) * per_item_sec + databases * (per_item_sec * 1.5)
+    return {
+        "total": len(targets),
+        "pages": pages,
+        "databases": databases,
+        "external_ref_rows": rows,
+        "estimated_seconds": round(est_sec, 1),
+    }
+
+
 class NotionMigrationMarker:
     """Notion ページ先頭へ移行済みコールアウトを追記・ロールバック削除するクライアント。"""
 

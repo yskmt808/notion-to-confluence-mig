@@ -47,6 +47,8 @@ GROUPS_CSV_FIELDNAMES = [
     "last_test_errors",
     "last_test_warnings",
     "last_test_413_dbs",
+    "estimated_mark_targets",
+    "estimated_mark_sec",
     "notes",
 ]
 
@@ -591,11 +593,11 @@ def format_project_status_table(project_dir: str) -> str:
         f"   テスト先スペース: {(cfg.get('environments', {}).get('test', {}) or {}).get('confluence_space_key') or '(未設定)'} | "
         f"本番先スペース: {(cfg.get('environments', {}).get('prod', {}) or {}).get('confluence_space_key') or '(未設定)'}",
         "",
-        "| group_id | グループ名 | 予定日 | 本番先 (Space/Parent) | テスト先 (Space/Parent) | 状態 | 最終テスト | 所要時間(s) | ノード | エラー | 警告 | 413縮小DB |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+        "| group_id | グループ名 | 予定日 | 本番先 (Space/Parent) | テスト先 (Space/Parent) | 状態 | マーク予定 | 最終テスト | 所要時間(s) | ノード | エラー | 警告 | 413縮小DB |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
     ]
     if not rows:
-        lines.append("| (未登録) | - | - | - | - | - | - | - | - | - | - | - |")
+        lines.append("| (未登録) | - | - | - | - | - | - | - | - | - | - | - | - |")
     else:
         test_env = (cfg.get("environments") or {}).get("test") or {}
         prod_env = (cfg.get("environments") or {}).get("prod") or {}
@@ -604,9 +606,12 @@ def format_project_status_table(project_dir: str) -> str:
             prod_pid = r.get("confluence_parent_id") or prod_env.get("confluence_parent_id") or "-"
             test_sp = r.get("test_confluence_space_key") or test_env.get("confluence_space_key") or "-"
             test_pid = r.get("test_confluence_parent_id") or test_env.get("confluence_parent_id") or "-"
+            est_cnt = r.get("estimated_mark_targets") or ""
+            est_sec = r.get("estimated_mark_sec") or ""
+            est_disp = f"{est_cnt}件(約{est_sec}s)" if est_cnt else "-"
             lines.append(
                 f"| {r['group_id']} | {r['group_name']} | {r['planned_date'] or '-'} | "
-                f"{prod_sp}/{prod_pid} | {test_sp}/{test_pid} | {r['phase_status'] or '-'} | "
+                f"{prod_sp}/{prod_pid} | {test_sp}/{test_pid} | {r['phase_status'] or '-'} | {est_disp} | "
                 f"{r['last_test_at'] or '-'} | {r['last_test_elapsed_sec'] or '-'} | {r['last_test_nodes'] or '-'} | "
                 f"{r['last_test_errors'] or '-'} | {r['last_test_warnings'] or '-'} | {r['last_test_413_dbs'] or '-'} |"
             )
