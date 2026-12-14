@@ -26,8 +26,9 @@ SNAPSHOT_VERSION = 1
 
 
 def _strip_ephemeral_for_hash(obj: Any) -> Any:
-    """ハッシュ計算用に一時バイナリ・ランタイム専用キーを除外した正規化構造を返す。"""
+    """ハッシュ計算用に一時バイナリ・ランタイム専用キー・添付ファイル欠損メタデータを除外した正規化構造を返す。"""
     if isinstance(obj, dict):
+        btype = obj.get("type")
         out: Dict[str, Any] = {}
         for k in sorted(obj.keys()):
             ks = str(k)
@@ -35,10 +36,34 @@ def _strip_ephemeral_for_hash(obj: Any) -> Any:
                 "_attachment_bytes",
                 "_local_bytes",
                 "_attachment_zip_path",
+                "_attachment_zip_entry",
                 "_attachment_uploaded",
+                "_attachment_missing_in_zip",
+                "_missing_attachment_src",
+                "_missing_attachment_warning",
             ):
                 continue
-            out[ks] = _strip_ephemeral_for_hash(obj[k])
+            val = obj[k]
+            # 添付ファイルなしZIPでは file/pdf/image 等が type="external" かつ未解決URLになるため、
+            # ローカル添付パスは _attachment_filename（またはデコード済みbasename）で正規化する
+            if ks == btype and isinstance(val, dict) and btype in ("image", "file", "pdf", "video", "audio"):
+                media_url = ""
+                if isinstance(val.get("file"), dict) and val["file"].get("url"):
+                    media_url = str(val["file"]["url"])
+                elif isinstance(val.get("external"), dict) and val["external"].get("url"):
+                    media_url = str(val["external"]["url"])
+                if media_url and not media_url.startswith(("http://", "https://", "data:")):
+                    import unicodedata
+                    import urllib.parse
+                    att_fn = str(obj.get("_attachment_filename") or "").strip()
+                    norm_name = att_fn or os.path.basename(urllib.parse.unquote(media_url.split("?")[0].split("#")[0]))
+                    media_url = unicodedata.normalize("NFC", norm_name)
+                out[ks] = {
+                    "caption": _strip_ephemeral_for_hash(val.get("caption") or []),
+                    "url": media_url,
+                }
+                continue
+            out[ks] = _strip_ephemeral_for_hash(val)
         return out
     if isinstance(obj, (list, tuple)):
         return [_strip_ephemeral_for_hash(x) for x in obj]
@@ -458,6 +483,99 @@ def apply_database_row_level_delta(
     return True, {"added": added_cnt, "updated": updated_cnt, "deleted": deleted_cnt}
 
 
+def recreate_database_for_delta(
+    client: Any,
+    converter: Any,
+    db_node: Any,
+    old_db_conf_id: str,
+    space_key: str,
+    parent_id: Optional[str] = None,
+    title_prefix: str = "",
+    child_link_map: Optional[Dict[str, str]] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """
+    案Aフォールバック: PUT /api/v2/databases/{id} で行追加等が反映されない場合、
+    旧DBを削除して最新全行のCSVでDBを再作成し、親ページの埋め込みDBリンクがあれば新IDへ張り替える。
+    """
+    old_meta = client.get_database_by_id(old_db_conf_id) if hasattr(client, "get_database_by_id") else None
+    eff_parent_id = (
+        str((old_meta or {}).get("parentId") or "").strip()
+        or str(parent_id or "").strip()
+        or None
+    )
+    eff_title = str((old_meta or {}).get("title") or "").strip() or (
+        f"{title_prefix}{db_node.title}" if title_prefix and not str(db_node.title).startswith(title_prefix) else db_node.title
+    )
+
+    eff_use_text_title = True
+    eff_add_hidden_link_col = False
+    if hasattr(client, "get_database_fields"):
+        try:
+            remote_fields = client.get_database_fields(old_db_conf_id)
+            if isinstance(remote_fields, list) and remote_fields and isinstance(remote_fields[0], dict):
+                field_names = {str(f.get("name") or "").strip() for f in remote_fields}
+                eff_add_hidden_link_col = "_詳細" in field_names
+                first_type = str(remote_fields[0].get("type") or "").strip().lower()
+                eff_use_text_title = (first_type != "confluence-page-link")
+        except Exception:
+            pass
+
+    space_id = client.get_space_id(space_key)
+    if not space_id:
+        return False, {"reason": f"space_id_not_found:{space_key}"}
+
+    csv_body = converter.generate_database_csv(
+        db_node,
+        child_link_map or {},
+        use_text_title=eff_use_text_title,
+        add_hidden_link_col=eff_add_hidden_link_col,
+    )
+
+    if not client.delete_database(old_db_conf_id):
+        return False, {"reason": f"delete_old_database_failed:{old_db_conf_id}"}
+
+    created = client.create_database(
+        space_id=space_id,
+        title=eff_title,
+        parent_id=eff_parent_id,
+        csv_body=csv_body,
+    )
+    new_db_id = str((created or {}).get("id") or "").strip()
+    if not new_db_id:
+        return False, {"reason": "create_database_returned_empty_id"}
+
+    webui = ((created or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/database/{new_db_id}"
+    web_base = getattr(client, "web_url", None) or getattr(client, "base_url", "")
+    new_url = f"{str(web_base).rstrip('/')}{webui}"
+
+    # 親ページ（ラッパーページ等）に旧DB IDの埋め込みリンクが含まれていれば新DB IDへ張り替え
+    if eff_parent_id and hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+        try:
+            p_obj = client.get_page_by_id(eff_parent_id, expand="body.storage,version,title")
+            p_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+            if old_db_conf_id in p_body:
+                new_body = p_body.replace(old_db_conf_id, new_db_id)
+                cur_v = ((p_obj or {}).get("version") or {}).get("number") or 1
+                p_title = str((p_obj or {}).get("title") or "")
+                client.update_page(
+                    page_id=eff_parent_id,
+                    space_key=space_key,
+                    title=p_title,
+                    body=new_body,
+                    current_version=cur_v,
+                )
+        except Exception as e:
+            logger.warning(f"Failed to update parent page {eff_parent_id} embedded DB ref {old_db_conf_id} -> {new_db_id}: {e}")
+
+    return True, {
+        "old_db_id": old_db_conf_id,
+        "new_db_id": new_db_id,
+        "new_url": new_url,
+        "title": eff_title,
+        "rows": len(getattr(db_node, "children", None) or []),
+    }
+
+
 def _hyphen_uuid(nid: str) -> str:
     clean = normalize_notion_id(nid)
     if len(clean) == 32:
@@ -790,3 +908,80 @@ def find_notion_api_updates_since(
     result.modified_db_row_ids_by_db = {k: sorted(v) for k, v in mod_rows.items() if v}
     result.added_db_row_ids_by_db = {k: sorted(v) for k, v in add_rows.items() if v}
     return result
+
+
+def hydrate_missing_attachments_via_api(
+    root_node: Any,
+    notion_token: str,
+    skip_notion_ids: Optional[Set[str]] = None,
+    notion_version: str = "2022-06-28",
+) -> Dict[str, int]:
+    """
+    添付ファイルなしZIP（ファイル・画像を除外エクスポート）で _attachment_missing_in_zip=True となったブロックのうち、
+    skip_notion_ids に含まれない（＝実際に今回移行・更新される）ノードの添付バイナリのみを Notion API から補完取得する。
+    """
+    stats = {"checked_blocks": 0, "hydrated": 0, "failed": 0}
+    if not root_node or not notion_token:
+        return stats
+
+    norm_skip = {normalize_notion_id(x) for x in (skip_notion_ids or ()) if x and normalize_notion_id(x)}
+    headers = {
+        "Authorization": f"Bearer {notion_token}",
+        "Notion-Version": notion_version,
+    }
+
+    def _hydrate_blocks(blocks: List[Dict[str, Any]]) -> None:
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            if b.get("_attachment_missing_in_zip") and b.get("id"):
+                stats["checked_blocks"] += 1
+                bid = _hyphen_uuid(str(b["id"]))
+                btype = str(b.get("type") or "")
+                try:
+                    r_blk = requests.get(f"https://api.notion.com/v1/blocks/{bid}", headers=headers, timeout=20)
+                    if not r_blk.ok:
+                        stats["failed"] += 1
+                        continue
+                    blk_json = r_blk.json() or {}
+                    api_type = str(blk_json.get("type") or btype)
+                    media_obj = blk_json.get(api_type) if isinstance(blk_json.get(api_type), dict) else {}
+                    s3_url = ""
+                    if isinstance(media_obj.get("file"), dict):
+                        s3_url = str(media_obj["file"].get("url") or "")
+                    elif isinstance(media_obj.get("external"), dict):
+                        s3_url = str(media_obj["external"].get("url") or "")
+                    if not s3_url:
+                        stats["failed"] += 1
+                        continue
+                    r_bin = requests.get(s3_url, timeout=60)
+                    if not r_bin.ok:
+                        stats["failed"] += 1
+                        continue
+                    b["_attachment_bytes"] = r_bin.content
+                    b["_attachment_missing_in_zip"] = False
+                    b.pop("_missing_attachment_warning", None)
+                    fn = str(b.get("_attachment_filename") or os.path.basename(s3_url.split("?")[0]) or "attachment")
+                    if btype in ("image", "file", "pdf", "video", "audio") and isinstance(b.get(btype), dict):
+                        b[btype]["type"] = "file"
+                        b[btype]["file"] = {"url": fn}
+                    stats["hydrated"] += 1
+                except Exception as e:
+                    logger.warning(f"Failed to hydrate attachment block {bid} via Notion API: {e}")
+                    stats["failed"] += 1
+            if isinstance(b.get("children_blocks"), list) and b["children_blocks"]:
+                _hydrate_blocks(b["children_blocks"])
+
+    def _walk(node: Any) -> None:
+        if node is None:
+            return
+        if not getattr(node, "_is_virtual_container", False):
+            nid = normalize_notion_id(getattr(node, "id", "") or "")
+            if not norm_skip or nid not in norm_skip:
+                if getattr(node, "blocks", None):
+                    _hydrate_blocks(node.blocks)
+        for c in (getattr(node, "children", None) or []):
+            _walk(c)
+
+    _walk(root_node)
+    return stats

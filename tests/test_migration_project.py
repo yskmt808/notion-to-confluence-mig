@@ -15,7 +15,9 @@ from src.delta_planner import (
     compute_node_content_hash,
     compute_tree_delta,
     find_notion_api_updates_since,
+    hydrate_missing_attachments_via_api,
     load_snapshot,
+    recreate_database_for_delta,
     save_snapshot,
     validate_since_timestamp,
 )
@@ -124,7 +126,7 @@ class TestProjectManager(unittest.TestCase):
             add_group(pdir, "g_zip", source_type="zip", pre_source_path="sources/pre/g.zip", subtree_ids="bbbb")
             open(os.path.join(pdir, "triage", "g_dir_db_triage.csv"), "w").close()
 
-            used_flags = {"--debug-report-dir", "--skip-notion-ids-file"}
+            used_flags = {"--debug-report-dir", "--skip-notion-ids-file", "--hydrate-missing-attachments-via-api"}
             for gid in ("g_dir", "g_zip"):
                 for kwargs in (dict(env="test", phase="pre", triage_only=True), dict(env="prod", phase="final", dry_run=True)):
                     for token in build_migrate_cli_args(pdir, gid, **kwargs):
@@ -1052,6 +1054,100 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertIn("put_rows_not_reflected", info["reason"])
         # _詳細 フィールドが無いため add_hidden_link_col=False で呼ばれていること
         self.assertFalse(converter.generate_database_csv.call_args.kwargs["add_hidden_link_col"])
+
+    def test_without_attachments_zip_matches_full_zip_snapshot(self):
+        root_dir = os.path.dirname(os.path.dirname(__file__))
+        full_zip = os.path.join(root_dir, "error_pattern_ExportBlock.zip")
+        noatt_zip = os.path.join(root_dir, "error_pattern_ExportBlock_without_attachments.zip")
+        if not (os.path.exists(full_zip) and os.path.exists(noatt_zip)):
+            self.skipTest("Sample export ZIPs not present")
+        from src.html_extractor import HtmlZipExtractor
+
+        snap_full = build_tree_snapshot(HtmlZipExtractor(full_zip).extract_tree(), group_id="full")
+        plan = compute_tree_delta(HtmlZipExtractor(noatt_zip).extract_tree(), snap_full)
+        self.assertEqual(plan.summary_dict(), {
+            "added": 0,
+            "modified": 0,
+            "unchanged": 13,
+            "deleted": 0,
+            "databases_with_row_changes": 0,
+        })
+
+    @patch("src.delta_planner.requests.get")
+    def test_hydrate_missing_attachments_via_api_skips_unchanged(self, mock_get):
+        blk_skip = {
+            "id": _mk_uuid("b"),
+            "type": "image",
+            "image": {"type": "external", "external": {"url": "img.png"}, "caption": []},
+            "_attachment_missing_in_zip": True,
+            "_attachment_filename": "img.png",
+        }
+        blk_need = {
+            "id": _mk_uuid("c"),
+            "type": "image",
+            "image": {"type": "external", "external": {"url": "new.png"}, "caption": []},
+            "_attachment_missing_in_zip": True,
+            "_attachment_filename": "new.png",
+        }
+        p_skip = _mk_page(_mk_uuid("1"), "Skip", blocks=[blk_skip])
+        p_need = _mk_page(_mk_uuid("2"), "Need", blocks=[blk_need])
+        root = _mk_page(_mk_uuid("0"), "Root", children=[p_skip, p_need])
+
+        mock_get.side_effect = [
+            SimpleNamespace(ok=True, status_code=200, json=lambda: {"type": "image", "image": {"type": "file", "file": {"url": "https://s3.example/new.png"}}}),
+            SimpleNamespace(ok=True, status_code=200, content=b"PNGDATA"),
+        ]
+        stats = hydrate_missing_attachments_via_api(root, "tok", skip_notion_ids={_mk_uuid("0"), _mk_uuid("1")})
+        self.assertEqual(stats, {"checked_blocks": 1, "hydrated": 1, "failed": 0})
+        self.assertEqual(blk_need["_attachment_bytes"], b"PNGDATA")
+        self.assertFalse(blk_need["_attachment_missing_in_zip"])
+        self.assertTrue(blk_skip["_attachment_missing_in_zip"])
+
+    def test_recreate_database_for_delta_updates_parent_embed_ref(self):
+        r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1])
+        client = MagicMock()
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.get_database_by_id.return_value = {"id": "old-db-1", "parentId": "wrap-1", "title": "Tasks"}
+        client.get_database_fields.return_value = [{"name": "Title", "type": "text"}]
+        client.get_space_id.return_value = "sp-1"
+        client.delete_database.return_value = True
+        client.create_database.return_value = {"id": "new-db-2", "_links": {"webui": "/spaces/SP/database/new-db-2"}}
+        client.get_page_by_id.return_value = {
+            "id": "wrap-1",
+            "title": "Tasks",
+            "version": {"number": 3},
+            "body": {"storage": {"value": "<p>embed old-db-1 here</p>"}},
+        }
+        converter = MagicMock()
+        converter.generate_database_csv.return_value = "<data>\nTitle\nRow1\n</data>"
+
+        ok, info = recreate_database_for_delta(client, converter, db_node, "old-db-1", "SP")
+        self.assertTrue(ok)
+        self.assertEqual(info["new_db_id"], "new-db-2")
+        client.delete_database.assert_called_once_with("old-db-1")
+        client.update_page.assert_called_once()
+        self.assertIn("new-db-2", client.update_page.call_args.kwargs["body"])
+
+    def test_html_extractor_parses_notion_border_bottom_underline(self):
+        import zipfile
+        from src.html_extractor import HtmlZipExtractor
+        from src.converter import NotionToConfluenceConverter
+
+        nid = _mk_uuid("u")
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = os.path.join(tmp, "ul.zip")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr(
+                    f"UL {nid}.html",
+                    '<html><head><title>UL</title></head><body><article>'
+                    '<h1 class="page-title">UL</h1><div class="page-body">'
+                    '<p><span style="border-bottom:0.05em solid">下線テスト</span></p>'
+                    '</div></article></body></html>',
+                )
+            tree = HtmlZipExtractor(zp).extract_tree()
+            xhtml = NotionToConfluenceConverter().blocks_to_storage_format(tree.blocks)
+            self.assertIn("<u>下線テスト</u>", xhtml)
 
 
 if __name__ == "__main__":

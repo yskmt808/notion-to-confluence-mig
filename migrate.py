@@ -1878,6 +1878,11 @@ def _main_cli():
         help="最終差分移行等でスキップする未変更 Notion ID 一覧ファイル (JSON配列または改行区切り) のパス",
     )
     parser.add_argument(
+        "--hydrate-missing-attachments-via-api",
+        action="store_true",
+        help="添付ファイルなしZIPで不足している画像・添付バイナリを、移行対象ページのみ Notion API から補完取得する",
+    )
+    parser.add_argument(
         "--step1-cache",
         type=str,
         default=None,
@@ -2661,6 +2666,20 @@ def _main_cli():
             if isinstance(v, dict) and v.get("confluence_id"):
                 skip_notion_id_map[_norm_nid_skip(k)] = str(v["confluence_id"])
         print(f"⏭️ 未移行ノードのみ移行モード (--only-unmigrated): レジストリ上の既存 {len(skip_notion_id_map)} ノードをスキップします")
+
+    if getattr(args, "hydrate_missing_attachments_via_api", False) and not args.dry_run:
+        ntok = (getattr(args, "notion_token", None) or os.getenv("NOTION_TOKEN", "") or "").strip()
+        if ntok:
+            from src.delta_planner import hydrate_missing_attachments_via_api
+            eff_skip = set(skip_notion_ids_explicit)
+            if getattr(args, "only_unmigrated", False):
+                eff_skip.update(skip_notion_id_map.keys())
+            h_stats = hydrate_missing_attachments_via_api(tree, ntok, skip_notion_ids=(eff_skip or None))
+            if h_stats["checked_blocks"] > 0:
+                print(
+                    f"📎 Notion API 添付ファイル補完: 対象={h_stats['checked_blocks']}件, "
+                    f"取得成功={h_stats['hydrated']}件, 失敗={h_stats['failed']}件"
+                )
 
     print_tree_summary(
         tree,

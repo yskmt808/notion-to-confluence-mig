@@ -3342,6 +3342,9 @@ class HtmlZipExtractor:
                     hl_color = _extract_highlight_color(child)
                     if hl_color and (hl_color != "default" or "color" not in new_marks):
                         new_marks["color"] = hl_color
+                    style_val = (child.get("style") or "").lower().replace(" ", "")
+                    if "border-bottom:" in style_val or "text-decoration:underline" in style_val:
+                        new_marks["underline"] = True
 
                     walk(child, new_marks)
 

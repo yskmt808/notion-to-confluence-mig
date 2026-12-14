@@ -31,6 +31,7 @@ from src.delta_planner import (
     compute_tree_delta,
     find_notion_api_updates_since,
     load_snapshot,
+    recreate_database_for_delta,
     save_snapshot,
     validate_since_timestamp,
 )
@@ -52,7 +53,7 @@ from src.project_manager import (
     update_group_fields,
 )
 from src.project_rollback import rollback_group
-from src.registry import load_registry_file
+from src.registry import load_registry_file, save_registry_file
 
 load_dotenv()
 
@@ -481,9 +482,50 @@ def _run_final_via_api_inner(
                     f"add={info.get('added', 0)}, update={info.get('updated', 0)}"
                 )
             else:
-                w = f"DB row delta fallback required [{db_node.title}] ({db_id}): {info.get('reason')}"
-                warnings_list.append(w)
-                run_log.warning(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {w}")
+                run_log.warning(
+                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分PUT未反映のため案A(再作成)を実行します "
+                    f"[{db_node.title}] ({db_id}): {info.get('reason')}"
+                )
+                rec_ok, rec_info = recreate_database_for_delta(
+                    client=importer.client,
+                    converter=converter,
+                    db_node=db_node,
+                    old_db_conf_id=db_conf_id,
+                    space_key=space_key,
+                    parent_id=default_parent_id or None,
+                    title_prefix=title_prefix,
+                )
+                if rec_ok:
+                    new_id = rec_info["new_db_id"]
+                    new_url = rec_info["new_url"]
+                    if db_id in reg_nodes and isinstance(reg_nodes[db_id], dict):
+                        reg_nodes[db_id]["confluence_id"] = new_id
+                        reg_nodes[db_id]["url"] = new_url
+                    else:
+                        reg_nodes[db_id] = {
+                            "confluence_id": new_id,
+                            "title": rec_info.get("title") or db_node.title,
+                            "node_type": "database",
+                            "url": new_url,
+                        }
+                    reg_data["nodes"] = reg_nodes
+                    save_registry_file(paths["registry"], reg_data)
+                    transferred_map[db_id] = dict(reg_nodes[db_id])
+                    created_nodes.append({
+                        "notion_id": db_id,
+                        "confluence_id": new_id,
+                        "title": str(rec_info.get("title") or db_node.title),
+                        "node_type": "database",
+                        "url": new_url,
+                    })
+                    run_log.info(
+                        f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB再作成完了 [{db_node.title}]: "
+                        f"{db_conf_id} -> {new_id} ({rec_info.get('rows', 0)}行)"
+                    )
+                else:
+                    w = f"DB recreate fallback failed [{db_node.title}] ({db_id}): {rec_info.get('reason')}"
+                    warnings_list.append(w)
+                    run_log.error(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {w}")
         except Exception as e:
             errors_count += 1
             err_msg = f"Failed API DB row delta for {db_id}: {e}"
@@ -746,6 +788,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         with open(skip_file_path, "w", encoding="utf-8") as sf:
             json.dump({"unchanged_ids": sorted(delta_skip_ids)}, sf, ensure_ascii=False, indent=2)
         extra_with_report.extend(["--skip-notion-ids-file", skip_file_path])
+    if use_delta_plan and os.getenv("NOTION_TOKEN", "").strip():
+        extra_with_report.append("--hydrate-missing-attachments-via-api")
 
     cli_args = build_migrate_cli_args(
         project_dir=proj_dir,
