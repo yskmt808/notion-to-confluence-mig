@@ -457,7 +457,7 @@ def _run_final_via_api_inner(
             continue
         try:
             db_uuid = f"{db_id[:8]}-{db_id[8:12]}-{db_id[12:16]}-{db_id[16:20]}-{db_id[20:]}" if len(db_id) == 32 else db_id
-            db_node = extractor._extract_database(db_uuid)
+            db_node = extractor.extract_database_rows_for_delta(db_uuid)
             run_log.info(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
             rd = DatabaseRowDelta(
                 db_id=db_id,

@@ -1364,6 +1364,51 @@ class NotionExtractor:
         logger.info(f"  Extracted database [{title}] with {len(db_node.children)} rows.")
         return db_node
 
+    def extract_database_rows_for_delta(self, db_id: str) -> PageNode:
+        """
+        DB差分更新用に、データベースのスキーマと全行プロパティのみを高速抽出する。
+        各行の本文ブロック (/v1/blocks/{row_id}/children) は一切取得しないため、API呼び出し数を大幅に削減する。
+        """
+        db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
+        title = self._get_db_title(db_info)
+        schema = db_info.get("properties", {})
+
+        db_node = PageNode(
+            id=db_id,
+            title=title,
+            node_type="database",
+            url=db_info.get("url"),
+            properties={"schema": schema},
+            last_edited_time=db_info.get("last_edited_time"),
+        )
+
+        cursor = None
+        while True:
+            query_kwargs: Dict[str, Any] = {"page_size": 100}
+            if cursor:
+                query_kwargs["start_cursor"] = cursor
+            res = _retry_notion_call(lambda: self.notion.request(path=f"databases/{db_id}/query", method="POST", body=query_kwargs))
+            for row in res.get("results", []):
+                row_id = row["id"]
+                row_title = self._get_page_title(row)
+                row_props = self._parse_row_properties(row.get("properties", {}))
+                db_node.children.append(
+                    PageNode(
+                        id=row_id,
+                        title=row_title,
+                        node_type="database_row",
+                        url=row.get("url"),
+                        properties=row_props,
+                        last_edited_time=row.get("last_edited_time"),
+                    )
+                )
+            if not res.get("has_more"):
+                break
+            cursor = res.get("next_cursor")
+
+        logger.info(f"  Extracted database [{title}] metadata/rows for delta ({len(db_node.children)} rows, 0 row-block calls).")
+        return db_node
+
     def _parse_row_properties(self, props: Dict[str, Any]) -> Dict[str, Any]:
         """Notionレコードのプロパティを型情報や色情報を含めた辞書形式に整理する。"""
         parsed = {}

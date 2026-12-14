@@ -1001,6 +1001,58 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 log_txt = lf.read()
             self.assertIn("更新完了: [UpdatedPage]", log_txt)
 
+    def test_extract_database_rows_for_delta_makes_zero_block_calls(self):
+        from src.extractor import NotionExtractor
+
+        ext = NotionExtractor("tok")
+        ext.notion = MagicMock()
+        ext.notion.databases.retrieve.return_value = {
+            "id": _mk_uuid("d"),
+            "title": [{"plain_text": "DeltaDB"}],
+            "properties": {"Name": {"type": "title"}},
+        }
+        ext.notion.request.return_value = {
+            "results": [
+                {
+                    "id": _mk_uuid(str(i)),
+                    "properties": {"Name": {"type": "title", "title": [{"plain_text": f"Row{i}"}]}},
+                }
+                for i in range(1, 5)
+            ],
+            "has_more": False,
+        }
+        db_node = ext.extract_database_rows_for_delta(_mk_uuid("d"))
+        self.assertEqual(len(db_node.children), 4)
+        ext.notion.blocks.children.list.assert_not_called()
+
+    @patch("src.delta_planner.requests.put")
+    @patch("src.delta_planner.requests.get")
+    def test_apply_database_row_level_delta_detects_silent_unreflected_add(self, mock_get, mock_put):
+        from src.delta_planner import DatabaseRowDelta
+
+        r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
+        r2 = _mk_page(_mk_uuid("2"), "Row2", node_type="database_row")
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1, r2])
+
+        client = MagicMock()
+        client._database_put_unsupported = False
+        client._db_put_base_url = "https://example.atlassian.net/wiki"
+        client._db_put_auth = ("u", "t")
+        client.get_database_fields.return_value = [{"name": "Title", "type": "text"}]
+        # PUT 前も後も 1 行のまま（Confluence 側で行追加が反映されなかったケース）
+        client.get_database_entries.return_value = [{"values": {"c1": {"type": "text", "plain": "Row1"}}}]
+        converter = MagicMock()
+        converter.generate_database_csv.return_value = "<data>\nTitle\nRow1\nRow2\n</data>"
+        mock_get.return_value = SimpleNamespace(ok=True, status_code=200, json=lambda: {"version": {"number": 1}})
+        mock_put.return_value = SimpleNamespace(ok=True, status_code=200)
+
+        rd = DatabaseRowDelta(db_id=_mk_uuid("d"), db_title="Tasks", added_row_ids=[_mk_uuid("2")])
+        ok, info = apply_database_row_level_delta(client, converter, db_node, "db-1", rd)
+        self.assertFalse(ok)
+        self.assertIn("put_rows_not_reflected", info["reason"])
+        # _詳細 フィールドが無いため add_hidden_link_col=False で呼ばれていること
+        self.assertFalse(converter.generate_database_csv.call_args.kwargs["add_hidden_link_col"])
+
 
 if __name__ == "__main__":
     unittest.main()

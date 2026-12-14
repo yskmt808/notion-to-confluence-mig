@@ -328,7 +328,7 @@ def apply_database_row_level_delta(
             continue
         for v in vals.values():
             if isinstance(v, dict):
-                txt = str(v.get("value") or v.get("title") or "").strip()
+                txt = str(v.get("plain") or v.get("value") or v.get("title") or "").strip()
             elif isinstance(v, str):
                 txt = v.strip()
             else:
@@ -337,12 +337,29 @@ def apply_database_row_level_delta(
                 title_to_entry_idx[txt] = idx
                 break
 
+    # Confluence 側の実フィールド定義に合わせて use_text_title / add_hidden_link_col を自動補正
+    eff_use_text_title = use_text_title
+    eff_add_hidden_link_col = add_hidden_link_col
+    if hasattr(client, "get_database_fields"):
+        try:
+            remote_fields = client.get_database_fields(db_conf_id)
+            if isinstance(remote_fields, list) and remote_fields and isinstance(remote_fields[0], dict):
+                field_names = {str(f.get("name") or "").strip() for f in remote_fields}
+                eff_add_hidden_link_col = "_詳細" in field_names
+                first_type = str(remote_fields[0].get("type") or "").strip().lower()
+                if first_type == "confluence-page-link":
+                    eff_use_text_title = False
+                elif first_type:
+                    eff_use_text_title = True
+        except Exception:
+            pass
+
     # converter で最新の全行CSVを生成し、<data> セクションから行ごとのCSV値を取得
     full_csv = converter.generate_database_csv(
         db_node,
         child_link_map or {},
-        use_text_title=use_text_title,
-        add_hidden_link_col=add_hidden_link_col,
+        use_text_title=eff_use_text_title,
+        add_hidden_link_col=eff_add_hidden_link_col,
     )
     lines = (full_csv or "").splitlines()
     try:
@@ -425,6 +442,18 @@ def apply_database_row_level_delta(
             return False, {"reason": f"put_database_failed_{r_put.status_code}"}
     except Exception as e:
         return False, {"reason": f"put_database_error: {e}"}
+
+    # PUT 成功後、実際に行数の増減が反映されたか検証（HTTP 200 でも行未反映のサイレント無視を検知）
+    if added_cnt > 0 or deleted_cnt > 0:
+        expected_after = max(0, len(entries) + added_cnt - deleted_cnt)
+        try:
+            after_entries = client.get_database_entries(db_conf_id, expected_count=expected_after, timeout_sec=8)
+            if isinstance(after_entries, list) and len(after_entries) < expected_after:
+                return False, {
+                    "reason": f"put_rows_not_reflected(expected={expected_after}, actual={len(after_entries)})"
+                }
+        except Exception:
+            pass
 
     return True, {"added": added_cnt, "updated": updated_cnt, "deleted": deleted_cnt}
 
