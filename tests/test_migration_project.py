@@ -867,6 +867,61 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(rc_pre_full, 0)
             self.assertNotIn("--skip-notion-ids-file", mock_run.call_args.args[0])
 
+    def test_collect_warnings_and_errors_ignores_none_placeholders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path = os.path.join(tmp, "migration_issues_20261214_160000.md")
+            with open(md_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "# レポート\n"
+                    "## 1. Step 2 失敗一覧 (0 件)\n"
+                    "- なし\n"
+                    "## 2. 移行中の警告一覧 (1 件)\n"
+                    "- Database [Tasks] exceeded 1MB\n"
+                    "  - 補足詳細\n"
+                    "## 3. 整合性検証 (Step 3) 失敗一覧 (0 ページ)\n"
+                    "- なし\n"
+                    "## 4. 整合性検証 (Step 3) 警告一覧 (0 ページ)\n"
+                    "- なし\n"
+                )
+            err_cnt, warn_list = project_cli._collect_warnings_and_errors_from_report_dir(tmp)
+            self.assertEqual(err_cnt, 0)
+            self.assertEqual(warn_list, ["Database [Tasks] exceeded 1MB"])
+
+    @patch("src.importer.time.sleep")
+    @patch("src.importer.requests.put")
+    @patch("src.importer.requests.get")
+    def test_create_database_view_retries_on_timeout_and_records_warning_on_failure(self, mock_get, mock_put, mock_sleep):
+        import requests as req_lib
+        from src.importer import ConfluenceClient, ConfluenceImporter
+
+        client = ConfluenceClient("https://example.atlassian.net/wiki", "u", "t")
+        client._db_put_base_url = "https://example.atlassian.net/wiki"
+        client._db_put_auth = ("u", "t")
+        client.get_database_views = MagicMock(side_effect=[[], [{"id": "v1", "name": "ViewA"}]])
+        mock_get.return_value = SimpleNamespace(ok=True, status_code=200, json=lambda: {"version": {"number": 1}})
+        # 1回目 ReadTimeout -> 2回目成功
+        mock_put.side_effect = [
+            req_lib.exceptions.ReadTimeout("timed out"),
+            SimpleNamespace(ok=True, status_code=200, text=""),
+        ]
+
+        res = client.create_database_view("db-1", "ViewA")
+        self.assertEqual(res, {"id": "v1", "name": "ViewA"})
+        self.assertEqual(mock_put.call_count, 2)
+
+        # リトライ上限超過時に _provision_database_views_for_node が telemetry.record_warning を呼ぶこと
+        checkpoint = MagicMock()
+        cancel_mgr = MagicMock()
+        telemetry = MagicMock()
+        importer = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", "SP", checkpoint, cancel_mgr, telemetry)
+        importer.client = MagicMock()
+        importer.client._database_put_unsupported = False
+        importer.client.get_database_views.side_effect = req_lib.exceptions.ReadTimeout("persistent timeout")
+        db_node = _mk_page(_mk_uuid("d"), "TimeoutDB", node_type="database")
+        importer._provision_database_views_for_node(db_node, "db-1", [], [], [])
+        telemetry.record_warning.assert_called_once()
+        self.assertIn("TimeoutDB", telemetry.record_warning.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

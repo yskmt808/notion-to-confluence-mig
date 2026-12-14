@@ -126,8 +126,11 @@ def _collect_warnings_and_errors_from_report_dir(report_dir: str) -> Tuple[int, 
                 in_errors = "エラー" in stripped or "Error" in stripped or "失敗" in stripped
                 in_warnings = "警告" in stripped or "Warning" in stripped
                 continue
-            if stripped.startswith("- "):
+            # トップレベルの箇条書きのみカウントし、「- なし」等のプレースホルダは除外する
+            if line.startswith("- "):
                 item = stripped[2:].strip()
+                if item.lower() in ("なし", "(なし)", "該当なし", "none", "n/a", ""):
+                    continue
                 if in_errors:
                     errors_count += 1
                 elif in_warnings:
