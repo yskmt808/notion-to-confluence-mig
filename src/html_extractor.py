@@ -16,7 +16,7 @@ import logging
 import unicodedata
 import urllib.parse
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple, Union
 from bs4 import BeautifulSoup, NavigableString, Tag
 from src.user_mapper import DELETED_USER_LABEL, is_uuid_like_user_label
@@ -1339,7 +1339,7 @@ class HtmlZipExtractor:
                 "row_children": row_children,
             })
             if idx % 500 == 0:
-                gc.collect()
+                gc.collect(0)
 
         # 列単位の型確定（HTML解析結果を最優先し、未確定列のみCSV列全体の非空値を走査して推論）
         non_title_cols = [c for c in fieldnames if c and c != title_col_name]
@@ -1543,7 +1543,7 @@ class HtmlZipExtractor:
             db_node.children.append(row_node)
 
         if len(rows) >= 500:
-            gc.collect()
+            gc.collect(0)
 
     @staticmethod
     def _parse_date_string(val: str) -> Optional[str]:
@@ -3422,11 +3422,22 @@ class MultiZipExtractor:
             return extractor.extract_tree()
 
         block_nodes: List[PageNode] = []
-        with ThreadPoolExecutor(max_workers=min(4, len(self.zip_paths))) as executor:
-            futures = [executor.submit(_parse_single_zip, zp) for zp in self.zip_paths]
-            for fut in futures:
+        total_zips = len(self.zip_paths)
+        with ThreadPoolExecutor(max_workers=min(4, total_zips)) as executor:
+            future_to_zip = {
+                executor.submit(_parse_single_zip, zp): zp
+                for zp in self.zip_paths
+            }
+            done_cnt = 0
+            for fut in as_completed(future_to_zip):
+                zp = future_to_zip[fut]
                 block_node = fut.result()
                 block_nodes.append(block_node)
+                done_cnt += 1
+                logger.info(
+                    f"  [{done_cnt}/{total_zips}] ZIP抽出完了: {os.path.basename(zp)} -> "
+                    f"[{block_node.title}] (子要素数: {len(block_node.children)})"
+                )
 
         # ブロックノードをタイトル順にソート（Block A, Block B...）
         block_nodes.sort(key=lambda n: n.title)
