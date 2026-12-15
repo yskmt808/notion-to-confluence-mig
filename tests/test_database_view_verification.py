@@ -249,6 +249,7 @@ class TestDatabaseViewVerification(unittest.TestCase):
         mapping = imp.import_tree(db_node, overwrite=False)
 
         mock_client.create_page.assert_called_once()
+        mock_client.upload_attachment.assert_called_once()
         mock_client.update_database_field_options.assert_not_called()
         mock_client.get_database_views.assert_not_called()
         mock_client.create_database_view.assert_not_called()

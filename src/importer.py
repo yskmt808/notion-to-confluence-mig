@@ -3690,6 +3690,8 @@ class ConfluenceImporter:
         parent_id: Optional[str],
         overwrite: bool,
         allow_sub_parallel: bool = True,
+        existing_agg_pages_meta: Optional[List[Dict[str, Any]]] = None,
+        skip_nested_children: bool = False,
     ) -> str:
         """Confluence DBを作成せず、CSV添付＋ダウンロードブロックを持つ通常ページとaggregate方式のレコード詳細ページを作成する。"""
         target_title, existing_page = self._resolve_unique_page_title(
@@ -3750,13 +3752,16 @@ class ConfluenceImporter:
                     body_children.append(c)
                 if rem_subs:
                     nested_children_by_row.append((c, rem_subs))
-            agg_pages_meta = self._provision_aggregated_detail_pages(
-                db_node=node,
-                body_children=body_children,
-                parent_id=confluence_page_id,
-                overwrite=overwrite,
-                child_link_map=child_link_map,
-            )
+            if existing_agg_pages_meta is not None:
+                agg_pages_meta = existing_agg_pages_meta
+            else:
+                agg_pages_meta = self._provision_aggregated_detail_pages(
+                    db_node=node,
+                    body_children=body_children,
+                    parent_id=confluence_page_id,
+                    overwrite=overwrite,
+                    child_link_map=child_link_map,
+                )
             row_to_agg_page_id: Dict[str, str] = {}
             if agg_pages_meta:
                 first_agg = agg_pages_meta[0]
@@ -3768,7 +3773,7 @@ class ConfluenceImporter:
                     for rid in (pm.get("row_ids") or []):
                         if pm_cid:
                             row_to_agg_page_id[rid] = pm_cid
-            if nested_children_by_row:
+            if nested_children_by_row and not skip_nested_children:
                 grouped_nested: Dict[Optional[str], List[PageNode]] = {}
                 for row_c, rem_subs in nested_children_by_row:
                     target_pid = row_to_agg_page_id.get(row_c.id) or agg_page_id or confluence_page_id
@@ -6406,21 +6411,23 @@ class ConfluenceImporter:
                         if self.telemetry:
                             self.telemetry.record_warning(msg)
                 except Exception as e:
-                    logger.warning(f"Failed to create native Confluence Database for [{node.title}] (ID: {node.id}) ({e}). Falling back to standard Confluence page with overview table.")
-                    fallback_body = self.converter.generate_page_content(node)
-                    res = self.client.create_page(
-                        space_key=self.space_key,
-                        title=node.title,
-                        body=fallback_body,
-                        parent_id=db_parent_id,
+                    warn_msg = (
+                        f"Failed to create native Confluence Database for [{node.title}] (ID: {node.id}) ({e}). "
+                        f"Falling back to csv_only Confluence page."
                     )
-                    confluence_page_id = res["id"]
-                    webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
-                    confluence_url = f"{self._web_base_url()}{webui}"
-                    created_as_fallback_page = True
-                    logger.warning(
-                        f"Created fallback Confluence page for database [{node.title}] "
-                        f"(Confluence Page ID: {confluence_page_id}, Notion ID: {node.id}, Parent: {db_parent_id})"
+                    logger.warning(warn_msg)
+                    if self.telemetry:
+                        self.telemetry.record_warning(warn_msg)
+                    with self._lock:
+                        self._reserved_titles.discard(node.title)
+                        self._node_to_title.pop(node.id, None)
+                    return self._import_database_as_csv_page(
+                        node,
+                        parent_id=db_parent_id,
+                        overwrite=overwrite,
+                        allow_sub_parallel=allow_sub_parallel,
+                        existing_agg_pages_meta=(agg_pages_meta if is_aggregated_mode else None),
+                        skip_nested_children=True,
                     )
 
             if skip_row_pages:
