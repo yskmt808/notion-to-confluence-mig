@@ -6330,6 +6330,8 @@ class ConfluenceImporter:
                     overwrite=overwrite,
                     child_link_map=child_link_map,
                 )
+                if self.dashboard:
+                    self.dashboard.set_worker_busy(node.title, node_type="database")
                 row_to_agg_page_id: Dict[str, str] = {}
                 if agg_pages_meta:
                     first_agg = agg_pages_meta[0]
@@ -6934,6 +6936,8 @@ class ConfluenceImporter:
                 parent_url=confluence_url,
                 overwrite=overwrite,
             )
+            if self.dashboard:
+                self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
 
         body_xhtml = self.converter.generate_page_content(node)
         if not body_xhtml.strip():
