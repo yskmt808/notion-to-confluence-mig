@@ -277,6 +277,9 @@ def _prepare_matplotlib_latex_text(clean_expr: str) -> str:
     return "".join(parts) or clean_expr
 
 
+_MATPLOTLIB_LOCK = threading.Lock()
+
+
 def render_latex_to_png(expr: str, dpi: int = 300, fontsize: int = 18) -> bytes:
     """LaTeX式をローカルPC上で完全オフラインで高解像度PNG画像にレンダリングする。
     情報セキュリティ要件に準拠し、外部サービスへの通信は一切行わない。"""
@@ -288,25 +291,25 @@ def render_latex_to_png(expr: str, dpi: int = 300, fontsize: int = 18) -> bytes:
         clean_expr = clean_expr[1:-1].strip()
 
     has_non_ascii = any(ord(ch) > 127 for ch in clean_expr)
-    if has_non_ascii:
-        existing_sans = list(plt.rcParams.get("font.sans-serif") or [])
-        plt.rcParams["font.sans-serif"] = _CJK_MATPLOTLIB_FONTS + [
-            f for f in existing_sans if f not in _CJK_MATPLOTLIB_FONTS
-        ]
-
     rendered_text = _prepare_matplotlib_latex_text(clean_expr)
-    for candidate_text in (rendered_text, clean_expr):
-        fig = plt.figure(figsize=(0.01, 0.01))
-        try:
-            fig.text(0, 0, candidate_text, fontsize=fontsize)
-            buffer = io.BytesIO()
-            fig.savefig(buffer, format="png", bbox_inches="tight", transparent=False, dpi=dpi, pad_inches=0.05)
-            return buffer.getvalue()
-        except Exception:
-            if candidate_text == clean_expr:
-                raise
-        finally:
-            plt.close(fig)
+    with _MATPLOTLIB_LOCK:
+        if has_non_ascii:
+            existing_sans = list(plt.rcParams.get("font.sans-serif") or [])
+            plt.rcParams["font.sans-serif"] = _CJK_MATPLOTLIB_FONTS + [
+                f for f in existing_sans if f not in _CJK_MATPLOTLIB_FONTS
+            ]
+        for candidate_text in (rendered_text, clean_expr):
+            fig = plt.figure(figsize=(0.01, 0.01))
+            try:
+                fig.text(0, 0, candidate_text, fontsize=fontsize)
+                buffer = io.BytesIO()
+                fig.savefig(buffer, format="png", bbox_inches="tight", transparent=False, dpi=dpi, pad_inches=0.05)
+                return buffer.getvalue()
+            except Exception:
+                if candidate_text == clean_expr:
+                    raise
+            finally:
+                plt.close(fig)
     return b""
 
 
@@ -1793,6 +1796,10 @@ class _Pass1PriorityScheduler:
             t.start()
             self._threads.append(t)
 
+    def is_aborted(self) -> bool:
+        with self._cond:
+            return bool(self._closed or self._first_error is not None)
+
     def submit(self, fn, depth: int, weight: int, label: str = "", node_type: str = "page") -> bool:
         with self._cond:
             if self._closed or self._first_error is not None:
@@ -1805,6 +1812,7 @@ class _Pass1PriorityScheduler:
 
     def _worker_loop(self) -> None:
         dash = self._importer.dashboard
+        cm = self._importer.cancel_manager
         while True:
             _, fn, label, node_type = self._pq.get()
             if fn is None:
@@ -1813,6 +1821,8 @@ class _Pass1PriorityScheduler:
                 with self._cond:
                     abort = self._first_error is not None
                 if not abort:
+                    if cm is not None:
+                        cm.check_cancelled()
                     if dash:
                         dash.set_worker_busy(label, node_type=node_type)
                     fn()
@@ -5373,17 +5383,18 @@ class ConfluenceImporter:
         subpages = getattr(row_node, "_aggregated_subpages", None) or []
         if not subpages:
             return
-        for sp in self._iter_aggregated_subpage_descendants(subpages):
-            anchor_id = make_aggregated_row_anchor_id(sp.id, sp.title)
-            sp_url = f"{page_url}#{anchor_id}" if anchor_id else page_url
-            self.migration_map[sp.id] = {
-                "confluence_id": page_id,
-                "title": sp.title,
-                "url": sp_url,
-                "node_type": sp.node_type,
-                "aggregated_page_title": page_title,
-                "aggregated_anchor": anchor_id,
-            }
+        with self._lock:
+            for sp in self._iter_aggregated_subpage_descendants(subpages):
+                anchor_id = make_aggregated_row_anchor_id(sp.id, sp.title)
+                sp_url = f"{page_url}#{anchor_id}" if anchor_id else page_url
+                self.migration_map[sp.id] = {
+                    "confluence_id": page_id,
+                    "title": sp.title,
+                    "url": sp_url,
+                    "node_type": sp.node_type,
+                    "aggregated_page_title": page_title,
+                    "aggregated_anchor": anchor_id,
+                }
 
     def _upload_aggregated_subpages_attachments(
         self,
@@ -5817,7 +5828,7 @@ class ConfluenceImporter:
             if target_same_type_existing and not claimed_by_other:
                 eid = str(target_same_type_existing.get("id"))
                 for map_dict in (self.migration_map, ext_map):
-                    for mid, minfo in map_dict.items():
+                    for mid, minfo in list(map_dict.items()):
                         m_nid = normalize_notion_id(minfo.get("notion_id") or mid) if isinstance(minfo, dict) else normalize_notion_id(mid)
                         if m_nid != norm_target_nid and isinstance(minfo, dict) and str(minfo.get("confluence_id")) == eid:
                             claimed_by_other = True
@@ -5872,7 +5883,7 @@ class ConfluenceImporter:
                                 cand_claimed = any(
                                     mid != notion_node_id and str(minfo.get("confluence_id")) == cand_eid
                                     for map_dict in (self.migration_map, getattr(self, "external_migration_map", {}) or {})
-                                    for mid, minfo in map_dict.items()
+                                    for mid, minfo in list(map_dict.items())
                                 )
                                 if not cand_claimed:
                                     target_title = candidate
@@ -6094,16 +6105,17 @@ class ConfluenceImporter:
                 if self.dashboard:
                     self.dashboard.record_pass1_skip(node.title)
 
-                self.migration_map[node.id] = {
-                    "confluence_id": confluence_page_id,
-                    "title": saved_title,
-                    "url": confluence_url,
-                    "node_type": node.node_type,
-                }
-                if "views" in cached:
-                    self.migration_map[node.id]["views"] = cached["views"]
-                if "views_info" in cached:
-                    self.migration_map[node.id]["views_info"] = cached["views_info"]
+                with self._lock:
+                    self.migration_map[node.id] = {
+                        "confluence_id": confluence_page_id,
+                        "title": saved_title,
+                        "url": confluence_url,
+                        "node_type": node.node_type,
+                    }
+                    if "views" in cached:
+                        self.migration_map[node.id]["views"] = cached["views"]
+                    if "views_info" in cached:
+                        self.migration_map[node.id]["views_info"] = cached["views_info"]
 
                 if node.node_type == "database":
                     resume_db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"
@@ -6136,10 +6148,11 @@ class ConfluenceImporter:
                     )
                     if agg_pages_meta:
                         first_agg = agg_pages_meta[0]
-                        self.migration_map[node.id]["aggregated_detail_page_id"] = first_agg["confluence_id"]
-                        self.migration_map[node.id]["aggregated_detail_page_title"] = first_agg["title"]
-                        self.migration_map[node.id]["aggregated_detail_page_url"] = first_agg["url"]
-                        self.migration_map[node.id]["aggregated_detail_pages"] = agg_pages_meta
+                        with self._lock:
+                            self.migration_map[node.id]["aggregated_detail_page_id"] = first_agg["confluence_id"]
+                            self.migration_map[node.id]["aggregated_detail_page_title"] = first_agg["title"]
+                            self.migration_map[node.id]["aggregated_detail_page_url"] = first_agg["url"]
+                            self.migration_map[node.id]["aggregated_detail_pages"] = agg_pages_meta
                         row_to_agg_page_id: Dict[str, str] = {}
                         for pm in agg_pages_meta:
                             pm_cid = str(pm.get("confluence_id") or "")
@@ -7121,11 +7134,14 @@ class ConfluenceImporter:
             return
 
         preshelled_by_obj_id: Dict[int, Tuple[str, str, str, List[PageNode]]] = {}
+        scheduler = self._pass1_scheduler
         if allow_sub_parallel and self.page_workers > 1:
             pre_shell_candidates = self._collect_preshell_candidates(children)
             if len(pre_shell_candidates) >= 2:
                 try:
                     for idx, c in enumerate(pre_shell_candidates, 1):
+                        if scheduler is not None and scheduler.is_aborted():
+                            return
                         if self.cancel_manager:
                             self.cancel_manager.check_cancelled()
                         if self.dashboard:
@@ -7194,7 +7210,6 @@ class ConfluenceImporter:
                     self.cancel_manager.trigger_error_halt(err_msg)
                 raise
 
-        scheduler = self._pass1_scheduler
         if scheduler is not None and allow_sub_parallel:
             tracker = (
                 _SiblingReorderTracker(len(children), lambda: self._reorder_sibling_pages(parent_node, children))

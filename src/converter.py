@@ -9,10 +9,11 @@ import html
 import math
 import hashlib
 import logging
+import threading
 import unicodedata
 import urllib.parse
 import datetime
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from src.extractor import (
     PageNode,
     classify_external_app_url,
@@ -169,6 +170,8 @@ class NotionToConfluenceConverter:
         user_mapper: Optional[Any] = None,
         metadata_template: Optional[str] = DEFAULT_METADATA_TEMPLATE,
     ):
+        self._tls = threading.local()
+        self._state_lock = threading.RLock()
         self.id_to_title_map = id_to_title_map or {}
         self.migration_map: Dict[str, Dict[str, Any]] = {}
         self.external_migration_map: Dict[str, Dict[str, Any]] = {}
@@ -180,13 +183,13 @@ class NotionToConfluenceConverter:
         self.confluence_base_url: str = ""
         self.space_key: str = ""
         self.user_mapper = user_mapper
-        self.current_node_id: Optional[str] = None
-        self.current_page_title: Optional[str] = None
-        self.current_page_headings: Set[str] = set()
-        self.current_page_block_anchors: Dict[str, str] = {}
-        self.referenced_anchors: Set[str] = set()
+        self.current_node_id = None
+        self.current_page_title = None
+        self.current_page_headings = set()
+        self.current_page_block_anchors = {}
+        self.referenced_anchors = set()
         self.inpage_repair_candidates: List[Dict[str, Any]] = []
-        self.current_block_id: Optional[str] = None
+        self.current_block_id = None
         self.explicit_link_anchors: Dict[Tuple[str, str], str] = {}
         from src.timezone_util import resolve_timezone
         self.timezone = resolve_timezone(timezone)
@@ -201,6 +204,66 @@ class NotionToConfluenceConverter:
                 self.metadata_template = metadata_template
         else:
             self.metadata_template = metadata_template
+
+    @property
+    def current_node_id(self) -> Optional[str]:
+        return getattr(self._tls, "current_node_id", None)
+
+    @current_node_id.setter
+    def current_node_id(self, value: Optional[str]) -> None:
+        self._tls.current_node_id = value
+
+    @property
+    def current_page_title(self) -> Optional[str]:
+        return getattr(self._tls, "current_page_title", None)
+
+    @current_page_title.setter
+    def current_page_title(self, value: Optional[str]) -> None:
+        self._tls.current_page_title = value
+
+    @property
+    def current_block_id(self) -> Optional[str]:
+        return getattr(self._tls, "current_block_id", None)
+
+    @current_block_id.setter
+    def current_block_id(self, value: Optional[str]) -> None:
+        self._tls.current_block_id = value
+
+    @property
+    def current_page_headings(self) -> Set[str]:
+        val = getattr(self._tls, "current_page_headings", None)
+        if val is None:
+            val = set()
+            self._tls.current_page_headings = val
+        return val
+
+    @current_page_headings.setter
+    def current_page_headings(self, value: Set[str]) -> None:
+        self._tls.current_page_headings = value
+
+    @property
+    def current_page_block_anchors(self) -> Dict[str, str]:
+        val = getattr(self._tls, "current_page_block_anchors", None)
+        if val is None:
+            val = {}
+            self._tls.current_page_block_anchors = val
+        return val
+
+    @current_page_block_anchors.setter
+    def current_page_block_anchors(self, value: Dict[str, str]) -> None:
+        self._tls.current_page_block_anchors = value
+
+    @property
+    def referenced_anchors(self) -> Set[str]:
+        val = getattr(self._tls, "referenced_anchors", None)
+        if val is None:
+            val = set()
+            self._tls.referenced_anchors = val
+        return val
+
+    @referenced_anchors.setter
+    def referenced_anchors(self, value: Set[str]) -> None:
+        self._tls.referenced_anchors = value
 
     def _lookup_migration_entry(self, node_id: Optional[str]) -> Optional[Dict[str, Any]]:
         """現在の migration_map および external_migration_map からノード情報を検索する。"""
@@ -240,7 +303,7 @@ class NotionToConfluenceConverter:
                 direct = store.get(cid) or store.get(norm_cid)
                 if direct and direct.get("node_type") in allowed_types:
                     return direct
-                for mid, minfo in store.items():
+                for mid, minfo in list(store.items()):
                     if str(mid).replace("-", "").strip().lower() == norm_cid and minfo.get("node_type") in allowed_types:
                         return minfo
 
@@ -250,7 +313,7 @@ class NotionToConfluenceConverter:
                 store = getattr(self, store_name, None)
                 if not store:
                     continue
-                for minfo in store.values():
+                for minfo in list(store.values()):
                     if minfo.get("node_type") != "database":
                         continue
                     for cand_t in (minfo.get("title", ""), minfo.get("raw_title", "")):
@@ -274,9 +337,11 @@ class NotionToConfluenceConverter:
 
     def _make_unresolved_marker_id(self, ref_type: str, target_key: str) -> str:
         """未解決参照の事後自動置換用の一意かつ決定的なマーカーIDを生成する。"""
-        self._unresolved_seq = getattr(self, "_unresolved_seq", 0) + 1
+        with self._state_lock:
+            self._unresolved_seq = getattr(self, "_unresolved_seq", 0) + 1
+            seq = self._unresolved_seq
         src = str(getattr(self, "current_node_id", "") or "root").replace("-", "").lower()
-        seed = f"{src}|{ref_type}|{target_key}|{self._unresolved_seq}"
+        seed = f"{src}|{ref_type}|{target_key}|{seq}"
         return "u-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
 
     def _wrap_unresolved_marker(self, ref_type: str, html_body: str, ref_meta: Dict[str, Any]) -> str:
@@ -289,9 +354,10 @@ class NotionToConfluenceConverter:
         rec["ref_type"] = ref_type
         rec["source_notion_id"] = str(getattr(self, "current_node_id", "") or "").replace("-", "").lower()
         rec["source_title"] = str(getattr(self, "current_page_title", "") or "")
-        if not hasattr(self, "unresolved_references_emitted") or self.unresolved_references_emitted is None:
-            self.unresolved_references_emitted = {}
-        self.unresolved_references_emitted[marker_id] = rec
+        with self._state_lock:
+            if not hasattr(self, "unresolved_references_emitted") or self.unresolved_references_emitted is None:
+                self.unresolved_references_emitted = {}
+            self.unresolved_references_emitted[marker_id] = rec
         if not getattr(self, "emit_unresolved_markers", False):
             return html_body
         return (
@@ -1043,15 +1109,16 @@ class NotionToConfluenceConverter:
                             "href": href,
                             "status": "unresolved_in_page_link",
                         }
-                        if not hasattr(self, "inpage_repair_candidates"):
-                            self.inpage_repair_candidates = []
-                        if not any(
-                            c.get("page_id") == cand["page_id"]
-                            and c.get("link_text") == cand["link_text"]
-                            and c.get("block_id") == cand["block_id"]
-                            for c in self.inpage_repair_candidates
-                        ):
-                            self.inpage_repair_candidates.append(cand)
+                        with self._state_lock:
+                            if not hasattr(self, "inpage_repair_candidates"):
+                                self.inpage_repair_candidates = []
+                            if not any(
+                                c.get("page_id") == cand["page_id"]
+                                and c.get("link_text") == cand["link_text"]
+                                and c.get("block_id") == cand["block_id"]
+                                for c in self.inpage_repair_candidates
+                            ):
+                                self.inpage_repair_candidates.append(cand)
 
                     # ページ内リンク（アンカー指定あり、または同一自ページへのリンク）は、Confluenceがインラインカード化して
                     # アンカーや表示テキスト（例:「熊本城」）をページ名に置き換えるのを防ぐため card-appearance を付与しない。

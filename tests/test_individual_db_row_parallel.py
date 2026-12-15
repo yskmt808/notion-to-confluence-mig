@@ -258,6 +258,70 @@ class TestIndividualDbRowTwoStageParallel(unittest.TestCase):
                 self.assertTrue(cp.is_pass1_done(nid))
             self.assertTrue(client.move_page_position.called)
 
+    def test_converter_concurrent_migration_map_mutation_and_tls_isolation(self):
+        """複数スレッドで同時に generate_page_content / _lookup_database_entry と migration_map 更新を行っても競合しないこと"""
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        conv.emit_unresolved_markers = True
+        errors = []
+        stop = threading.Event()
+
+        def _mutator():
+            idx = 0
+            while not stop.is_set():
+                idx += 1
+                conv.migration_map[f"dyn-{idx}"] = {
+                    "confluence_id": str(idx),
+                    "title": f"Dynamic DB {idx}",
+                    "url": f"https://example.atlassian.net/wiki/spaces/T/database/{idx}",
+                    "node_type": "database",
+                }
+                if idx > 200:
+                    conv.migration_map.pop(f"dyn-{idx - 200}", None)
+
+        def _worker(wid: int):
+            try:
+                for i in range(40):
+                    nid = f"00000000-0000-0000-{wid:04d}-{i:012d}"
+                    page = PageNode(
+                        id=nid,
+                        title=f"Worker {wid} Page {i}",
+                        node_type="page",
+                        blocks=[
+                            {
+                                "id": f"h-{wid}-{i}",
+                                "type": "heading_1",
+                                "heading_1": {"rich_text": [{"type": "text", "plain_text": f"Heading-{wid}-{i}"}]},
+                            },
+                            {
+                                "id": f"dbref-{wid}-{i}",
+                                "type": "child_database",
+                                "is_linked_database": True,
+                                "database_id": f"missing-db-{wid}-{i}",
+                                "data_sources": [{"id": f"missing-db-{wid}-{i}", "name": f"Missing DB {wid}-{i}"}],
+                            },
+                        ],
+                    )
+                    html_out = conv.generate_page_content(page)
+                    self.assertIn(f"Heading-{wid}-{i}", html_out)
+                    self.assertEqual(conv.current_node_id, nid)
+                    self.assertIn(f"Heading-{wid}-{i}", conv.current_page_headings)
+            except Exception as e:
+                errors.append(e)
+
+        mut_t = threading.Thread(target=_mutator, daemon=True)
+        mut_t.start()
+        workers = [threading.Thread(target=_worker, args=(w,)) for w in range(6)]
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join(timeout=15)
+        stop.set()
+        mut_t.join(timeout=2)
+
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

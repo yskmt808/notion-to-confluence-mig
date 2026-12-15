@@ -245,7 +245,7 @@ class MigrationCheckpoint:
     ):
         """ノードの先行ページ枠（シェル）作成のみ完了したことを記録し保存する。"""
         with self._lock:
-            existing = self.nodes.get(node_id, {})
+            existing = dict(self.nodes.get(node_id, {}))
             existing.update({
                 "notion_id": node_id,
                 "confluence_id": str(confluence_id),
@@ -278,7 +278,7 @@ class MigrationCheckpoint:
     ):
         """ノードのPass 1完了を記録し保存する。"""
         with self._lock:
-            existing = self.nodes.get(node_id, {})
+            existing = dict(self.nodes.get(node_id, {}))
             existing.update({
                 "notion_id": node_id,
                 "confluence_id": str(confluence_id),
@@ -337,9 +337,10 @@ class MigrationCheckpoint:
                 self.save()
 
     def get_node_info(self, node_id: str) -> Optional[Dict[str, Any]]:
-        """記録されているノード情報を返す。"""
+        """記録されているノード情報のスナップショットを返す。"""
         with self._lock:
-            return self.nodes.get(node_id)
+            entry = self.nodes.get(node_id)
+            return dict(entry) if isinstance(entry, dict) else entry
 
     def get_migration_map(self) -> Dict[str, Dict[str, Any]]:
         """ConfluenceImporterで利用可能な migration_map 形式の辞書を生成して返す。"""
