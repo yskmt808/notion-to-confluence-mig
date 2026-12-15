@@ -166,18 +166,17 @@ def save_step1_cache(
             "subtree_scope": list(subtree_scope) if subtree_scope else None,
             "exclude_child_subtrees": bool(exclude_child_subtrees),
         }
-        was_gc = gc.isenabled()
-        if was_gc:
-            gc.disable()
-        try:
-            raw_bytes = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
-        finally:
-            if was_gc:
-                gc.enable()
         fd, tmp_path = tempfile.mkstemp(prefix=".step1_cache_", suffix=".tmp", dir=parent or ".")
         try:
-            with os.fdopen(fd, "wb", buffering=1024 * 1024) as f:
-                f.write(raw_bytes)
+            was_gc = gc.isenabled()
+            if was_gc:
+                gc.disable()
+            try:
+                with os.fdopen(fd, "wb", buffering=4 * 1024 * 1024) as f:
+                    pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+            finally:
+                if was_gc:
+                    gc.enable()
             os.replace(tmp_path, cache_path)
             return True
         except Exception:

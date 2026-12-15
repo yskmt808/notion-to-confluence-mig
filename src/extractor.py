@@ -679,10 +679,12 @@ def _match_node_ref(
     clean_t = (title or "").strip()
     if not clean_t or clean_t in ("Untitled Page", "Subpage"):
         return False
+    if clean_t in known_node_titles:
+        return True
+    if not allow_substring_title:
+        return False
     for kt in known_node_titles:
-        if kt == clean_t:
-            return True
-        if allow_substring_title and (kt.endswith(clean_t) or kt.startswith(clean_t)):
+        if kt.endswith(clean_t) or kt.startswith(clean_t):
             return True
     return False
 
