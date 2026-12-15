@@ -69,12 +69,15 @@ class MigrationDashboard:
 
         # メインスレッド実行タスク状態
         self.main_task: str = "待機中 (Idle)"
+        self.main_task_started_at: float = 0.0
         self._last_plain_main_task: str = ""
 
         # ワーカースレッド状態
         self.worker_slots: Dict[int, str] = {}
+        self.worker_started_at: Dict[int, float] = {}
         for i in range(1, max(2, page_workers) + 1):
             self.worker_slots[i] = "待機中 (Idle)"
+            self.worker_started_at[i] = 0.0
         self._available_slots: List[int] = list(range(1, max(2, page_workers) + 1))
         self._thread_to_slot: Dict[int, int] = {}
 
@@ -88,6 +91,18 @@ class MigrationDashboard:
         self.p1_task_id: Optional[int] = None
         self.p2_task_id: Optional[int] = None
 
+    @staticmethod
+    def _format_elapsed(seconds: float) -> str:
+        """経過秒数を人間が読みやすい短い形式（例: 12s, 15m02s, 1h05m）に整形する。"""
+        sec = max(0, int(seconds))
+        if sec < 60:
+            return f"{sec}s"
+        mins, rem_sec = divmod(sec, 60)
+        if mins < 60:
+            return f"{mins}m{rem_sec:02d}s"
+        hours, rem_min = divmod(mins, 60)
+        return f"{hours}h{rem_min:02d}m"
+
     def _get_worker_slot(self) -> int:
         """呼び出し元スレッドに一意のワーカー番号 (1..N) を動的プールから割り当てる。"""
         tid = threading.get_ident()
@@ -96,7 +111,9 @@ class MigrationDashboard:
                 if self._available_slots:
                     slot = self._available_slots.pop(0)
                 else:
-                    slot = (len(self._thread_to_slot) % max(1, self.page_workers)) + 1
+                    slot = max(self.worker_slots.keys(), default=0) + 1
+                    self.worker_slots[slot] = "待機中 (Idle)"
+                    self.worker_started_at[slot] = 0.0
                 self._thread_to_slot[tid] = slot
             return self._thread_to_slot[tid]
 
@@ -127,69 +144,99 @@ class MigrationDashboard:
             self.p2_task_id = self.progress.add_task("Pass 2: リンク・ビュー解決", total=total_nodes)
 
             self.live = Live(
-                self._build_renderable(),
                 console=self.console,
                 refresh_per_second=4,
                 transient=False,
                 auto_refresh=True,
+                get_renderable=self._build_renderable,
             )
             self.live.start()
 
     def _build_renderable(self):
         """Richダッシュボードのレイアウトを構築する。"""
-        grid = Table.grid(expand=True)
-        if self.progress:
-            grid.add_row(self.progress)
+        with self._lock:
+            grid = Table.grid(expand=True)
+            if self.progress:
+                grid.add_row(self.progress)
 
-        # スレッド稼働状況（メインスレッド + ワーカースレッド）
-        t_table = Table.grid(padding=(0, 1), expand=False)
-        t_table.add_column("Thread", style="bold cyan", min_width=16, max_width=16, no_wrap=True)
-        t_table.add_column("Task", style="none", min_width=50, max_width=58, no_wrap=True, overflow="ellipsis")
+            now_mono = time.monotonic()
 
-        # 1. メインスレッドの実行タスク表示行（常に最上部に強調表示）
-        main_style = "bold yellow" if self.main_task not in ("待機中 (Idle)", "完了 (Completed)") else "dim"
-        t_table.add_row("🧵 Main Thread:", f"[{main_style}]{escape(self.main_task)}[/{main_style}]")
+            # スレッド稼働状況（メインスレッド + ワーカースレッド）
+            t_table = Table.grid(padding=(0, 1), expand=False)
+            t_table.add_column("Thread", style="bold cyan", min_width=16, max_width=16, no_wrap=True)
+            t_table.add_column("Task", style="none", min_width=56, max_width=68, no_wrap=True, overflow="ellipsis")
 
-        # 2. ワーカースレッド並行稼働状況（ワーカー数が複数の場合のみ表示）
-        if self.page_workers > 1:
-            visible_slots = sorted(self.worker_slots.keys())[:min(8, self.page_workers)]
-            for slot in visible_slots:
-                status = self.worker_slots[slot]
-                worker_style = "dim" if status == "待機中 (Idle)" else "green"
-                t_table.add_row(f"⚡ Worker #{slot}:", f"[{worker_style}]{escape(status)}[/{worker_style}]")
-            panel_title = f"スレッド並行稼働状況 (Main + {self.page_workers} workers)"
-        else:
-            panel_title = "スレッド稼働状況 (Main)"
+            # 1. メインスレッドの実行タスク表示行（常に最上部に強調表示）
+            main_is_idle = self.main_task in ("待機中 (Idle)", "完了 (Completed)")
+            main_style = "dim" if main_is_idle else "bold yellow"
+            main_disp = self.main_task
+            if not main_is_idle and self.main_task_started_at > 0:
+                main_disp = f"{self.main_task} ({self._format_elapsed(now_mono - self.main_task_started_at)})"
+            t_table.add_row("🧵 Main Thread:", f"[{main_style}]{escape(main_disp)}[/{main_style}]")
 
-        t_panel = Panel(
-            t_table,
-            title=panel_title,
-            border_style="dim",
-            padding=(0, 1),
-        )
-        grid.add_row(t_panel)
+            # 2. ワーカースレッド並行稼働状況（ワーカー数が複数の場合のみ表示）
+            if self.page_workers > 1:
+                busy_slots = sorted(
+                    s for s, st in self.worker_slots.items() if st != "待機中 (Idle)"
+                )
+                idle_slots = sorted(
+                    s for s, st in self.worker_slots.items() if st == "待機中 (Idle)"
+                )
+                max_visible = max(8, self.page_workers)
+                visible_slots = (busy_slots + idle_slots)[:max_visible]
+                for slot in visible_slots:
+                    status = self.worker_slots[slot]
+                    if status == "待機中 (Idle)":
+                        t_table.add_row(f"⚡ Worker #{slot}:", f"[dim]{escape(status)}[/dim]")
+                    else:
+                        started = self.worker_started_at.get(slot, 0.0)
+                        elapsed_s = (now_mono - started) if started > 0 else 0.0
+                        elapsed_tag = f" ({self._format_elapsed(elapsed_s)})" if started > 0 else ""
+                        if status.startswith("[wait]"):
+                            worker_style = "yellow"
+                        elif elapsed_s >= 300:
+                            worker_style = "bold yellow"
+                        else:
+                            worker_style = "green"
+                        t_table.add_row(
+                            f"⚡ Worker #{slot}:",
+                            f"[{worker_style}]{escape(status + elapsed_tag)}[/{worker_style}]",
+                        )
+                panel_title = (
+                    f"スレッド並行稼働状況 (Main + 稼働 {len(busy_slots)}/{self.page_workers} workers)"
+                )
+            else:
+                panel_title = "スレッド稼働状況 (Main)"
 
-        # メトリクスフッター
-        now = time.time()
-        elapsed = max(0.001, now - self.start_time)
-        processed = self.pass1_completed + self.pass1_skipped
-        speed = processed / elapsed
+            t_panel = Panel(
+                t_table,
+                title=panel_title,
+                border_style="dim",
+                padding=(0, 1),
+            )
+            grid.add_row(t_panel)
 
-        stats_str = (
-            f"[bold]進捗:[/bold] 作成 {self.pass1_completed} | "
-            f"スキップ {self.pass1_skipped} | "
-            f"[yellow]警告 {self.warnings_count}[/yellow] | "
-            f"[red]エラー {self.errors_count}[/red] | "
-            f"速度: [cyan]{speed:.1f} 件/秒[/cyan]"
-        )
-        grid.add_row(Panel(stats_str, border_style="cyan", padding=(0, 1)))
+            # メトリクスフッター
+            now = time.time()
+            elapsed = max(0.001, now - self.start_time)
+            processed = self.pass1_completed + self.pass1_skipped
+            speed = processed / elapsed
 
-        return Panel(
-            grid,
-            title=f"🚀 Notion to Confluence 移行ダッシュボード [Space: {self.space_key or 'Default'}]",
-            border_style="blue",
-            padding=(1, 1),
-        )
+            stats_str = (
+                f"[bold]進捗:[/bold] 作成 {self.pass1_completed} | "
+                f"スキップ {self.pass1_skipped} | "
+                f"[yellow]警告 {self.warnings_count}[/yellow] | "
+                f"[red]エラー {self.errors_count}[/red] | "
+                f"速度: [cyan]{speed:.1f} 件/秒[/cyan]"
+            )
+            grid.add_row(Panel(stats_str, border_style="cyan", padding=(0, 1)))
+
+            return Panel(
+                grid,
+                title=f"🚀 Notion to Confluence 移行ダッシュボード [Space: {self.space_key or 'Default'}]",
+                border_style="blue",
+                padding=(1, 1),
+            )
 
     def _refresh(self):
         """画面表示オブジェクトを更新する（描画はLiveのauto_refreshループに任せる）。"""
@@ -254,6 +301,8 @@ class MigrationDashboard:
         with self._lock:
             # 日本語全角文字の端末幅を考慮し、最大50文字程度に安全に切り詰めて行折り返しを防ぐ
             short_task = task_name if len(task_name) <= 50 else task_name[:47] + "..."
+            if self.main_task != short_task:
+                self.main_task_started_at = time.monotonic()
             self.main_task = short_task
             if not self.enabled:
                 if self._last_plain_main_task != short_task:
@@ -271,7 +320,10 @@ class MigrationDashboard:
         with self._lock:
             # 日本語全角文字の端末幅を考慮し、最大26文字程度に安全に切り詰めて行折り返しを防ぐ
             short_title = title if len(title) <= 26 else title[:23] + "..."
-            self.worker_slots[slot] = f"[{node_type}] {short_title}"
+            new_label = f"[{node_type}] {short_title}"
+            if self.worker_slots.get(slot) != new_label or self.worker_started_at.get(slot, 0.0) <= 0.0:
+                self.worker_started_at[slot] = time.monotonic()
+            self.worker_slots[slot] = new_label
             self._refresh()
 
     def set_worker_idle(self):
@@ -283,10 +335,15 @@ class MigrationDashboard:
         with self._lock:
             slot = self._thread_to_slot.pop(tid, None)
             if slot is not None:
-                if slot not in self._available_slots:
-                    self._available_slots.append(slot)
-                    self._available_slots.sort()
-                self.worker_slots[slot] = "待機中 (Idle)"
+                if slot <= max(2, self.page_workers):
+                    if slot not in self._available_slots:
+                        self._available_slots.append(slot)
+                        self._available_slots.sort()
+                    self.worker_slots[slot] = "待機中 (Idle)"
+                    self.worker_started_at[slot] = 0.0
+                else:
+                    self.worker_slots.pop(slot, None)
+                    self.worker_started_at.pop(slot, None)
             self._refresh()
 
     def _maybe_print_plain_log(self, action: str, title: str):

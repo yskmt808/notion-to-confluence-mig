@@ -113,7 +113,7 @@ class TestMigrationDashboard(unittest.TestCase):
 
         self.assertIn("Main Thread:", text)
         self.assertIn("Pass 2: データベース最新ビュー再取得中", text)
-        self.assertIn("スレッド並行稼働状況 (Main + 4 workers)", text)
+        self.assertIn("スレッド並行稼働状況 (Main + 稼働 0/4 workers)", text)
 
         d.finish()
         self.assertEqual(d.main_task, "完了 (Completed)")
@@ -151,6 +151,52 @@ class TestMigrationDashboard(unittest.TestCase):
         self.assertIn("Main Thread:", text)
         self.assertIn("Pass 1: ルートノード移行中", text)
         self.assertIn("スレッド稼働状況 (Main)", text)
+        d.finish()
+
+    def test_worker_elapsed_time_and_overflow_slot_no_collision(self):
+        """稼働中ワーカーの経過時間が表示され、page_workers超過時も既存スロットを上書きしないこと"""
+        import threading
+        import time
+        from rich.console import Console
+
+        d = MigrationDashboard(enabled=True, page_workers=2, space_key="TEST")
+        d.start(total_nodes=10)
+
+        barrier = threading.Barrier(3)
+        def _worker(name: str):
+            d.set_worker_busy(name, node_type="page")
+            barrier.wait(timeout=2)
+            time.sleep(0.05)
+            d.set_worker_idle()
+
+        t1 = threading.Thread(target=_worker, args=("Page A",))
+        t2 = threading.Thread(target=_worker, args=("Page B",))
+        t3 = threading.Thread(target=_worker, args=("Page C",))
+        t1.start(); t2.start()
+        # まず2スレッドがスロット1, 2を占有するのを待つ代わりに3スレッド同時で確認
+        t3.start()
+        # 全3スレッドが set_worker_busy を呼ぶまで少し待つ
+        deadline = time.time() + 2.0
+        while len([s for s, v in d.worker_slots.items() if v != "待機中 (Idle)"]) < 3 and time.time() < deadline:
+            time.sleep(0.01)
+
+        busy_vals = [v for v in d.worker_slots.values() if v != "待機中 (Idle)"]
+        self.assertEqual(len(busy_vals), 3)
+
+        # 経過時間を擬似的に15分前に設定して表示を確認
+        for s in list(d.worker_started_at.keys()):
+            if d.worker_started_at[s] > 0:
+                d.worker_started_at[s] -= 905
+        renderable = d._build_renderable()
+        c = Console(record=True, width=110)
+        c.print(renderable)
+        text = c.export_text()
+        self.assertIn("稼働 3/2 workers", text)
+        self.assertIn("15m05s", text)
+
+        t1.join(timeout=2); t2.join(timeout=2); t3.join(timeout=2)
+        self.assertEqual(d.worker_slots[1], "待機中 (Idle)")
+        self.assertEqual(d.worker_slots[2], "待機中 (Idle)")
         d.finish()
 
 

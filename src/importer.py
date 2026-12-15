@@ -6615,6 +6615,8 @@ class ConfluenceImporter:
             self._process_cover(node, confluence_page_id)
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
+                if self.dashboard:
+                    self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
             if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
                 self._provision_row_subpage_agg_page(
                     row_node=node,
@@ -6662,6 +6664,8 @@ class ConfluenceImporter:
             self._process_cover(node, confluence_page_id)
             if node.blocks:
                 self._process_attachments(node.blocks, confluence_page_id)
+                if self.dashboard:
+                    self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
             if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
                 self._provision_row_subpage_agg_page(
                     row_node=node,
@@ -6836,8 +6840,11 @@ class ConfluenceImporter:
                 f"Concurrently importing {len(children)} branch subtrees under [{parent_node.title}] "
                 f"(Parent ID: {parent_id}) with {granted_slots} worker threads..."
             )
-            if self.dashboard and threading.current_thread() is threading.main_thread():
-                self.dashboard.set_main_task(f"Pass 1: ブランチ並行作成中 (親: [{parent_node.title}], {len(children)} 本)")
+            if self.dashboard:
+                if threading.current_thread() is threading.main_thread():
+                    self.dashboard.set_main_task(f"Pass 1: ブランチ並行作成中 (親: [{parent_node.title}], {len(children)} 本)")
+                else:
+                    self.dashboard.set_worker_busy(f"子完了待ち: {parent_node.title}", node_type="wait")
             remaining_slots = granted_slots
             try:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=granted_slots) as executor:
@@ -6862,6 +6869,8 @@ class ConfluenceImporter:
                 if remaining_slots > 0:
                     with self._slot_lock:
                         self._available_parallel_slots += remaining_slots
+                if self.dashboard and threading.current_thread() is not threading.main_thread():
+                    self.dashboard.set_worker_busy(parent_node.title, node_type=parent_node.node_type)
         else:
             # 深さ優先（DFS）逐次実行（親の allow_sub_parallel は継承し、空きスロットが出れば配下で並列化可能）
             sub_par = allow_sub_parallel
