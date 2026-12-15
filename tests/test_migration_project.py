@@ -1772,6 +1772,31 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertEqual(mock_imp.client.create_page.call_args.kwargs["parent_id"], "conf-db-100")
         self.assertIn("CHILD CONTENT", mock_imp.client.create_page.call_args.kwargs["body"])
 
+    def test_project_rollback_all_treats_404_archived_as_already_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_rb_404", base_dir=tmp, prod_space_key="SP1")
+            add_group(proj_dir, group_id="g1", group_name="Group1")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            n_p = _mk_uuid("1")
+            save_registry_file(paths["registry"], {"version": 1, "nodes": {n_p: {"confluence_id": "101", "title": "P", "node_type": "page"}}})
+            save_run_manifest(
+                proj_dir,
+                env="prod",
+                group_id="g1",
+                phase="pre",
+                created_nodes=[{"notion_id": n_p, "confluence_id": "101", "title": "P", "node_type": "page"}],
+            )
+            conf_client = MagicMock()
+            conf_client.last_delete_status = None
+            def _del_404(_cid):
+                conf_client.last_delete_status = 404
+                return False
+            conf_client.delete_page.side_effect = _del_404
+
+            res = rollback_group(proj_dir, env="prod", group_id="g1", phase="all", apply=True, confluence_client=conf_client)
+            self.assertEqual(res["confluence_deleted"], 1)
+            self.assertEqual(res["confluence_failed"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

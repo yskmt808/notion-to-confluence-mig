@@ -87,6 +87,8 @@ def rollback_group(
             cid = item["confluence_id"]
             ntype = item["node_type"]
             try:
+                if hasattr(confluence_client, "last_delete_status"):
+                    confluence_client.last_delete_status = None
                 if ntype == "database":
                     ok = bool(confluence_client.delete_database(cid))
                 else:
@@ -95,6 +97,10 @@ def rollback_group(
                 logger.warning(f"Rollback delete failed for {ntype} {cid} ({item['title']}): {e}")
                 ok = False
             if ok:
+                conf_deleted.append(item)
+            elif getattr(confluence_client, "last_delete_status", None) == 404:
+                # 親ページ削除に伴う子ページの自動アーカイブ／削除や、再作成済み旧DB等で既に404のものは正常終了扱い
+                logger.info(f"Rollback skip already-deleted/archived {ntype} {cid} ({item['title']})")
                 conf_deleted.append(item)
             else:
                 conf_failed.append(item)

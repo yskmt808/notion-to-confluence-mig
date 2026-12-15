@@ -989,16 +989,20 @@ class ConfluenceClient:
         """Confluenceページを削除する。"""
         url = f"{self.base_url}/rest/api/content/{page_id}"
         res = requests.delete(url, auth=self.auth, timeout=30)
+        self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/rest/api/content/{page_id}"
             res2 = requests.delete(fallback_url, auth=self._db_put_auth, timeout=30)
+            self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):
                 return True
-            logger.warning(f"Failed to delete page {page_id} (fallback): HTTP {res2.status_code} - {res2.text[:200]}")
+            log_fn = logger.info if res2.status_code == 404 else logger.warning
+            log_fn(f"Failed to delete page {page_id} (fallback): HTTP {res2.status_code} - {res2.text[:200]}")
             return False
-        logger.warning(f"Failed to delete page {page_id}: HTTP {res.status_code} - {res.text[:200]}")
+        log_fn = logger.info if res.status_code == 404 else logger.warning
+        log_fn(f"Failed to delete page {page_id}: HTTP {res.status_code} - {res.text[:200]}")
         return False
 
     def get_database_by_title(
@@ -1190,16 +1194,20 @@ class ConfluenceClient:
         """Confluence Databases を削除する（スコープ付きトークンで401/403時はClassic認証へフォールバック）。"""
         url = f"{self.base_url}/api/v2/databases/{database_id}"
         res = requests.delete(url, auth=self.auth, timeout=30)
+        self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
             res2 = requests.delete(fallback_url, auth=self._db_put_auth, timeout=30)
+            self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):
                 return True
-            logger.warning(f"Failed to delete database {database_id} (fallback): HTTP {res2.status_code} - {res2.text[:200]}")
+            log_fn = logger.info if res2.status_code == 404 else logger.warning
+            log_fn(f"Failed to delete database {database_id} (fallback): HTTP {res2.status_code} - {res2.text[:200]}")
             return False
-        logger.warning(f"Failed to delete database {database_id}: HTTP {res.status_code} - {res.text[:200]}")
+        log_fn = logger.info if res.status_code == 404 else logger.warning
+        log_fn(f"Failed to delete database {database_id}: HTTP {res.status_code} - {res.text[:200]}")
         return False
 
     def update_database_field_options(
