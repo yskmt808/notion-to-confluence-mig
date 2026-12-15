@@ -4,11 +4,13 @@ Confluence REST API (v1) を利用してページツリーを再現・作成・�
 
 import html
 import io
+import itertools
 import json
 import logging
 import math
 import mimetypes
 import os
+import queue
 import random
 import re
 import time
@@ -1726,6 +1728,149 @@ class ConfluenceClient:
             return False
 
 
+def _compute_subtree_weights(root_node: Any) -> Dict[int, int]:
+    """ツリー全体の各ノードのサブツリー規模（自ノード＋全子孫数）をボトムアップで算出する。"""
+    weights: Dict[int, int] = {}
+    if not root_node:
+        return weights
+    stack: List[Tuple[Any, bool]] = [(root_node, False)]
+    while stack:
+        cur, visited = stack.pop()
+        if visited:
+            total = 1
+            for ch in (getattr(cur, "children", None) or []):
+                total += weights.get(id(ch), 1)
+            weights[id(cur)] = total
+        else:
+            stack.append((cur, True))
+            for ch in (getattr(cur, "children", None) or []):
+                stack.append((ch, False))
+    return weights
+
+
+class _SiblingReorderTracker:
+    """同一親配下の子タスク群が全件完了したタイミングで1回だけ並び替えコールバックを実行するトラッカー。"""
+
+    def __init__(self, count: int, on_all_done):
+        self._lock = threading.Lock()
+        self._remaining = count
+        self._failed = False
+        self._on_all_done = on_all_done
+
+    def mark_one_done(self, ok: bool = True) -> None:
+        should_run = False
+        with self._lock:
+            if not ok:
+                self._failed = True
+            self._remaining -= 1
+            if self._remaining == 0 and not self._failed:
+                should_run = True
+        if should_run:
+            self._on_all_done()
+
+
+class _Pass1PriorityScheduler:
+    """Pass 1 の並行タスクを単一ワーカースレッドプール＋優先度付きキューで実行するスケジューラ。
+    優先度:
+      1. depth 降順（深いノードを優先＝DFS方向・空ページ早期確定・メモリ早期解放）
+      2. subtree_weight 降順（配下規模が大きいブランチを先行させ終盤の片寄りを防ぐ）
+      3. seq 昇順（投入順）
+    """
+
+    def __init__(self, importer: "ConfluenceImporter", max_workers: int):
+        self._importer = importer
+        self._max_workers = max(1, int(max_workers))
+        self._pq: "queue.PriorityQueue[Tuple[Tuple[int, int, int], Any, str, str]]" = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self._cond = threading.Condition()
+        self._in_flight = 0
+        self._closed = False
+        self._shutdown_started = False
+        self._first_error: Optional[BaseException] = None
+        self._threads: List[threading.Thread] = []
+        for idx in range(self._max_workers):
+            t = threading.Thread(target=self._worker_loop, name=f"pass1-worker-{idx + 1}", daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def submit(self, fn, depth: int, weight: int, label: str = "", node_type: str = "page") -> bool:
+        with self._cond:
+            if self._closed or self._first_error is not None:
+                return False
+            self._in_flight += 1
+            prio = (-int(depth), -int(weight), next(self._seq))
+            self._pq.put((prio, fn, label, node_type))
+            self._cond.notify_all()
+            return True
+
+    def _worker_loop(self) -> None:
+        dash = self._importer.dashboard
+        while True:
+            _, fn, label, node_type = self._pq.get()
+            if fn is None:
+                return
+            try:
+                with self._cond:
+                    abort = self._first_error is not None
+                if not abort:
+                    if dash:
+                        dash.set_worker_busy(label, node_type=node_type)
+                    fn()
+            except Exception as e:
+                with self._cond:
+                    if self._first_error is None:
+                        self._first_error = e
+                    self._closed = True
+                    self._cond.notify_all()
+            finally:
+                if dash:
+                    dash.set_worker_idle()
+                with self._cond:
+                    self._in_flight -= 1
+                    if self._in_flight <= 0 or self._first_error is not None:
+                        self._cond.notify_all()
+
+    def wait_until_done(self) -> None:
+        dash = self._importer.dashboard
+        cm = self._importer.cancel_manager
+        with self._cond:
+            while self._in_flight > 0 and self._first_error is None:
+                if cm is not None:
+                    try:
+                        cm.check_cancelled()
+                    except Exception as ce:
+                        self._first_error = ce
+                        self._closed = True
+                        break
+                if dash and threading.current_thread() is threading.main_thread():
+                    dash.set_main_task(f"Pass 1: 優先度キュー並行処理中 (残タスク: {self._in_flight} 件)")
+                self._cond.wait(timeout=0.5)
+            err = self._first_error
+        self.shutdown()
+        if err is not None:
+            raise err
+
+    def shutdown(self) -> None:
+        with self._cond:
+            if self._shutdown_started:
+                return
+            self._shutdown_started = True
+            self._closed = True
+            while True:
+                try:
+                    _, fn, _, _ = self._pq.get_nowait()
+                    if fn is not None:
+                        self._in_flight = max(0, self._in_flight - 1)
+                except queue.Empty:
+                    break
+            for _ in range(self._max_workers):
+                self._pq.put(((999999999, 999999999, next(self._seq)), None, "", ""))
+            self._cond.notify_all()
+        for t in self._threads:
+            if t is not threading.current_thread():
+                t.join()
+
+
 class ConfluenceImporter:
     def __init__(
         self,
@@ -1815,6 +1960,8 @@ class ConfluenceImporter:
         self._slot_lock = threading.Lock()
         self._defer_db_view_provisioning: bool = False
         self._pending_db_view_tasks: List[Dict[str, Any]] = []
+        self._pass1_scheduler: Optional["_Pass1PriorityScheduler"] = None
+        self._subtree_weights: Dict[int, int] = {}
         self._available_parallel_slots = self.page_workers
         self._parent_locks: Dict[str, threading.Lock] = {}
         self._reserved_titles: Set[str] = set()
@@ -3053,18 +3200,31 @@ class ConfluenceImporter:
         self._defer_db_view_provisioning = True
         with self._lock:
             self._pending_db_view_tasks = []
+        self._subtree_weights = _compute_subtree_weights(root_node)
+        scheduler: Optional[_Pass1PriorityScheduler] = None
+        if self.page_workers > 1:
+            scheduler = _Pass1PriorityScheduler(self, max_workers=self.page_workers)
+            self._pass1_scheduler = scheduler
         try:
-            if getattr(root_node, "_is_virtual_container", False):
-                for sub_root in root_node.children:
-                    sub_root._is_root = True
-                    sub_parent_id = getattr(sub_root, "_resolved_parent_id", None) or parent_id
+            try:
+                if getattr(root_node, "_is_virtual_container", False):
+                    for sub_root in root_node.children:
+                        sub_root._is_root = True
+                        sub_parent_id = getattr(sub_root, "_resolved_parent_id", None) or parent_id
+                        if self.dashboard:
+                            self.dashboard.set_main_task(f"Pass 1: サブツリー移行中 [{sub_root.title}]")
+                        self._import_node_recursive(sub_root, parent_id=sub_parent_id, overwrite=overwrite, allow_sub_parallel=True, depth=0)
+                else:
                     if self.dashboard:
-                        self.dashboard.set_main_task(f"Pass 1: サブツリー移行中 [{sub_root.title}]")
-                    self._import_node_recursive(sub_root, parent_id=sub_parent_id, overwrite=overwrite, allow_sub_parallel=True)
-            else:
-                if self.dashboard:
-                    self.dashboard.set_main_task(f"Pass 1: ルートノード移行中 [{root_node.title}]")
-                self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True)
+                        self.dashboard.set_main_task(f"Pass 1: ルートノード移行中 [{root_node.title}]")
+                    self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True, depth=0)
+
+                if scheduler is not None:
+                    scheduler.wait_until_done()
+            finally:
+                self._pass1_scheduler = None
+                if scheduler is not None:
+                    scheduler.shutdown()
 
             self._defer_db_view_provisioning = False
             resolved_db_view_ids = self._flush_pending_database_views()
@@ -5786,6 +5946,7 @@ class ConfluenceImporter:
         parent_id: Optional[str],
         overwrite: bool,
         allow_sub_parallel: bool = True,
+        depth: int = 0,
     ) -> str:
         """単一ノードをConfluenceに作成・更新し、子ノードも再帰処理する。"""
         if self.cancel_manager:
@@ -5852,6 +6013,7 @@ class ConfluenceImporter:
                                 parent_id=next_parent_id,
                                 overwrite=overwrite,
                                 allow_sub_parallel=allow_sub_parallel,
+                                depth=depth + 1,
                             )
                         return existing_conf_id
                     # individual mode: 個別レコード行ごとに未移行判定を継続
@@ -5862,6 +6024,7 @@ class ConfluenceImporter:
                             parent_id=next_parent_id,
                             overwrite=overwrite,
                             allow_sub_parallel=allow_sub_parallel,
+                            depth=depth + 1,
                         )
                     return existing_conf_id
                 if node.node_type == "database_row" and self.aggregate_row_subpages:
@@ -5886,6 +6049,7 @@ class ConfluenceImporter:
                             parent_id=next_parent_id,
                             overwrite=overwrite,
                             allow_sub_parallel=allow_sub_parallel,
+                            depth=depth + 1,
                         )
                     return existing_conf_id
                 if node.children:
@@ -5895,6 +6059,7 @@ class ConfluenceImporter:
                         parent_id=next_parent_id,
                         overwrite=overwrite,
                         allow_sub_parallel=allow_sub_parallel,
+                        depth=depth + 1,
                     )
                 return existing_conf_id
 
@@ -5995,6 +6160,7 @@ class ConfluenceImporter:
                                     parent_id=target_pid,
                                     overwrite=overwrite,
                                     allow_sub_parallel=allow_sub_parallel,
+                                    depth=depth + 1,
                                 )
                 elif node.children:
                     self._import_children_concurrently(
@@ -6003,6 +6169,7 @@ class ConfluenceImporter:
                         parent_id=confluence_page_id,
                         overwrite=overwrite,
                         allow_sub_parallel=allow_sub_parallel,
+                        depth=depth + 1,
                     )
                 return confluence_page_id
 
@@ -6188,6 +6355,7 @@ class ConfluenceImporter:
                             parent_id=target_pid,
                             overwrite=overwrite,
                             allow_sub_parallel=allow_sub_parallel,
+                            depth=depth + 1,
                         )
             else:
                 logger.info(
@@ -6215,6 +6383,36 @@ class ConfluenceImporter:
                         unmigrated_children.append(child)
 
             if unmigrated_children:
+                def _hydrate_child_task(child_node, cid, curl, ctitle, rem_children):
+                    if self.cancel_manager:
+                        self.cancel_manager.check_cancelled()
+                    if self.dashboard:
+                        self.dashboard.set_worker_busy(child_node.title, node_type="db_row")
+                    try:
+                        child_node.parent_db_title = node.title
+                        self._hydrate_page_content(
+                            node=child_node,
+                            confluence_page_id=cid,
+                            confluence_url=curl,
+                            target_title=ctitle,
+                            parent_id=parent_id,
+                            overwrite=overwrite,
+                            remaining_children=rem_children,
+                            allow_sub_parallel=False,
+                        )
+                        return child_node.id, cid
+                    except Exception as e:
+                        err_msg = f"Failed to hydrate database row page [{child_node.title}] for database [{node.title}]: {e}"
+                        logger.error(err_msg)
+                        if self.telemetry:
+                            self.telemetry.record_warning(err_msg)
+                        if self.cancel_manager:
+                            self.cancel_manager.trigger_error_halt(err_msg)
+                        raise
+                    finally:
+                        if self.dashboard:
+                            self.dashboard.set_worker_idle()
+
                 def _migrate_child_task(child_node):
                     if self.cancel_manager:
                         self.cancel_manager.check_cancelled()
@@ -6241,12 +6439,52 @@ class ConfluenceImporter:
                         if self.dashboard:
                             self.dashboard.set_worker_idle()
 
-                # DB行レコードは同一の parent_id を共有するため、親ロック競合 (409 Conflict) を防止するため逐次作成する
-                if self.dashboard:
-                    self.dashboard.set_main_task(f"Pass 1: DB子レコード作成中 (DB: [{node.title}], {len(unmigrated_children)} 件)")
-                for c in unmigrated_children:
-                    chid, cid = _migrate_child_task(c)
-                    child_link_map[chid] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
+                if self.page_workers > 1 and len(unmigrated_children) > 1:
+                    # 1. 親ロック競合 (409 Conflict) 回避のため、空ページ枠作成（または既存ID確定）のみを逐次先行させる
+                    if self.dashboard:
+                        self.dashboard.set_main_task(
+                            f"Pass 1: DB子レコード枠作成中 (DB: [{node.title}], {len(unmigrated_children)} 件)"
+                        )
+                    shell_items = []
+                    for c in unmigrated_children:
+                        if self.cancel_manager:
+                            self.cancel_manager.check_cancelled()
+                        c.parent_db_title = node.title
+                        if getattr(c, "id", None) and getattr(c, "title", None) is not None:
+                            self._raw_titles_by_id.setdefault(c.id, str(c.title))
+                        cid, curl, ctitle, rem_children = self._provision_page_shell(
+                            node=c,
+                            parent_id=parent_id,
+                            overwrite=overwrite,
+                            record_shell=True,
+                        )
+                        child_link_map[c.id] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
+                        shell_items.append((c, cid, curl, ctitle, rem_children))
+
+                    # 2. 確定した各ページIDに対して、添付・本文・ラベル・子ページ更新を並行実行する
+                    row_workers = min(self.page_workers, len(shell_items))
+                    if self.dashboard:
+                        self.dashboard.set_main_task(
+                            f"Pass 1: DB子レコード中身並行更新中 (DB: [{node.title}], {len(shell_items)} 件)"
+                        )
+                    logger.info(
+                        f"Concurrently hydrating {len(shell_items)} individual DB row detail page(s) "
+                        f"for [{node.title}] with {row_workers} worker(s)..."
+                    )
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=row_workers) as executor:
+                        futs = [
+                            executor.submit(_hydrate_child_task, c, cid, curl, ctitle, rem_children)
+                            for c, cid, curl, ctitle, rem_children in shell_items
+                        ]
+                        for fut in concurrent.futures.as_completed(futs):
+                            fut.result()
+                else:
+                    # 1件のみまたは単一ワーカー時は逐次作成
+                    if self.dashboard:
+                        self.dashboard.set_main_task(f"Pass 1: DB子レコード作成中 (DB: [{node.title}], {len(unmigrated_children)} 件)")
+                    for c in unmigrated_children:
+                        chid, cid = _migrate_child_task(c)
+                        child_link_map[chid] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
 
             overflow_extra_views: List[Dict[str, Any]] = []
             created_as_fallback_page = False
@@ -6595,6 +6833,49 @@ class ConfluenceImporter:
                 self.dashboard.record_pass1_done(node.title, node_type="database")
             return confluence_page_id
 
+        confluence_page_id, confluence_url, target_title, remaining_children = self._provision_page_shell(
+            node=node,
+            parent_id=parent_id,
+            overwrite=overwrite,
+        )
+        return self._hydrate_page_content(
+            node=node,
+            confluence_page_id=confluence_page_id,
+            confluence_url=confluence_url,
+            target_title=target_title,
+            parent_id=parent_id,
+            overwrite=overwrite,
+            remaining_children=remaining_children,
+            allow_sub_parallel=allow_sub_parallel,
+            depth=depth,
+        )
+
+    def _provision_page_shell(
+        self,
+        node: PageNode,
+        parent_id: Optional[str],
+        overwrite: bool,
+        record_shell: bool = False,
+    ) -> Tuple[str, str, str, List[PageNode]]:
+        """ページ枠（Confluence page_id・タイトル）を確定し、必要に応じ shell_created 状態をチェックポイントに記録する。"""
+        if node.node_type == "database_row" and self.aggregate_row_subpages:
+            _, remaining_children = self._prepare_row_subpage_aggregation(node)
+        else:
+            remaining_children = node.children
+
+        if self.checkpoint and self.checkpoint.is_shell_created(node.id) is True:
+            cached = self.checkpoint.get_node_info(node.id) or {}
+            confluence_page_id = str(cached["confluence_id"])
+            target_title = str(cached.get("title") or node.title)
+            node.title = target_title
+            confluence_url = str(
+                cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}"
+            )
+            logger.info(
+                f"Resuming from shell_created checkpoint for [{target_title}] (Confluence ID: {confluence_page_id})"
+            )
+            return confluence_page_id, confluence_url, target_title, remaining_children
+
         target_title, existing_page = self._resolve_unique_page_title(
             base_title=node.title,
             notion_node_id=node.id,
@@ -6602,56 +6883,11 @@ class ConfluenceImporter:
         )
         node.title = target_title
 
-        if node.node_type == "database_row" and self.aggregate_row_subpages:
-            _, remaining_children = self._prepare_row_subpage_aggregation(node)
-        else:
-            remaining_children = node.children
-
         if existing_page and overwrite:
-            confluence_page_id = existing_page["id"]
-            # プライベート移行モード（既存ルート上書き前の即時ロック）
+            confluence_page_id = str(existing_page["id"])
+            confluence_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}"
             self._apply_root_private_restriction(node, confluence_page_id)
-            # カバー画像・添付ファイル処理（既存ページIDを利用）
-            self._process_cover(node, confluence_page_id)
-            if node.blocks:
-                self._process_attachments(node.blocks, confluence_page_id)
-                if self.dashboard:
-                    self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
-            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
-                self._provision_row_subpage_agg_page(
-                    row_node=node,
-                    parent_id=confluence_page_id,
-                    parent_title=target_title,
-                    parent_url=f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}",
-                    overwrite=overwrite,
-                )
-
-            # 本文生成
-            body_xhtml = self.converter.generate_page_content(node)
-            if not body_xhtml.strip():
-                body_xhtml = "<p>（本文なし）</p>"
-            if self.telemetry:
-                for m in re.findall(r'<ac:structured-macro ac:name="([^"]+)"', body_xhtml):
-                    self.telemetry.record_macro(m)
-
-            # 最新バージョンを再取得して確実に更新
-            latest = self.client.get_page_by_id(confluence_page_id, expand="version")
-            current_version = latest.get("version", {}).get("number", 1) if latest else 1
-
-            logger.info(f"Updating existing Confluence page: [{target_title}] (ID: {confluence_page_id}, v{current_version + 1})")
-            res = self.client.update_page(
-                page_id=confluence_page_id,
-                space_key=self.space_key,
-                title=target_title,
-                body=body_xhtml,
-                current_version=current_version,
-                parent_id=parent_id,
-            )
-            webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
-            confluence_url = f"{self._web_base_url()}{webui}"
-
         else:
-            # 新規作成フロー
             dummy_body = "<p>読み込み中...</p>"
             confluence_page_id, confluence_url = self._create_or_update_page(
                 title=target_title,
@@ -6659,42 +6895,67 @@ class ConfluenceImporter:
                 parent_id=parent_id,
                 overwrite=False,
             )
-            # プライベート移行モード（dummy_body 作成直後・添付/本文更新前の即時ロック）
             self._apply_root_private_restriction(node, confluence_page_id)
-            self._process_cover(node, confluence_page_id)
-            if node.blocks:
-                self._process_attachments(node.blocks, confluence_page_id)
-                if self.dashboard:
-                    self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
-            if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
-                self._provision_row_subpage_agg_page(
-                    row_node=node,
-                    parent_id=confluence_page_id,
-                    parent_title=target_title,
-                    parent_url=confluence_url,
-                    overwrite=overwrite,
-                )
 
-            body_xhtml = self.converter.generate_page_content(node)
-            if not body_xhtml.strip():
-                body_xhtml = "<p>（本文なし）</p>"
-            if self.telemetry:
-                for m in re.findall(r'<ac:structured-macro ac:name="([^"]+)"', body_xhtml):
-                    self.telemetry.record_macro(m)
-
-            latest = self.client.get_page_by_id(confluence_page_id, expand="version")
-            current_version = latest.get("version", {}).get("number", 1) if latest else 1
-
-            res = self.client.update_page(
-                page_id=confluence_page_id,
-                space_key=self.space_key,
+        if record_shell and self.checkpoint:
+            self.checkpoint.record_shell_created(
+                node_id=node.id,
+                confluence_id=confluence_page_id,
                 title=target_title,
-                body=body_xhtml,
-                current_version=current_version,
-                parent_id=parent_id,
+                url=confluence_url,
+                node_type=node.node_type,
             )
-            webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
-            confluence_url = f"{self._web_base_url()}{webui}"
+
+        return confluence_page_id, confluence_url, target_title, remaining_children
+
+    def _hydrate_page_content(
+        self,
+        node: PageNode,
+        confluence_page_id: str,
+        confluence_url: str,
+        target_title: str,
+        parent_id: Optional[str],
+        overwrite: bool,
+        remaining_children: List[PageNode],
+        allow_sub_parallel: bool = True,
+        depth: int = 0,
+    ) -> str:
+        """確定済みの Confluence ページに対してカバー・添付・本文・属性・コメント・子ページを反映する。"""
+        self._process_cover(node, confluence_page_id)
+        if node.blocks:
+            self._process_attachments(node.blocks, confluence_page_id)
+            if self.dashboard:
+                self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
+        if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
+            self._provision_row_subpage_agg_page(
+                row_node=node,
+                parent_id=confluence_page_id,
+                parent_title=target_title,
+                parent_url=confluence_url,
+                overwrite=overwrite,
+            )
+
+        body_xhtml = self.converter.generate_page_content(node)
+        if not body_xhtml.strip():
+            body_xhtml = "<p>（本文なし）</p>"
+        if self.telemetry:
+            for m in re.findall(r'<ac:structured-macro ac:name="([^"]+)"', body_xhtml):
+                self.telemetry.record_macro(m)
+
+        latest = self.client.get_page_by_id(confluence_page_id, expand="version")
+        current_version = latest.get("version", {}).get("number", 1) if latest else 1
+
+        logger.info(f"Updating Confluence page body: [{target_title}] (ID: {confluence_page_id}, v{current_version + 1})")
+        res = self.client.update_page(
+            page_id=confluence_page_id,
+            space_key=self.space_key,
+            title=target_title,
+            body=body_xhtml,
+            current_version=current_version,
+            parent_id=parent_id,
+        )
+        webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
+        confluence_url = f"{self._web_base_url()}{webui}"
 
         # ページ絵文字アイコンの設定
         if node.icon:
@@ -6769,7 +7030,7 @@ class ConfluenceImporter:
             # コメントのインポート完了後に即時メモリ解放
             node.comments = []
 
-        # 6. 子ノードのインポート（今回作成したページを親として深さ優先・ブランチ並行実行）
+        # 6. 子ノードのインポート（今回作成したページを親として局所2段階＋優先度付きキュー実行）
         if remaining_children:
             self._import_children_concurrently(
                 parent_node=node,
@@ -6777,9 +7038,66 @@ class ConfluenceImporter:
                 parent_id=confluence_page_id,
                 overwrite=overwrite,
                 allow_sub_parallel=allow_sub_parallel,
+                depth=depth + 1,
             )
 
         return confluence_page_id
+
+    def _collect_preshell_candidates(self, children: List[PageNode]) -> List[PageNode]:
+        """直下子ノード群から、先行して空ページ枠作成（Stage 1）を行えるページ群を抽出する。"""
+        candidates: List[PageNode] = []
+        for c in children:
+            if getattr(c, "node_type", None) not in ("page", "database_row"):
+                continue
+            if self.is_empty_database_row(c):
+                continue
+            _norm_cid = normalize_notion_id(getattr(c, "id", None))
+            if self.only_unmigrated or (_norm_cid and _norm_cid in self.skip_notion_ids):
+                ext = self._lookup_external_entry(
+                    [c.id],
+                    allowed_types=("page", "database", "database_row"),
+                )
+                if ext and ext.get("confluence_id"):
+                    continue
+            if self.checkpoint and self.checkpoint.is_pass1_done(c.id) is True:
+                continue
+            candidates.append(c)
+        return candidates
+
+    def _reorder_sibling_pages(self, parent_node: PageNode, children: List[PageNode]) -> None:
+        """兄弟ノード群の完了後に、Notion元の定義順序に合わせてConfluence左ペインの並び順を整列する。"""
+        if len(children) <= 1:
+            return
+        try:
+            valid_cids = []
+            for c in children:
+                with self._lock:
+                    info = self.migration_map.get(c.id)
+                    wrapper_info = self.migration_map.get(f"{c.id}__wrapper")
+                target_cid = None
+                if wrapper_info and wrapper_info.get("confluence_id"):
+                    target_cid = wrapper_info.get("confluence_id")
+                elif info and info.get("wrapper_page_id"):
+                    target_cid = info.get("wrapper_page_id")
+                elif self.checkpoint:
+                    cp_wrap = self.checkpoint.get_node_info(f"{c.id}__wrapper")
+                    if cp_wrap and cp_wrap.get("confluence_id"):
+                        target_cid = cp_wrap.get("confluence_id")
+                if not target_cid and info and info.get("confluence_id"):
+                    target_cid = info.get("confluence_id")
+                if target_cid:
+                    valid_cids.append(str(target_cid))
+
+            if len(valid_cids) > 1:
+                if self.dashboard and threading.current_thread() is threading.main_thread():
+                    self.dashboard.set_main_task(f"Pass 1: 子ノード並び順を整列中 (親: [{parent_node.title}])")
+                for i in range(1, len(valid_cids)):
+                    prev_cid = valid_cids[i - 1]
+                    curr_cid = valid_cids[i]
+                    self.client.move_page_position(curr_cid, "after", prev_cid)
+                logger.info(f"Reordered {len(valid_cids)} sibling pages under [{parent_node.title}] to match Notion order.")
+        except Exception as e:
+            logger.warning(f"Could not reorder sibling pages under [{parent_node.title}]: {e}")
 
     def _import_children_concurrently(
         self,
@@ -6788,15 +7106,53 @@ class ConfluenceImporter:
         parent_id: Optional[str],
         overwrite: bool,
         allow_sub_parallel: bool = True,
+        depth: int = 1,
     ):
         """親ノード直下の兄弟ノード群（ページおよびデータベース）をインポートする。
-        同一親に対する同時作成による 409 Conflict を防ぐため、ブランチ単位で並行化し、
-        ブランチ内部は完全な深さ優先（DFS）で逐次処理する。
+        2ページ以上の通常ページ子ノードがある場合は、409 Conflict 回避のため
+        直下1階層の空ページ枠作成のみを逐次先行（Stage 1）し、中身更新以降（Stage 2）は
+        優先度付きキュー（深さ優先・サブツリー規模優先）またはワーカープールで並行実行する。
         """
         if not children:
             return
 
-        def _child_task(child_node: PageNode, sub_parallel: bool):
+        preshelled_by_obj_id: Dict[int, Tuple[str, str, str, List[PageNode]]] = {}
+        if allow_sub_parallel and self.page_workers > 1:
+            pre_shell_candidates = self._collect_preshell_candidates(children)
+            if len(pre_shell_candidates) >= 2:
+                try:
+                    for idx, c in enumerate(pre_shell_candidates, 1):
+                        if self.cancel_manager:
+                            self.cancel_manager.check_cancelled()
+                        if self.dashboard:
+                            self.dashboard.set_worker_busy(
+                                f"子枠作成({idx}/{len(pre_shell_candidates)}): {parent_node.title}",
+                                node_type="shell",
+                            )
+                        if parent_node.node_type == "database":
+                            c.parent_db_title = parent_node.title
+                        if getattr(c, "id", None) and getattr(c, "title", None) is not None:
+                            self._raw_titles_by_id.setdefault(c.id, str(c.title))
+                        cid, curl, ctitle, rem_children = self._provision_page_shell(
+                            node=c,
+                            parent_id=parent_id,
+                            overwrite=overwrite,
+                            record_shell=True,
+                        )
+                        preshelled_by_obj_id[id(c)] = (cid, curl, ctitle, rem_children)
+                except Exception as e:
+                    err_msg = f"Failed to pre-create child page shells under [{parent_node.title}]: {e}"
+                    logger.error(err_msg)
+                    if self.telemetry:
+                        self.telemetry.record_warning(err_msg)
+                    if self.cancel_manager:
+                        self.cancel_manager.trigger_error_halt(err_msg)
+                    raise
+                finally:
+                    if self.dashboard and threading.current_thread() is not threading.main_thread():
+                        self.dashboard.set_worker_busy(parent_node.title, node_type=parent_node.node_type)
+
+        def _execute_child(child_node: PageNode, sub_parallel: bool):
             if self.cancel_manager:
                 self.cancel_manager.check_cancelled()
             if self.dashboard:
@@ -6804,11 +7160,26 @@ class ConfluenceImporter:
             try:
                 if parent_node.node_type == "database":
                     child_node.parent_db_title = parent_node.title
+                shell_entry = preshelled_by_obj_id.get(id(child_node))
+                if shell_entry is not None:
+                    cid, curl, ctitle, rem_children = shell_entry
+                    return self._hydrate_page_content(
+                        node=child_node,
+                        confluence_page_id=cid,
+                        confluence_url=curl,
+                        target_title=ctitle,
+                        parent_id=parent_id,
+                        overwrite=overwrite,
+                        remaining_children=rem_children,
+                        allow_sub_parallel=sub_parallel,
+                        depth=depth,
+                    )
                 return self._import_node_recursive(
                     child_node,
                     parent_id=parent_id,
                     overwrite=overwrite,
                     allow_sub_parallel=sub_parallel,
+                    depth=depth,
                 )
             except Exception as e:
                 err_msg = f"Failed to import child node [{child_node.title}]: {e}"
@@ -6818,6 +7189,40 @@ class ConfluenceImporter:
                 if self.cancel_manager:
                     self.cancel_manager.trigger_error_halt(err_msg)
                 raise
+
+        scheduler = self._pass1_scheduler
+        if scheduler is not None and allow_sub_parallel:
+            tracker = (
+                _SiblingReorderTracker(len(children), lambda: self._reorder_sibling_pages(parent_node, children))
+                if len(children) > 1
+                else None
+            )
+            for c in children:
+                def _make_task(cn: PageNode):
+                    def _task():
+                        ok = False
+                        try:
+                            _execute_child(cn, True)
+                            ok = True
+                        finally:
+                            if tracker is not None:
+                                tracker.mark_one_done(ok=ok)
+                    return _task
+
+                weight = self._subtree_weights.get(id(c), 1)
+                if not scheduler.submit(
+                    _make_task(c),
+                    depth=depth,
+                    weight=weight,
+                    label=c.title,
+                    node_type=c.node_type,
+                ):
+                    break
+            return
+
+        def _child_task(child_node: PageNode, sub_parallel: bool):
+            try:
+                return _execute_child(child_node, sub_parallel)
             finally:
                 if self.dashboard:
                     self.dashboard.set_worker_idle()
@@ -6872,43 +7277,13 @@ class ConfluenceImporter:
                 if self.dashboard and threading.current_thread() is not threading.main_thread():
                     self.dashboard.set_worker_busy(parent_node.title, node_type=parent_node.node_type)
         else:
-            # 深さ優先（DFS）逐次実行（親の allow_sub_parallel は継承し、空きスロットが出れば配下で並列化可能）
+            # 深さ優先（DFS）逐次実行
             sub_par = allow_sub_parallel
             for child in children:
                 _child_task(child, sub_par)
 
         # 並行作成完了後、Notion元の定義順序に合わせてConfluence左ペインの並び順を整列
-        if len(children) > 1:
-            try:
-                valid_cids = []
-                for c in children:
-                    with self._lock:
-                        info = self.migration_map.get(c.id)
-                        wrapper_info = self.migration_map.get(f"{c.id}__wrapper")
-                    target_cid = None
-                    if wrapper_info and wrapper_info.get("confluence_id"):
-                        target_cid = wrapper_info.get("confluence_id")
-                    elif info and info.get("wrapper_page_id"):
-                        target_cid = info.get("wrapper_page_id")
-                    elif self.checkpoint:
-                        cp_wrap = self.checkpoint.get_node_info(f"{c.id}__wrapper")
-                        if cp_wrap and cp_wrap.get("confluence_id"):
-                            target_cid = cp_wrap.get("confluence_id")
-                    if not target_cid and info and info.get("confluence_id"):
-                        target_cid = info.get("confluence_id")
-                    if target_cid:
-                        valid_cids.append(str(target_cid))
-
-                if len(valid_cids) > 1:
-                    if self.dashboard and threading.current_thread() is threading.main_thread():
-                        self.dashboard.set_main_task(f"Pass 1: 子ノード並び順を整列中 (親: [{parent_node.title}])")
-                    for i in range(1, len(valid_cids)):
-                        prev_cid = valid_cids[i - 1]
-                        curr_cid = valid_cids[i]
-                        self.client.move_page_position(curr_cid, "after", prev_cid)
-                    logger.info(f"Reordered {len(valid_cids)} sibling pages under [{parent_node.title}] to match Notion order.")
-            except Exception as e:
-                logger.warning(f"Could not reorder sibling pages under [{parent_node.title}]: {e}")
+        self._reorder_sibling_pages(parent_node, children)
 
     def _get_parent_lock(self, parent_id: Optional[str]) -> threading.Lock:
         """同一親コンテナに対する並行作成による Confluence 409 Conflict を防ぐための親単位ロックを取得する。"""

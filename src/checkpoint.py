@@ -122,6 +122,9 @@ class MigrationCheckpoint:
                 "source_info": self.source_info,
                 "stats": {
                     "total_recorded_nodes": len(self.nodes),
+                    "shell_created": sum(
+                        1 for n in self.nodes.values() if n.get("shell_created") and not n.get("pass1_done")
+                    ),
                     "pass1_completed": sum(1 for n in self.nodes.values() if n.get("pass1_done")),
                     "pass2_completed": sum(1 for n in self.nodes.values() if n.get("pass2_done")),
                     "databases_pending_indexing": sum(1 for n in self.nodes.values() if n.get("pending_row_views")),
@@ -202,6 +205,7 @@ class MigrationCheckpoint:
         with self._lock:
             if node_id in self.nodes:
                 self.nodes[node_id]["pass1_done"] = False
+                self.nodes[node_id].pop("shell_created", None)
                 self.nodes[node_id].pop("confluence_id", None)
                 self.save(force=True)
                 logger.notice(f"Unmarked Pass 1 for node [{node_id}] in checkpoint.")
@@ -219,6 +223,41 @@ class MigrationCheckpoint:
         with self._lock:
             node_entry = self.nodes.get(node_id)
             return bool(node_entry and node_entry.get("pass1_done") and node_entry.get("confluence_id"))
+
+    def is_shell_created(self, node_id: str) -> bool:
+        """指定ノードが空ページ（シェル）作成のみ完了し、中身更新が未完了か判定。"""
+        with self._lock:
+            node_entry = self.nodes.get(node_id)
+            return bool(
+                node_entry
+                and node_entry.get("shell_created")
+                and not node_entry.get("pass1_done")
+                and node_entry.get("confluence_id")
+            )
+
+    def record_shell_created(
+        self,
+        node_id: str,
+        confluence_id: str,
+        title: str,
+        url: str,
+        node_type: str,
+    ):
+        """ノードの先行ページ枠（シェル）作成のみ完了したことを記録し保存する。"""
+        with self._lock:
+            existing = self.nodes.get(node_id, {})
+            existing.update({
+                "notion_id": node_id,
+                "confluence_id": str(confluence_id),
+                "title": title,
+                "url": url,
+                "node_type": node_type,
+                "shell_created": True,
+                "pass1_done": False,
+                "shell_timestamp": datetime.now(get_local_timezone()).isoformat(),
+            })
+            self.nodes[node_id] = existing
+            self.save()
 
     def is_pass2_done(self, node_id: str) -> bool:
         """指定ノードがPass 2（リンク解決・更新）を完了しているか判定。"""

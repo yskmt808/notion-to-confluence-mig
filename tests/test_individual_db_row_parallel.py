@@ -1,0 +1,263 @@
+import json
+import os
+import tempfile
+import threading
+import unittest
+from unittest.mock import MagicMock
+
+from src.checkpoint import MigrationCheckpoint
+from src.extractor import PageNode
+from src.importer import ConfluenceImporter
+
+
+class TestIndividualDbRowTwoStageParallel(unittest.TestCase):
+    def test_checkpoint_shell_created_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_path = os.path.join(tmpdir, "cp.json")
+            cp = MigrationCheckpoint(cp_path, save_interval_sec=0.0)
+            cp.record_shell_created(
+                node_id="row-1",
+                confluence_id="conf-101",
+                title="Row 1",
+                url="https://example.atlassian.net/wiki/spaces/S/pages/conf-101",
+                node_type="database_row",
+            )
+            self.assertTrue(cp.is_shell_created("row-1"))
+            self.assertFalse(cp.is_pass1_done("row-1"))
+            self.assertEqual(cp.get_migration_map(), {})
+
+            with open(cp_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["stats"]["shell_created"], 1)
+            self.assertEqual(saved["stats"]["pass1_completed"], 0)
+
+            # 再ロード後も shell_created が復元される
+            cp2 = MigrationCheckpoint(cp_path)
+            self.assertTrue(cp2.load())
+            self.assertTrue(cp2.is_shell_created("row-1"))
+            self.assertFalse(cp2.is_pass1_done("row-1"))
+
+            # record_pass1 で pass1_done に遷移する
+            cp2.record_pass1(
+                node_id="row-1",
+                confluence_id="conf-101",
+                title="Row 1",
+                url="https://example.atlassian.net/wiki/spaces/S/pages/conf-101",
+                node_type="database_row",
+            )
+            self.assertFalse(cp2.is_shell_created("row-1"))
+            self.assertTrue(cp2.is_pass1_done("row-1"))
+            self.assertIn("row-1", cp2.get_migration_map())
+
+    def _make_mock_client(self):
+        client = MagicMock()
+        client.base_url = "https://example.atlassian.net/wiki"
+        client.space_id = "space-1"
+        client.get_space_id.return_value = "space-1"
+        client.get_page_by_title.return_value = None
+        client.get_child_pages.return_value = []
+        client.get_database_views.return_value = [{"id": "v1", "name": "All", "type": "table"}]
+        client.create_database.return_value = {
+            "id": "db-conf-1",
+            "_links": {"webui": "/databases/db-conf-1"},
+        }
+        client.create_page_calls = []
+        client.update_page_calls = []
+        client.event_log = []
+        lock = threading.Lock()
+        seq = {"n": 1000}
+
+        def _create_page(space_key, title, body, parent_id=None):
+            with lock:
+                seq["n"] += 1
+                pid = str(seq["n"])
+                client.create_page_calls.append((pid, title, body, parent_id))
+                client.event_log.append(("create", pid, title))
+            return {"id": pid, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}}
+
+        def _get_page_by_id(page_id, expand=None):
+            return {"id": str(page_id), "version": {"number": 1}}
+
+        def _update_page(page_id, space_key, title, body, current_version, parent_id=None):
+            with lock:
+                client.update_page_calls.append((str(page_id), title, body, parent_id))
+                client.event_log.append(("update", str(page_id), title))
+            return {"id": str(page_id), "_links": {"webui": f"/spaces/{space_key}/pages/{page_id}"}}
+
+        client.create_page.side_effect = _create_page
+        client.get_page_by_id.side_effect = _get_page_by_id
+        client.update_page.side_effect = _update_page
+        return client
+
+    def _make_individual_db(self):
+        rows = [
+            PageNode(
+                id=f"row-{i}",
+                title=f"Row {i}",
+                node_type="database_row",
+                properties={"Name": f"Row {i}"},
+                blocks=[
+                    {
+                        "id": f"b-{i}",
+                        "type": "paragraph",
+                        "paragraph": {"rich_text": [{"type": "text", "plain_text": f"Body {i}"}]},
+                    }
+                ],
+            )
+            for i in range(1, 4)
+        ]
+        return PageNode(
+            id="db-1",
+            title="Tasks",
+            node_type="database",
+            properties={
+                "title_column": "Name",
+                "schema": {"Name": {"type": "title"}},
+                "views": [],
+            },
+            children=rows,
+        )
+
+    def test_individual_db_rows_create_shells_first_then_hydrate_in_parallel(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=3,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+                db_mode_overrides={"db-1": "individual"},
+            )
+            importer.client = client
+            db_node = self._make_individual_db()
+            importer._import_node_recursive(db_node, parent_id="parent-0", overwrite=False)
+
+            # DB行3件の create_page がすべて先に完了し、その後に update_page が走っていること
+            row_events = [e for e in client.event_log if e[2].startswith("Row ")]
+            create_indices = [idx for idx, e in enumerate(row_events) if e[0] == "create"]
+            update_indices = [idx for idx, e in enumerate(row_events) if e[0] == "update"]
+            self.assertEqual(len(create_indices), 3)
+            self.assertGreaterEqual(len(update_indices), 3)
+            self.assertLess(max(create_indices), min(update_indices))
+
+            for i in range(1, 4):
+                self.assertTrue(cp.is_pass1_done(f"row-{i}"))
+                self.assertFalse(cp.is_shell_created(f"row-{i}"))
+
+    def test_resume_from_shell_created_skips_create_page_and_hydrates_content(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_path = os.path.join(tmpdir, "cp.json")
+            cp = MigrationCheckpoint(cp_path, save_interval_sec=0.0)
+            cp.record_shell_created(
+                node_id="row-1",
+                confluence_id="shell-9001",
+                title="Row 1",
+                url="https://example.atlassian.net/wiki/spaces/TEST/pages/shell-9001",
+                node_type="database_row",
+            )
+
+            client = self._make_mock_client()
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=3,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+                db_mode_overrides={"db-1": "individual"},
+            )
+            importer.client = client
+            db_node = self._make_individual_db()
+            importer._import_node_recursive(db_node, parent_id="parent-0", overwrite=False)
+
+            created_row_titles = [t for _, t, _, _ in client.create_page_calls if t.startswith("Row ")]
+            updated_row_ids_titles = [(pid, t) for pid, t, _, _ in client.update_page_calls if t.startswith("Row ")]
+            # row-1 は create_page されず shell-9001 を再利用して update_page のみ実行
+            self.assertNotIn("Row 1", created_row_titles)
+            self.assertEqual(sorted(created_row_titles), ["Row 2", "Row 3"])
+            self.assertIn(("shell-9001", "Row 1"), updated_row_ids_titles)
+            self.assertTrue(cp.is_pass1_done("row-1"))
+            self.assertTrue(cp.is_pass1_done("row-2"))
+            self.assertTrue(cp.is_pass1_done("row-3"))
+
+    def test_compute_subtree_weights_and_priority_scheduler_order(self):
+        from src.importer import _Pass1PriorityScheduler, _compute_subtree_weights
+
+        leaf1 = PageNode(id="l1", title="Leaf 1", node_type="page")
+        leaf2 = PageNode(id="l2", title="Leaf 2", node_type="page")
+        big_branch = PageNode(id="big", title="Big", node_type="page", children=[leaf1, leaf2])
+        small_branch = PageNode(id="small", title="Small", node_type="page")
+        root = PageNode(id="root", title="Root", node_type="page", children=[small_branch, big_branch])
+
+        weights = _compute_subtree_weights(root)
+        self.assertEqual(weights[id(leaf1)], 1)
+        self.assertEqual(weights[id(small_branch)], 1)
+        self.assertEqual(weights[id(big_branch)], 3)
+        self.assertEqual(weights[id(root)], 5)
+
+        # スケジューラが (1) depth降順 -> (2) weight降順 で実行することを確認
+        fake_importer = MagicMock()
+        fake_importer.dashboard = None
+        fake_importer.cancel_manager = None
+
+        # ワーカーを1つにして実行順序を確定させつつ、ゲートタスクが取り出された状態で残り3件をキューへ積む
+        started_gate = threading.Event()
+        gate = threading.Event()
+        executed = []
+        sched = _Pass1PriorityScheduler(fake_importer, max_workers=1)
+        sched.submit(lambda: (started_gate.set(), gate.wait(2), executed.append("gate")), depth=0, weight=1, label="gate")
+        self.assertTrue(started_gate.wait(timeout=2.0))
+        sched.submit(lambda: executed.append("d1_w1"), depth=1, weight=1, label="d1_w1")
+        sched.submit(lambda: executed.append("d1_w5"), depth=1, weight=5, label="d1_w5")
+        sched.submit(lambda: executed.append("d2_w1"), depth=2, weight=1, label="d2_w1")
+        gate.set()
+        sched.wait_until_done()
+
+        self.assertEqual(executed, ["gate", "d2_w1", "d1_w5", "d1_w1"])
+
+    def test_import_tree_regular_pages_two_stage_and_priority_scheduler(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            client.move_page_position.return_value = True
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=3,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+            )
+            importer.client = client
+            importer.verify_tree = MagicMock(return_value=[])
+
+            grand_a = PageNode(id="ga", title="Grand A", node_type="page")
+            grand_b = PageNode(id="gb", title="Grand B", node_type="page")
+            child_small = PageNode(id="cs", title="Child Small", node_type="page")
+            child_big = PageNode(id="cb", title="Child Big", node_type="page", children=[grand_a, grand_b])
+            root = PageNode(id="root", title="Root", node_type="page", children=[child_small, child_big])
+
+            importer.import_tree(root, parent_id="top-0", overwrite=False)
+
+            # Root直下の子(Child Small, Child Big)のシェル作成が先に両方完了してから中身更新されること
+            lvl1_events = [e for e in client.event_log if e[2] in ("Child Small", "Child Big")]
+            c_idx = [i for i, e in enumerate(lvl1_events) if e[0] == "create"]
+            u_idx = [i for i, e in enumerate(lvl1_events) if e[0] == "update"]
+            self.assertEqual(len(c_idx), 2)
+            self.assertGreaterEqual(len(u_idx), 2)
+            self.assertLess(max(c_idx), min(u_idx))
+
+            # 全5ページがPass 1完了し、兄弟並び替えも呼ばれていること
+            for nid in ("root", "cs", "cb", "ga", "gb"):
+                self.assertTrue(cp.is_pass1_done(nid))
+            self.assertTrue(client.move_page_position.called)
+
+
+if __name__ == "__main__":
+    unittest.main()
