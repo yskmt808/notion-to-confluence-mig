@@ -188,6 +188,14 @@ def _normalize_node_entry(nid: str, info: Dict[str, Any], default_space_key: str
         entry["aggregated_page_title"] = info["aggregated_page_title"]
     if info.get("aggregated_anchor"):
         entry["aggregated_anchor"] = info["aggregated_anchor"]
+    for extra_k in (
+        "wrapper_page_id",
+        "aggregated_detail_page_id",
+        "aggregated_detail_page_title",
+        "aggregated_detail_page_url",
+    ):
+        if info.get(extra_k):
+            entry[extra_k] = str(info[extra_k])
     return entry
 
 

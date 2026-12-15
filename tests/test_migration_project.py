@@ -1799,6 +1799,114 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(res["confluence_deleted"], 1)
             self.assertEqual(res["confluence_failed"], [])
 
+    def test_registry_persists_agg_metadata_and_delta_auto_resolves_legacy_agg_page(self):
+        from src.converter import NotionToConfluenceConverter
+        from src.delta_planner import sync_db_row_bodies_for_delta
+        from src.registry import load_registry_file, save_registry_file
+
+        db_id = _mk_uuid("d")
+        row_id = _mk_uuid("1")
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = os.path.join(tmp, "reg.json")
+            save_registry_file(
+                rp,
+                {
+                    "version": 1,
+                    "nodes": {
+                        db_id: {
+                            "confluence_id": "db-10",
+                            "title": "Tasks",
+                            "node_type": "database",
+                            "url": "https://x/spaces/SP/database/db-10",
+                            "wrapper_page_id": "wrap-10",
+                            "aggregated_detail_page_id": "agg-10",
+                            "aggregated_detail_page_title": "Tasks - 詳細ページ一覧",
+                            "aggregated_detail_page_url": "https://x/spaces/SP/pages/agg-10",
+                        }
+                    },
+                },
+            )
+            loaded = load_registry_file(rp)
+            self.assertEqual(loaded["nodes"][db_id]["aggregated_detail_page_id"], "agg-10")
+            self.assertEqual(loaded["nodes"][db_id]["wrapper_page_id"], "wrap-10")
+
+        # レガシー registry (aggregated_detail_page_id 欠落) かつ triage_mode=None でもタイトル検索で補完し DB 配下へ更新すること
+        conv = NotionToConfluenceConverter(metadata_template="")
+        db_node = _mk_page(db_id, "Tasks", node_type="database")
+        row_page = _mk_page(
+            row_id,
+            "AddedRow",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "NEW ROW BODY", "text": {"content": "NEW ROW BODY"}}]}}],
+        )
+        ext = MagicMock()
+        ext.extract_single_page.return_value = row_page
+        imp = MagicMock()
+        imp.client = MagicMock()
+        imp.client.web_url = "https://x"
+        imp.client.get_page_by_title.return_value = {
+            "id": "agg-legacy-1",
+            "title": "Tasks - 詳細ページ一覧",
+            "_links": {"webui": "/spaces/SP/pages/agg-legacy-1"},
+        }
+        imp.client.get_page_by_id.return_value = {
+            "id": "agg-legacy-1",
+            "title": "Tasks - 詳細ページ一覧",
+            "space": {"key": "SP"},
+            "version": {"number": 1},
+            "body": {"storage": {"value": "<p>header</p><ul></ul><hr />"}},
+        }
+        imp._prepare_row_subpage_aggregation.return_value = ([], [])
+        reg_nodes = {db_id: {"confluence_id": "db-55", "title": "Tasks", "node_type": "database"}}
+        st = sync_db_row_bodies_for_delta(
+            extractor=ext,
+            importer=imp,
+            converter=conv,
+            db_id=db_id,
+            db_node=db_node,
+            changed_row_ids=[row_id],
+            reg_nodes=reg_nodes,
+            space_key="SP",
+            db_conf_id="db-55",
+            db_url="https://x/spaces/SP/database/db-55",
+            triage_mode=None,
+        )
+        self.assertEqual(st["agg_appended"], 1)
+        self.assertEqual(reg_nodes[db_id]["aggregated_detail_page_id"], "agg-legacy-1")
+        self.assertEqual(imp.client.update_page.call_args.kwargs["parent_id"], "db-55")
+        self.assertIn("NEW ROW BODY", imp.client.update_page.call_args.kwargs["body"])
+
+    def test_recreate_database_for_delta_evacuates_and_reparents_all_direct_children(self):
+        r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1])
+        client = MagicMock()
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.last_views_error_status = None
+        client.get_database_by_id.return_value = {"id": "old-db-1", "parentId": "wrap-1", "title": "Tasks"}
+        client.get_database_fields.return_value = [{"name": "Title", "type": "text"}]
+        client.get_database_views.return_value = []
+        client.get_space_id.return_value = "sp-1"
+        client.get_direct_child_pages.return_value = ["agg-1", "other-child-2"]
+        client.delete_database.return_value = True
+        client.create_database.return_value = {"id": "new-db-2", "_links": {"webui": "/spaces/SP/database/new-db-2"}}
+        client.search_pages_containing_text.return_value = []
+        client.get_page_by_id.side_effect = lambda pid, expand=None: {
+            "wrap-1": {"id": "wrap-1", "title": "W", "space": {"key": "SP"}, "version": {"number": 1}, "body": {"storage": {"value": ""}}},
+            "agg-1": {"id": "agg-1", "title": "Agg", "space": {"key": "SP"}, "version": {"number": 2}, "body": {"storage": {"value": "<p>agg</p>"}}},
+            "other-child-2": {"id": "other-child-2", "title": "Other", "space": {"key": "SP"}, "version": {"number": 3}, "body": {"storage": {"value": "<p>other</p>"}}},
+        }[pid]
+        converter = MagicMock()
+        converter.generate_database_csv.return_value = "<data>\nTitle\nRow1\n</data>"
+        converter.get_select_field_configurations.return_value = ([], [])
+
+        ok, _ = recreate_database_for_delta(client, converter, db_node, "old-db-1", "SP")
+        self.assertTrue(ok)
+        moves = [(c.kwargs["page_id"], c.kwargs.get("parent_id")) for c in client.update_page.call_args_list]
+        self.assertIn(("agg-1", "wrap-1"), moves)
+        self.assertIn(("other-child-2", "wrap-1"), moves)
+        self.assertIn(("agg-1", "new-db-2"), moves)
+        self.assertIn(("other-child-2", "new-db-2"), moves)
+
 
 if __name__ == "__main__":
     unittest.main()

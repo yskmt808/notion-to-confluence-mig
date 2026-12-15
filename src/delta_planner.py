@@ -593,11 +593,22 @@ def recreate_database_for_delta(
     overflow_rows = max(0, len(overflow_plain_csv.splitlines()) - 1) if overflow_plain_csv else 0
     created_rows = max(0, total_data_rows - overflow_rows)
 
-    if reparent_page_ids and eff_parent_id and hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
-        for rpid in reparent_page_ids:
-            rpid_s = str(rpid or "").strip()
-            if not rpid_s:
-                continue
+    all_reparent_ids: List[str] = []
+    for rpid in (reparent_page_ids or []):
+        rpid_s = str(rpid or "").strip()
+        if rpid_s and rpid_s not in all_reparent_ids:
+            all_reparent_ids.append(rpid_s)
+    if hasattr(client, "get_direct_child_pages"):
+        try:
+            for dpid in client.get_direct_child_pages(old_db_conf_id) or []:
+                dpid_s = str(dpid or "").strip()
+                if dpid_s and dpid_s not in all_reparent_ids:
+                    all_reparent_ids.append(dpid_s)
+        except Exception:
+            pass
+
+    if all_reparent_ids and eff_parent_id and hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+        for rpid_s in all_reparent_ids:
             try:
                 rp_obj = client.get_page_by_id(rpid_s, expand="space,body.storage,version,title")
                 rp_body = (((rp_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
@@ -791,10 +802,7 @@ def recreate_database_for_delta(
                 logger.warning(f"Failed to update page {ref_pid} embedded DB ref {old_db_conf_id} -> {new_db_id}: {e}")
 
     if hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
-        for rpid in (reparent_page_ids or []):
-            rpid_s = str(rpid or "").strip()
-            if not rpid_s:
-                continue
+        for rpid_s in all_reparent_ids:
             try:
                 rp_obj = client.get_page_by_id(rpid_s, expand="space,body.storage,version,title")
                 rp_body = (((rp_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
@@ -838,6 +846,7 @@ def upsert_aggregated_detail_page_sections(
     space_key: str,
     updated_rows: List[Any],
     importer: Optional[Any] = None,
+    parent_id: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, int]]:
     """
     aggregated モードの集約詳細ページに対し、更新・追加されたDB行のセクションのみを差し替え／追記する。
@@ -898,13 +907,16 @@ def upsert_aggregated_detail_page_sections(
             appended += 1
 
     if replaced or appended:
-        client.update_page(
-            page_id=agg_page_id,
-            space_key=ref_space_key,
-            title=p_title,
-            body=new_body,
-            current_version=cur_ver,
-        )
+        update_kwargs: Dict[str, Any] = {
+            "page_id": agg_page_id,
+            "space_key": ref_space_key,
+            "title": p_title,
+            "body": new_body,
+            "current_version": cur_ver,
+        }
+        if parent_id:
+            update_kwargs["parent_id"] = parent_id
+        client.update_page(**update_kwargs)
     return True, {"replaced": replaced, "appended": appended}
 
 
@@ -953,12 +965,34 @@ def sync_db_row_bodies_for_delta(
     if not unique_rids:
         return {"individual_synced": 0, "agg_replaced": 0, "agg_appended": 0, "agg_created": False}
 
-    db_reg = reg_nodes.get(db_id) if isinstance(reg_nodes.get(db_id), dict) else {}
+    db_reg = dict(reg_nodes.get(db_id) or {}) if isinstance(reg_nodes.get(db_id), dict) else {}
     norm_mode = (triage_mode or "").strip().lower()
     is_individual_mode = norm_mode == "individual"
-    is_aggregated_mode = norm_mode in ("aggregated", "aggregated_page") or (
-        not norm_mode and bool(db_reg.get("aggregated_detail_page_id"))
-    )
+    is_aggregated_mode = norm_mode not in ("individual", "skip", "csv_only")
+
+    if is_aggregated_mode and not db_reg.get("aggregated_detail_page_id") and hasattr(importer.client, "get_page_by_title"):
+        cand_titles: List[str] = []
+        for base_t in (
+            str(db_reg.get("aggregated_detail_page_title") or "").strip(),
+            f"{getattr(db_node, 'title', '')} - 詳細ページ一覧" if getattr(db_node, "title", "") else "",
+            f"{str(db_reg.get('title') or '').removesuffix(' (DB)')} - 詳細ページ一覧" if db_reg.get("title") else "",
+        ):
+            if base_t and base_t not in cand_titles:
+                cand_titles.append(base_t)
+        for ct in cand_titles:
+            try:
+                found_agg = importer.client.get_page_by_title(space_key=space_key, title=ct)
+                if isinstance(found_agg, dict) and found_agg.get("id"):
+                    f_id = str(found_agg["id"]).strip()
+                    f_webui = ((found_agg.get("_links") or {}).get("webui")) or f"/spaces/{space_key}/pages/{f_id}"
+                    web_base = getattr(importer.client, "web_url", None) or getattr(importer.client, "base_url", "")
+                    db_reg["aggregated_detail_page_id"] = f_id
+                    db_reg["aggregated_detail_page_title"] = str(found_agg.get("title") or ct)
+                    db_reg["aggregated_detail_page_url"] = f"{str(web_base).rstrip('/')}{f_webui}"
+                    reg_nodes[db_id] = db_reg
+                    break
+            except Exception:
+                pass
 
     individual_synced = 0
     agg_rows: List[Any] = []
@@ -1055,6 +1089,7 @@ def sync_db_row_bodies_for_delta(
                 space_key=space_key,
                 updated_rows=agg_rows,
                 importer=importer,
+                parent_id=db_conf_id or None,
             )
             agg_replaced = st["replaced"]
             agg_appended = st["appended"]

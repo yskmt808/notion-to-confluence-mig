@@ -1649,6 +1649,31 @@ class ConfluenceClient:
             logger.debug(f"search_pages_containing_text error ({spaces}, {text}): {e}")
         return page_ids
 
+    def get_direct_child_pages(self, parent_id: str, limit: int = 100) -> List[str]:
+        """指定ページ／DB直下の子ページID一覧を取得する。"""
+        if not parent_id:
+            return []
+        child_ids: List[str] = []
+        url = f"{self.base_url}/rest/api/content/{parent_id}/child/page"
+        start = 0
+        try:
+            while True:
+                res = requests.get(url, params={"limit": limit, "start": start}, auth=self.auth, timeout=20)
+                if not res.ok:
+                    break
+                data = res.json() or {}
+                results = data.get("results") or []
+                for item in results:
+                    cid = str((item or {}).get("id") or "").strip()
+                    if cid and cid not in child_ids:
+                        child_ids.append(cid)
+                if len(results) < limit:
+                    break
+                start += len(results)
+        except Exception as e:
+            logger.debug(f"get_direct_child_pages error ({parent_id}): {e}")
+        return child_ids
+
     def get_current_user(self) -> Optional[Dict[str, Any]]:
         """現在のAPI認証ユーザー情報を取得する。"""
         url = f"{self.base_url}/rest/api/user/current"

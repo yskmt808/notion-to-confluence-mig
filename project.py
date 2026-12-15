@@ -712,7 +712,7 @@ def _run_final_via_api_inner(
                     parent_id=default_parent_id or None,
                     title_prefix=title_prefix,
                     child_link_map=child_link_map,
-                    triage_mode=triage_overrides.get(db_id),
+                    triage_mode=(triage_overrides.get(db_id) or ("aggregated" if agg_pid_str else None)),
                     project_space_keys=project_space_keys,
                     reparent_page_ids=agg_reparent_ids,
                 )
