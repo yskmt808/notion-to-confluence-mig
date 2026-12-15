@@ -37,7 +37,13 @@ from src.delta_planner import (
     sync_db_row_bodies_for_delta,
     validate_since_timestamp,
 )
-from src.extractor import NotionExtractor, PageNode, extract_subtrees_container, normalize_notion_id
+from src.extractor import (
+    NotionExtractor,
+    PageNode,
+    extract_subtrees_container,
+    mark_unresolved_external_references,
+    normalize_notion_id,
+)
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
 from src.notion_marker import NotionMigrationMarker, estimate_notion_mark_targets, select_nodes_for_notion_mark
 from src.project_manager import (
@@ -473,6 +479,34 @@ def _run_final_via_api_inner(
                 converter.id_to_title_map.setdefault(r_id, r_info["title"])
                 converter.id_to_title_map.setdefault(norm_r, r_info["title"])
 
+    known_node_ids: Set[str] = set()
+    known_node_titles: Set[str] = set()
+    known_db_ids: Set[str] = set()
+    known_db_titles: Set[str] = set()
+    for map_src in (reg_nodes, prev_nodes):
+        for k_id, k_info in map_src.items():
+            nk = normalize_notion_id(k_id) or str(k_id).replace("-", "").lower()
+            if nk:
+                known_node_ids.add(nk)
+            if isinstance(k_info, dict):
+                kt = str(k_info.get("title") or "").strip()
+                if kt:
+                    known_node_titles.add(kt)
+                if k_info.get("node_type") == "database":
+                    if nk:
+                        known_db_ids.add(nk)
+                    if kt:
+                        known_db_titles.add(kt)
+    for added in api_delta.added_pages:
+        a_id = normalize_notion_id(added.get("notion_id") or "")
+        a_title = str(added.get("title") or "").strip()
+        if a_id:
+            known_node_ids.add(a_id)
+            if a_title:
+                converter.id_to_title_map.setdefault(a_id, a_title)
+        if a_title:
+            known_node_titles.add(a_title)
+
     warnings_list: List[str] = []
     errors_count = 0
     created_nodes: List[Dict[str, Any]] = []
@@ -569,6 +603,10 @@ def _run_final_via_api_inner(
                     db_url=cur_db_url,
                     default_parent_id=default_parent_id or None,
                     triage_mode=triage_overrides.get(db_id),
+                    known_node_ids=known_node_ids,
+                    known_node_titles=known_node_titles,
+                    known_db_ids=known_db_ids,
+                    known_db_titles=known_db_titles,
                 )
                 if any(body_sync_st.values()):
                     reg_data["nodes"] = reg_nodes
@@ -660,6 +698,11 @@ def _run_final_via_api_inner(
                             child_link_map[r_id] = agg_detail_url
                             child_link_map[r_norm] = agg_detail_url
 
+                agg_reparent_ids: List[str] = []
+                agg_pid_str = str((reg_nodes.get(db_id) or {}).get("aggregated_detail_page_id") or "").strip()
+                if agg_pid_str:
+                    agg_reparent_ids.append(agg_pid_str)
+
                 rec_ok, rec_info = recreate_database_for_delta(
                     client=importer.client,
                     converter=converter,
@@ -671,6 +714,7 @@ def _run_final_via_api_inner(
                     child_link_map=child_link_map,
                     triage_mode=triage_overrides.get(db_id),
                     project_space_keys=project_space_keys,
+                    reparent_page_ids=agg_reparent_ids,
                 )
                 if rec_ok:
                     new_id = rec_info["new_db_id"]
@@ -778,6 +822,13 @@ def _run_final_via_api_inner(
         try:
             p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
             p_node = extractor.extract_single_page(p_uuid)
+            mark_unresolved_external_references(
+                p_node,
+                extra_known_node_ids=known_node_ids,
+                extra_known_node_titles=known_node_titles,
+                extra_known_db_ids=known_db_ids,
+                extra_known_db_titles=known_db_titles,
+            )
             run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新ページ転送中: [{p_node.title}] ({nid})")
             cid = importer._import_node_recursive(p_node, parent_id=default_parent_id or None, overwrite=True, allow_sub_parallel=False)
             if cid:
@@ -822,6 +873,13 @@ def _run_final_via_api_inner(
         try:
             p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
             p_node = extractor.extract_single_page(p_uuid)
+            mark_unresolved_external_references(
+                p_node,
+                extra_known_node_ids=known_node_ids,
+                extra_known_node_titles=known_node_titles,
+                extra_known_db_ids=known_db_ids,
+                extra_known_db_titles=known_db_titles,
+            )
             run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 新規ページ作成中: [{p_node.title}] ({nid}, parent={target_parent})")
             cid = importer._import_node_recursive(p_node, parent_id=target_parent, overwrite=True, allow_sub_parallel=False)
             if cid:

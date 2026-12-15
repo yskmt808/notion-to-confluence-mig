@@ -496,6 +496,7 @@ def recreate_database_for_delta(
     triage_mode: Optional[str] = None,
     extra_ref_page_ids: Optional[List[str]] = None,
     project_space_keys: Optional[List[str]] = None,
+    reparent_page_ids: Optional[List[str]] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     案Aフォールバック: PUT /api/v2/databases/{id} で行追加等が反映されない場合、
@@ -591,6 +592,28 @@ def recreate_database_for_delta(
     )
     overflow_rows = max(0, len(overflow_plain_csv.splitlines()) - 1) if overflow_plain_csv else 0
     created_rows = max(0, total_data_rows - overflow_rows)
+
+    if reparent_page_ids and eff_parent_id and hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+        for rpid in reparent_page_ids:
+            rpid_s = str(rpid or "").strip()
+            if not rpid_s:
+                continue
+            try:
+                rp_obj = client.get_page_by_id(rpid_s, expand="space,body.storage,version,title")
+                rp_body = (((rp_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+                rp_ver = ((rp_obj or {}).get("version") or {}).get("number") or 1
+                rp_title = str((rp_obj or {}).get("title") or "")
+                rp_space = str(((rp_obj or {}).get("space") or {}).get("key") or space_key).strip() or space_key
+                client.update_page(
+                    page_id=rpid_s,
+                    space_key=rp_space,
+                    title=rp_title,
+                    body=rp_body,
+                    current_version=rp_ver,
+                    parent_id=eff_parent_id,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to evacuate page {rpid_s} before deleting old DB {old_db_conf_id}: {e}")
 
     if not client.delete_database(old_db_conf_id):
         return False, {"reason": f"delete_old_database_failed:{old_db_conf_id}"}
@@ -767,6 +790,29 @@ def recreate_database_for_delta(
             except Exception as e:
                 logger.warning(f"Failed to update page {ref_pid} embedded DB ref {old_db_conf_id} -> {new_db_id}: {e}")
 
+    if hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+        for rpid in (reparent_page_ids or []):
+            rpid_s = str(rpid or "").strip()
+            if not rpid_s:
+                continue
+            try:
+                rp_obj = client.get_page_by_id(rpid_s, expand="space,body.storage,version,title")
+                rp_body = (((rp_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+                rp_ver = ((rp_obj or {}).get("version") or {}).get("number") or 1
+                rp_title = str((rp_obj or {}).get("title") or "")
+                rp_space = str(((rp_obj or {}).get("space") or {}).get("key") or space_key).strip() or space_key
+                rp_new_body = rp_body.replace(old_db_conf_id, new_db_id) if old_db_conf_id in rp_body else rp_body
+                client.update_page(
+                    page_id=rpid_s,
+                    space_key=rp_space,
+                    title=rp_title,
+                    body=rp_new_body,
+                    current_version=rp_ver,
+                    parent_id=new_db_id,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to reparent page {rpid_s} under recreated DB {new_db_id}: {e}")
+
     return True, {
         "old_db_id": old_db_conf_id,
         "new_db_id": new_db_id,
@@ -862,6 +908,23 @@ def upsert_aggregated_detail_page_sections(
     return True, {"replaced": replaced, "appended": appended}
 
 
+def _collect_child_page_ids_from_blocks(blocks: List[Dict[str, Any]]) -> List[str]:
+    """ブロックツリーから child_page ブロックの ID を順序付きで収集する。"""
+    ids: List[str] = []
+    for b in blocks or []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "child_page" and b.get("id"):
+            cid = str(b["id"]).strip()
+            if cid and cid not in ids:
+                ids.append(cid)
+        if b.get("children_blocks"):
+            for sub_id in _collect_child_page_ids_from_blocks(b["children_blocks"]):
+                if sub_id not in ids:
+                    ids.append(sub_id)
+    return ids
+
+
 def sync_db_row_bodies_for_delta(
     extractor: Any,
     importer: Any,
@@ -875,12 +938,16 @@ def sync_db_row_bodies_for_delta(
     db_url: str,
     default_parent_id: Optional[str] = None,
     triage_mode: Optional[str] = None,
+    known_node_ids: Optional[Set[str]] = None,
+    known_node_titles: Optional[Set[str]] = None,
+    known_db_ids: Optional[Set[str]] = None,
+    known_db_titles: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """
-    --via-api 差分転送で変更・追加された DB 行の本文ブロックを取得し、
+    --via-api 差分転送で変更・追加された DB 行の本文ブロック（および配下子ページ）を取得し、
     individual 子ページ更新/作成、または aggregated 集約詳細ページの該当セクション差し替え・追記を行う。
     """
-    from src.extractor import database_row_has_substantive_body
+    from src.extractor import database_row_has_substantive_body, mark_unresolved_external_references
 
     unique_rids = list(dict.fromkeys(str(r).strip() for r in (changed_row_ids or []) if str(r or "").strip()))
     if not unique_rids:
@@ -895,11 +962,19 @@ def sync_db_row_bodies_for_delta(
 
     individual_synced = 0
     agg_rows: List[Any] = []
+    rem_subpages_by_row: List[Tuple[Any, List[Any]]] = []
     parent_for_child = str(
         db_reg.get("wrapper_page_id")
         or db_reg.get("parent_id")
         or default_parent_id
         or db_conf_id
+        or ""
+    ).strip() or None
+    parent_for_agg = str(
+        db_conf_id
+        or db_reg.get("wrapper_page_id")
+        or db_reg.get("parent_id")
+        or default_parent_id
         or ""
     ).strip() or None
 
@@ -913,10 +988,27 @@ def sync_db_row_bodies_for_delta(
 
         row_uuid = _hyphen_uuid(rid)
         row_page = extractor.extract_single_page(row_uuid)
+        child_page_ids = _collect_child_page_ids_from_blocks(getattr(row_page, "blocks", None) or [])
+        if child_page_ids and hasattr(extractor, "extract_tree"):
+            extracted_children: List[Any] = []
+            for cp_id in child_page_ids:
+                try:
+                    extracted_children.append(extractor.extract_tree(cp_id, recursive_children=True))
+                except Exception as e:
+                    logger.warning(f"Failed extracting child page {cp_id} of DB row {rid}: {e}")
+            row_page.children = extracted_children
+
+        mark_unresolved_external_references(
+            row_page,
+            extra_known_node_ids=known_node_ids,
+            extra_known_node_titles=known_node_titles,
+            extra_known_db_ids=known_db_ids,
+            extra_known_db_titles=known_db_titles,
+        )
         has_body = database_row_has_substantive_body(row_page)
 
         if is_individual_mode or has_individual_page:
-            if has_body or has_individual_page:
+            if has_body or has_individual_page or getattr(row_page, "children", None):
                 cid = importer._import_node_recursive(
                     row_page,
                     parent_id=parent_for_child,
@@ -938,21 +1030,28 @@ def sync_db_row_bodies_for_delta(
                         "node_type": "database_row",
                         "url": row_url,
                     }
-        elif is_aggregated_mode and has_body:
-            agg_rows.append(row_page)
+        elif is_aggregated_mode:
+            agg_subs: List[Any] = []
+            rem_subs: List[Any] = []
+            if getattr(row_page, "children", None) and hasattr(importer, "_prepare_row_subpage_aggregation"):
+                agg_subs, rem_subs = importer._prepare_row_subpage_aggregation(row_page)
+            if has_body or agg_subs:
+                agg_rows.append(row_page)
+            if rem_subs:
+                rem_subpages_by_row.append((row_page, rem_subs))
 
     agg_replaced = 0
     agg_appended = 0
     agg_created = False
+    target_agg_page_id = str(db_reg.get("aggregated_detail_page_id") or "").strip()
     if agg_rows:
-        agg_page_id = str(db_reg.get("aggregated_detail_page_id") or "").strip()
-        if agg_page_id:
+        if target_agg_page_id:
             _, st = upsert_aggregated_detail_page_sections(
                 client=importer.client,
                 converter=converter,
                 db_node=db_node,
                 db_web_url=db_url,
-                agg_page_id=agg_page_id,
+                agg_page_id=target_agg_page_id,
                 space_key=space_key,
                 updated_rows=agg_rows,
                 importer=importer,
@@ -967,10 +1066,11 @@ def sync_db_row_bodies_for_delta(
                 space_key=space_key,
                 title=agg_title,
                 body=agg_html,
-                parent_id=parent_for_child,
+                parent_id=parent_for_agg,
             )
             new_agg_id = str((created_agg or {}).get("id") or "").strip()
             if new_agg_id:
+                target_agg_page_id = new_agg_id
                 if hasattr(importer, "_process_aggregated_attachments"):
                     try:
                         importer._process_aggregated_attachments(agg_rows, new_agg_id)
@@ -986,6 +1086,15 @@ def sync_db_row_bodies_for_delta(
                     reg_nodes[db_id] = db_reg
                 agg_created = True
                 agg_appended = len(agg_rows)
+
+    if rem_subpages_by_row:
+        rem_parent = target_agg_page_id or parent_for_agg
+        for _r_node, rem_list in rem_subpages_by_row:
+            for rem_sub in rem_list:
+                try:
+                    importer._import_node_recursive(rem_sub, parent_id=rem_parent, overwrite=True, allow_sub_parallel=False)
+                except Exception as e:
+                    logger.warning(f"Failed importing non-aggregated row child [{getattr(rem_sub, 'title', '')}]: {e}")
 
     return {
         "individual_synced": individual_synced,

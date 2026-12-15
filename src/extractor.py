@@ -890,16 +890,22 @@ def collect_unresolved_external_dbs_from_blocks(
     return found
 
 
-def mark_unresolved_external_references(root_node: Any) -> int:
+def mark_unresolved_external_references(
+    root_node: Any,
+    extra_known_node_ids: Optional[Set[str]] = None,
+    extra_known_node_titles: Optional[Set[str]] = None,
+    extra_known_db_ids: Optional[Set[str]] = None,
+    extra_known_db_titles: Optional[Set[str]] = None,
+) -> int:
     """PageNodeツリー全体を走査し、未解決の外部DB・外部ページ・ZIP未収録添付を統一マーキングする。"""
     if not root_node:
         return 0
 
-    known_db_ids = set()
-    known_db_titles = set()
+    known_db_ids = {str(x).replace("-", "").lower() for x in (extra_known_db_ids or set()) if x}
+    known_db_titles = {str(x).strip() for x in (extra_known_db_titles or set()) if x}
     db_title_to_id: Dict[str, str] = {}
-    known_node_ids = set()
-    known_node_titles = set()
+    known_node_ids = {str(x).replace("-", "").lower() for x in (extra_known_node_ids or set()) if x}
+    known_node_titles = {str(x).strip() for x in (extra_known_node_titles or set()) if x}
 
     def _collect_nodes(node: Any) -> None:
         nid = getattr(node, "id", None)
@@ -1520,6 +1526,17 @@ class NotionExtractor:
                 f_type = form_data.get("type", "string")
                 val = form_data.get(f_type)
                 parsed[name] = {"type": "formula", "value": val}
+            elif p_type == "unique_id":
+                uid_data = p.get("unique_id") or {}
+                prefix = str(uid_data.get("prefix") or "").strip()
+                num = uid_data.get("number")
+                if prefix and num is not None:
+                    uid_val = f"{prefix}-{num}"
+                elif num is not None:
+                    uid_val = str(num)
+                else:
+                    uid_val = ""
+                parsed[name] = {"type": "unique_id", "value": uid_val}
             else:
                 raw_val = p.get(p_type)
                 parsed[name] = {"type": p_type or "unknown", "value": str(raw_val) if raw_val is not None else ""}

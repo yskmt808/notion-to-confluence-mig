@@ -1258,10 +1258,12 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             mock_ext.extract_database_rows_for_delta.side_effect = (
                 lambda uid: tgt_db if uid.replace("-", "") == tgt_id else src_db
             )
+            mock_ext.extract_single_page.return_value = src_row
             mock_imp = MagicMock()
             mock_imp.migration_map = {}
             mock_imp.external_migration_map = {}
             mock_imp.converter = MagicMock()
+            mock_imp._prepare_row_subpage_aggregation.return_value = ([], [])
 
             def _fake_recreate(**kwargs):
                 merged_titles = [c.title for c in kwargs["db_node"].children]
@@ -1680,6 +1682,95 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             prop_html = conv_um.format_property_for_confluence({"type": "people", "users": [{"id": deleted_uid, "name": "Unknown User"}]})
             self.assertIn("@削除済みユーザー", prop_html)
             self.assertNotIn(deleted_uid, prop_html)
+
+    def test_unique_id_property_and_external_page_and_row_child_agg_placement(self):
+        from src.converter import NotionToConfluenceConverter
+        from src.delta_planner import sync_db_row_bodies_for_delta
+        from src.extractor import NotionExtractor, mark_unresolved_external_references
+
+        # 1. unique_id (prefixあり/なし)
+        ext = NotionExtractor("tok")
+        parsed = ext._parse_row_properties({
+            "TicketID": {"type": "unique_id", "unique_id": {"prefix": "TASK", "number": 42}},
+            "SeqNo": {"type": "unique_id", "unique_id": {"prefix": None, "number": 99}},
+        })
+        self.assertEqual(parsed["TicketID"], {"type": "unique_id", "value": "TASK-42"})
+        self.assertEqual(parsed["SeqNo"], {"type": "unique_id", "value": "99"})
+
+        # 2. 未移行外部ページが extra_known_node_ids 外なら _is_unresolved_external_page になり <ac:link> にならないこと
+        ext_page_id = _mk_uuid("e")
+        known_page_id = _mk_uuid("f")
+        p_node = _mk_page(
+            _mk_uuid("1"),
+            "DeltaPage",
+            blocks=[
+                {
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "text",
+                                "plain_text": "外部リンク",
+                                "text": {"content": "外部リンク", "link": {"url": f"https://www.notion.so/{ext_page_id}"}},
+                            }
+                        ]
+                    },
+                }
+            ],
+        )
+        mark_unresolved_external_references(p_node, extra_known_node_ids={known_page_id})
+        conv = NotionToConfluenceConverter(metadata_template="")
+        conv.emit_unresolved_markers = True
+        xhtml = conv.blocks_to_storage_format(p_node.blocks)
+        self.assertIn("移行対象外ページ", xhtml)
+        self.assertNotIn("<ac:link", xhtml)
+
+        # 3. 集約詳細ページの配置先が DB 配下 (parent_id=db_conf_id) になり、追加行の子ページも詳細ページへ取り込まれること
+        db_id = _mk_uuid("d")
+        row_id = _mk_uuid("2")
+        sub_id = _mk_uuid("3")
+        db_node = _mk_page(db_id, "Tasks", node_type="database")
+        row_page = _mk_page(
+            row_id,
+            "NewRow",
+            node_type="database_row",
+            blocks=[{"id": sub_id, "type": "child_page", "child_page": {"title": "SubNote"}}],
+        )
+        sub_page = _mk_page(
+            sub_id,
+            "SubNote",
+            node_type="page",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "CHILD CONTENT", "text": {"content": "CHILD CONTENT"}}]}}],
+        )
+        mock_ext = MagicMock()
+        mock_ext.extract_single_page.return_value = row_page
+        mock_ext.extract_tree.return_value = sub_page
+
+        mock_imp = MagicMock()
+        mock_imp.client = MagicMock()
+        mock_imp.client.web_url = "https://x"
+        mock_imp.client.create_page.return_value = {"id": "agg-new-1", "_links": {"webui": "/spaces/SP/pages/agg-new-1"}}
+        mock_imp._prepare_row_subpage_aggregation.side_effect = lambda r: (
+            setattr(r, "_aggregated_subpages", r.children) or (r.children, [])
+        )
+
+        reg_nodes = {db_id: {"confluence_id": "conf-db-100", "wrapper_page_id": "wrap-1"}}
+        st = sync_db_row_bodies_for_delta(
+            extractor=mock_ext,
+            importer=mock_imp,
+            converter=conv,
+            db_id=db_id,
+            db_node=db_node,
+            changed_row_ids=[row_id],
+            reg_nodes=reg_nodes,
+            space_key="SP",
+            db_conf_id="conf-db-100",
+            db_url="https://x/spaces/SP/database/conf-db-100",
+            triage_mode="aggregated",
+        )
+        self.assertTrue(st["agg_created"])
+        self.assertEqual(mock_imp.client.create_page.call_args.kwargs["parent_id"], "conf-db-100")
+        self.assertIn("CHILD CONTENT", mock_imp.client.create_page.call_args.kwargs["body"])
 
 
 if __name__ == "__main__":
