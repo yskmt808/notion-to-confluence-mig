@@ -90,6 +90,7 @@ class TestProjectManager(unittest.TestCase):
             self.assertIn("TESTSP", triage_args)
             self.assertIn("--title-prefix", triage_args)
             self.assertIn("[TEST] ", triage_args)
+            self.assertNotIn("--repair-inpage-links", triage_args)
             self.assertIn("--db-triage", triage_args)
             self.assertIn("--dry-run", triage_args)
             self.assertIn("--page-workers", triage_args)
@@ -108,6 +109,7 @@ class TestProjectManager(unittest.TestCase):
             self.assertNotIn("--title-prefix", prod_args)
             self.assertIn("--import-db-triage", prod_args)
             self.assertIn(triage_path, prod_args)
+            self.assertIn("--repair-inpage-links", prod_args)
 
             table = format_project_status_table(proj_dir)
             self.assertIn("grp_sales", table)

@@ -417,6 +417,9 @@ def build_migrate_cli_args(
         max_blk = int(defaults.get("row_subpage_max_blocks") or 50)
         args.extend(["--row-subpage-max-blocks", str(max_blk)])
 
+    if not triage_only and _parse_bool(defaults.get("repair_inpage_links"), True):
+        args.append("--repair-inpage-links")
+
     if extra_args:
         args.extend(extra_args)
 
