@@ -3489,6 +3489,7 @@ class MultiZipExtractor:
             blocks=summary_blocks,
             children=block_nodes,
         )
+        setattr(combined_root, "_is_virtual_container", True)
         mark_unresolved_external_references(combined_root)
 
         return combined_root

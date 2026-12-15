@@ -2536,7 +2536,7 @@ def _main_cli():
             parent_lookup_client = ConfluenceClient(conf_api_url or conf_url, conf_user, conf_token, web_url=conf_url)
 
         def _resolve_zip_parent_id(p_node: Any, label_prefix: str = "") -> Optional[str]:
-            if p_node is None:
+            if p_node is None or getattr(p_node, "_is_virtual_container", False):
                 return None
             if ext_map:
                 p_nid = _norm_nid(getattr(p_node, "id", ""))

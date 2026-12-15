@@ -126,6 +126,9 @@ def load_step1_cache_payload(
                     "Step 1 enriched cache was pruned with --exclude-child-subtrees; re-enriching full subtree."
                 )
                 return None
+        tree_obj = payload.get("tree")
+        if tree_obj is not None and getattr(tree_obj, "id", None) == "multi_block_root_page":
+            setattr(tree_obj, "_is_virtual_container", True)
         return payload
     except Exception as e:
         logger.warning(f"Failed to load Step 1 cache from {cache_path}: {e}")

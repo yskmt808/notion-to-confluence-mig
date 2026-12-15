@@ -171,6 +171,62 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual(shared_db.node_type, "database")
             self.assertEqual([r.title for r in shared_db.children], ["Task 1"])
 
+    def test_multi_zip_root_is_virtual_container_and_children_placed_at_space_root(self):
+        """MultiZipExtractor の統合ルート自体は作成されず、各ZIPのルートページがスペース直下に配置されること"""
+        from unittest.mock import MagicMock
+        from src.importer import ConfluenceImporter
+        from src.step1_cache import load_step1_cache, save_step1_cache
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z_a = os.path.join(tmpdir, "a.zip")
+            z_b = os.path.join(tmpdir, "b.zip")
+            _write_notion_zip(z_a, "Block A 11111111111111111111111111111111.html", "Block A")
+            _write_notion_zip(z_b, "Block B 22222222222222222222222222222222.html", "Block B")
+
+            root = MultiZipExtractor([z_a, z_b]).extract_tree()
+            self.assertTrue(getattr(root, "_is_virtual_container", False))
+
+            # 旧キャッシュ（_is_virtual_container未付与）を復元しても仮想コンテナ扱いになること
+            delattr(root, "_is_virtual_container")
+            cache_path = os.path.join(tmpdir, "step1.pkl")
+            save_step1_cache(cache_path, [z_a, z_b], root)
+            restored = load_step1_cache(cache_path, [z_a, z_b])
+            self.assertTrue(getattr(restored, "_is_virtual_container", False))
+
+            # import_tree(parent_id=None) で Block A / Block B のみが parent_id=None で作成されること
+            client = MagicMock()
+            client.base_url = "https://example.atlassian.net/wiki"
+            client.get_page_by_title.return_value = None
+            client.get_database_by_title.return_value = None
+            client.get_page_by_id.return_value = {"id": "p", "version": {"number": 1}}
+            created = []
+            seq = {"n": 100}
+
+            def _create_page(space_key, title, body, parent_id=None):
+                seq["n"] += 1
+                pid = str(seq["n"])
+                created.append((title, parent_id))
+                return {"id": pid, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}}
+
+            client.create_page.side_effect = _create_page
+            client.update_page.side_effect = lambda page_id, space_key, title, body, current_version, parent_id=None: {
+                "id": page_id,
+                "_links": {"webui": f"/spaces/{space_key}/pages/{page_id}"},
+            }
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="DOCS",
+                page_workers=2,
+            )
+            importer.client = client
+            mapping = importer.import_tree(restored, parent_id=None, overwrite=False)
+
+            self.assertNotIn("multi_block_root_page", mapping)
+            self.assertEqual(sorted(created), [("Block A", None), ("Block B", None)])
+
 
 if __name__ == "__main__":
     unittest.main()

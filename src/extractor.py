@@ -1697,6 +1697,11 @@ def extract_subtrees_container(root_node: Any, queries: List[str]) -> Tuple[Any,
     seen_ids: Set[str] = set()
     for q in queries:
         node, parent = find_subtree_with_parent(root_node, q)
+        if parent is not None and (
+            getattr(parent, "_is_virtual_container", False)
+            or getattr(parent, "id", None) == "multi_block_root_page"
+        ):
+            parent = None
         nid = normalize_notion_id(getattr(node, "id", "") or "") or str(id(node))
         if nid in seen_ids:
             continue

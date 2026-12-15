@@ -4732,6 +4732,10 @@ class ConfluenceImporter:
             all_nodes.append(n)
 
         def _collect(n: PageNode):
+            if getattr(n, "_is_virtual_container", False):
+                for c in n.children:
+                    _collect(c)
+                return
             if (self.only_unmigrated or self.skip_notion_ids) and normalize_notion_id(n.id) in self._skipped_existing_ids:
                 for c in n.children:
                     _collect(c)
