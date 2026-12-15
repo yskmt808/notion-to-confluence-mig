@@ -1197,6 +1197,54 @@ class TestUnifiedMissingAndUnsupportedWarningsPlanA(unittest.TestCase):
         self.assertEqual(res_db["status"], "PASS")
         self.assertEqual(res_db["issues"], [])
 
+    def test_match_node_ref_with_joined_titles_and_cache(self):
+        from src.extractor import _match_node_ref
+
+        known_ids = {"11111111111111111111111111111111"}
+        known_titles = {"Project Alpha", "Beta Spec"}
+        joined = "\x00" + "\x00".join(sorted(known_titles)) + "\x00"
+        cache = {}
+
+        self.assertTrue(_match_node_ref([], "Alpha", known_ids, known_titles, joined_node_titles=joined, title_match_cache=cache))
+        self.assertTrue(_match_node_ref([], "Beta", known_ids, known_titles, joined_node_titles=joined, title_match_cache=cache))
+        self.assertFalse(_match_node_ref([], "lph", known_ids, known_titles, joined_node_titles=joined, title_match_cache=cache))
+        self.assertFalse(_match_node_ref([], "Missing", known_ids, known_titles, joined_node_titles=joined, title_match_cache=cache))
+        # キャッシュヒット
+        self.assertFalse(cache["Missing"])
+        self.assertTrue(cache["Alpha"])
+
+    def test_mark_unresolved_external_references_logs_total_and_progress(self):
+        from src.extractor import PageNode, mark_unresolved_external_references
+
+        children = [
+            PageNode(
+                id=f"00000000-0000-0000-0000-{i:012d}",
+                title=f"Page {i}",
+                node_type="page",
+                blocks=[
+                    {
+                        "id": f"cp-{i}",
+                        "type": "child_page",
+                        "child_page": {"title": "Unresolved External" if i == 0 else f"Page {i}"},
+                    }
+                ],
+            )
+            for i in range(105)
+        ]
+        root = PageNode(
+            id="ffffffff-ffff-ffff-ffff-ffffffffffff",
+            title="Root",
+            node_type="page",
+            children=children,
+        )
+        with self.assertLogs("src.extractor", level="INFO") as cm:
+            total_unres = mark_unresolved_external_references(root)
+        logs = "\n".join(cm.output)
+        self.assertEqual(total_unres, 1)
+        self.assertIn("全 106 ノード", logs)
+        self.assertIn("外部参照・未収録リンク解析完了: 106/106 ノード", logs)
+
+
 
 if __name__ == "__main__":
     unittest.main()

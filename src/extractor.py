@@ -673,6 +673,8 @@ def _match_node_ref(
     known_node_ids: set,
     known_node_titles: set,
     allow_substring_title: bool = True,
+    joined_node_titles: Optional[str] = None,
+    title_match_cache: Optional[Dict[str, bool]] = None,
 ) -> bool:
     if any(cid in known_node_ids for cid in candidate_ids):
         return True
@@ -683,10 +685,19 @@ def _match_node_ref(
         return True
     if not allow_substring_title:
         return False
-    for kt in known_node_titles:
-        if kt.endswith(clean_t) or kt.startswith(clean_t):
-            return True
-    return False
+    if title_match_cache is not None and clean_t in title_match_cache:
+        return title_match_cache[clean_t]
+    matched = False
+    if joined_node_titles is not None and "\x00" not in clean_t:
+        matched = (f"\x00{clean_t}" in joined_node_titles) or (f"{clean_t}\x00" in joined_node_titles)
+    else:
+        for kt in known_node_titles:
+            if kt.endswith(clean_t) or kt.startswith(clean_t):
+                matched = True
+                break
+    if title_match_cache is not None:
+        title_match_cache[clean_t] = matched
+    return matched
 
 
 def collect_unresolved_external_pages_from_blocks(
@@ -810,10 +821,16 @@ def collect_unresolved_external_dbs_from_blocks(
     blocks: List[Dict[str, Any]],
     known_db_ids: Optional[set] = None,
     known_db_titles: Optional[set] = None,
+    _norm_known_titles: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """ブロックツリーから移行対象外（ZIP/ツリー未収録）の外部データベース参照を再帰的に収集する。"""
     found: List[Dict[str, Any]] = []
-    norm_known_titles = {normalize_db_title(t) for t in (known_db_titles or set()) if t}
+    if _norm_known_titles is not None:
+        norm_known_titles = _norm_known_titles
+    elif known_db_titles:
+        norm_known_titles = {normalize_db_title(t) for t in known_db_titles if t}
+    else:
+        norm_known_titles = set()
     for b in blocks or []:
         if not isinstance(b, dict):
             continue
@@ -886,7 +903,10 @@ def collect_unresolved_external_dbs_from_blocks(
         if children:
             found.extend(
                 collect_unresolved_external_dbs_from_blocks(
-                    children, known_db_ids=known_db_ids, known_db_titles=known_db_titles
+                    children,
+                    known_db_ids=known_db_ids,
+                    known_db_titles=known_db_titles,
+                    _norm_known_titles=norm_known_titles,
                 )
             )
     return found
@@ -909,7 +929,11 @@ def mark_unresolved_external_references(
     known_node_ids = {str(x).replace("-", "").lower() for x in (extra_known_node_ids or set()) if x}
     known_node_titles = {str(x).strip() for x in (extra_known_node_titles or set()) if x}
 
+    total_nodes = 0
+
     def _collect_nodes(node: Any) -> None:
+        nonlocal total_nodes
+        total_nodes += 1
         nid = getattr(node, "id", None)
         ntitle = getattr(node, "title", None)
         ntype = getattr(node, "node_type", None)
@@ -931,10 +955,22 @@ def mark_unresolved_external_references(
 
     _collect_nodes(root_node)
 
+    joined_node_titles = "\x00" + "\x00".join(t for t in known_node_titles if t and "\x00" not in t) + "\x00"
+    title_match_cache: Dict[str, bool] = {}
+    db_title_match_cache: Dict[str, Optional[str]] = {}
+    start_ts = time.monotonic()
+    last_log_ts = start_ts
+    processed_nodes = 0
+    if total_nodes >= 100:
+        logger.info(
+            f"外部参照・未収録リンク解析を開始します "
+            f"(全 {total_nodes:,} ノード, 既知ノード: {len(known_node_ids):,} 件, 既知DB: {len(known_db_ids):,} 件)"
+        )
+
     total_unresolved = 0
 
     def _mark_node(node: Any) -> None:
-        nonlocal total_unresolved
+        nonlocal total_unresolved, processed_nodes, last_log_ts
         blocks = getattr(node, "blocks", None) or []
 
         def _update_flags(blks: List[Dict[str, Any]]) -> None:
@@ -961,14 +997,18 @@ def mark_unresolved_external_references(
                             candidate_ids.append(str(cid).replace("-", "").lower())
                     id_matched = any(cid in known_db_ids for cid in candidate_ids)
                     norm_src = normalize_db_title(source_name)
-                    matched_db_id = None
                     if norm_src in db_title_to_id:
                         matched_db_id = db_title_to_id[norm_src]
+                    elif norm_src in db_title_match_cache:
+                        matched_db_id = db_title_match_cache[norm_src]
                     else:
-                        for kt, k_id in db_title_to_id.items():
-                            if kt.endswith(norm_src) or norm_src.endswith(kt):
-                                matched_db_id = k_id
-                                break
+                        matched_db_id = None
+                        if norm_src:
+                            for kt, k_id in db_title_to_id.items():
+                                if kt.endswith(norm_src) or norm_src.endswith(kt):
+                                    matched_db_id = k_id
+                                    break
+                        db_title_match_cache[norm_src] = matched_db_id
 
                     title_matched = matched_db_id is not None
                     if id_matched or title_matched:
@@ -1007,7 +1047,14 @@ def mark_unresolved_external_references(
                     title = str((b.get("child_page") or {}).get("title") or "").strip()
                     raw_id = str(b.get("id") or "")
                     c_ids = [raw_id.replace("-", "").lower()] if _INLINE_UUID_RE.search(raw_id) else []
-                    if _match_node_ref(c_ids, title, known_node_ids, known_node_titles):
+                    if _match_node_ref(
+                        c_ids,
+                        title,
+                        known_node_ids,
+                        known_node_titles,
+                        joined_node_titles=joined_node_titles,
+                        title_match_cache=title_match_cache,
+                    ):
                         b.pop("_is_unresolved_external_page", None)
                         b.pop("_external_page_warning", None)
                     else:
@@ -1068,16 +1115,21 @@ def mark_unresolved_external_references(
                     _update_flags(b["children_blocks"])
 
         _update_flags(blocks)
-        ext_dbs = collect_unresolved_external_dbs_from_blocks(
-            blocks, known_db_ids=known_db_ids, known_db_titles=known_db_titles
-        )
-        ext_pages = collect_unresolved_external_pages_from_blocks(
-            blocks, known_node_ids=known_node_ids, known_node_titles=known_node_titles
-        )
+        ext_dbs = collect_unresolved_external_dbs_from_blocks(blocks)
+        ext_pages = collect_unresolved_external_pages_from_blocks(blocks)
         missing_atts = collect_missing_zip_attachments_from_blocks(blocks)
         node.unresolved_external_dbs = ext_dbs
         node.unresolved_external_pages = ext_pages
         node.missing_zip_attachments = missing_atts
+        processed_nodes += 1
+        if total_nodes >= 100 and (processed_nodes % 5000 == 0 or time.monotonic() - last_log_ts >= 10.0):
+            now = time.monotonic()
+            last_log_ts = now
+            pct = (processed_nodes / total_nodes) * 100.0 if total_nodes else 100.0
+            logger.info(
+                f"  [外部参照解析] {processed_nodes:,}/{total_nodes:,} ({pct:.1f}%) "
+                f"(経過: {now - start_ts:.1f}s)"
+            )
         node_total = len(ext_dbs) + len(ext_pages) + len(missing_atts)
         if node_total > 0:
             total_unresolved += node_total
@@ -1100,6 +1152,11 @@ def mark_unresolved_external_references(
             _mark_node(c)
 
     _mark_node(root_node)
+    if total_nodes >= 100:
+        logger.info(
+            f"外部参照・未収録リンク解析完了: {processed_nodes:,}/{total_nodes:,} ノード "
+            f"(未解決参照: {total_unresolved:,} 件, 経過: {time.monotonic() - start_ts:.1f}s)"
+        )
     return total_unresolved
 
 
