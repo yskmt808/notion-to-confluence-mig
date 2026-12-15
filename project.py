@@ -399,8 +399,9 @@ def _run_final_via_api_inner(
             print(f"   - [{ndb['title']}] Notion ID={ndb['notion_id']} (parent={ndb['parent_notion_id']}) {ndb['url']}")
         print("   👉 該当DBを含むサブツリーを事後的に再エクスポートし、個別移行（--only-unmigrated 等）を実施してください。")
 
-    if args.dry_run:
-        print("🛑 --dry-run 指定のため、API差分サマリ出力のみで終了します。")
+    if not bool(getattr(args, "apply", False)):
+        print("🛑 DRY-RUN（確認のみ）のため、API差分サマリ出力のみで終了します。")
+        print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
         return 0
 
     from src.cancellation import CancellationManager
@@ -1024,8 +1025,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         if plan.deleted_nodes:
             print(f"   ℹ️ Notion側で削除されたノードが {len(plan.deleted_nodes)} 件あります（自動削除は行いません）。")
 
-        if args.dry_run:
-            print("🛑 --dry-run 指定のため、差分サマリ出力のみで終了します。")
+        if not bool(getattr(args, "apply", False)):
+            print("🛑 DRY-RUN（確認のみ）のため、差分サマリ出力のみで終了します。")
+            print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
             return 0
 
         # レコード単位DB差分更新を適用できる既存DBを先に処理
@@ -1084,12 +1086,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if use_delta_plan and os.getenv("NOTION_TOKEN", "").strip():
         extra_with_report.append("--hydrate-missing-attachments-via-api")
 
+    is_dry_run = not bool(getattr(args, "apply", False))
     cli_args = build_migrate_cli_args(
         project_dir=proj_dir,
         group_id=args.group_id,
         env=args.env,
         phase=phase,
-        dry_run=bool(args.dry_run),
+        dry_run=is_dry_run,
         extra_args=extra_with_report,
     )
     migrate_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.py")
@@ -1103,7 +1106,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"❌ migrate.py が終了コード {proc.returncode} で終了しました。")
         return int(proc.returncode)
 
-    if args.dry_run:
+    if is_dry_run:
+        print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
         return 0
 
     mapping, result_elapsed = _load_migration_result_mapping("migration_result.json")
@@ -1330,12 +1334,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.set_defaults(func=cmd_triage)
 
     # run
-    p_run = sub.add_parser("run", help="テスト移行・事前転送・最終差分移行を実行")
+    p_run = sub.add_parser("run", help="テスト移行・事前転送・最終差分移行を実行（デフォルトはDRY-RUN）")
     p_run.add_argument("project_id", help="プロジェクトID")
     p_run.add_argument("group_id", help="グループID")
     p_run.add_argument("--env", choices=["test", "prod"], required=True, help="実行環境 (test または prod)")
     p_run.add_argument("--phase", choices=["pre", "final"], default="pre", help="移行フェーズ (pre または final)")
-    p_run.add_argument("--dry-run", action="store_true", help="ドライラン（実際の作成・更新を行わない）")
+    p_run.add_argument("--apply", action="store_true", help="実際に移行を実行する（省略時はDRY-RUN）")
     p_run.add_argument(
         "--no-notion-mark",
         action="store_true",

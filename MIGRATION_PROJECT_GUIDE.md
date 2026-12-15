@@ -19,9 +19,9 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Phase 0: 準備** | `project.py init` / `add-group` | 通常利用 | プロジェクトフォルダ・`groups.csv`・ZIP配置先を作成 |
 | **Phase 1: トリアージ** | `project.py triage` | 通常利用 | DB規模・移行方式（`database` / `csv_only` 等）を決定 |
-| **Phase 2: テスト移行** | `project.py run ... --env test` | 通常利用 | エラー確認・所要時間計測・HTTP 413 DB特定・パラメータシート確定 |
-| **Phase 3: 本番事前転送** | `project.py run ... --env prod --phase pre` | 通常利用 | 事前に大部分を本番スペースへ転送し、スナップショットを記録 |
-| **Phase 4: 本番最終切替** | `project.py run ... --env prod --phase final` | **一般利用者 書き込み禁止** | 差分のみ転送＋Notion先頭へ移行済みコールアウト付与→Confluence切替 |
+| **Phase 2: テスト移行** | `project.py run ... --env test --apply` | 通常利用 | エラー確認・所要時間計測・HTTP 413 DB特定・パラメータシート確定 |
+| **Phase 3: 本番事前転送** | `project.py run ... --env prod --phase pre --apply` | 通常利用 | 事前に大部分を本番スペースへ転送し、スナップショットを記録 |
+| **Phase 4: 本番最終切替** | `project.py run ... --env prod --phase final --apply` | **一般利用者 書き込み禁止** | 差分のみ転送＋Notion先頭へ移行済みコールアウト付与→Confluence切替 |
 | **演習/切戻し** | `project.py rollback ... [--apply]` | 演習終了後に禁止解除 | テスト・本番演習の作成物／コールアウト／レジストリを安全に取り消し |
 
 ---
@@ -113,7 +113,7 @@ python project.py triage fy2026_mig grp_sales
 
 ### 4.2 テスト移行の実行と結果の自動記録
 ```bash
-python project.py run fy2026_mig grp_sales --env test --apply-triage-suggestions
+python project.py run fy2026_mig grp_sales --env test --apply-triage-suggestions --apply
 ```
 テスト移行が完了すると、以下が自動的に `groups.csv` に記録されます：
 - `last_test_at`（最終テスト日時）
@@ -137,7 +137,7 @@ python project.py status fy2026_mig
 この段階では **一般利用者は Notion を通常通り編集可能** です。
 
 ```bash
-python project.py run fy2026_mig grp_sales --env prod --phase pre
+python project.py run fy2026_mig grp_sales --env prod --phase pre --apply
 ```
 
 実行完了時の成果物：
@@ -154,7 +154,7 @@ python project.py run fy2026_mig grp_sales --env prod --phase pre
    - `sources/pre/<group_id>/` 配下の `*.zip` はすべて読み込まれるため、**既存の古い ZIP を削除（または別フォルダへ退避）してから、新しく取得した ZIP のみを配置** する。
 2. **`source_type = zip` の場合**:
    - `groups.csv` の `pre_source_path` が指す ZIP ファイルを上書き配置する（または `pre_source_path` を新しい ZIP のパスへ更新する）。
-3. 再度 `python project.py run <project_id> <group_id> --env prod --phase pre` を実行する（前回の `pre_snapshot.json` との差分のみが転送され、スナップショットも最新化されます）。
+3. 再度 `python project.py run <project_id> <group_id> --env prod --phase pre --apply` を実行する（前回の `pre_snapshot.json` との差分のみが転送され、スナップショットも最新化されます）。
 
 ---
 
@@ -198,21 +198,21 @@ python project.py run fy2026_mig grp_sales --env prod --phase pre
 
 #### Step 4: 差分ドライランで変更件数を確認
 ```bash
-# ZIP 差分方式の場合
-python project.py run fy2026_mig grp_sales --env prod --phase final --dry-run
+# ZIP 差分方式の場合（省略時はDRY-RUN）
+python project.py run fy2026_mig grp_sales --env prod --phase final
 
-# API 差分方式（最終ZIP不要・事前エクスポート開始時刻を明示指定）の場合
-python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --since 2026-07-09T09:50:00+09:00 --dry-run
+# API 差分方式（最終ZIP不要・事前エクスポート開始時刻を明示指定）の場合（省略時はDRY-RUN）
+python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --since 2026-07-09T09:50:00+09:00
 ```
 出力されるサマリ（`追加 / 更新 / 変更なし / 行差分DB / 新規DB(個別対応)`）を確認し、想定外の大規模変更がないかチェックします。
 
 #### Step 5: 最終差分転送 ＋ Notion 移行済みコールアウト付与
 ```bash
 # ZIP 差分方式の場合
-python project.py run fy2026_mig grp_sales --env prod --phase final
+python project.py run fy2026_mig grp_sales --env prod --phase final --apply
 
 # API 差分方式（最終ZIP不要）の場合
-python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --since 2026-07-09T09:50:00+09:00
+python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --since 2026-07-09T09:50:00+09:00 --apply
 ```
 このコマンドにより以下が順次実行されます：
 1. 変更のあった DB について、スキーマ変更がなければ Confluence Databases v2 API による **レコード単位の差分更新** を試行（スキーマ変更時等は安全にフォールバック）。
@@ -245,7 +245,7 @@ python project.py run fy2026_mig grp_sales --env prod --phase final --via-api --
 
 ```bash
 # 演習実行（Notion への書き込みなし）
-python project.py run fy2026_mig grp_sales --env prod --phase final --no-notion-mark
+python project.py run fy2026_mig grp_sales --env prod --phase final --no-notion-mark --apply
 
 # 演習後の取り消し（まず DRY-RUN で対象確認）
 python project.py rollback fy2026_mig grp_sales --env prod --phase final
@@ -261,7 +261,7 @@ python project.py rollback fy2026_mig grp_sales --env prod --phase final --apply
 
 本番と同じ手順を練習用サブツリーで検証する場合は、以下を行います：
 1. 演習用サブツリーで一般利用者を「閲覧のみ」に変更。
-2. `python project.py run <project_id> <group_id> --env prod --phase final` を実行し、コールアウト追記まで確認。
+2. `python project.py run <project_id> <group_id> --env prod --phase final --apply` を実行し、コールアウト追記まで確認。
 3. 確認後、ロールバックを実行：
    ```bash
    # 1. DRY-RUN（削除される Confluence ページ数・Notion コールアウト数・レジストリ件数を確認）
@@ -287,7 +287,7 @@ python project.py rollback fy2026_mig grp_sales --env prod --phase final --apply
 #### 事前準備（前日まで）
 - [ ] `project.py status <project_id>` でテスト移行エラー 0 件・所要時間を確認済み
 - [ ] `triage/<group_id>_db_triage.csv` の設定が確定済み
-- [ ] `project.py run <project_id> <group_id> --env prod --phase pre`（事前転送）完了済み
+- [ ] `project.py run <project_id> <group_id> --env prod --phase pre --apply`（事前転送）完了済み
 - [ ] `prod/snapshots/<group_id>_pre_snapshot.json` の生成を確認済み
 - [ ] 対象ユーザーへ書き込み禁止開始時刻・切替スケジュールを告知済み
 
@@ -295,8 +295,8 @@ python project.py rollback fy2026_mig grp_sales --env prod --phase final --apply
 - [ ] Notion 対象サブツリーの一般利用者権限を **閲覧のみ（Can view）** へ変更
 - [ ] Notion 移行用インテグレーション（`NOTION_TOKEN`）の接続・編集権限が維持されていることを確認
 - [ ] 書き込み禁止後に最終エクスポート ZIP を取得し `sources/final/<group_id>/` に配置
-- [ ] `project.py run <project_id> <group_id> --env prod --phase final --dry-run` で差分件数を確認
-- [ ] `project.py run <project_id> <group_id> --env prod --phase final` を実行
+- [ ] `project.py run <project_id> <group_id> --env prod --phase final` で差分件数（DRY-RUN）を確認
+- [ ] `project.py run <project_id> <group_id> --env prod --phase final --apply` を実行
 
 #### 検収・完了
 - [ ] `migration_issues_*.md` に致命的エラーがないことを確認

@@ -460,7 +460,7 @@ class TestDeltaPlanner(unittest.TestCase):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     # --since 未指定でエラー停止すること
-                    rc = project_cli.main(["--base-dir", tmp, "run", "p_via", "g1", "--env", "prod", "--phase", "final", "--via-api", "--dry-run"])
+                    rc = project_cli.main(["--base-dir", tmp, "run", "p_via", "g1", "--env", "prod", "--phase", "final", "--via-api"])
                 self.assertEqual(rc, 1)
                 self.assertIn("未指定", buf.getvalue())
 
@@ -851,7 +851,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = project_cli.main([
-                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "final", "--no-notion-mark"
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "final", "--no-notion-mark", "--apply"
                 ])
             self.assertEqual(rc, 0)
             called_cmd = mock_run.call_args.args[0]
@@ -874,7 +874,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             mock_run.reset_mock()
             with redirect_stdout(io.StringIO()):
                 rc_pre_delta = project_cli.main([
-                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre"
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre", "--apply"
                 ])
             self.assertEqual(rc_pre_delta, 0)
             self.assertIn("--skip-notion-ids-file", mock_run.call_args.args[0])
@@ -886,7 +886,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             buf_est = io.StringIO()
             with redirect_stdout(buf_est):
                 rc_pre_est = project_cli.main([
-                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre"
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre", "--apply"
                 ])
             self.assertEqual(rc_pre_est, 0)
             self.assertIn("Notion 移行済みマーク付与予定: 合計 1件", buf_est.getvalue())
@@ -895,7 +895,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             mock_run.reset_mock()
             with redirect_stdout(io.StringIO()):
                 rc_pre_full = project_cli.main([
-                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre", "--full"
+                    "--base-dir", tmp, "run", "p_delta", "g1", "--env", "prod", "--phase", "pre", "--full", "--apply"
                 ])
             self.assertEqual(rc_pre_full, 0)
             self.assertNotIn("--skip-notion-ids-file", mock_run.call_args.args[0])
@@ -1022,7 +1022,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             with patch.dict(os.environ, env_vars):
                 with redirect_stdout(buf):
                     rc = project_cli.main([
-                        "--base-dir", tmp, "run", "p_log", "g1", "--env", "prod", "--phase", "final", "--via-api", "--no-notion-mark"
+                        "--base-dir", tmp, "run", "p_log", "g1", "--env", "prod", "--phase", "final", "--via-api", "--no-notion-mark", "--apply"
                     ])
             self.assertEqual(rc, 0)
             out = buf.getvalue()
@@ -1284,7 +1284,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             args = argparse.Namespace(
                 group_id="g1",
                 env="prod",
-                dry_run=False,
+                apply=True,
                 no_notion_mark=True,
                 since="2026-12-01T00:00:00.000Z",
             )
