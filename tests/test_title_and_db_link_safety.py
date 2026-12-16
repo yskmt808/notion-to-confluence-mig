@@ -369,6 +369,75 @@ class TestTitleAndDbLinkSafety(unittest.TestCase):
         out_csv = conv._format_prop_for_csv(prop, prop_name="関連タスク", fallback_title="")
         self.assertEqual(out_csv, "親タスクA, 子タスクB")
 
+    def test_shell_created_checkpoint_prevents_same_title_overwrite(self):
+        """shell_created 済み（pass1_done=False）のノードがレジューム時に同名別ページに上書きされないこと"""
+        import tempfile
+        import os
+        from unittest.mock import MagicMock
+        from src.checkpoint import MigrationCheckpoint
+        from src.importer import ConfluenceImporter
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_path = os.path.join(tmpdir, "cp.json")
+            cp = MigrationCheckpoint(cp_path)
+            cp.record_shell_created(
+                node_id="page-a-1111",
+                confluence_id="conf-shell-1",
+                title="議事録",
+                url="https://example.atlassian.net/wiki/spaces/TEST/pages/conf-shell-1",
+                node_type="page",
+            )
+            cp.save(force=True)
+
+            cp2 = MigrationCheckpoint(cp_path)
+            cp2.load()
+            self.assertEqual(cp2.get_migration_map(), {})
+            self.assertIn("page-a-1111", cp2.get_shell_created_map())
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user",
+                token="token",
+                space_key="TEST",
+                checkpoint=cp2,
+            )
+            importer.client.get_page_by_title = MagicMock(
+                side_effect=lambda space_key, title: (
+                    {"id": "conf-shell-1", "title": "議事録"} if title == "議事録" else None
+                )
+            )
+            importer.client.get_database_by_title = MagicMock(return_value=None)
+
+            assigned_title, existing_page = importer._resolve_unique_page_title(
+                base_title="議事録",
+                notion_node_id="page-b-2222",
+                allow_existing_overwrite=True,
+            )
+            self.assertEqual(assigned_title, "議事録 (2)")
+            self.assertIsNone(existing_page)
+
+    def test_control_char_title_conflict_is_disambiguated(self):
+        """タブ・制御文字のみが異なる同名ページも同一タイトルとして衝突回避されること"""
+        from unittest.mock import MagicMock
+        from src.importer import ConfluenceImporter
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+        )
+        importer.client.get_page_by_title = MagicMock(return_value=None)
+        importer.client.get_database_by_title = MagicMock(return_value=None)
+
+        t1, ex1 = importer._resolve_unique_page_title("定例\tメモ", "node-1", allow_existing_overwrite=True)
+        self.assertEqual(t1, "定例 メモ")
+        self.assertIsNone(ex1)
+
+        t2, ex2 = importer._resolve_unique_page_title("定例 メモ", "node-2", allow_existing_overwrite=True)
+        self.assertEqual(t2, "定例 メモ (2)")
+        self.assertIsNone(ex2)
+
 
 if __name__ == "__main__":
     unittest.main()

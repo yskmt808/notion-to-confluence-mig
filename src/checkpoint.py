@@ -363,6 +363,20 @@ class MigrationCheckpoint:
                     result[nid] = entry
             return result
 
+    def get_shell_created_map(self) -> Dict[str, Dict[str, Any]]:
+        """Pass 1 未完了のまま shell_created 済みのノード（タイトル・Confluence ID予約用）を返す。"""
+        with self._lock:
+            result = {}
+            for nid, item in self.nodes.items():
+                if not item.get("pass1_done") and item.get("shell_created") and item.get("confluence_id"):
+                    result[nid] = {
+                        "confluence_id": item["confluence_id"],
+                        "title": item.get("title", ""),
+                        "url": item.get("url", ""),
+                        "node_type": item.get("node_type", "page"),
+                    }
+            return result
+
     def mark_interrupted(self):
         """中断状態を明示的に保存する。"""
         with self._lock:

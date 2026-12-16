@@ -2087,6 +2087,7 @@ class ConfluenceImporter:
         self.converter.fallback_db_view_table = self.fallback_db_view_table
         self.converter.emit_unresolved_markers = bool(self.registry_path)
         self.migration_map: Dict[str, Dict[str, Any]] = {}
+        self._shell_created_claims: Dict[str, str] = {}
 
         if self.checkpoint:
             existing_map = self.checkpoint.get_migration_map()
@@ -2098,6 +2099,21 @@ class ConfluenceImporter:
                         self._reserved_titles.add(c_title)
                         self._node_to_title[n_id] = c_title
                 logger.info(f"Initialized migration map with {len(existing_map)} nodes from checkpoint ({len(self._reserved_titles)} titles reserved).")
+            get_shell_map = getattr(self.checkpoint, "get_shell_created_map", None)
+            if callable(get_shell_map):
+                shell_map = get_shell_map() or {}
+                for n_id, info in shell_map.items():
+                    if not isinstance(info, dict):
+                        continue
+                    c_title = info.get("title")
+                    c_id = info.get("confluence_id")
+                    if c_title:
+                        self._reserved_titles.add(c_title)
+                    if c_id:
+                        norm_nid = normalize_notion_id(n_id) or n_id
+                        self._shell_created_claims[norm_nid] = str(c_id)
+                if shell_map:
+                    logger.info(f"Reserved {len(shell_map)} shell_created page title(s)/ID(s) from checkpoint.")
 
         if external_mapping:
             self._preload_external_mapping(external_mapping)
@@ -6081,7 +6097,7 @@ class ConfluenceImporter:
 
             # Confluenceのページ/データベースタイトル最大文字数は255文字。サフィックス付与（例: " (2)"）を考慮し240文字に安全に切り詰め
             default_t = "Untitled Database" if is_database else "Untitled"
-            cleaned_title = (base_title or default_t).strip().replace("\n", " ").replace("\r", "")
+            cleaned_title = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", (base_title or default_t)).strip()
             if len(cleaned_title) > 240:
                 cleaned_title = cleaned_title[:237] + "..."
 
@@ -6131,8 +6147,15 @@ class ConfluenceImporter:
             # 異種コンテンツの既存オブジェクト（コンフリクト対象: DBならPage、PageならDB）
             target_diff_type_existing = existing_page if is_database else existing_db
 
-            # 既存同種オブジェクトが migration_map / external_migration_map で既に別の notion_node_id にマッピングされているか判定
+            # 既存同種オブジェクトが migration_map / external_migration_map / shell_created_claims で既に別の notion_node_id にマッピングされているか判定
             claimed_by_other = ext_claimed
+            shell_claims = getattr(self, "_shell_created_claims", {}) or {}
+            if target_same_type_existing and not claimed_by_other:
+                eid = str(target_same_type_existing.get("id"))
+                for sc_nid, sc_eid in shell_claims.items():
+                    if sc_nid != norm_target_nid and str(sc_eid) == eid:
+                        claimed_by_other = True
+                        break
             if target_same_type_existing and not claimed_by_other:
                 eid = str(target_same_type_existing.get("id"))
                 for map_dict in (self.migration_map, ext_map):
@@ -6189,7 +6212,12 @@ class ConfluenceImporter:
                             elif allow_existing_overwrite:
                                 cand_eid = str(cand_same.get("id"))
                                 cand_claimed = any(
-                                    mid != notion_node_id and str(minfo.get("confluence_id")) == cand_eid
+                                    sc_nid != norm_target_nid and str(sc_eid) == cand_eid
+                                    for sc_nid, sc_eid in shell_claims.items()
+                                ) or any(
+                                    (normalize_notion_id(minfo.get("notion_id") or mid) if isinstance(minfo, dict) else normalize_notion_id(mid)) != norm_target_nid
+                                    and isinstance(minfo, dict)
+                                    and str(minfo.get("confluence_id")) == cand_eid
                                     for map_dict in (self.migration_map, getattr(self, "external_migration_map", {}) or {})
                                     for mid, minfo in list(map_dict.items())
                                 )
@@ -7277,6 +7305,13 @@ class ConfluenceImporter:
             confluence_page_id = str(cached["confluence_id"])
             target_title = str(cached.get("title") or node.title)
             node.title = target_title
+            with self._lock:
+                self._reserved_titles.add(target_title)
+                self._node_to_title[node.id] = target_title
+                norm_nid = normalize_notion_id(node.id) or node.id
+                self._shell_created_claims[norm_nid] = confluence_page_id
+                if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
+                    self.converter.id_to_title_map[node.id] = target_title
             confluence_url = str(
                 cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}"
             )
