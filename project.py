@@ -14,6 +14,7 @@ import argparse
 import glob
 import json
 import logging
+import logging.handlers
 import os
 import re
 import subprocess
@@ -287,7 +288,9 @@ def _setup_project_run_logger(log_path: str) -> Tuple[logging.Logger, Callable[[
     root_logger.setLevel(logging.INFO)
     root_logger.handlers = []
 
-    fh = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    fh = logging.handlers.RotatingFileHandler(
+        log_path, mode="a", maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     root_logger.addHandler(fh)

@@ -364,6 +364,30 @@ Task 002 - Feature Dev,未着手
             if os.path.exists(tmp_bak):
                 os.remove(tmp_bak)
 
+    def test_setup_logger_uses_rotating_file_handler(self):
+        """ログ肥大化によるVS Code/OS OOM防止のため RotatingFileHandler が使われること"""
+        import logging
+        import logging.handlers
+        import tempfile
+        from migrate import setup_logger
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_p = os.path.join(tmpdir, "mig.log")
+            setup_logger(verbose=False, dashboard_mode=True, log_file=log_p)
+            root_logger = logging.getLogger()
+            try:
+                rotating = [h for h in root_logger.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
+                self.assertEqual(len(rotating), 1)
+                self.assertEqual(rotating[0].maxBytes, 20 * 1024 * 1024)
+                self.assertEqual(rotating[0].backupCount, 5)
+            finally:
+                for h in list(root_logger.handlers):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                root_logger.handlers = []
+
 
 if __name__ == "__main__":
     unittest.main()

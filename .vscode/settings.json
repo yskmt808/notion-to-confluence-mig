@@ -1,0 +1,14 @@
+{
+  "files.watcherExclude": {
+    "**/migration.log*": true,
+    "**/projects/**/runs/**": true,
+    "**/.notion_mig_step1_cache_*.pkl": true,
+    "**/migration_checkpoint*.json": true
+  },
+  "search.exclude": {
+    "**/migration.log*": true,
+    "**/projects/**/runs/**": true,
+    "**/.notion_mig_step1_cache_*.pkl": true,
+    "**/migration_checkpoint*.json": true
+  }
+}

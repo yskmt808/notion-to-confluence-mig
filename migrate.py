@@ -8,7 +8,9 @@ import os
 import re
 import sys
 import json
+import gc
 import logging
+import logging.handlers
 import argparse
 import warnings
 import time
@@ -87,8 +89,10 @@ def setup_logger(verbose: bool = False, dashboard_mode: bool = False, log_file: 
     root_logger.setLevel(level)
     root_logger.handlers = []
 
-    # 1. 常に migration.log に詳細なログを出力（UTF-8）
-    file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    # 1. 常に migration.log に詳細なログを出力（UTF-8 / 20MB x 5世代ローテーション）
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_file, mode="a", maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
     try:
         if os.path.exists(log_file):
             os.chmod(log_file, 0o600)
@@ -3093,6 +3097,22 @@ def _main_cli():
     step2_end = datetime.now(resolved_tz)
     step2_elapsed = (step2_end - step2_start).total_seconds()
     print(f"✓ Step 2 完了: 所要時間 {step2_elapsed:.2f} 秒\n")
+
+    # Step 2 完了後は blocks / properties が不要なため即時解放してピークメモリを抑える
+    def _prune_tree_payloads(n: Optional[PageNode]) -> None:
+        if n is None:
+            return
+        stack = [n]
+        while stack:
+            cur = stack.pop()
+            if getattr(cur, "blocks", None):
+                cur.blocks = []
+            if getattr(cur, "properties", None):
+                cur.properties = {}
+            for ch in getattr(cur, "children", None) or []:
+                stack.append(ch)
+    _prune_tree_payloads(tree)
+    gc.collect()
 
     # 追加修復PASS: Notion API によるページ内アンカー欠落リンク修復
     if args.repair_inpage_links:
