@@ -427,6 +427,75 @@ class TestIndividualDbRowTwoStageParallel(unittest.TestCase):
             self.assertLess(max(create_indices), db_idx)
             self.assertLess(db_idx, min(att_indices))
 
+    def test_dashboard_starts_before_remote_ref_resolution_and_dedups_lookups(self):
+        """dashboard.start() が _resolve_external_and_remote_references より先に呼ばれ、重複外部参照検索が重複排除・並列化されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            order_log = []
+            lookup_calls = []
+
+            def _get_page_by_title(space_key, title, **kwargs):
+                if title in ("ExtPageA", "ExtPageB"):
+                    order_log.append(("lookup", title))
+                    lookup_calls.append(title)
+                return None
+
+            client.get_page_by_title.side_effect = _get_page_by_title
+
+            dash = MagicMock()
+            dash.start.side_effect = lambda total: order_log.append(("dash_start", total))
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=3,
+                checkpoint=cp,
+                dashboard=dash,
+                aggregate_row_subpages=False,
+            )
+            importer.client = client
+            importer.verify_tree = MagicMock(return_value=[])
+
+            def _make_ext_child(idx: int, target_title: str, target_id: str):
+                return PageNode(
+                    id=f"child-{idx}",
+                    title=f"Child {idx}",
+                    node_type="page",
+                    blocks=[
+                        {
+                            "id": f"cp-ext-{idx}",
+                            "type": "child_page",
+                            "_is_unresolved_external_page": True,
+                            "child_page": {"title": target_title},
+                        }
+                    ],
+                )
+
+            root = PageNode(
+                id="root-1",
+                title="Root",
+                node_type="page",
+                children=[
+                    _make_ext_child(1, "ExtPageA", "ext-a"),
+                    _make_ext_child(2, "ExtPageA", "ext-a"),
+                    _make_ext_child(3, "ExtPageB", "ext-b"),
+                ],
+            )
+            importer.import_tree(root, parent_id="top-0", overwrite=False)
+
+            dash_idx = next(i for i, e in enumerate(order_log) if e[0] == "dash_start")
+            first_lookup_idx = next(i for i, e in enumerate(order_log) if e[0] == "lookup")
+            self.assertLess(dash_idx, first_lookup_idx)
+
+            # ExtPageA は2ページに存在するが、リモート検索は重複排除されて1回（Pass1前+Pass2前で各1回）のみ呼ばれること
+            self.assertEqual(lookup_calls.count("ExtPageA"), 2)
+            self.assertEqual(lookup_calls.count("ExtPageB"), 2)
+            main_tasks = [c.args[0] for c in dash.set_main_task.call_args_list if c.args]
+            self.assertTrue(any("外部参照・リモート検索" in t for t in main_tasks))
+
 
 if __name__ == "__main__":
     unittest.main()

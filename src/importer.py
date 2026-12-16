@@ -2254,20 +2254,30 @@ class ConfluenceImporter:
         return loaded_count
 
     def _resolve_remote_database(
-        self, candidate_ids: Optional[List[str]] = None, candidate_title: Optional[str] = None
+        self,
+        candidate_ids: Optional[List[str]] = None,
+        candidate_title: Optional[str] = None,
+        miss_cache: Optional[Set[Tuple[str, Tuple[str, ...], str]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """未登録のデータベース参照について、Confluence API 経由で既存DB（およびそのビュー一覧）を検索・解決して migration_map に動的登録する。"""
+        clean_t = (candidate_title or "").strip()
+        cand_list = [cid for cid in (candidate_ids or []) if cid]
+        miss_key = (
+            ("database_title", clean_t)
+            if clean_t
+            else ("database_id", ",".join(sorted(c.replace("-", "").lower() for c in cand_list)))
+        )
+        lookup_titles: List[str] = []
+
         with self._lock:
-            candidate_ids = [cid for cid in (candidate_ids or []) if cid]
-            for cid in candidate_ids:
+            for cid in cand_list:
                 norm = cid.replace("-", "").lower()
                 if cid in self.migration_map and self.migration_map[cid].get("node_type") == "database":
                     return self.migration_map[cid]
                 if norm in self.migration_map and self.migration_map[norm].get("node_type") == "database":
                     return self.migration_map[norm]
 
-            if candidate_title:
-                clean_t = candidate_title.strip()
+            if clean_t:
                 norm_t = normalize_db_title(clean_t)
                 for mid, minfo in list(self.migration_map.items()):
                     if minfo.get("node_type") == "database":
@@ -2277,53 +2287,63 @@ class ConfluenceImporter:
                             return minfo
 
             ext_db = self._lookup_external_entry(
-                candidate_ids=candidate_ids,
+                candidate_ids=cand_list,
                 candidate_title=candidate_title,
                 allowed_types=("database",),
             )
             if ext_db:
                 return ext_db
 
-            # Confluence API による検索
-            found_db = None
-            if candidate_title:
-                found_db = self.client.get_database_by_title(
-                    self.space_key, candidate_title, title_prefix=getattr(self, "title_prefix", ""), use_cache=True
-                )
-
-            if not found_db and candidate_ids:
-                for cid in candidate_ids:
-                    known_title = getattr(self, "_node_to_title", {}).get(cid) or (
-                        getattr(self.converter, "id_to_title_map", {}).get(cid) if hasattr(self, "converter") else None
-                    )
-                    if known_title:
-                        found_db = self.client.get_database_by_title(
-                            self.space_key, known_title, title_prefix=getattr(self, "title_prefix", ""), use_cache=True
-                        )
-                        if found_db:
-                            break
-
-            if not found_db:
+            if miss_cache is not None and miss_key in miss_cache:
                 return None
 
-            conf_id = str(found_db.get("id"))
-            real_title = found_db.get("title") or candidate_title or "Remote Database"
-            db_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{conf_id}"
+            for cid in cand_list:
+                known_title = getattr(self, "_node_to_title", {}).get(cid) or (
+                    getattr(self.converter, "id_to_title_map", {}).get(cid) if hasattr(self, "converter") else None
+                )
+                if known_title and known_title != clean_t and known_title not in lookup_titles:
+                    lookup_titles.append(known_title)
 
-            views_list = self.client.get_database_views(conf_id)
-            views_dict = {v["name"]: v["id"] for v in views_list if v.get("name") and v.get("id")}
+        # Confluence API による検索（ロック外で並行実行可能にする）
+        found_db = None
+        if candidate_title:
+            found_db = self.client.get_database_by_title(
+                self.space_key, candidate_title, title_prefix=getattr(self, "title_prefix", ""), use_cache=True
+            )
 
-            db_entry = {
-                "confluence_id": conf_id,
-                "title": real_title,
-                "url": db_url,
-                "node_type": "database",
-                "views": views_dict,
-                "views_info": views_list,
-                "_is_remote_resolved": True,
-            }
+        if not found_db and lookup_titles:
+            for known_title in lookup_titles:
+                found_db = self.client.get_database_by_title(
+                    self.space_key, known_title, title_prefix=getattr(self, "title_prefix", ""), use_cache=True
+                )
+                if found_db:
+                    break
 
-            for cid in candidate_ids:
+        if not found_db:
+            if miss_cache is not None:
+                with self._lock:
+                    miss_cache.add(miss_key)
+            return None
+
+        conf_id = str(found_db.get("id"))
+        real_title = found_db.get("title") or candidate_title or "Remote Database"
+        db_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{conf_id}"
+
+        views_list = self.client.get_database_views(conf_id)
+        views_dict = {v["name"]: v["id"] for v in views_list if v.get("name") and v.get("id")}
+
+        db_entry = {
+            "confluence_id": conf_id,
+            "title": real_title,
+            "url": db_url,
+            "node_type": "database",
+            "views": views_dict,
+            "views_info": views_list,
+            "_is_remote_resolved": True,
+        }
+
+        with self._lock:
+            for cid in cand_list:
                 self.migration_map[cid] = db_entry
                 norm = cid.replace("-", "").lower()
                 self.migration_map[norm] = db_entry
@@ -2339,24 +2359,34 @@ class ConfluenceImporter:
             if hasattr(self, "converter"):
                 self.converter.migration_map = self.migration_map
 
-            logger.info(f"Dynamically resolved remote database [{real_title}] (ID: {conf_id}, views: {list(views_dict.keys())})")
-            return db_entry
+        logger.info(f"Dynamically resolved remote database [{real_title}] (ID: {conf_id}, views: {list(views_dict.keys())})")
+        return db_entry
 
     def _resolve_remote_page(
-        self, candidate_ids: Optional[List[str]] = None, candidate_title: Optional[str] = None
+        self,
+        candidate_ids: Optional[List[str]] = None,
+        candidate_title: Optional[str] = None,
+        miss_cache: Optional[Set[Tuple[str, Tuple[str, ...], str]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """未登録のページ参照について、Confluence API 経由で既存ページを検索・解決して migration_map に動的登録する。"""
+        clean_t = (candidate_title or "").strip()
+        cand_list = [cid for cid in (candidate_ids or []) if cid]
+        miss_key = (
+            ("page_title", clean_t)
+            if clean_t
+            else ("page_id", ",".join(sorted(c.replace("-", "").lower() for c in cand_list)))
+        )
+        lookup_titles: List[str] = []
+
         with self._lock:
-            candidate_ids = [cid for cid in (candidate_ids or []) if cid]
-            for cid in candidate_ids:
+            for cid in cand_list:
                 norm = cid.replace("-", "").lower()
                 if cid in self.migration_map and self.migration_map[cid].get("node_type") == "page":
                     return self.migration_map[cid]
                 if norm in self.migration_map and self.migration_map[norm].get("node_type") == "page":
                     return self.migration_map[norm]
 
-            if candidate_title:
-                clean_t = candidate_title.strip()
+            if clean_t:
                 norm_t = normalize_db_title(clean_t)
                 for mid, minfo in list(self.migration_map.items()):
                     if minfo.get("node_type") == "page":
@@ -2366,47 +2396,57 @@ class ConfluenceImporter:
                             return minfo
 
             ext_page = self._lookup_external_entry(
-                candidate_ids=candidate_ids,
+                candidate_ids=cand_list,
                 candidate_title=candidate_title,
                 allowed_types=("page",),
             )
             if ext_page:
                 return ext_page
 
-            found_p = None
-            if candidate_title:
-                found_p = self.client.get_page_by_title(
-                    self.space_key, candidate_title, title_prefix=getattr(self, "title_prefix", ""), cql_fallback=True, use_cache=True
-                )
-
-            if not found_p and candidate_ids:
-                for cid in candidate_ids:
-                    known_title = getattr(self, "_node_to_title", {}).get(cid) or (
-                        getattr(self.converter, "id_to_title_map", {}).get(cid) if hasattr(self, "converter") else None
-                    )
-                    if known_title:
-                        found_p = self.client.get_page_by_title(
-                            self.space_key, known_title, title_prefix=getattr(self, "title_prefix", ""), cql_fallback=True, use_cache=True
-                        )
-                        if found_p:
-                            break
-
-            if not found_p:
+            if miss_cache is not None and miss_key in miss_cache:
                 return None
 
-            conf_id = str(found_p.get("id"))
-            real_title = found_p.get("title") or candidate_title or ""
-            p_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{conf_id}"
+            for cid in cand_list:
+                known_title = getattr(self, "_node_to_title", {}).get(cid) or (
+                    getattr(self.converter, "id_to_title_map", {}).get(cid) if hasattr(self, "converter") else None
+                )
+                if known_title and known_title != clean_t and known_title not in lookup_titles:
+                    lookup_titles.append(known_title)
 
-            page_entry = {
-                "confluence_id": conf_id,
-                "title": real_title,
-                "url": p_url,
-                "node_type": "page",
-                "_is_remote_resolved": True,
-            }
+        found_p = None
+        if candidate_title:
+            found_p = self.client.get_page_by_title(
+                self.space_key, candidate_title, title_prefix=getattr(self, "title_prefix", ""), cql_fallback=True, use_cache=True
+            )
 
-            for cid in candidate_ids:
+        if not found_p and lookup_titles:
+            for known_title in lookup_titles:
+                found_p = self.client.get_page_by_title(
+                    self.space_key, known_title, title_prefix=getattr(self, "title_prefix", ""), cql_fallback=True, use_cache=True
+                )
+                if found_p:
+                    break
+
+        if not found_p:
+            if miss_cache is not None:
+                with self._lock:
+                    miss_cache.add(miss_key)
+            return None
+
+        conf_id = str(found_p.get("id"))
+        real_title = found_p.get("title") or candidate_title or ""
+        p_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{conf_id}"
+
+        page_entry = {
+            "confluence_id": conf_id,
+            "title": real_title,
+            "url": p_url,
+            "node_type": "page",
+            "_is_remote_resolved": True,
+        }
+
+        with self._lock:
+            for cid in cand_list:
                 self.migration_map[cid] = page_entry
                 norm = cid.replace("-", "").lower()
                 self.migration_map[norm] = page_entry
@@ -2422,8 +2462,8 @@ class ConfluenceImporter:
             if hasattr(self, "converter"):
                 self.converter.migration_map = self.migration_map
 
-            logger.info(f"Dynamically resolved remote page [{real_title}] (ID: {conf_id})")
-            return page_entry
+        logger.info(f"Dynamically resolved remote page [{real_title}] (ID: {conf_id})")
+        return page_entry
 
     def _resolve_external_and_remote_references(self, root_node: PageNode):
         """ツリー内の未解決 Linked Database View や外部参照について、Confluence上の既存リソースを検索して動的解決する。"""
@@ -2481,6 +2521,117 @@ class ConfluenceImporter:
                     return True
             return False
 
+        miss_cache: Set[Tuple[str, str]] = set()
+        pending_lookups: Dict[Tuple[str, str], Tuple[str, List[str], Optional[str]]] = {}
+
+        def _make_lookup_key(kind: str, c_ids: List[str], title_str: Optional[str]) -> Tuple[str, str]:
+            clean_s = (title_str or "").strip()
+            if clean_s:
+                return (f"{kind}_title", clean_s)
+            return (f"{kind}_id", ",".join(sorted(str(x).replace("-", "").lower() for x in c_ids if x)))
+
+        def _collect_block_lookups(blocks: List[Dict[str, Any]]) -> None:
+            for b in blocks or []:
+                b_type = b.get("type", "")
+                if b_type == "child_database":
+                    c_ids = []
+                    if b.get("database_id"):
+                        c_ids.append(b["database_id"])
+                    if b.get("id"):
+                        c_ids.append(b["id"])
+                    src_name = b.get("database_title") or (b.get("child_database") or {}).get("title", "")
+                    for ds in b.get("data_sources", []):
+                        if isinstance(ds, dict):
+                            if ds.get("id"):
+                                c_ids.append(ds["id"])
+                            if not src_name and ds.get("name"):
+                                src_name = ds["name"]
+                    if not _is_local_db(c_ids, src_name):
+                        key = _make_lookup_key("database", c_ids, src_name)
+                        if key not in pending_lookups:
+                            pending_lookups[key] = ("database", c_ids, src_name)
+
+                elif b_type == "child_page" and b.get("_is_unresolved_external_page"):
+                    c_title = (b.get("child_page") or {}).get("title")
+                    c_id = b.get("id")
+                    c_ids = [c_id] if c_id else []
+                    if not _is_local_node(c_ids, c_title):
+                        key = _make_lookup_key("page", c_ids, c_title)
+                        if key not in pending_lookups:
+                            pending_lookups[key] = ("page", c_ids, c_title)
+
+                elif b_type == "link_to_page":
+                    lp = b.get("link_to_page", {}) or {}
+                    t_id = lp.get("database_id") or lp.get("page_id")
+                    t_title = lp.get("title") or b.get("link_title") or b.get("title")
+                    if t_id and not (_is_local_db([t_id], t_title) or _is_local_node([t_id], t_title)):
+                        for k_kind in ("database", "page"):
+                            key = _make_lookup_key(k_kind, [t_id], t_title)
+                            if key not in pending_lookups:
+                                pending_lookups[key] = (k_kind, [t_id], t_title)
+
+                data = b.get(b_type, {})
+                if isinstance(data, dict):
+                    rts = data.get("rich_text", [])
+                    if isinstance(rts, list):
+                        for rt in rts:
+                            if not isinstance(rt, dict) or not rt.get("_is_unresolved_external_page"):
+                                continue
+                            p_id = rt.get("page_id")
+                            plain = str(rt.get("plain_text") or (rt.get("text") or {}).get("content", "") or "").strip()
+                            link_obj = (rt.get("text") or {}).get("link") if isinstance(rt.get("text"), dict) else None
+                            href = (link_obj.get("url") if isinstance(link_obj, dict) else None) or rt.get("href") or ""
+                            uuids = extract_uuids(href) if href else []
+                            candidate_ids = ([p_id] if p_id else []) + uuids
+                            if not _is_local_node(candidate_ids, plain):
+                                key = _make_lookup_key("page", candidate_ids, plain)
+                                if key not in pending_lookups:
+                                    pending_lookups[key] = ("page", candidate_ids, plain)
+
+                if b.get("children_blocks"):
+                    _collect_block_lookups(b["children_blocks"])
+
+        def _collect_all_lookups(n: PageNode) -> None:
+            if n.blocks:
+                _collect_block_lookups(n.blocks)
+            for c in n.children:
+                _collect_all_lookups(c)
+
+        _collect_all_lookups(root_node)
+
+        if pending_lookups:
+            lookup_items = list(pending_lookups.values())
+            total_lookups = len(lookup_items)
+            if self.dashboard:
+                self.dashboard.set_main_task(f"事前解決中: 外部参照・リモート検索 (0/{total_lookups} 件)")
+
+            def _run_lookup(item: Tuple[str, List[str], Optional[str]]) -> None:
+                kind, c_ids, c_title = item
+                if kind == "database":
+                    self._resolve_remote_database(candidate_ids=c_ids, candidate_title=c_title, miss_cache=miss_cache)
+                else:
+                    self._resolve_remote_page(candidate_ids=c_ids, candidate_title=c_title, miss_cache=miss_cache)
+
+            lookup_workers = min(max(1, getattr(self, "page_workers", 1)), total_lookups)
+            if lookup_workers > 1:
+                done_cnt = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=lookup_workers) as executor:
+                    futs = [executor.submit(_run_lookup, it) for it in lookup_items]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+                        done_cnt += 1
+                        if self.dashboard and (done_cnt % 10 == 0 or done_cnt == total_lookups):
+                            self.dashboard.set_main_task(
+                                f"事前解決中: 外部参照・リモート検索 ({done_cnt}/{total_lookups} 件)"
+                            )
+            else:
+                for done_cnt, it in enumerate(lookup_items, 1):
+                    _run_lookup(it)
+                    if self.dashboard and (done_cnt % 10 == 0 or done_cnt == total_lookups):
+                        self.dashboard.set_main_task(
+                            f"事前解決中: 外部参照・リモート検索 ({done_cnt}/{total_lookups} 件)"
+                        )
+
         def _scan_blocks(blocks: List[Dict[str, Any]]):
             for b in blocks or []:
                 b_type = b.get("type", "")
@@ -2501,7 +2652,7 @@ class ConfluenceImporter:
                     if _is_local_db(c_ids, src_name):
                         b.pop("_is_unresolved_external_db", None)
                         continue
-                    resolved = self._resolve_remote_database(candidate_ids=c_ids, candidate_title=src_name)
+                    resolved = self._resolve_remote_database(candidate_ids=c_ids, candidate_title=src_name, miss_cache=miss_cache)
                     if resolved:
                         b.pop("_is_unresolved_external_db", None)
                         if resolved.get("_is_external_registry") and b.get("views"):
@@ -2514,7 +2665,7 @@ class ConfluenceImporter:
                         if _is_local_node([c_id] if c_id else [], c_title):
                             b.pop("_is_unresolved_external_page", None)
                             continue
-                        resolved_p = self._resolve_remote_page(candidate_ids=[c_id] if c_id else [], candidate_title=c_title)
+                        resolved_p = self._resolve_remote_page(candidate_ids=[c_id] if c_id else [], candidate_title=c_title, miss_cache=miss_cache)
                         if resolved_p:
                             b.pop("_is_unresolved_external_page", None)
 
@@ -2527,11 +2678,11 @@ class ConfluenceImporter:
                             b.pop("_is_unresolved_external_db", None)
                             b.pop("_is_unresolved_external_page", None)
                             continue
-                        resolved_db = self._resolve_remote_database(candidate_ids=[t_id], candidate_title=t_title)
+                        resolved_db = self._resolve_remote_database(candidate_ids=[t_id], candidate_title=t_title, miss_cache=miss_cache)
                         if resolved_db:
                             b.pop("_is_unresolved_external_db", None)
                         else:
-                            resolved_p = self._resolve_remote_page(candidate_ids=[t_id], candidate_title=t_title)
+                            resolved_p = self._resolve_remote_page(candidate_ids=[t_id], candidate_title=t_title, miss_cache=miss_cache)
                             if resolved_p:
                                 b.pop("_is_unresolved_external_page", None)
 
@@ -2553,7 +2704,7 @@ class ConfluenceImporter:
                                 if _is_local_node(candidate_ids, plain):
                                     rt.pop("_is_unresolved_external_page", None)
                                     continue
-                                resolved_p = self._resolve_remote_page(candidate_ids=candidate_ids, candidate_title=plain)
+                                resolved_p = self._resolve_remote_page(candidate_ids=candidate_ids, candidate_title=plain, miss_cache=miss_cache)
                                 if resolved_p:
                                     rt.pop("_is_unresolved_external_page", None)
 
@@ -3167,6 +3318,22 @@ class ConfluenceImporter:
         self.converter.id_to_title_map = id_title_map
         self.converter.migration_map = self.migration_map
 
+        # ダッシュボードを早期開始し、事前外部参照解決の進捗も表示できるようにする (Task B.10)
+        _count_skip_ids: Set[str] = set(self.skip_notion_ids)
+        if self.only_unmigrated:
+            _count_skip_ids.update(self.external_migration_map.keys())
+        total_nodes = count_migratable_nodes(
+            root_node,
+            individual_db_child_threshold=self.individual_db_child_threshold,
+            db_mode_overrides=self.db_mode_overrides,
+            aggregate_row_subpages=self.aggregate_row_subpages,
+            row_subpage_max_blocks=self.row_subpage_max_blocks,
+            skip_notion_ids=(_count_skip_ids or None),
+        )
+        if self.dashboard:
+            self.dashboard.start(total_nodes)
+            self.dashboard.set_main_task("Pass 1: 事前マッピング・外部参照解決中...")
+
         # 未解決の外部参照・クロスZIP参照についてConfluenceリモートリソースを動的解決
         self._resolve_external_and_remote_references(root_node)
 
@@ -3196,22 +3363,8 @@ class ConfluenceImporter:
                         except Exception as e:
                             logger.debug(f"Could not auto-create gallery view for DB {db_conf_id}: {e}")
 
-        # ダッシュボードの開始 (Task B.10)
-        # 実際に作成されるノード数（skip_child_pages / 1ページ集約 / 個別上書き / 空DB行を反映）を母数とする
-        _count_skip_ids: Set[str] = set(self.skip_notion_ids)
-        if self.only_unmigrated:
-            _count_skip_ids.update(self.external_migration_map.keys())
-        total_nodes = count_migratable_nodes(
-            root_node,
-            individual_db_child_threshold=self.individual_db_child_threshold,
-            db_mode_overrides=self.db_mode_overrides,
-            aggregate_row_subpages=self.aggregate_row_subpages,
-            row_subpage_max_blocks=self.row_subpage_max_blocks,
-            skip_notion_ids=(_count_skip_ids or None),
-        )
         if self.dashboard:
-            self.dashboard.start(total_nodes)
-            self.dashboard.set_main_task(f"Pass 1: 事前マッピング・タイトル初期化中...")
+            self.dashboard.set_main_task("Pass 1: 事前マッピング・タイトル初期化中...")
 
         self._defer_db_view_provisioning = True
         with self._lock:
