@@ -1843,19 +1843,25 @@ class _Pass1PriorityScheduler:
     def wait_until_done(self) -> None:
         dash = self._importer.dashboard
         cm = self._importer.cancel_manager
-        with self._cond:
-            while self._in_flight > 0 and self._first_error is None:
+        while True:
+            with self._cond:
+                if self._in_flight <= 0 or self._first_error is not None:
+                    err = self._first_error
+                    break
                 if cm is not None:
                     try:
                         cm.check_cancelled()
                     except Exception as ce:
                         self._first_error = ce
                         self._closed = True
+                        err = ce
                         break
-                if dash and threading.current_thread() is threading.main_thread():
-                    dash.set_main_task(f"Pass 1: 優先度キュー並行処理中 (残タスク: {self._in_flight} 件)")
-                self._cond.wait(timeout=0.5)
-            err = self._first_error
+                rem = self._in_flight
+            if dash and threading.current_thread() is threading.main_thread():
+                dash.set_main_task(f"Pass 1: 優先度キュー並行処理中 (残タスク: {rem} 件)")
+            with self._cond:
+                if self._in_flight > 0 and self._first_error is None:
+                    self._cond.wait(timeout=0.5)
         self.shutdown()
         if err is not None:
             raise err

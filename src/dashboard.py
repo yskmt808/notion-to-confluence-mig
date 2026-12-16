@@ -239,12 +239,12 @@ class MigrationDashboard:
             )
 
     def _refresh(self):
-        """画面表示オブジェクトを更新する（描画はLiveのauto_refreshループに任せる）。"""
-        if self.enabled and self.live:
-            try:
-                self.live.update(self._build_renderable(), refresh=False)
-            except Exception:
-                pass
+        """画面表示オブジェクトを更新する。
+        Live(get_renderable=self._build_renderable, auto_refresh=True) が
+        バックグラウンドで定期的に _build_renderable() を呼ぶため、
+        self._lock 保持中に Live._lock を取得して AB-BA デッドロックを起こさないようここでは何もしない。
+        """
+        return
 
     def record_pass1_done(self, title: str, node_type: str = "page"):
         """Pass 1 でノードの作成が完了したことを記録する。"""
@@ -361,26 +361,31 @@ class MigrationDashboard:
         """ダッシュボードの表示を終了し、最終サマリーを出力する。"""
         with self._lock:
             self.main_task = "完了 (Completed)"
-            if self.enabled and self.live:
-                try:
-                    self._refresh()
-                    self.live.stop()
-                except Exception:
-                    pass
-
+            live = self.live if self.enabled else None
             elapsed = max(0.001, time.time() - self.start_time)
             total_pass1 = self.pass1_completed + self.pass1_skipped
             total_pass2 = self.pass2_completed + self.pass2_skipped
-            speed = total_pass1 / elapsed
+            warnings_count = self.warnings_count
+            errors_count = self.errors_count
 
-            print("\n" + "=" * 50)
-            print("🏁 Notion to Confluence 移行処理完了 (Summary)")
-            print(f"  • Pass 1 (ページ・DB作成) : {self.pass1_completed} 作成 / {self.pass1_skipped} スキップ (計 {total_pass1} 件)")
-            print(f"  • Pass 2 (リンク・ビュー) : {self.pass2_completed} 更新 / {self.pass2_skipped} スキップ (計 {total_pass2} 件)")
-            print(f"  • 所要時間                : {elapsed:.2f} 秒 (平均 {speed:.1f} 件/秒)")
-            if self.warnings_count > 0:
-                print(f"  • ⚠️ 警告件数             : {self.warnings_count} 件")
-            if self.errors_count > 0:
-                print(f"  • ❌ エラー件数           : {self.errors_count} 件")
-            print("=" * 50 + "\n")
+        # Live.update / Live.stop は Live._lock を保持したまま _build_renderable() (-> self._lock) を
+        # 呼ぶリフレッシュスレッドを join するため、必ず self._lock の外で実行する。
+        if live:
+            try:
+                live.update(self._build_renderable(), refresh=True)
+                live.stop()
+            except Exception:
+                pass
+
+        speed = total_pass1 / elapsed
+        print("\n" + "=" * 50)
+        print("🏁 Notion to Confluence 移行処理完了 (Summary)")
+        print(f"  • Pass 1 (ページ・DB作成) : {self.pass1_completed} 作成 / {self.pass1_skipped} スキップ (計 {total_pass1} 件)")
+        print(f"  • Pass 2 (リンク・ビュー) : {self.pass2_completed} 更新 / {self.pass2_skipped} スキップ (計 {total_pass2} 件)")
+        print(f"  • 所要時間                : {elapsed:.2f} 秒 (平均 {speed:.1f} 件/秒)")
+        if warnings_count > 0:
+            print(f"  • ⚠️ 警告件数             : {warnings_count} 件")
+        if errors_count > 0:
+            print(f"  • ❌ エラー件数           : {errors_count} 件")
+        print("=" * 50 + "\n")
 

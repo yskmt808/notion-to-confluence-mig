@@ -199,6 +199,41 @@ class TestMigrationDashboard(unittest.TestCase):
         self.assertEqual(d.worker_slots[2], "待機中 (Idle)")
         d.finish()
 
+    def test_rich_live_concurrent_updates_do_not_deadlock(self):
+        """Rich Live の auto_refresh スレッドと複数ワーカースレッドの同時更新・finish() でデッドロックしないこと"""
+        import io
+        import threading
+        import time
+        from rich.console import Console
+
+        d = MigrationDashboard(enabled=True, page_workers=6, space_key="TEST")
+        d.console = Console(file=io.StringIO(), force_terminal=True, width=120)
+        d.start(total_nodes=300)
+        errors = []
+
+        def _worker(wid: int):
+            try:
+                for i in range(50):
+                    d.set_worker_busy(f"Page {wid}-{i}", node_type="page")
+                    time.sleep(0.002)
+                    d.set_worker_busy(f"att_{wid}_{i}.png", node_type="attachment")
+                    d.record_pass1_done(f"Page {wid}-{i}")
+                    d.set_worker_idle()
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=_worker, args=(w,)) for w in range(6)]
+        for t in threads:
+            t.start()
+        for i in range(20):
+            d.set_main_task(f"Pass 1: 優先度キュー並行処理中 ({i})")
+            time.sleep(0.005)
+        for t in threads:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive(), "ワーカーがデッドロックしました")
+        d.finish()
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
