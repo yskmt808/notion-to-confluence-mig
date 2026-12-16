@@ -496,6 +496,58 @@ class TestIndividualDbRowTwoStageParallel(unittest.TestCase):
             main_tasks = [c.args[0] for c in dash.set_main_task.call_args_list if c.args]
             self.assertTrue(any("外部参照・リモート検索" in t for t in main_tasks))
 
+    def test_batch_view_context_skips_redundant_get_views_and_flush_reports_progress(self):
+        """batch_view_context 中は create_database_view が重複 get_database_views/sleep を省き、flush が進捗と set_worker_idle を呼ぶこと"""
+        from unittest.mock import patch
+        from src.importer import ConfluenceClient
+
+        client = ConfluenceClient("https://example.atlassian.net/wiki", "u", "t")
+        client.get_database_views = MagicMock(return_value=[])
+        r_get = MagicMock(ok=True)
+        r_get.json.return_value = {"version": {"number": 1}}
+        r_put = MagicMock(ok=True, status_code=200)
+
+        with patch("src.importer._request_db_v2_with_retry", side_effect=[r_get, r_put]), \
+             patch("src.importer.time.sleep") as mock_sleep:
+            with client.batch_view_context("db-99", [{"id": "v0", "name": "すべてのデータ", "type": "table"}]):
+                res = client.create_database_view("db-99", "ボード", layout="board", return_pending_on_put_ok=True)
+                self.assertEqual(res["name"], "ボード")
+                self.assertTrue(res.get("_pending_async_index"))
+                # 重複作成時はキャッシュヒットでスキップされる
+                res_dup = client.create_database_view("db-99", "ボード", layout="board", return_pending_on_put_ok=True)
+                self.assertEqual(res_dup["name"], "ボード")
+        client.get_database_views.assert_not_called()
+        mock_sleep.assert_not_called()
+
+        # _flush_pending_database_views の進捗更新と set_worker_idle 呼び出しを確認
+        dash = MagicMock()
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="TEST",
+            page_workers=2,
+            dashboard=dash,
+        )
+        importer._provision_database_views_for_node = MagicMock(
+            side_effect=lambda **kw: (kw["confluence_page_id"], {"All": "v1"}, [{"id": "v1", "name": "All", "type": "table"}])
+        )
+        db1 = PageNode(id="db-1", title="DB 1", node_type="database")
+        db2 = PageNode(id="db-2", title="DB 2", node_type="database")
+        importer.migration_map = {
+            "db-1": {"confluence_id": "c-1", "title": "DB 1", "url": "", "node_type": "database"},
+            "db-2": {"confluence_id": "c-2", "title": "DB 2", "url": "", "node_type": "database"},
+        }
+        importer._pending_db_view_tasks = [
+            {"node": db1, "confluence_id": "c-1", "overflow_extra_views": [], "single_props": [], "multi_props": []},
+            {"node": db2, "confluence_id": "c-2", "overflow_extra_views": [], "single_props": [], "multi_props": []},
+        ]
+        resolved = importer._flush_pending_database_views()
+        self.assertEqual(resolved, {"db-1", "db-2"})
+        self.assertEqual(dash.set_worker_idle.call_count, 2)
+        main_tasks = [c.args[0] for c in dash.set_main_task.call_args_list if c.args]
+        self.assertTrue(any("(2/2 件)" in t for t in main_tasks))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 Confluence REST API (v1) を利用してページツリーを再現・作成・更新するモジュール。
 """
 
+import contextlib
 import html
 import io
 import itertools
@@ -387,8 +388,18 @@ class ConfluenceClient:
         self._space_title_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
         self._last_views_error_status: Dict[str, int] = {}
         self._last_attachment_error: Dict[str, str] = {}
+        self._batch_view_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._prefer_v2_content_read: bool = False
         self._database_put_unsupported: bool = False
+
+    @contextlib.contextmanager
+    def batch_view_context(self, database_id: str, existing_views: List[Dict[str, Any]]):
+        """同一DBへの連続ビュー作成時に、取得済みビュー一覧を共有して重複GETを省くコンテキスト。"""
+        self._batch_view_cache[str(database_id)] = list(existing_views or [])
+        try:
+            yield
+        finally:
+            self._batch_view_cache.pop(str(database_id), None)
 
     def _resolve_next_link(self, next_link: str) -> str:
         """ページネーションの _links.next を base_url (/ex/confluence/{cloudId}/wiki 等) を保ったまま解決する。"""
@@ -1457,7 +1468,8 @@ class ConfluenceClient:
         if self._database_put_unsupported:
             return None
         norm_view_name = view_name.strip()
-        existing_views = self.get_database_views(database_id)
+        in_batch = str(database_id) in self._batch_view_cache
+        existing_views = self._batch_view_cache[str(database_id)] if in_batch else self.get_database_views(database_id)
         for v in existing_views:
             if (v.get("name") or "").strip() == norm_view_name:
                 return v
@@ -1520,6 +1532,11 @@ class ConfluenceClient:
                 f"HTTP {r_put.status_code} - {r_put.text} | metadata={metadata_lines}"
             )
             return None
+
+        if in_batch:
+            self._batch_view_cache[str(database_id)].append({"id": None, "name": view_name, "type": layout})
+            if return_pending_on_put_ok:
+                return {"id": None, "name": view_name, "_pending_async_index": True}
 
         time.sleep(0.5)
         new_views = self.get_database_views(database_id)
@@ -4410,6 +4427,7 @@ class ConfluenceImporter:
         """DBの追加ビュー作成と最新ビュー一覧(view_id_map, views_info_list)の取得を行う。"""
         view_id_map: Dict[str, str] = {}
         views_info_list: List[Dict[str, Any]] = []
+        batch_ctx = None
         try:
             if getattr(self.client, "_database_put_unsupported", False) is True:
                 logger.info(
@@ -4433,6 +4451,14 @@ class ConfluenceImporter:
             existing_board_names = {v.get("name") for v in existing_views if v.get("type") == "board"}
             has_gallery_view = any(v.get("type") == "gallery" or "ギャラリー" in v.get("name", "") for v in existing_views)
             views_modified = False
+
+            batch_ctx = (
+                self.client.batch_view_context(confluence_page_id, existing_views)
+                if callable(getattr(self.client, "batch_view_context", None))
+                else None
+            )
+            if batch_ctx is not None:
+                batch_ctx.__enter__()
 
             if overflow_extra_views:
                 existing_view_names = {(v.get("name") or "").strip() for v in existing_views if v.get("name")}
@@ -4608,6 +4634,12 @@ class ConfluenceImporter:
             logger.warning(f"Error provisioning additional database views for [{node.title}]: {e}")
             if self.telemetry and hasattr(self.telemetry, "record_warning"):
                 self.telemetry.record_warning(warn_msg)
+        finally:
+            if batch_ctx is not None:
+                try:
+                    batch_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
         return confluence_page_id, view_id_map, views_info_list
 
     def _flush_pending_database_views(self) -> Set[str]:
@@ -4619,42 +4651,55 @@ class ConfluenceImporter:
             return set()
 
         resolved_ids: Set[str] = set()
-        workers = min(self.page_workers, len(tasks))
+        total_tasks = len(tasks)
+        done_cnt = 0
+        workers = min(self.page_workers, total_tasks)
         logger.info(
-            f"Pass 1 -> Pass 2: Provisioning/resolving database views for {len(tasks)} database(s) "
+            f"Pass 1 -> Pass 2: Provisioning/resolving database views for {total_tasks} database(s) "
             f"using {workers} worker(s)..."
         )
         if self.dashboard:
-            self.dashboard.set_main_task(f"Pass 2準備: データベースビュー一括取得・作成中 ({len(tasks)} 件)")
+            self.dashboard.set_main_task(f"Pass 2準備: データベースビュー一括取得・作成中 (0/{total_tasks} 件)")
 
         def _run_task(task: Dict[str, Any]) -> None:
+            nonlocal done_cnt
             node = task["node"]
             conf_id = task["confluence_id"]
-            final_conf_id, view_id_map, views_info_list = self._provision_database_views_for_node(
-                node=node,
-                confluence_page_id=conf_id,
-                overflow_extra_views=task["overflow_extra_views"],
-                single_props=task["single_props"],
-                multi_props=task["multi_props"],
-                recreate_ctx=task.get("recreate_ctx"),
-            )
-            with self._lock:
-                entry = self.migration_map.get(node.id)
-                if entry:
-                    entry["views"] = view_id_map
-                    entry["views_info"] = views_info_list
-                if self.checkpoint and entry:
-                    self.checkpoint.record_pass1(
-                        node_id=node.id,
-                        confluence_id=final_conf_id,
-                        title=entry.get("title") or node.title,
-                        url=entry.get("url") or "",
-                        node_type=entry.get("node_type") or "database",
-                        views=view_id_map,
-                        views_info=views_info_list,
-                        pending_row_views=entry.get("pending_row_views") or [],
+            try:
+                final_conf_id, view_id_map, views_info_list = self._provision_database_views_for_node(
+                    node=node,
+                    confluence_page_id=conf_id,
+                    overflow_extra_views=task["overflow_extra_views"],
+                    single_props=task["single_props"],
+                    multi_props=task["multi_props"],
+                    recreate_ctx=task.get("recreate_ctx"),
+                )
+                with self._lock:
+                    entry = self.migration_map.get(node.id)
+                    if entry:
+                        entry["views"] = view_id_map
+                        entry["views_info"] = views_info_list
+                    if self.checkpoint and entry:
+                        self.checkpoint.record_pass1(
+                            node_id=node.id,
+                            confluence_id=final_conf_id,
+                            title=entry.get("title") or node.title,
+                            url=entry.get("url") or "",
+                            node_type=entry.get("node_type") or "database",
+                            views=view_id_map,
+                            views_info=views_info_list,
+                            pending_row_views=entry.get("pending_row_views") or [],
+                        )
+                    resolved_ids.add(node.id)
+                    done_cnt += 1
+                    cur_done = done_cnt
+                if self.dashboard:
+                    self.dashboard.set_main_task(
+                        f"Pass 2準備: データベースビュー一括取得・作成中 ({cur_done}/{total_tasks} 件)"
                     )
-                resolved_ids.add(node.id)
+            finally:
+                if self.dashboard:
+                    self.dashboard.set_worker_idle()
 
         if workers > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
