@@ -438,6 +438,42 @@ class TestTitleAndDbLinkSafety(unittest.TestCase):
         self.assertEqual(t2, "定例 メモ (2)")
         self.assertIsNone(ex2)
 
+    def test_attachment_progress_displays_count_and_page_title(self):
+        """添付アップロード進捗表示がファイル名ではなく「完了数/全数件 ページ名」になること"""
+        from unittest.mock import MagicMock, call
+        from src.importer import ConfluenceImporter
+
+        dash = MagicMock()
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+            dashboard=dash,
+        )
+        importer.client.upload_attachment = MagicMock(return_value={"results": [{"title": "img.png"}]})
+
+        blocks = [
+            {
+                "type": "image",
+                "image": {"file": {"url": "a.png"}},
+                "_attachment_filename": "a.png",
+                "_attachment_bytes": b"123",
+            },
+            {
+                "type": "file",
+                "file": {"file": {"url": "b.pdf"}},
+                "_attachment_filename": "b.pdf",
+                "_attachment_bytes": b"456",
+            },
+        ]
+        importer._attachment_page_titles["conf-123"] = "テストページ"
+        importer._process_attachments(blocks, "conf-123")
+        dash.set_worker_busy.assert_has_calls([
+            call("1/2件 テストページ", node_type="attachment"),
+            call("2/2件 テストページ", node_type="attachment"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

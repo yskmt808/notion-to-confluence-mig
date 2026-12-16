@@ -2053,6 +2053,8 @@ class ConfluenceImporter:
         self._parent_locks: Dict[str, threading.Lock] = {}
         self._reserved_titles: Set[str] = set()
         self._node_to_title: Dict[str, str] = {}
+        self._attachment_page_titles: Dict[str, str] = {}
+        self._attachment_progress: Dict[str, Dict[str, int]] = {}
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
         self._row_subpage_agg_nodes: List[PageNode] = []
@@ -5563,7 +5565,7 @@ class ConfluenceImporter:
             def _hydrate_agg_chunk() -> None:
                 pass2_already_done = bool(self.checkpoint and self.checkpoint.is_pass2_done(agg_node_id))
                 if not pass2_already_done:
-                    self._process_aggregated_attachments(chunk, agg_page_id)
+                    self._process_aggregated_attachments(chunk, agg_page_id, page_title=agg_page_title)
 
                 for child in chunk:
                     if getattr(child, "_aggregated_subpages", None):
@@ -5748,25 +5750,56 @@ class ConfluenceImporter:
         page_id: str,
         uploaded_filenames: Optional[Set[str]] = None,
         row_idx: Optional[int] = None,
+        page_title: Optional[str] = None,
     ) -> None:
         """レコードに集約された小規模子ページ群の添付ファイル・画像を親/集約ページへアップロードする。"""
         subpages = getattr(row_node, "_aggregated_subpages", None) or []
         if not subpages:
             return
-        for sp in self._iter_aggregated_subpage_descendants(subpages):
-            if not getattr(sp, "blocks", None):
-                continue
-            if row_idx is not None and uploaded_filenames is not None:
-                self._disambiguate_row_attachment_filenames(sp.blocks, row_idx, uploaded_filenames)
-            self._process_attachments(sp.blocks, page_id, uploaded_filenames=uploaded_filenames)
+        descendants = [sp for sp in self._iter_aggregated_subpage_descendants(subpages) if getattr(sp, "blocks", None)]
+        if page_title:
+            self._attachment_page_titles[page_id] = page_title
+        self._attachment_progress[page_id] = {
+            "done": 0,
+            "total": sum(_count_blocks_attachments(sp.blocks) for sp in descendants),
+        }
+        try:
+            for sp in descendants:
+                if row_idx is not None and uploaded_filenames is not None:
+                    self._disambiguate_row_attachment_filenames(sp.blocks, row_idx, uploaded_filenames)
+                self._process_attachments(
+                    sp.blocks,
+                    page_id,
+                    uploaded_filenames=uploaded_filenames,
+                )
+        finally:
+            self._attachment_progress.pop(page_id, None)
 
-    def _process_aggregated_attachments(self, body_children: List[PageNode], agg_page_id: str):
+    def _process_aggregated_attachments(
+        self,
+        body_children: List[PageNode],
+        agg_page_id: str,
+        page_title: Optional[str] = None,
+    ):
         """1ページ集約詳細ページ配下の全レコード本文に含まれる画像・添付ファイルを一括アップロードする。"""
         agg_uploaded_filenames: Set[str] = set()
-        for idx, child in enumerate(body_children, start=1):
-            if getattr(child, "blocks", None):
-                self._disambiguate_row_attachment_filenames(child.blocks, idx, agg_uploaded_filenames)
-                self._process_attachments(child.blocks, agg_page_id, uploaded_filenames=agg_uploaded_filenames)
+        if page_title:
+            self._attachment_page_titles[agg_page_id] = page_title
+        self._attachment_progress[agg_page_id] = {
+            "done": 0,
+            "total": sum(_count_blocks_attachments(getattr(c, "blocks", None)) for c in body_children),
+        }
+        try:
+            for idx, child in enumerate(body_children, start=1):
+                if getattr(child, "blocks", None):
+                    self._disambiguate_row_attachment_filenames(child.blocks, idx, agg_uploaded_filenames)
+                    self._process_attachments(
+                        child.blocks,
+                        agg_page_id,
+                        uploaded_filenames=agg_uploaded_filenames,
+                    )
+        finally:
+            self._attachment_progress.pop(agg_page_id, None)
 
     def _provision_row_subpage_agg_page(
         self,
@@ -5818,7 +5851,9 @@ class ConfluenceImporter:
             sub_agg_url = f"{self._web_base_url()}{sub_webui}"
 
             uploaded_fn: Set[str] = set()
-            self._upload_aggregated_subpages_attachments(row_node, sub_agg_id, uploaded_filenames=uploaded_fn, row_idx=1)
+            self._upload_aggregated_subpages_attachments(
+                row_node, sub_agg_id, uploaded_filenames=uploaded_fn, row_idx=1, page_title=sub_agg_title
+            )
             body_html = self.converter.generate_row_subpage_aggregation_html(
                 row_node,
                 parent_title=parent_title or row_node.title,
@@ -5927,11 +5962,48 @@ class ConfluenceImporter:
         if self.telemetry:
             self.telemetry.record_warning(msg)
 
-    def _process_attachments(self, blocks: List[Dict[str, Any]], page_id: str, uploaded_filenames: Optional[Set[str]] = None):
+    def _process_attachments(
+        self,
+        blocks: List[Dict[str, Any]],
+        page_id: str,
+        uploaded_filenames: Optional[Set[str]] = None,
+    ):
         """ブロックツリー内の画像・添付ファイル・メディアをダウンロードし、Confluenceにアップロードする。"""
         if uploaded_filenames is None:
             uploaded_filenames = set()
+        page_title = self._attachment_page_titles.get(page_id)
+        owns_progress = page_id not in self._attachment_progress
+        if owns_progress:
+            self._attachment_progress[page_id] = {"done": 0, "total": _count_blocks_attachments(blocks)}
+        progress_state = self._attachment_progress[page_id]
 
+        def _on_att_progress():
+            progress_state["done"] += 1
+            if self.dashboard:
+                done_cnt = progress_state["done"]
+                tot_cnt = max(done_cnt, progress_state["total"])
+                p_name = (page_title or page_id).strip()
+                label = f"{done_cnt}/{tot_cnt}件 {p_name}" if tot_cnt > 0 else p_name
+                self.dashboard.set_worker_busy(label, node_type="attachment")
+
+        try:
+            self._process_attachments_inner(
+                blocks=blocks,
+                page_id=page_id,
+                uploaded_filenames=uploaded_filenames,
+                advance_progress=_on_att_progress,
+            )
+        finally:
+            if owns_progress:
+                self._attachment_progress.pop(page_id, None)
+
+    def _process_attachments_inner(
+        self,
+        blocks: List[Dict[str, Any]],
+        page_id: str,
+        uploaded_filenames: Set[str],
+        advance_progress: Any,
+    ):
         for b in blocks:
             b_type = b.get("type")
             if (
@@ -5941,7 +6013,12 @@ class ConfluenceImporter:
             ):
                 b["_attachment_uploaded"] = False
                 if b.get("children_blocks"):
-                    self._process_attachments(b["children_blocks"], page_id, uploaded_filenames=uploaded_filenames)
+                    self._process_attachments_inner(
+                        b["children_blocks"],
+                        page_id,
+                        uploaded_filenames=uploaded_filenames,
+                        advance_progress=advance_progress,
+                    )
                 continue
 
             file_url = None
@@ -5983,8 +6060,7 @@ class ConfluenceImporter:
                     else:
                         logger.info(f"Locally rendering LaTeX equation for page {page_id}: {filename}")
                         try:
-                            if self.dashboard:
-                                self.dashboard.set_worker_busy(filename, node_type="attachment")
+                            advance_progress()
                             png_bytes = render_latex_to_png(expr)
                             eq_res = self.client.upload_attachment(
                                 page_id=page_id,
@@ -6007,6 +6083,7 @@ class ConfluenceImporter:
                 filename = unicodedata.normalize("NFC", self.converter._get_attachment_filename(b))
                 b["_attachment_filename"] = filename
                 if filename in uploaded_filenames:
+                    advance_progress()
                     b["_attachment_uploaded"] = True
                     b.pop("_attachment_bytes", None)
                     b.pop("_attachment_zip_entry", None)
@@ -6014,8 +6091,7 @@ class ConfluenceImporter:
                 else:
                     logger.info(f"Uploading attachment for page {page_id}: {filename}")
                     try:
-                        if self.dashboard:
-                            self.dashboard.set_worker_busy(filename, node_type="attachment")
+                        advance_progress()
                         mime_type = detect_attachment_mime_type(filename)
                         upload_res = self.client.upload_attachment(
                             page_id=page_id,
@@ -6065,15 +6141,15 @@ class ConfluenceImporter:
                         self._record_attachment_warning(page_id, filename, f"unsafe or non-HTTP URL ({file_url})")
                         b["_attachment_uploaded"] = False
                     elif filename in uploaded_filenames:
+                        advance_progress()
                         b["_attachment_uploaded"] = True
                     else:
                         logger.info(f"Downloading attachment for page {page_id}: {filename}")
                         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
                         try:
+                            advance_progress()
                             resp = requests.get(file_url, headers=headers, timeout=30)
                             if resp.status_code == 200:
-                                if self.dashboard:
-                                    self.dashboard.set_worker_busy(filename, node_type="attachment")
                                 content_type = resp.headers.get("Content-Type", "application/octet-stream")
                                 upload_res = self.client.upload_attachment(
                                     page_id=page_id,
@@ -6098,7 +6174,12 @@ class ConfluenceImporter:
                 b["_attachment_uploaded"] = False
 
             if b.get("children_blocks"):
-                self._process_attachments(b["children_blocks"], page_id, uploaded_filenames=uploaded_filenames)
+                self._process_attachments_inner(
+                    b["children_blocks"],
+                    page_id,
+                    uploaded_filenames=uploaded_filenames,
+                    advance_progress=advance_progress,
+                )
 
     def _resolve_unique_page_title(
         self, base_title: str, notion_node_id: str, allow_existing_overwrite: bool = True, is_database: bool = False
@@ -7389,6 +7470,7 @@ class ConfluenceImporter:
         """確定済みの Confluence ページに対してカバー・添付・本文・属性・コメント・子ページを反映する。"""
         self._process_cover(node, confluence_page_id)
         if node.blocks:
+            self._attachment_page_titles[confluence_page_id] = target_title
             self._process_attachments(node.blocks, confluence_page_id)
             if self.dashboard:
                 self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
