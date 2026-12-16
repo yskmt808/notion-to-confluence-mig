@@ -5177,8 +5177,11 @@ class ConfluenceImporter:
         overwrite: bool = True,
         child_link_map: Optional[Dict[str, str]] = None,
         is_resume: bool = False,
+        depth: int = 0,
     ) -> List[Dict[str, Any]]:
-        """集約詳細ページを上限(20〜30件均等)で分割作成し、添付アップロードと行アンカー登録を並行実行する。"""
+        """集約詳細ページを上限(20〜30件均等)で分割作成し、添付アップロードと行アンカー登録を実行する。
+        グローバル優先度スケジューラ稼働時は、詳細ページの枠作成のみを先行して即座に返却し、
+        添付アップロードと行内子ページ集約はスケジューラへ委譲してDB作成ワーカーを待たせない。"""
         chunks = split_aggregated_rows_evenly(body_children)
         num_chunks = len(chunks)
         if num_chunks == 0:
@@ -5267,23 +5270,27 @@ class ConfluenceImporter:
                 if self.dashboard:
                     self.dashboard.record_pass1_done(agg_page_title, node_type="page")
 
-            pass2_already_done = bool(self.checkpoint and self.checkpoint.is_pass2_done(agg_node_id))
-            if not pass2_already_done:
-                self._process_aggregated_attachments(chunk, agg_page_id)
+            def _hydrate_agg_chunk() -> None:
+                pass2_already_done = bool(self.checkpoint and self.checkpoint.is_pass2_done(agg_node_id))
+                if not pass2_already_done:
+                    self._process_aggregated_attachments(chunk, agg_page_id)
 
-            for child in chunk:
-                if getattr(child, "_aggregated_subpages", None):
-                    row_anchor = make_aggregated_row_anchor_id(child.id, child.title)
-                    row_anchor_url = f"{agg_page_url}#{row_anchor}" if row_anchor else agg_page_url
-                    self._provision_row_subpage_agg_page(
-                        row_node=child,
-                        parent_id=agg_page_id,
-                        parent_title=agg_page_title,
-                        parent_url=row_anchor_url,
-                        parent_anchor=row_anchor,
-                        overwrite=overwrite,
-                        is_resume=is_resume,
-                    )
+                for child in chunk:
+                    if getattr(child, "_aggregated_subpages", None):
+                        row_anchor = make_aggregated_row_anchor_id(child.id, child.title)
+                        row_anchor_url = f"{agg_page_url}#{row_anchor}" if row_anchor else agg_page_url
+                        self._provision_row_subpage_agg_page(
+                            row_node=child,
+                            parent_id=agg_page_id,
+                            parent_title=agg_page_title,
+                            parent_url=row_anchor_url,
+                            parent_anchor=row_anchor,
+                            overwrite=overwrite,
+                            is_resume=is_resume,
+                        )
+
+            if sched is None:
+                _hydrate_agg_chunk()
 
             return {
                 "node_id": agg_node_id,
@@ -5292,26 +5299,34 @@ class ConfluenceImporter:
                 "url": agg_page_url,
                 "row_ids": [c.id for c in chunk],
                 "_rows": chunk,
+                **({"_hydrate_fn": _hydrate_agg_chunk} if sched is not None else {}),
             }
 
         results_by_idx: Dict[int, Dict[str, Any]] = {}
-        workers = min(self.page_workers, num_chunks)
-        if workers > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                fut_map = {
-                    executor.submit(_process_chunk, idx, chunk): idx
-                    for idx, chunk in enumerate(chunks, start=1)
-                }
-                for future in concurrent.futures.as_completed(fut_map):
-                    idx = fut_map[future]
-                    res = future.result()
-                    if res is not None:
-                        results_by_idx[idx] = res
-        else:
+        sched = self._pass1_scheduler
+        if sched is not None:
             for idx, chunk in enumerate(chunks, start=1):
                 res = _process_chunk(idx, chunk)
                 if res is not None:
                     results_by_idx[idx] = res
+        else:
+            workers = min(self.page_workers, num_chunks)
+            if workers > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    fut_map = {
+                        executor.submit(_process_chunk, idx, chunk): idx
+                        for idx, chunk in enumerate(chunks, start=1)
+                    }
+                    for future in concurrent.futures.as_completed(fut_map):
+                        idx = fut_map[future]
+                        res = future.result()
+                        if res is not None:
+                            results_by_idx[idx] = res
+            else:
+                for idx, chunk in enumerate(chunks, start=1):
+                    res = _process_chunk(idx, chunk)
+                    if res is not None:
+                        results_by_idx[idx] = res
 
         ordered_pages = [results_by_idx[i] for i in sorted(results_by_idx.keys())]
         if not ordered_pages:
@@ -5323,9 +5338,13 @@ class ConfluenceImporter:
         db_node._aggregated_detail_page_title = first_page["title"]
         db_node._aggregated_detail_page_url = first_page["url"]
 
+        deferred_hydrates: List[Tuple[str, Any, int]] = []
         with self._lock:
             for pm in ordered_pages:
                 chunk_rows = pm.pop("_rows", [])
+                hydrate_fn = pm.pop("_hydrate_fn", None)
+                if hydrate_fn is not None:
+                    deferred_hydrates.append((pm["title"], hydrate_fn, max(1, len(chunk_rows))))
                 public_pages_meta.append(pm)
                 self.migration_map[pm["node_id"]] = {
                     "confluence_id": pm["confluence_id"],
@@ -5348,6 +5367,33 @@ class ConfluenceImporter:
                     }
 
         db_node._aggregated_detail_pages = public_pages_meta
+        if sched is not None:
+            for agg_title, h_fn, h_weight in deferred_hydrates:
+                def _make_agg_task(fn=h_fn, title=agg_title):
+                    def _task():
+                        try:
+                            fn()
+                        except Exception as exc:
+                            err_msg = f"Failed to hydrate aggregated detail page [{title}] for DB [{db_node.title}]: {exc}"
+                            logger.error(err_msg)
+                            if self.telemetry:
+                                self.telemetry.record_warning(err_msg)
+                            if self.cancel_manager:
+                                self.cancel_manager.trigger_error_halt(err_msg)
+                            raise
+                    return _task
+
+                if not sched.submit(
+                    _make_agg_task(),
+                    depth=depth + 1,
+                    weight=h_weight,
+                    label=agg_title,
+                    node_type="page",
+                ):
+                    break
+        else:
+            for _, h_fn, _ in deferred_hydrates:
+                h_fn()
         return public_pages_meta
 
     def _prepare_row_subpage_aggregation(
@@ -6323,6 +6369,8 @@ class ConfluenceImporter:
             # 1. 子ページまたは1ページ集約詳細ページを作成してリンクURLとIDを確定
             child_link_map = {}
             unmigrated_children = []
+            deferred_individual_shells: List[Tuple[PageNode, str, str, str, List[PageNode]]] = []
+            deferred_shell_ids: Set[str] = set()
             agg_page_id: Optional[str] = None
             agg_page_title: Optional[str] = None
             agg_page_url: Optional[str] = None
@@ -6352,6 +6400,7 @@ class ConfluenceImporter:
                     parent_id=parent_id,
                     overwrite=overwrite,
                     child_link_map=child_link_map,
+                    depth=depth,
                 )
                 if self.dashboard:
                     self.dashboard.set_worker_busy(node.title, node_type="database")
@@ -6466,43 +6515,53 @@ class ConfluenceImporter:
 
                 if self.page_workers > 1 and len(unmigrated_children) > 1:
                     # 1. 親ロック競合 (409 Conflict) 回避のため、空ページ枠作成（または既存ID確定）のみを逐次先行させる
-                    if self.dashboard:
-                        self.dashboard.set_main_task(
-                            f"Pass 1: DB子レコード枠作成中 (DB: [{node.title}], {len(unmigrated_children)} 件)"
-                        )
                     shell_items = []
-                    for c in unmigrated_children:
-                        if self.cancel_manager:
-                            self.cancel_manager.check_cancelled()
-                        c.parent_db_title = node.title
-                        if getattr(c, "id", None) and getattr(c, "title", None) is not None:
-                            self._raw_titles_by_id.setdefault(c.id, str(c.title))
-                        cid, curl, ctitle, rem_children = self._provision_page_shell(
-                            node=c,
-                            parent_id=parent_id,
-                            overwrite=overwrite,
-                            record_shell=True,
-                        )
-                        child_link_map[c.id] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
-                        shell_items.append((c, cid, curl, ctitle, rem_children))
+                    try:
+                        for idx, c in enumerate(unmigrated_children, 1):
+                            if self.cancel_manager:
+                                self.cancel_manager.check_cancelled()
+                            if self.dashboard:
+                                self.dashboard.set_worker_busy(
+                                    f"DB子枠作成({idx}/{len(unmigrated_children)}): {node.title}",
+                                    node_type="shell",
+                                )
+                            c.parent_db_title = node.title
+                            if getattr(c, "id", None) and getattr(c, "title", None) is not None:
+                                self._raw_titles_by_id.setdefault(c.id, str(c.title))
+                            cid, curl, ctitle, rem_children = self._provision_page_shell(
+                                node=c,
+                                parent_id=parent_id,
+                                overwrite=overwrite,
+                                record_shell=True,
+                            )
+                            child_link_map[c.id] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
+                            shell_items.append((c, cid, curl, ctitle, rem_children))
+                    finally:
+                        if self.dashboard:
+                            self.dashboard.set_worker_busy(node.title, node_type="database")
 
-                    # 2. 確定した各ページIDに対して、添付・本文・ラベル・子ページ更新を並行実行する
-                    row_workers = min(self.page_workers, len(shell_items))
-                    if self.dashboard:
-                        self.dashboard.set_main_task(
-                            f"Pass 1: DB子レコード中身並行更新中 (DB: [{node.title}], {len(shell_items)} 件)"
+                    if self._pass1_scheduler is not None:
+                        # 2. グローバル優先度スケジューラ有効時は、DB作成を先行させ、中身更新はスケジューラへ委譲してワーカーを待たせない
+                        deferred_individual_shells = shell_items
+                        deferred_shell_ids = {c.id for c, _, _, _, _ in shell_items}
+                    else:
+                        # スケジューラ未使用時（単体呼び出し等）はローカルプールで中身更新を実行
+                        row_workers = min(self.page_workers, len(shell_items))
+                        if self.dashboard:
+                            self.dashboard.set_main_task(
+                                f"Pass 1: DB子レコード中身並行更新中 (DB: [{node.title}], {len(shell_items)} 件)"
+                            )
+                        logger.info(
+                            f"Concurrently hydrating {len(shell_items)} individual DB row detail page(s) "
+                            f"for [{node.title}] with {row_workers} worker(s)..."
                         )
-                    logger.info(
-                        f"Concurrently hydrating {len(shell_items)} individual DB row detail page(s) "
-                        f"for [{node.title}] with {row_workers} worker(s)..."
-                    )
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=row_workers) as executor:
-                        futs = [
-                            executor.submit(_hydrate_child_task, c, cid, curl, ctitle, rem_children)
-                            for c, cid, curl, ctitle, rem_children in shell_items
-                        ]
-                        for fut in concurrent.futures.as_completed(futs):
-                            fut.result()
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=row_workers) as executor:
+                            futs = [
+                                executor.submit(_hydrate_child_task, c, cid, curl, ctitle, rem_children)
+                                for c, cid, curl, ctitle, rem_children in shell_items
+                            ]
+                            for fut in concurrent.futures.as_completed(futs):
+                                fut.result()
                 else:
                     # 1件のみまたは単一ワーカー時は逐次作成
                     if self.dashboard:
@@ -6510,6 +6569,62 @@ class ConfluenceImporter:
                     for c in unmigrated_children:
                         chid, cid = _migrate_child_task(c)
                         child_link_map[chid] = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"
+
+            def _enqueue_deferred_individual_shells(
+                shells: List[Tuple[PageNode, str, str, str, List[PageNode]]],
+                target_parent_id: Optional[str],
+                db_web_url_val: Optional[str] = None,
+                entry_map: Optional[Dict[str, str]] = None,
+                pending_ids: Optional[List[str]] = None,
+            ) -> None:
+                sched = self._pass1_scheduler
+                if not sched or not shells:
+                    return
+                for c_row, cid, curl, ctitle, rem_children in shells:
+                    c_row.parent_db_title = node.title
+                    if db_web_url_val:
+                        c_row.parent_db_url = db_web_url_val
+                    if entry_map is not None:
+                        if cid in entry_map:
+                            c_row.entry_id = entry_map[cid]
+                        elif pending_ids is not None:
+                            pending_ids.append(c_row.id)
+
+                    def _make_row_task(
+                        rc=c_row, rcid=cid, rcurl=curl, rctitle=ctitle, rrem=rem_children
+                    ):
+                        def _task():
+                            try:
+                                self._hydrate_page_content(
+                                    node=rc,
+                                    confluence_page_id=rcid,
+                                    confluence_url=rcurl,
+                                    target_title=rctitle,
+                                    parent_id=target_parent_id,
+                                    overwrite=overwrite,
+                                    remaining_children=rrem,
+                                    allow_sub_parallel=True,
+                                    depth=depth + 1,
+                                )
+                            except Exception as exc:
+                                err_msg = f"Failed to hydrate database row page [{rc.title}] for database [{node.title}]: {exc}"
+                                logger.error(err_msg)
+                                if self.telemetry:
+                                    self.telemetry.record_warning(err_msg)
+                                if self.cancel_manager:
+                                    self.cancel_manager.trigger_error_halt(err_msg)
+                                raise
+                        return _task
+
+                    w = self._subtree_weights.get(id(c_row), 1)
+                    if not sched.submit(
+                        _make_row_task(),
+                        depth=depth + 1,
+                        weight=w,
+                        label=c_row.title,
+                        node_type="db_row",
+                    ):
+                        break
 
             overflow_extra_views: List[Dict[str, Any]] = []
             created_as_fallback_page = False
@@ -6684,6 +6799,7 @@ class ConfluenceImporter:
                     with self._lock:
                         self._reserved_titles.discard(node.title)
                         self._node_to_title.pop(node.id, None)
+                    _enqueue_deferred_individual_shells(deferred_individual_shells, target_parent_id=parent_id)
                     return self._import_database_as_csv_page(
                         node,
                         parent_id=db_parent_id,
@@ -6783,6 +6899,8 @@ class ConfluenceImporter:
                     child.parent_db_url = db_web_url
                     if child.id not in child_link_map:
                         continue
+                    if child.id in deferred_shell_ids:
+                        continue
                     if is_aggregated_mode:
                         eid = text_to_entry_map.get((child.title or "").strip())
                         if eid:
@@ -6805,6 +6923,20 @@ class ConfluenceImporter:
                     # 親階層の不一致（Parent hierarchy mismatch）を防ぐため、インデックス待ちの子ページも即座に親をDBに移動
                     self._reparent_pending_children_concurrently(pending_children, db_web_url, confluence_page_id)
                     logger.info(f"[Approach B] Deferred {len(pending_child_ids)} row views for database [{node.title}] (reparented; index resolve via --resume)")
+
+                if deferred_individual_shells:
+                    _enqueue_deferred_individual_shells(
+                        deferred_individual_shells,
+                        target_parent_id=confluence_page_id,
+                        db_web_url_val=db_web_url,
+                        entry_map=page_to_entry_map,
+                        pending_ids=pending_child_ids,
+                    )
+            elif created_as_fallback_page and deferred_individual_shells:
+                _enqueue_deferred_individual_shells(
+                    deferred_individual_shells,
+                    target_parent_id=parent_id,
+                )
 
             if wrapper_page_id and wrapper_title:
                 wrapper_parts: List[str] = []

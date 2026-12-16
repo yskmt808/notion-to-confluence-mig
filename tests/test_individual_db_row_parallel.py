@@ -322,6 +322,111 @@ class TestIndividualDbRowTwoStageParallel(unittest.TestCase):
 
         self.assertEqual(errors, [])
 
+    def test_import_tree_individual_db_creates_db_before_hydrating_rows(self):
+        """import_tree 経由の individual DB では、行枠作成後に即座に create_database し、行の中身更新はスケジューラへ委譲されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+
+            def _create_db(**kwargs):
+                client.event_log.append(("create_db", "db-conf-1", kwargs.get("title", "")))
+                return {"id": "db-conf-1", "_links": {"webui": "/databases/db-conf-1"}}
+
+            client.create_database.side_effect = _create_db
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=3,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+                db_mode_overrides={"db-1": "individual"},
+            )
+            importer.client = client
+            importer.verify_tree = MagicMock(return_value=[])
+            db_node = self._make_individual_db()
+            importer.import_tree(db_node, parent_id="parent-0", overwrite=False)
+
+            create_indices = [i for i, e in enumerate(client.event_log) if e[0] == "create"]
+            db_idx = next(i for i, e in enumerate(client.event_log) if e[0] == "create_db")
+            update_indices = [i for i, e in enumerate(client.event_log) if e[0] == "update"]
+
+            self.assertEqual(len(create_indices), 3)
+            self.assertLess(max(create_indices), db_idx)
+            self.assertLess(db_idx, min(update_indices))
+
+            for i in range(1, 4):
+                self.assertTrue(cp.is_pass1_done(f"row-{i}"))
+
+    def test_import_tree_aggregated_db_creates_db_before_uploading_row_attachments(self):
+        """aggregated DB では集約詳細ページの枠作成後に即座に create_database し、添付アップロードはスケジューラへ委譲されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            client.get_page_attachments.return_value = []
+
+            def _create_db(**kwargs):
+                client.event_log.append(("create_db", "db-conf-1", kwargs.get("title", "")))
+                return {"id": "db-conf-1", "_links": {"webui": "/databases/db-conf-1"}}
+
+            def _upload_att(**kwargs):
+                client.event_log.append(("upload_att", str(kwargs.get("page_id", "")), kwargs.get("filename", "")))
+                return {"results": [{"title": kwargs.get("filename", "")}]}
+
+            client.create_database.side_effect = _create_db
+            client.upload_attachment.side_effect = _upload_att
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=3,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+                db_mode_overrides={"db-1": "aggregated"},
+            )
+            importer.client = client
+            importer.verify_tree = MagicMock(return_value=[])
+
+            rows = [
+                PageNode(
+                    id=f"row-{i}",
+                    title=f"Row {i}",
+                    node_type="database_row",
+                    properties={"Name": f"Row {i}"},
+                    blocks=[
+                        {
+                            "id": f"img-{i}",
+                            "type": "image",
+                            "_attachment_bytes": b"pngbytes",
+                            "_attachment_filename": f"pic_{i}.png",
+                            "image": {"type": "file", "file": {"url": f"pic_{i}.png"}},
+                        }
+                    ],
+                )
+                for i in range(1, 3)
+            ]
+            db_node = PageNode(
+                id="db-1",
+                title="Tasks",
+                node_type="database",
+                properties={"title_column": "Name", "schema": {"Name": {"type": "title"}}, "views": []},
+                children=rows,
+            )
+
+            importer.import_tree(db_node, parent_id="parent-0", overwrite=False)
+
+            create_indices = [i for i, e in enumerate(client.event_log) if e[0] == "create"]
+            db_idx = next(i for i, e in enumerate(client.event_log) if e[0] == "create_db")
+            att_indices = [i for i, e in enumerate(client.event_log) if e[0] == "upload_att"]
+
+            self.assertEqual(len(create_indices), 1)  # 集約詳細ページ1件
+            self.assertEqual(len(att_indices), 2)     # 添付2件
+            self.assertLess(max(create_indices), db_idx)
+            self.assertLess(db_idx, min(att_indices))
+
 
 if __name__ == "__main__":
     unittest.main()
