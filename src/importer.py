@@ -2678,8 +2678,11 @@ class ConfluenceImporter:
                 if b.get("children_blocks"):
                     _collect_block_lookups(b["children_blocks"])
 
+        nodes_with_blocks: List[PageNode] = []
+
         def _collect_all_lookups(n: PageNode) -> None:
             if n.blocks:
+                nodes_with_blocks.append(n)
                 _collect_block_lookups(n.blocks)
             for c in n.children:
                 _collect_all_lookups(c)
@@ -2719,7 +2722,8 @@ class ConfluenceImporter:
                             f"事前解決中: 外部参照・リモート検索 ({done_cnt}/{total_lookups} 件)"
                         )
 
-        def _scan_blocks(blocks: List[Dict[str, Any]]):
+        def _scan_blocks(blocks: List[Dict[str, Any]]) -> bool:
+            changed = False
             for b in blocks or []:
                 b_type = b.get("type", "")
                 if b_type == "child_database":
@@ -2737,11 +2741,13 @@ class ConfluenceImporter:
                                 src_name = ds["name"]
 
                     if _is_local_db(c_ids, src_name):
-                        b.pop("_is_unresolved_external_db", None)
+                        if b.pop("_is_unresolved_external_db", None) is not None:
+                            changed = True
                         continue
                     resolved = self._resolve_remote_database(candidate_ids=c_ids, candidate_title=src_name, miss_cache=miss_cache)
                     if resolved:
-                        b.pop("_is_unresolved_external_db", None)
+                        if b.pop("_is_unresolved_external_db", None) is not None:
+                            changed = True
                         if resolved.get("_is_external_registry") and b.get("views"):
                             self._ensure_external_db_views(resolved, b.get("views", []))
 
@@ -2751,10 +2757,12 @@ class ConfluenceImporter:
                     if b.get("_is_unresolved_external_page"):
                         if _is_local_node([c_id] if c_id else [], c_title):
                             b.pop("_is_unresolved_external_page", None)
+                            changed = True
                             continue
                         resolved_p = self._resolve_remote_page(candidate_ids=[c_id] if c_id else [], candidate_title=c_title, miss_cache=miss_cache)
                         if resolved_p:
                             b.pop("_is_unresolved_external_page", None)
+                            changed = True
 
                 elif b_type == "link_to_page":
                     lp = b.get("link_to_page", {}) or {}
@@ -2762,16 +2770,20 @@ class ConfluenceImporter:
                     t_title = lp.get("title") or b.get("link_title") or b.get("title")
                     if t_id:
                         if _is_local_db([t_id], t_title) or _is_local_node([t_id], t_title):
-                            b.pop("_is_unresolved_external_db", None)
-                            b.pop("_is_unresolved_external_page", None)
+                            if b.pop("_is_unresolved_external_db", None) is not None:
+                                changed = True
+                            if b.pop("_is_unresolved_external_page", None) is not None:
+                                changed = True
                             continue
                         resolved_db = self._resolve_remote_database(candidate_ids=[t_id], candidate_title=t_title, miss_cache=miss_cache)
                         if resolved_db:
-                            b.pop("_is_unresolved_external_db", None)
+                            if b.pop("_is_unresolved_external_db", None) is not None:
+                                changed = True
                         else:
                             resolved_p = self._resolve_remote_page(candidate_ids=[t_id], candidate_title=t_title, miss_cache=miss_cache)
                             if resolved_p:
-                                b.pop("_is_unresolved_external_page", None)
+                                if b.pop("_is_unresolved_external_page", None) is not None:
+                                    changed = True
 
                 # rich_text 内のリンク・参照の動的解決
                 data = b.get(b_type, {})
@@ -2790,23 +2802,27 @@ class ConfluenceImporter:
                                 candidate_ids = ([p_id] if p_id else []) + uuids
                                 if _is_local_node(candidate_ids, plain):
                                     rt.pop("_is_unresolved_external_page", None)
+                                    changed = True
                                     continue
                                 resolved_p = self._resolve_remote_page(candidate_ids=candidate_ids, candidate_title=plain, miss_cache=miss_cache)
                                 if resolved_p:
                                     rt.pop("_is_unresolved_external_page", None)
+                                    changed = True
 
                 if b.get("children_blocks"):
-                    _scan_blocks(b["children_blocks"])
+                    if _scan_blocks(b["children_blocks"]):
+                        changed = True
+            return changed
 
-        def _traverse(n: PageNode):
-            if n.blocks:
-                # 2パス走査: rich_text等のタイトルから解決された後、IDのみのlink_to_pageも確実に解消
+        total_scan = len(nodes_with_blocks)
+        if self.dashboard and total_scan > 0:
+            self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 (0/{total_scan} ページ)")
+        for idx, n in enumerate(nodes_with_blocks, 1):
+            # 2パス走査: 1パス目で解決があった場合のみ2パス目でIDのみのlink_to_page等を再解消
+            if _scan_blocks(n.blocks):
                 _scan_blocks(n.blocks)
-                _scan_blocks(n.blocks)
-            for c in n.children:
-                _traverse(c)
-
-        _traverse(root_node)
+            if self.dashboard and (idx % 50 == 0 or idx == total_scan):
+                self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 ({idx}/{total_scan} ページ)")
 
     @staticmethod
     def _extract_db_field_values(db_node: PageNode, field_name: str) -> List[str]:
@@ -3425,6 +3441,8 @@ class ConfluenceImporter:
         self._resolve_external_and_remote_references(root_node)
 
         # ツリー全体を事前スキャンし、他ページから参照されているDBビュー要件（ボード/ギャラリー/カテゴリ等）を収集
+        if self.dashboard:
+            self.dashboard.set_main_task("Pass 1: データベースビュー要件を解析中...")
         self._db_view_requirements = self._analyze_database_view_requirements(root_node)
 
         # リモート解決されたDBに対して必要なビュー（board / gallery等）が存在しなければ自動作成
@@ -3434,6 +3452,8 @@ class ConfluenceImporter:
                     views = minfo.get("views") or {}
                     db_conf_id = minfo.get("confluence_id")
                     if req.get("needs_board") and not any("ボード" in vn or "board" in vn.lower() for vn in views):
+                        if self.dashboard:
+                            self.dashboard.set_main_task(f"Pass 1: リモートDBビュー補完中 [{minfo.get('title')}]")
                         try:
                             created_v = self.client.create_database_view(db_conf_id, "ボード", layout="board")
                             if created_v and created_v.get("id"):
@@ -3442,6 +3462,8 @@ class ConfluenceImporter:
                         except Exception as e:
                             logger.debug(f"Could not auto-create board view for DB {db_conf_id}: {e}")
                     if req.get("needs_gallery") and not any("ギャラリー" in vn or "gallery" in vn.lower() for vn in views):
+                        if self.dashboard:
+                            self.dashboard.set_main_task(f"Pass 1: リモートDBビュー補完中 [{minfo.get('title')}]")
                         try:
                             created_v = self.client.create_database_view(db_conf_id, "ギャラリー", layout="gallery")
                             if created_v and created_v.get("id"):
