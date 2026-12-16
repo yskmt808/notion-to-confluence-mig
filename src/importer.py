@@ -27,6 +27,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import requests
+_TRANSIENT_HTTP_ERRORS = (
+    requests.exceptions.SSLError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+)
 from src.extractor import (
     AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE,
     PageNode,
@@ -413,6 +418,41 @@ class ConfluenceClient:
                 return f"{base}{next_link}"
         return urllib.parse.urljoin(self.base_url, next_link)
 
+    @staticmethod
+    def _sanitize_query_title(title: str) -> str:
+        """クエリパラメータ・CQL用に改行・制御文字を除去し255文字以内に安全に切り詰める。"""
+        cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(title or "")).strip()
+        if len(cleaned) > 255:
+            cleaned = cleaned[:252] + "..."
+        return cleaned
+
+    @staticmethod
+    def _cap_cql_search_term(term: str, max_encoded_len: int = 600) -> str:
+        """CQLの title ~ '...' 用にURLエンコード後の長さが過大にならないよう安全に切り詰める。"""
+        s = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(term or "")).strip()
+        if not s:
+            return s
+        while s and len(urllib.parse.quote(s, safe="")) > max_encoded_len:
+            s = s[: max(1, int(len(s) * 0.75))].rstrip()
+            if len(s) <= 1:
+                break
+        return s
+
+    def _get_with_transient_retry(self, url: str, params: Dict[str, Any], timeout: int = 30, max_attempts: int = 3):
+        """一時的な SSL/接続エラー時に短いバックオフで再試行する GET ヘルパー。"""
+        for attempt in range(max_attempts):
+            try:
+                return requests.get(url, params=params, auth=self.auth, timeout=timeout)
+            except _TRANSIENT_HTTP_ERRORS as e:
+                if attempt < max_attempts - 1:
+                    wait_s = 0.5 * (2 ** attempt)
+                    logger.warning(
+                        f"Transient HTTP/SSL error on GET {url} (attempt {attempt + 1}/{max_attempts}): {e}; retrying in {wait_s:.1f}s..."
+                    )
+                    time.sleep(wait_s)
+                    continue
+                raise
+
     def get_page_by_title(
         self, space_key: str, title: str, title_prefix: str = "", cql_fallback: bool = False, use_cache: bool = False
     ) -> Optional[Dict[str, Any]]:
@@ -420,43 +460,51 @@ class ConfluenceClient:
         if use_cache and cache_key in self._space_title_cache:
             return self._space_title_cache[cache_key]
 
-        if title and len(title) > 255:
-            title = title[:252] + "..."
+        title = self._sanitize_query_title(title)
         url = f"{self.base_url}/rest/api/content"
         params = {
             "spaceKey": space_key,
             "title": title,
             "expand": "version,ancestors",
         }
-        res = requests.get(url, params=params, auth=self.auth, timeout=30)
-        if res.status_code == 200:
-            results = res.json().get("results", [])
-            if results:
-                if use_cache:
-                    self._space_title_cache[cache_key] = results[0]
-                return results[0]
+        try:
+            res = self._get_with_transient_retry(url, params=params, timeout=30)
+            if res.status_code == 200:
+                results = res.json().get("results", [])
+                if results:
+                    if use_cache:
+                        self._space_title_cache[cache_key] = results[0]
+                    return results[0]
+        except Exception as e:
+            logger.warning(f"Page lookup failed for [{title[:80]}]: {e}")
 
         # title_prefix がある場合のフォールバック検索
         if title_prefix and not title.startswith(title_prefix):
-            prefixed = f"{title_prefix}{title}"
-            if len(prefixed) > 255:
-                prefixed = prefixed[:252] + "..."
-            res_pref = requests.get(url, params={"spaceKey": space_key, "title": prefixed, "expand": "version,ancestors"}, auth=self.auth, timeout=30)
-            if res_pref.status_code == 200:
-                results_pref = res_pref.json().get("results", [])
-                if results_pref:
-                    if use_cache:
-                        self._space_title_cache[cache_key] = results_pref[0]
-                    return results_pref[0]
+            prefixed = self._sanitize_query_title(f"{title_prefix}{title}")
+            try:
+                res_pref = self._get_with_transient_retry(
+                    url,
+                    params={"spaceKey": space_key, "title": prefixed, "expand": "version,ancestors"},
+                    timeout=30,
+                )
+                if res_pref.status_code == 200:
+                    results_pref = res_pref.json().get("results", [])
+                    if results_pref:
+                        if use_cache:
+                            self._space_title_cache[cache_key] = results_pref[0]
+                        return results_pref[0]
+            except Exception as e:
+                logger.warning(f"Prefixed page lookup failed for [{prefixed[:80]}]: {e}")
 
         # CQLによる柔軟なタイトル検索フォールバック (オプトイン)
         if cql_fallback:
-            safe_title = title.replace('\\', '\\\\').replace('"', '\\"')
+            cql_term = self._cap_cql_search_term(title)
+            safe_title = cql_term.replace('\\', '\\\\').replace('"', '\\"')
             safe_space = space_key.replace('\\', '\\\\').replace('"', '\\"')
             cql = f'type = page AND space = "{safe_space}" AND title ~ "{safe_title}"'
             try:
                 cql_url = f"{self.base_url}/rest/api/content/search"
-                cql_res = requests.get(cql_url, params={"cql": cql}, auth=self.auth, timeout=30)
+                cql_res = self._get_with_transient_retry(cql_url, params={"cql": cql}, timeout=30)
                 if cql_res.status_code == 200:
                     results = cql_res.json().get("results", [])
                     norm_target = normalize_db_title(title)
@@ -1034,25 +1082,31 @@ class ConfluenceClient:
         if use_cache and cache_key in self._space_title_cache:
             return self._space_title_cache[cache_key]
 
-        if title and len(title) > 255:
-            title = title[:252] + "..."
+        title = self._sanitize_query_title(title)
         url = f"{self.base_url}/rest/api/content/search"
-        safe_title = title.replace('\\', '\\\\').replace('"', '\\"')
+        cql_term = self._cap_cql_search_term(title)
+        safe_title = cql_term.replace('\\', '\\\\').replace('"', '\\"')
         safe_space = space_key.replace('\\', '\\\\').replace('"', '\\"')
         cql = f'type = database AND space = "{safe_space}" AND title ~ "{safe_title}"'
-        res = requests.get(url, params={"cql": cql}, auth=self.auth, timeout=30)
         results = []
-        if res.status_code == 200:
-            results = res.json().get("results", [])
+        try:
+            res = self._get_with_transient_retry(url, params={"cql": cql}, timeout=30)
+            if res.status_code == 200:
+                results = res.json().get("results", [])
+        except Exception as e:
+            logger.warning(f"Database lookup failed for [{title[:80]}]: {e}")
 
         # もし見つからず title_prefix がある場合、prefix 付き CQL も試行
         if not results and title_prefix and not title.startswith(title_prefix):
-            pref_title = f"{title_prefix}{title}"
+            pref_title = self._cap_cql_search_term(f"{title_prefix}{title}")
             safe_pref_title = pref_title.replace('\\', '\\\\').replace('"', '\\"')
             cql_pref = f'type = database AND space = "{safe_space}" AND title ~ "{safe_pref_title}"'
-            res_pref = requests.get(url, params={"cql": cql_pref}, auth=self.auth, timeout=30)
-            if res_pref.status_code == 200:
-                results = res_pref.json().get("results", [])
+            try:
+                res_pref = self._get_with_transient_retry(url, params={"cql": cql_pref}, timeout=30)
+                if res_pref.status_code == 200:
+                    results = res_pref.json().get("results", [])
+            except Exception as e:
+                logger.warning(f"Prefixed database lookup failed for [{pref_title[:80]}]: {e}")
 
         if results:
             expected_trunc = title[:252] + "..." if len(title) > 255 else title

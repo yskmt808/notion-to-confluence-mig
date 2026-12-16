@@ -70,6 +70,31 @@ class TestPageLookup(ClientTestCase):
         self.assertEqual(len(sent), 255)
         self.assertTrue(sent.endswith("..."))
 
+    def test_get_page_by_title_caps_cql_url_length_and_retries_ssl_error(self):
+        import urllib.parse
+        import requests as _req
+
+        long_jp = ("あいうえお\nかきくけこ" * 40)
+        self.req.get.side_effect = [
+            _req.exceptions.SSLError("EOF occurred in violation of protocol"),
+            R(200, {"results": []}),  # title lookup retry succeeds (empty)
+            R(200, {"results": []}),  # CQL fallback
+        ]
+        with patch("src.importer.time.sleep"):
+            res = self.client.get_page_by_title("SP", long_jp, cql_fallback=True)
+        self.assertIsNone(res)
+        # 2回目(title)は改行が除去されていること、3回目(cql)はURLエンコード長が抑制されていること
+        title_sent = self.req.get.call_args_list[1].kwargs["params"]["title"]
+        self.assertNotIn("\n", title_sent)
+        cql_sent = self.req.get.call_args_list[2].kwargs["params"]["cql"]
+        self.assertLessEqual(len(urllib.parse.quote(cql_sent, safe="")), 750)
+
+        # 恒久的な SSLError でも例外で落ちずに None を返すこと
+        self.req.get.side_effect = _req.exceptions.SSLError("bad ssl")
+        with patch("src.importer.time.sleep"):
+            self.assertIsNone(self.client.get_page_by_title("SP", "Title"))
+            self.assertIsNone(self.client.get_database_by_title("SP", "DB"))
+
     def test_get_page_by_id(self):
         self.req.get.return_value = R(200, {"id": "9"})
         self.assertEqual(self.client.get_page_by_id("9"), {"id": "9"})
