@@ -512,6 +512,30 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual(db_node.node_type, "database")
             self.assertEqual([r.title for r in db_node.children], ["Item 1"])
 
+    def test_attachment_in_companion_zip_is_resolved(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+            root_html = (
+                "<!DOCTYPE html><html><head><title>Root</title></head>"
+                "<body><header><h1 class='page-title'>Root</h1></header>"
+                "<div class='page-body'>"
+                "<figure class='image'><a href='Root/photo.png'><img src='Root/photo.png'/></a></figure>"
+                "</div></body></html>"
+            )
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", root_html)
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/photo.png", b"\x89PNG\r\n\x1a\nfake")
+
+            root = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(root.title, "Root")
+            self.assertEqual(root.missing_zip_attachments, [])
+            img_blocks = [b for b in root.blocks if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1)
+            self.assertEqual(img_blocks[0].get("_attachment_zip_path"), os.path.abspath(z2))
+            self.assertEqual(img_blocks[0].get("_attachment_zip_entry"), "Root/photo.png")
+
 
 if __name__ == "__main__":
     unittest.main()

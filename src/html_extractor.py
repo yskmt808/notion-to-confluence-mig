@@ -353,10 +353,12 @@ class HtmlZipExtractor:
         global_db_csv_map: Optional[Dict[str, str]] = None,
         mark_unresolved: bool = True,
         global_db_csv_zip_map: Optional[Dict[str, str]] = None,
+        global_attachment_index: Optional[Dict[str, Any]] = None,
     ):
         self.zip_path = os.path.abspath(zip_path)
         self.global_db_csv_map = global_db_csv_map or {}
         self.global_db_csv_zip_map = global_db_csv_zip_map or {}
+        self.global_attachment_index = global_attachment_index or {}
         self.mark_unresolved = mark_unresolved
         self._resolved_attachments_count = 0
         if not os.path.exists(self.zip_path):
@@ -452,6 +454,8 @@ class HtmlZipExtractor:
 
             db_csv_candidates = [c for c in sorted_csv_files if _is_root_db_csv_candidate(c)]
             if not root_candidates and not db_csv_candidates:
+                if include_deeper_unparented:
+                    return []
                 raise ValueError("No HTML files found in ZIP archive.")
 
             min_html_depth = root_candidates[0].replace("\\", "/").count("/") if root_candidates else 10**9
@@ -2042,13 +2046,7 @@ class HtmlZipExtractor:
             s = s.split("#", 1)[0].split("?", 1)[0]
         return urllib.parse.unquote(s)
 
-    def _resolve_zip_attachment_path(
-        self, zf: zipfile.ZipFile, current_dir: str, src: str
-    ) -> Optional[str]:
-        """ZIP内から相対パス指定されたファイルの実体エントリパスを安全に探索・特定する（実体読込は行わない）。"""
-        if not src or src.startswith(("http://", "https://", "data:")):
-            return None
-
+    def _prepare_attachment_candidates(self, src: str) -> Tuple[Optional[str], List[str]]:
         raw_unquoted = urllib.parse.unquote(str(src)).strip()
         ref_uuid = None
         att_match = ATTACHMENT_REF_PATTERN.match(raw_unquoted)
@@ -2061,6 +2059,61 @@ class HtmlZipExtractor:
             candidate_raw_paths = [no_query]
             if stripped_frag and stripped_frag != no_query:
                 candidate_raw_paths.append(stripped_frag)
+        return ref_uuid, candidate_raw_paths
+
+    @staticmethod
+    def _lookup_in_attachment_maps(
+        candidate_raw_paths: List[str],
+        current_dir: str,
+        ref_uuid: Optional[str],
+        name_map: Dict[str, Any],
+        nfc_name_map: Dict[str, Any],
+        basename_map: Dict[str, Any],
+        nfc_basename_map: Dict[str, List[Any]],
+        entry_path_extractor: Any = lambda v: v,
+    ) -> Optional[Any]:
+        for raw_path in candidate_raw_paths:
+            clean_src = raw_path.replace("\\", "/").lstrip("/")
+            if not clean_src:
+                continue
+            cand1 = os.path.normpath(os.path.join(current_dir, clean_src)).replace("\\", "/")
+            cand2 = clean_src
+            basename = os.path.basename(clean_src)
+            nfc_cand1 = unicodedata.normalize("NFC", cand1)
+            nfc_cand2 = unicodedata.normalize("NFC", cand2)
+            nfc_basename = unicodedata.normalize("NFC", basename)
+
+            if cand1 in name_map:
+                return name_map[cand1]
+            if nfc_cand1 in nfc_name_map:
+                return nfc_name_map[nfc_cand1]
+            if cand2 in name_map:
+                return name_map[cand2]
+            if nfc_cand2 in nfc_name_map:
+                return nfc_name_map[nfc_cand2]
+
+            if ref_uuid:
+                for val in nfc_basename_map.get(nfc_basename, ()):
+                    orig_f = entry_path_extractor(val)
+                    nfc_norm_f = unicodedata.normalize("NFC", orig_f.replace("\\", "/"))
+                    if ref_uuid in nfc_norm_f.replace("-", "").lower():
+                        return val
+
+            if basename in basename_map:
+                return basename_map[basename]
+            nfc_matches = nfc_basename_map.get(nfc_basename)
+            if nfc_matches:
+                return nfc_matches[0]
+        return None
+
+    def _resolve_zip_attachment_location(
+        self, zf: zipfile.ZipFile, current_dir: str, src: str
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """現在ZIPおよび分割ZIP全体から添付ファイルの実体 (zip_path, entry_path) を探索する。"""
+        if not src or src.startswith(("http://", "https://", "data:")):
+            return None, None
+
+        ref_uuid, candidate_raw_paths = self._prepare_attachment_candidates(src)
 
         name_map = getattr(self, "_name_map", None)
         nfc_name_map = getattr(self, "_nfc_name_map", None)
@@ -2082,56 +2135,54 @@ class HtmlZipExtractor:
             self._basename_map = basename_map
             self._nfc_basename_map = nfc_basename_map
 
-        def _lookup_path(raw_path: str) -> Optional[str]:
-            clean_src = raw_path.replace("\\", "/").lstrip("/")
-            if not clean_src:
-                return None
-            cand1 = os.path.normpath(os.path.join(current_dir, clean_src)).replace("\\", "/")
-            cand2 = clean_src
-            basename = os.path.basename(clean_src)
-            nfc_cand1 = unicodedata.normalize("NFC", cand1)
-            nfc_cand2 = unicodedata.normalize("NFC", cand2)
-            nfc_basename = unicodedata.normalize("NFC", basename)
+        local_hit = self._lookup_in_attachment_maps(
+            candidate_raw_paths,
+            current_dir,
+            ref_uuid,
+            name_map,
+            nfc_name_map,
+            basename_map,
+            nfc_basename_map,
+        )
+        if local_hit:
+            return self.zip_path, local_hit
 
-            if cand1 in name_map:
-                return name_map[cand1]
-            if nfc_cand1 in nfc_name_map:
-                return nfc_name_map[nfc_cand1]
-            if cand2 in name_map:
-                return name_map[cand2]
-            if nfc_cand2 in nfc_name_map:
-                return nfc_name_map[nfc_cand2]
+        g_idx = getattr(self, "global_attachment_index", None) or {}
+        if g_idx:
+            global_hit = self._lookup_in_attachment_maps(
+                candidate_raw_paths,
+                current_dir,
+                ref_uuid,
+                g_idx.get("name_map", {}),
+                g_idx.get("nfc_name_map", {}),
+                g_idx.get("basename_map", {}),
+                g_idx.get("nfc_basename_map", {}),
+                entry_path_extractor=lambda v: v[1],
+            )
+            if global_hit:
+                return global_hit[0], global_hit[1]
 
-            # attachment:<uuid>:<filename> の場合、UUIDとファイル名が両方一致するエントリを優先探索
-            if ref_uuid:
-                for orig_f in nfc_basename_map.get(nfc_basename, ()):
-                    nfc_norm_f = unicodedata.normalize("NFC", orig_f.replace("\\", "/"))
-                    if ref_uuid in nfc_norm_f.replace("-", "").lower():
-                        return orig_f
+        return None, None
 
-            # 末尾一致のフォールバック探索（Unicode NFC/NFD揺れも吸収）
-            if basename in basename_map:
-                return basename_map[basename]
-            nfc_matches = nfc_basename_map.get(nfc_basename)
-            if nfc_matches:
-                return nfc_matches[0]
-            return None
-
-        for cand_raw in candidate_raw_paths:
-            found = _lookup_path(cand_raw)
-            if found:
-                return found
-
-        return None
+    def _resolve_zip_attachment_path(
+        self, zf: zipfile.ZipFile, current_dir: str, src: str
+    ) -> Optional[str]:
+        """ZIP内から相対パス指定されたファイルの実体エントリパスを安全に探索・特定する（実体読込は行わない）。"""
+        _, entry = self._resolve_zip_attachment_location(zf, current_dir, src)
+        return entry
 
     def _read_zip_attachment_bytes(
         self, zf: zipfile.ZipFile, current_dir: str, src: str
     ) -> Tuple[Optional[bytes], Optional[str]]:
         """ZIP内から相対パス指定されたファイルの実体バイナリを安全に探索・取得する。"""
-        target = self._resolve_zip_attachment_path(zf, current_dir, src)
-        if target:
+        target_zip, target = self._resolve_zip_attachment_location(zf, current_dir, src)
+        if target and target_zip:
             try:
-                data = zf.read(target)
+                if target_zip == self.zip_path:
+                    data = zf.read(target)
+                else:
+                    with zipfile.ZipFile(target_zip, "r") as alt_zf:
+                        data = alt_zf.read(target)
                 return data, target
             except Exception as e:
                 logger.warning(f"Error reading attachment from ZIP ({target}): {e}")
@@ -2729,9 +2780,9 @@ class HtmlZipExtractor:
                             )
                         else:
                             is_external = src.startswith(("http://", "https://"))
-                            resolved_path = None
+                            resolved_zip, resolved_path = (None, None)
                             if not is_external:
-                                resolved_path = self._resolve_zip_attachment_path(zf, current_dir, src)
+                                resolved_zip, resolved_path = self._resolve_zip_attachment_location(zf, current_dir, src)
                             if resolved_path:
                                 img_filename = unicodedata.normalize("NFC", os.path.basename(resolved_path))
                             else:
@@ -2749,7 +2800,7 @@ class HtmlZipExtractor:
                                 "_attachment_filename": img_filename,
                             })
                             if resolved_path:
-                                block_obj["_attachment_zip_path"] = self.zip_path
+                                block_obj["_attachment_zip_path"] = resolved_zip or self.zip_path
                                 block_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline image attachment in ZIP: {resolved_path}")
                             elif not is_external:
@@ -2837,10 +2888,11 @@ class HtmlZipExtractor:
                             att_filename = unicodedata.normalize("NFC", os.path.basename(href_path))
 
                         resolved_path = None
+                        resolved_zip = None
                         if not is_external:
-                            resolved_path = self._resolve_zip_attachment_path(zf, current_dir, clean_href)
+                            resolved_zip, resolved_path = self._resolve_zip_attachment_location(zf, current_dir, clean_href)
                             if not resolved_path and display_name and display_name != att_filename:
-                                resolved_path = self._resolve_zip_attachment_path(zf, current_dir, display_name)
+                                resolved_zip, resolved_path = self._resolve_zip_attachment_location(zf, current_dir, display_name)
                         if resolved_path:
                             att_filename = unicodedata.normalize("NFC", os.path.basename(resolved_path))
                         if not att_filename and display_name:
@@ -2873,7 +2925,7 @@ class HtmlZipExtractor:
                             if display_name:
                                 pdf_obj["_display_name"] = display_name
                             if resolved_path:
-                                pdf_obj["_attachment_zip_path"] = self.zip_path
+                                pdf_obj["_attachment_zip_path"] = resolved_zip or self.zip_path
                                 pdf_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline PDF attachment in ZIP: {resolved_path}")
                             elif not is_external:
@@ -2893,7 +2945,7 @@ class HtmlZipExtractor:
                                 "_attachment_filename": att_filename,
                             })
                             if resolved_path:
-                                audio_obj["_attachment_zip_path"] = self.zip_path
+                                audio_obj["_attachment_zip_path"] = resolved_zip or self.zip_path
                                 audio_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline audio attachment in ZIP: {resolved_path}")
                             elif not is_external:
@@ -2918,7 +2970,7 @@ class HtmlZipExtractor:
                                 "_attachment_filename": att_filename,
                             })
                             if resolved_path:
-                                video_obj["_attachment_zip_path"] = self.zip_path
+                                video_obj["_attachment_zip_path"] = resolved_zip or self.zip_path
                                 video_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline video attachment in ZIP: {resolved_path}")
                             elif not is_external:
@@ -2953,7 +3005,7 @@ class HtmlZipExtractor:
                             if display_name:
                                 file_obj["_display_name"] = display_name
                             if resolved_path:
-                                file_obj["_attachment_zip_path"] = self.zip_path
+                                file_obj["_attachment_zip_path"] = resolved_zip or self.zip_path
                                 file_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline file attachment in ZIP: {resolved_path}")
                             elif not is_external:
@@ -2985,9 +3037,9 @@ class HtmlZipExtractor:
                     else:
                         is_external = src.startswith(("http://", "https://"))
                         img_filename = os.path.basename(urllib.parse.unquote(src))
-                        resolved_path = None
+                        resolved_zip, resolved_path = (None, None)
                         if not is_external:
-                            resolved_path = self._resolve_zip_attachment_path(zf, current_dir, src)
+                            resolved_zip, resolved_path = self._resolve_zip_attachment_location(zf, current_dir, src)
                         block_obj = AttachmentBlockDict({
                             "id": el_id,
                             "type": "image",
@@ -3000,7 +3052,7 @@ class HtmlZipExtractor:
                             "_attachment_filename": img_filename,
                         })
                         if resolved_path:
-                            block_obj["_attachment_zip_path"] = self.zip_path
+                            block_obj["_attachment_zip_path"] = resolved_zip or self.zip_path
                             block_obj["_attachment_zip_entry"] = resolved_path
                             self._record_attachment_loaded(f"Resolved inline image attachment in ZIP: {resolved_path}")
                         elif not is_external:
@@ -3558,15 +3610,29 @@ class MultiZipExtractor:
 
         logger.info(f"🚀 複数エクスポートZIPの並行抽出開始: {len(self.zip_paths)} ファイル")
 
-        # 1. 全ZIPを事前スキャンし、グローバルなDB CSVマップを構築
+        # 1. 全ZIPを事前スキャンし、グローバルなDB CSVマップおよび添付ファイルインデックスを構築
         global_db_csv_map: Dict[str, str] = {}
         global_db_csv_zip_map: Dict[str, str] = {}
+        g_name_map: Dict[str, Tuple[str, str]] = {}
+        g_nfc_name_map: Dict[str, Tuple[str, str]] = {}
+        g_basename_map: Dict[str, Tuple[str, str]] = {}
+        g_nfc_basename_map: Dict[str, List[Tuple[str, str]]] = {}
         for z_path in self.zip_paths:
+            abs_z_path = os.path.abspath(z_path)
             try:
-                with zipfile.ZipFile(z_path, "r") as zf:
+                with zipfile.ZipFile(abs_z_path, "r") as zf:
                     for f in zf.namelist():
+                        if not f.endswith("/"):
+                            norm_f = f.replace("\\", "/")
+                            nfc_norm_f = unicodedata.normalize("NFC", norm_f)
+                            bname = os.path.basename(norm_f)
+                            nfc_bname = unicodedata.normalize("NFC", bname)
+                            g_name_map.setdefault(norm_f, (abs_z_path, f))
+                            g_nfc_name_map.setdefault(nfc_norm_f, (abs_z_path, f))
+                            g_basename_map.setdefault(bname, (abs_z_path, f))
+                            g_nfc_basename_map.setdefault(nfc_bname, []).append((abs_z_path, f))
                         if f.endswith(".csv"):
-                            global_db_csv_zip_map.setdefault(f, z_path)
+                            global_db_csv_zip_map.setdefault(f, abs_z_path)
                             db_id_match = UUID_PATTERN.findall(f)
                             if db_id_match:
                                 db_id = normalize_id(db_id_match[-1])
@@ -3578,6 +3644,12 @@ class MultiZipExtractor:
                 logger.error(f"ZIP事前スキャンエラー ({z_path}): {e}")
                 raise
 
+        global_attachment_index = {
+            "name_map": g_name_map,
+            "nfc_name_map": g_nfc_name_map,
+            "basename_map": g_basename_map,
+            "nfc_basename_map": g_nfc_basename_map,
+        }
         logger.info(f"検出されたグローバルDB定義数: {len(global_db_csv_map)} 件")
 
         # 2. 各ZIPを並行してアンパック＆PageNode構築
@@ -3587,6 +3659,7 @@ class MultiZipExtractor:
                 global_db_csv_map=global_db_csv_map,
                 mark_unresolved=False,
                 global_db_csv_zip_map=global_db_csv_zip_map,
+                global_attachment_index=global_attachment_index,
             )
             return extractor.extract_root_nodes(include_deeper_unparented=True)
 
