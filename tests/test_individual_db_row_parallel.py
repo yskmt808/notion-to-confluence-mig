@@ -548,6 +548,607 @@ class TestIndividualDbRowTwoStageParallel(unittest.TestCase):
         main_tasks = [c.args[0] for c in dash.set_main_task.call_args_list if c.args]
         self.assertTrue(any("(2/2 件)" in t for t in main_tasks))
 
+    def test_compute_subtree_attachments_and_scheduler_prioritizes_heavy_pages(self):
+        from src.importer import _Pass1PriorityScheduler, _compute_subtree_attachments
+
+        heavy_leaf = PageNode(
+            id="heavy-leaf",
+            title="Heavy Leaf",
+            node_type="page",
+            blocks=[
+                {"type": "image", "_attachment_filename": "a.png"},
+                {"type": "file", "_attachment_filename": "b.pdf"},
+                {"type": "pdf", "_attachment_filename": "c.pdf"},
+            ],
+        )
+        nested_att_child = PageNode(
+            id="nested-att",
+            title="Nested Att",
+            node_type="page",
+            blocks=[{"type": "image", "_attachment_filename": f"img_{i}.png"} for i in range(5)],
+        )
+        branch_with_atts = PageNode(
+            id="att-branch",
+            title="Att Branch",
+            node_type="page",
+            children=[nested_att_child],
+        )
+        zero_child1 = PageNode(id="zc1", title="Zero Child 1", node_type="page")
+        zero_child2 = PageNode(id="zc2", title="Zero Child 2", node_type="page")
+        zero_branch = PageNode(
+            id="zero-branch",
+            title="Zero Branch",
+            node_type="page",
+            children=[zero_child1, zero_child2],
+        )
+        root = PageNode(
+            id="root",
+            title="Root",
+            node_type="page",
+            children=[zero_branch, heavy_leaf, branch_with_atts],
+        )
+
+        counts = _compute_subtree_attachments(root)
+        self.assertEqual(counts[id(heavy_leaf)], 3)
+        self.assertEqual(counts[id(nested_att_child)], 5)
+        self.assertEqual(counts[id(branch_with_atts)], 5)
+        self.assertEqual(counts[id(zero_branch)], 0)
+        self.assertEqual(counts[id(root)], 8)
+
+        fake_importer = MagicMock()
+        fake_importer.dashboard = None
+        fake_importer.cancel_manager = None
+
+        started_gate = threading.Event()
+        gate = threading.Event()
+        executed = []
+        sched = _Pass1PriorityScheduler(fake_importer, max_workers=1)
+        sched.submit(lambda: (started_gate.set(), gate.wait(2), executed.append("gate")), depth=0, weight=1, label="gate")
+        self.assertTrue(started_gate.wait(timeout=2.0))
+        sched.submit(lambda: executed.append("d2_zero"), depth=2, weight=10, attachment_count=0, label="d2_zero")
+        sched.submit(lambda: executed.append("d1_zero"), depth=1, weight=10, attachment_count=0, label="d1_zero")
+        sched.submit(lambda: executed.append("d1_att3"), depth=1, weight=1, attachment_count=3, label="d1_att3")
+        sched.submit(lambda: executed.append("d1_att5"), depth=1, weight=2, attachment_count=5, label="d1_att5")
+        gate.set()
+        sched.wait_until_done()
+
+        self.assertEqual(executed, ["gate", "d1_att5", "d1_att3", "d2_zero", "d1_zero"])
+
+    def test_pass2_updates_multiple_single_page_aggregated_dbs_concurrently(self):
+        """Pass 2 で複数DBの単一ページ集約詳細ページがDB横断で並行更新され、converter競合も起きないこと"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=2,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+            )
+            importer.client = client
+
+            row1 = PageNode(
+                id="r1",
+                title="Row 1",
+                node_type="database_row",
+                blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "hello"}]}}],
+            )
+            row1.entry_id = "e-1"
+            row2 = PageNode(
+                id="r2",
+                title="Row 2",
+                node_type="database_row",
+                blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "world"}]}}],
+            )
+            row2.entry_id = "e-2"
+
+            db1 = PageNode(id="db-1", title="DB 1", node_type="database", children=[row1])
+            db2 = PageNode(id="db-2", title="DB 2", node_type="database", children=[row2])
+            root = PageNode(id="root", title="Root", node_type="page", children=[db1, db2])
+
+            cp.record_pass1("db-1__details", "agg-page-1", "DB 1 - 詳細ページ一覧", "", node_type="page")
+            cp.record_pass1("db-2__details", "agg-page-2", "DB 2 - 詳細ページ一覧", "", node_type="page")
+
+            importer.migration_map = {
+                "root": {"confluence_id": "conf-root", "title": "Root", "url": "", "node_type": "page"},
+                "db-1": {
+                    "confluence_id": "conf-db-1",
+                    "title": "DB 1",
+                    "url": "",
+                    "node_type": "database",
+                    "aggregated_detail_page_id": "agg-page-1",
+                    "aggregated_detail_page_title": "DB 1 - 詳細ページ一覧",
+                },
+                "db-2": {
+                    "confluence_id": "conf-db-2",
+                    "title": "DB 2",
+                    "url": "",
+                    "node_type": "database",
+                    "aggregated_detail_page_id": "agg-page-2",
+                    "aggregated_detail_page_title": "DB 2 - 詳細ページ一覧",
+                },
+            }
+
+            conv_active = 0
+            conv_max_active = 0
+            conv_guard_lock = threading.Lock()
+            orig_gen = importer.converter.generate_aggregated_database_details_html
+
+            def _wrapped_gen(*args, **kwargs):
+                nonlocal conv_active, conv_max_active
+                with conv_guard_lock:
+                    conv_active += 1
+                    conv_max_active = max(conv_max_active, conv_active)
+                try:
+                    return orig_gen(*args, **kwargs)
+                finally:
+                    with conv_guard_lock:
+                        conv_active -= 1
+
+            importer.converter.generate_aggregated_database_details_html = _wrapped_gen
+
+            update_barrier = threading.Barrier(2, timeout=3.0)
+            updated_ids = []
+            upd_lock = threading.Lock()
+
+            def _concurrent_update(page_id, space_key, title, body, current_version=1, parent_id=None):
+                if page_id in ("agg-page-1", "agg-page-2"):
+                    update_barrier.wait()
+                with upd_lock:
+                    updated_ids.append(page_id)
+                return {"id": page_id, "_links": {"webui": f"/pages/{page_id}"}}
+
+            client.update_page.side_effect = _concurrent_update
+            importer._resolve_and_update_page_links(root)
+
+            self.assertEqual(set(updated_ids), {"agg-page-1", "agg-page-2"})
+            self.assertEqual(conv_max_active, 1)
+            self.assertTrue(cp.is_pass2_done("db-1__details"))
+            self.assertTrue(cp.is_pass2_done("db-2__details"))
+
+    def test_pass2_updates_row_subpage_agg_pages_concurrently(self):
+        """Pass 2 でレコード別子ページ集約ページも並行更新されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=2,
+                checkpoint=cp,
+            )
+            importer.client = client
+
+            r1 = PageNode(id="r1", title="Row 1", node_type="database_row")
+            r1._subpages_agg_page_id = "sub-agg-1"
+            r1._subpages_agg_page_title = "Row 1 Subpages"
+            r2 = PageNode(id="r2", title="Row 2", node_type="database_row")
+            r2._subpages_agg_page_id = "sub-agg-2"
+            r2._subpages_agg_page_title = "Row 2 Subpages"
+            importer._row_subpage_agg_nodes = [r1, r2]
+            cp.record_pass1("r1__subpages", "sub-agg-1", "Row 1 Subpages", "", node_type="page")
+            cp.record_pass1("r2__subpages", "sub-agg-2", "Row 2 Subpages", "", node_type="page")
+
+            importer.converter.generate_row_subpage_aggregation_html = MagicMock(return_value="<p>agg</p>")
+            barrier = threading.Barrier(2, timeout=3.0)
+            updated = []
+            upd_lock = threading.Lock()
+
+            def _concurrent_update(page_id, space_key, title, body, current_version=1, parent_id=None):
+                barrier.wait()
+                with upd_lock:
+                    updated.append(page_id)
+                return {"id": page_id, "_links": {"webui": f"/pages/{page_id}"}}
+
+            client.update_page.side_effect = _concurrent_update
+            importer._update_row_subpage_agg_pages_pass2()
+
+            self.assertEqual(set(updated), {"sub-agg-1", "sub-agg-2"})
+            self.assertTrue(cp.is_pass2_done("r1__subpages"))
+            self.assertTrue(cp.is_pass2_done("r2__subpages"))
+
+    def test_import_tree_submits_attachment_heavy_child_first(self):
+        """import_tree でも末尾に定義された添付ファイル多ページが先に中身更新され、Confluence並び順は元順を保つこと"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            client.move_page_position.return_value = True
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=2,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+            )
+            importer.client = client
+            importer.verify_tree = MagicMock(return_value=[])
+            importer._process_attachments = MagicMock()
+
+            zero_first = PageNode(
+                id="z1",
+                title="Zero First",
+                node_type="page",
+                blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "p"}]}}],
+            )
+            zero_second = PageNode(
+                id="z2",
+                title="Zero Second",
+                node_type="page",
+                blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "p"}]}}],
+            )
+            zero_third = PageNode(
+                id="z3",
+                title="Zero Third",
+                node_type="page",
+                blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "p"}]}}],
+            )
+            heavy_last = PageNode(
+                id="h4",
+                title="Heavy Last",
+                node_type="page",
+                blocks=[{"type": "image", "_attachment_filename": f"img_{i}.png"} for i in range(6)],
+            )
+            root = PageNode(
+                id="root",
+                title="Root",
+                node_type="page",
+                children=[zero_first, zero_second, zero_third, heavy_last],
+            )
+
+            importer.import_tree(root, parent_id="top-0", overwrite=False)
+
+            update_titles = [e[2] for e in client.event_log if e[0] == "update" and e[2] != "Root"]
+            self.assertEqual(update_titles[0], "Heavy Last")
+
+    def test_shelled_page_with_direct_attachments_beats_branch_with_many_small_children(self):
+        """枠作成済み＋直接添付の多いページが、1件ずつしか持たない多数子ブランチや未枠作成ノードより優先されること"""
+        from src.importer import _Pass1PriorityScheduler, _compute_attachment_priority_stats
+
+        leaf_4 = PageNode(
+            id="leaf-4",
+            title="Leaf 4",
+            node_type="page",
+            blocks=[{"type": "image", "_attachment_filename": f"a{i}.png"} for i in range(4)],
+        )
+        many_tiny_children = [
+            PageNode(
+                id=f"tiny-{i}",
+                title=f"Tiny {i}",
+                node_type="page",
+                blocks=[{"type": "image", "_attachment_filename": f"t{i}.png"}],
+            )
+            for i in range(10)
+        ]
+        many_tiny_branch = PageNode(id="tiny-branch", title="Tiny Branch", node_type="page", children=many_tiny_children)
+        root = PageNode(id="root", title="Root", node_type="page", children=[many_tiny_branch, leaf_4])
+
+        direct_map, peak_map, sub_map = _compute_attachment_priority_stats(root)
+        self.assertEqual(direct_map[id(leaf_4)], 4)
+        self.assertEqual(peak_map[id(leaf_4)], 4)
+        self.assertEqual(direct_map[id(many_tiny_branch)], 0)
+        self.assertEqual(peak_map[id(many_tiny_branch)], 1)
+        self.assertEqual(sub_map[id(many_tiny_branch)], 10)
+
+        fake_importer = MagicMock()
+        fake_importer.dashboard = None
+        fake_importer.cancel_manager = None
+
+        started_gate = threading.Event()
+        gate = threading.Event()
+        executed = []
+        sched = _Pass1PriorityScheduler(fake_importer, max_workers=1)
+        sched.submit(lambda: (started_gate.set(), gate.wait(2), executed.append("gate")), depth=0, weight=1, label="gate")
+        self.assertTrue(started_gate.wait(timeout=2.0))
+
+        # 1) 1件×10子のブランチ（subtree=10, peak=1）
+        sched.submit(
+            lambda: executed.append("tiny_branch_10x1"),
+            depth=2,
+            weight=11,
+            attachment_count=10,
+            direct_attachment_count=0,
+            peak_attachment_count=1,
+            has_shell=True,
+        )
+        # 2) peak=4 だが未枠作成（または子に4添付あり親）
+        sched.submit(
+            lambda: executed.append("unshelled_4"),
+            depth=2,
+            weight=1,
+            attachment_count=4,
+            direct_attachment_count=4,
+            peak_attachment_count=4,
+            has_shell=False,
+        )
+        # 3) 枠作成済み＋直接添付4件のページ
+        sched.submit(
+            lambda: executed.append("shelled_4"),
+            depth=1,
+            weight=1,
+            attachment_count=4,
+            direct_attachment_count=4,
+            peak_attachment_count=4,
+            has_shell=True,
+        )
+        gate.set()
+        sched.wait_until_done()
+
+        self.assertEqual(executed, ["gate", "shelled_4", "unshelled_4", "tiny_branch_10x1"])
+
+    def test_aggregated_db_chunks_submit_heaviest_attachment_chunk_first(self):
+        """集約詳細ページの分割チャンクでも、枠作成後の添付アップロードは添付件数の多いチャンクから優先投入されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            client = self._make_mock_client()
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=2,
+                checkpoint=cp,
+                aggregate_row_subpages=False,
+            )
+            importer.client = client
+
+            from src.importer import _Pass1PriorityScheduler
+
+            fake_sched = MagicMock(spec=_Pass1PriorityScheduler)
+            fake_sched.is_aborted.return_value = False
+            submitted_calls = []
+
+            def _record_submit(fn, **kwargs):
+                submitted_calls.append(kwargs)
+                return True
+
+            fake_sched.submit.side_effect = _record_submit
+            importer._pass1_scheduler = fake_sched
+
+            row_light = PageNode(
+                id="rl",
+                title="Light Row",
+                node_type="database_row",
+                blocks=[{"type": "image", "_attachment_filename": "one.png"}],
+            )
+            row_heavy = PageNode(
+                id="rh",
+                title="Heavy Row",
+                node_type="database_row",
+                blocks=[{"type": "image", "_attachment_filename": f"h_{i}.png"} for i in range(12)],
+            )
+            db_node = PageNode(id="db-agg", title="Agg DB", node_type="database", children=[row_light, row_heavy])
+
+            from unittest.mock import patch
+
+            with patch(
+                "src.importer.split_aggregated_rows_evenly",
+                return_value=[[row_light], [row_heavy]],
+            ):
+                importer._provision_aggregated_detail_pages(
+                    db_node=db_node,
+                    body_children=[row_light, row_heavy],
+                    parent_id="db-conf-1",
+                    overwrite=False,
+                    child_link_map={},
+                    depth=1,
+                )
+
+            self.assertEqual(len(submitted_calls), 2)
+            self.assertEqual(submitted_calls[0]["direct_attachment_count"], 12)
+            self.assertTrue(submitted_calls[0]["has_shell"])
+            self.assertEqual(submitted_calls[1]["direct_attachment_count"], 1)
+            self.assertTrue(submitted_calls[1]["has_shell"])
+
+    def test_aggregated_detail_page_marks_shell_created_until_hydrate_completes_and_resumes(self):
+        """集約詳細ページも枠作成時点では shell_created のみ記録し、添付等の完了時に pass1_done と進捗が進むこと。また中断再開時は shell_created 枠を再利用すること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_path = os.path.join(tmpdir, "cp.json")
+            cp = MigrationCheckpoint(cp_path, save_interval_sec=0.0)
+            client = self._make_mock_client()
+            dash = MagicMock()
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=2,
+                checkpoint=cp,
+                dashboard=dash,
+                aggregate_row_subpages=False,
+            )
+            importer.client = client
+            importer._process_aggregated_attachments = MagicMock()
+
+            from src.importer import _Pass1PriorityScheduler
+
+            captured_tasks = []
+            fake_sched = MagicMock(spec=_Pass1PriorityScheduler)
+            fake_sched.is_aborted.return_value = False
+            fake_sched.submit.side_effect = lambda fn, **kw: captured_tasks.append(fn) or True
+            importer._pass1_scheduler = fake_sched
+
+            row1 = PageNode(
+                id="r1",
+                title="Row 1",
+                node_type="database_row",
+                blocks=[{"type": "image", "_attachment_filename": "a.png"}],
+            )
+            db_node = PageNode(id="db-agg", title="Agg DB", node_type="database", children=[row1])
+
+            pages_meta = importer._provision_aggregated_detail_pages(
+                db_node=db_node,
+                body_children=[row1],
+                parent_id="db-conf-1",
+                overwrite=False,
+                child_link_map={},
+                depth=1,
+            )
+            self.assertEqual(len(pages_meta), 1)
+            agg_id = pages_meta[0]["confluence_id"]
+
+            # 1) 枠作成直後は shell_created=True, pass1_done=False であり、ダッシュボード進捗はまだ進まない
+            self.assertTrue(cp.is_shell_created("db-agg__details"))
+            self.assertFalse(cp.is_pass1_done("db-agg__details"))
+            dash.record_pass1_done.assert_not_called()
+            importer._process_aggregated_attachments.assert_not_called()
+
+            # 2) 中断→再起動を模擬して shell_created 状態から resume した場合、新規ページ作成せず既存枠を再利用して hydrate 後に pass1_done=True になる
+            cp_reload = MigrationCheckpoint(cp_path, save_interval_sec=0.0)
+            cp_reload.load()
+            self.assertTrue(cp_reload.is_shell_created("db-agg__details"))
+
+            client2 = self._make_mock_client()
+            dash2 = MagicMock()
+            importer2 = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=1,
+                checkpoint=cp_reload,
+                dashboard=dash2,
+                aggregate_row_subpages=False,
+            )
+            importer2.client = client2
+            importer2._process_aggregated_attachments = MagicMock()
+
+            pages_meta2 = importer2._provision_aggregated_detail_pages(
+                db_node=db_node,
+                body_children=[row1],
+                parent_id="db-conf-1",
+                overwrite=False,
+                child_link_map={},
+                is_resume=True,
+                depth=1,
+            )
+            self.assertEqual(pages_meta2[0]["confluence_id"], agg_id)
+            client2.create_page.assert_not_called()
+            importer2._process_aggregated_attachments.assert_called_once()
+            self.assertTrue(cp_reload.is_pass1_done("db-agg__details"))
+            self.assertFalse(cp_reload.is_shell_created("db-agg__details"))
+            dash2.record_pass1_done.assert_called_once()
+
+            # 3) 元テスト側でもスケジュール済みタスクを実行すれば pass1_done=True & record_pass1_done になる
+            self.assertEqual(len(captured_tasks), 1)
+            captured_tasks[0]()
+            self.assertTrue(cp.is_pass1_done("db-agg__details"))
+            dash.record_pass1_done.assert_called_once()
+
+    def test_already_pass1_done_aggregated_detail_page_is_not_resubmitted_to_scheduler(self):
+        """pass1_done=True かつ _aggregated_subpages 無しの集約詳細チャンクはスケジューラへ再投入されないこと"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            cp.record_pass1("db-done__details", "agg-999", "Done DB - 詳細ページ一覧", "", node_type="page")
+            client = self._make_mock_client()
+            dash = MagicMock()
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=2,
+                checkpoint=cp,
+                dashboard=dash,
+                aggregate_row_subpages=False,
+            )
+            importer.client = client
+
+            from src.importer import _Pass1PriorityScheduler
+
+            fake_sched = MagicMock(spec=_Pass1PriorityScheduler)
+            fake_sched.is_aborted.return_value = False
+            importer._pass1_scheduler = fake_sched
+
+            row1 = PageNode(
+                id="r1",
+                title="Row 1",
+                node_type="database_row",
+                blocks=[{"type": "image", "_attachment_filename": f"img_{i}.png"} for i in range(10)],
+            )
+            db_node = PageNode(id="db-done", title="Done DB", node_type="database", children=[row1])
+
+            importer._provision_aggregated_detail_pages(
+                db_node=db_node,
+                body_children=[row1],
+                parent_id="db-conf-1",
+                overwrite=False,
+                child_link_map={},
+                is_resume=True,
+                depth=1,
+            )
+            fake_sched.submit.assert_not_called()
+            dash.record_pass1_skip.assert_called_once()
+
+    def test_transient_lookup_error_does_not_cache_false_or_miss(self):
+        """一時的な検索/存在確認エラー時は _verified_resume_remote に False を入れず、miss_cache にも永続化しないこと"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"), save_interval_sec=0.0)
+            cp.record_pass1("p-ok", "c-ok", "Page OK", "", node_type="page")
+            cp.record_pass1("p-err", "c-err", "Page Err", "", node_type="page")
+            cp.record_pass1("p-404", "c-404", "Page 404", "", node_type="page")
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user@example.com",
+                token="dummy-token",
+                space_key="TEST",
+                page_workers=2,
+                checkpoint=cp,
+                verify_resume_remote=True,
+            )
+
+            # 1) _prefetch_resume_remote_verification: 404 のみ False、一時エラーは未登録のまま
+            tl = threading.local()
+
+            def _mock_get_page_by_id(pid, expand="version,ancestors"):
+                if pid == "c-ok":
+                    tl.err = False
+                    return {"id": "c-ok"}
+                if pid == "c-err":
+                    tl.err = True
+                    return None
+                tl.err = False
+                return None
+
+            importer.client.get_page_by_id = MagicMock(side_effect=_mock_get_page_by_id)
+            importer.client.had_last_lookup_error = MagicMock(side_effect=lambda: bool(getattr(tl, "err", False)))
+
+            root = PageNode(
+                id="root",
+                title="Root",
+                node_type="page",
+                children=[
+                    PageNode(id="p-ok", title="Page OK", node_type="page"),
+                    PageNode(id="p-err", title="Page Err", node_type="page"),
+                    PageNode(id="p-404", title="Page 404", node_type="page"),
+                ],
+            )
+            importer._prefetch_resume_remote_verification(root)
+            self.assertIs(importer._verified_resume_remote.get("p-ok"), True)
+            self.assertIs(importer._verified_resume_remote.get("p-404"), False)
+            self.assertNotIn("p-err", importer._verified_resume_remote)
+
+            # 2) _resolve_remote_page: 一時エラー時は miss_cache に入れない
+            miss_cache = set()
+            tl.err = True
+            importer.client.get_page_by_title = MagicMock(return_value=None)
+            res = importer._resolve_remote_page(candidate_ids=["ext-1"], candidate_title="Transient Page", miss_cache=miss_cache)
+            self.assertIsNone(res)
+            self.assertEqual(miss_cache, set())
+
+            # 正常な未発見（err=False）なら miss_cache に入る
+            tl.err = False
+            res2 = importer._resolve_remote_page(candidate_ids=["ext-2"], candidate_title="Missing Page", miss_cache=miss_cache)
+            self.assertIsNone(res2)
+            self.assertIn(("page_title", "Missing Page"), miss_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

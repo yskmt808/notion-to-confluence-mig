@@ -13,7 +13,7 @@ import tempfile
 import logging
 import threading
 from datetime import datetime
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Set, Tuple
 import src.logger_util
 from src.timezone_util import get_local_timezone
 
@@ -69,6 +69,7 @@ class MigrationCheckpoint:
         self.space_key: str = ""
         self.parent_id: Optional[str] = None
         self.nodes: Dict[str, Dict[str, Any]] = {}
+        self.remote_resolution_cache: Dict[str, Any] = {"misses": [], "resolved": {}}
 
     def load(self) -> bool:
         """既存のチェックポイントファイルが存在する場合に読み込む。成功時 True を返す。"""
@@ -86,6 +87,14 @@ class MigrationCheckpoint:
                 self.space_key = data.get("space_key", "")
                 self.parent_id = data.get("parent_id")
                 self.nodes = data.get("nodes", {})
+                raw_rrc = data.get("remote_resolution_cache")
+                if isinstance(raw_rrc, dict):
+                    self.remote_resolution_cache = {
+                        "misses": list(raw_rrc.get("misses") or []),
+                        "resolved": dict(raw_rrc.get("resolved") or {}),
+                    }
+                else:
+                    self.remote_resolution_cache = {"misses": [], "resolved": {}}
                 logger.info(f"Loaded migration checkpoint from [{self.checkpoint_path}]: {len(self.nodes)} nodes recorded (Status: {self.status})")
                 return True
             except Exception as e:
@@ -130,6 +139,7 @@ class MigrationCheckpoint:
                     "databases_pending_indexing": sum(1 for n in self.nodes.values() if n.get("pending_row_views")),
                 },
                 "nodes": self.nodes,
+                "remote_resolution_cache": self.remote_resolution_cache,
             }
 
             abs_cp_path = os.path.abspath(self.checkpoint_path)
@@ -376,6 +386,35 @@ class MigrationCheckpoint:
                         "node_type": item.get("node_type", "page"),
                     }
             return result
+
+    def get_remote_resolution_cache(self) -> Tuple[Set[Tuple[str, str]], Dict[str, Dict[str, Any]]]:
+        """前回の外部参照解決で判明した miss キー集合とリモート解決済みノードマップを返す。"""
+        with self._lock:
+            misses: Set[Tuple[str, str]] = set()
+            for item in self.remote_resolution_cache.get("misses") or []:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    misses.add((str(item[0]), str(item[1])))
+            resolved = {
+                str(k): dict(v)
+                for k, v in (self.remote_resolution_cache.get("resolved") or {}).items()
+                if isinstance(v, dict)
+            }
+            return misses, resolved
+
+    def set_remote_resolution_cache(
+        self,
+        misses: Set[Tuple[str, str]],
+        resolved: Dict[str, Dict[str, Any]],
+        force_save: bool = False,
+    ) -> None:
+        """外部参照解決の miss キー集合とリモート解決済みノードマップをチェックポイントに保存する。"""
+        with self._lock:
+            self.remote_resolution_cache = {
+                "misses": sorted([list(x) for x in misses if isinstance(x, tuple) and len(x) == 2]),
+                "resolved": {str(k): dict(v) for k, v in resolved.items() if isinstance(v, dict)},
+            }
+            if force_save:
+                self.save(force=True)
 
     def mark_interrupted(self):
         """中断状態を明示的に保存する。"""

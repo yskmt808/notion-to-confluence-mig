@@ -376,6 +376,127 @@ class TestDatabaseConcurrencyAndResume(unittest.TestCase):
         mock_client.create_page.assert_not_called()
         mock_client.create_database.assert_not_called()
 
+    def test_remote_resolution_cache_persists_misses_and_resolved_across_resume(self):
+        """外部参照解決の miss と解決済み結果がチェックポイントに保存され、--resume 時に再検索されないこと。"""
+        root = PageNode(
+            id="page-ext-host",
+            title="ホストページ",
+            node_type="page",
+            blocks=[
+                {
+                    "type": "child_page",
+                    "id": "ext-missing-1",
+                    "_is_unresolved_external_page": True,
+                    "child_page": {"title": "Missing Ext Page"},
+                },
+                {
+                    "type": "child_page",
+                    "id": "ext-found-1",
+                    "_is_unresolved_external_page": True,
+                    "child_page": {"title": "Found Ext Page"},
+                },
+            ],
+        )
+
+        # 1回目: ext-missing-1 -> None, ext-found-1 -> {"id": "conf-ext-1", "title": "Found Ext Page"}
+        imp1 = ConfluenceImporter(
+            "https://example.atlassian.net/wiki",
+            "user",
+            "token",
+            "TEST",
+            checkpoint=self.checkpoint,
+        )
+        imp1.client.get_page_by_title = MagicMock(
+            side_effect=lambda space_key, title, **kw: (
+                {"id": "conf-ext-1", "title": "Found Ext Page"} if title == "Found Ext Page" else None
+            )
+        )
+        imp1._resolve_external_and_remote_references(root)
+        self.assertEqual(imp1.client.get_page_by_title.call_count, 2)
+        self.assertIn("ext-found-1", imp1.migration_map)
+
+        # チェックポイントを再ロードして2回目（--resume 相当）を実行
+        cp2 = MigrationCheckpoint(checkpoint_path=self.checkpoint.checkpoint_path)
+        self.assertTrue(cp2.load())
+        misses, resolved = cp2.get_remote_resolution_cache()
+        self.assertIn(("page_title", "Missing Ext Page"), misses)
+        self.assertIn("ext-found-1", resolved)
+
+        # 2回目用にフラグを戻したツリーで再実行しても get_page_by_title は一切呼ばれないこと
+        root2 = PageNode(
+            id="page-ext-host",
+            title="ホストページ",
+            node_type="page",
+            blocks=[
+                {
+                    "type": "child_page",
+                    "id": "ext-missing-1",
+                    "_is_unresolved_external_page": True,
+                    "child_page": {"title": "Missing Ext Page"},
+                },
+                {
+                    "type": "child_page",
+                    "id": "ext-found-1",
+                    "_is_unresolved_external_page": True,
+                    "child_page": {"title": "Found Ext Page"},
+                },
+            ],
+        )
+        imp2 = ConfluenceImporter(
+            "https://example.atlassian.net/wiki",
+            "user",
+            "token",
+            "TEST",
+            checkpoint=cp2,
+        )
+        imp2.client.get_page_by_title = MagicMock()
+        imp2._resolve_external_and_remote_references(root2)
+        imp2.client.get_page_by_title.assert_not_called()
+        self.assertIn("ext-found-1", imp2.migration_map)
+
+    def test_prefetch_resume_remote_verification_caches_existence_and_recreates_missing(self):
+        """verify_resume_remote=True 時に並列プリフェッチで生存確認し、消失ページのみ再作成されること。"""
+        c1 = PageNode(id="p-alive", title="Alive", node_type="page")
+        c2 = PageNode(id="p-gone", title="Gone", node_type="page")
+        root = PageNode(id="p-root", title="Root", node_type="page", children=[c1, c2])
+
+        self.checkpoint.record_pass1("p-root", "conf-root", "Root", "https://example/root", "page")
+        self.checkpoint.record_pass1("p-alive", "conf-alive", "Alive", "https://example/alive", "page")
+        self.checkpoint.record_pass1("p-gone", "conf-gone", "Gone", "https://example/gone", "page")
+        self.checkpoint.record_pass2("p-root")
+        self.checkpoint.record_pass2("p-alive")
+        self.checkpoint.record_pass2("p-gone")
+
+        imp = ConfluenceImporter(
+            "https://example.atlassian.net/wiki",
+            "user",
+            "token",
+            "TEST",
+            checkpoint=self.checkpoint,
+            page_workers=4,
+            verify_resume_remote=True,
+        )
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.web_url = "https://example.atlassian.net/wiki"
+        mock_client.get_page_by_id.side_effect = lambda pid, **kw: (
+            None if pid == "conf-gone" else {"id": pid, "version": {"number": 1}}
+        )
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.create_page.return_value = {"id": "conf-gone-new", "_links": {"webui": "/pages/conf-gone-new"}}
+        mock_client.update_page.return_value = {"id": "conf-gone-new", "_links": {"webui": "/pages/conf-gone-new"}}
+        mock_client.get_database_views.return_value = []
+        imp.client = mock_client
+
+        imp.import_tree(root, parent_id="space-home", overwrite=True)
+
+        # プリフェッチ結果が保持され、消失していた p-gone のみ新規作成されること
+        self.assertTrue(imp._verified_resume_remote.get("p-alive"))
+        self.assertFalse(imp._verified_resume_remote.get("p-gone"))
+        self.assertEqual(mock_client.create_page.call_count, 1)
+        self.assertEqual(mock_client.create_page.call_args.kwargs["title"], "Gone")
+
     def test_deferred_parallel_db_views_runs_after_pass1_and_avoids_duplicate_calls(self):
         """import_tree実行時はDB作成直後にget_database_viewsを呼ばず、Pass 1完了後に並行一括取得し重複呼び出しを避けること。"""
         db1 = PageNode(

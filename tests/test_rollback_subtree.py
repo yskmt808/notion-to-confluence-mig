@@ -328,6 +328,84 @@ class TestRollbackSubtree(unittest.TestCase):
             cp_after = json.loads(cp_path.read_text(encoding="utf-8"))
             self.assertEqual(cp_after["nodes"], {})
 
+    def test_rollback_subtree_includes_shell_created_nodes_from_checkpoint(self):
+        """shell_created のみ（pass1_done=False）で中断されたページ・集約詳細枠も checkpoint から補完削除し stats を更新すること"""
+        import json
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "export.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            reg_path = Path(tmpdir) / "registry.json"
+            cp_path = Path(tmpdir) / "migration_checkpoint.json"
+            top_node = self._build_tree_and_registry(str(reg_path))
+
+            reg_data = load_registry_file(str(reg_path), default_space_key="TEST")
+            reg_data["nodes"].pop("bbbb1111222233334444555566667777__details", None)
+            reg_data["nodes"].pop("aaaa1111222233334444555566667777", None)
+            save_registry_file(str(reg_path), reg_data)
+
+            cp_payload = {
+                "space_key": "TEST",
+                "stats": {
+                    "total_recorded_nodes": 2,
+                    "shell_created": 2,
+                    "pass1_completed": 0,
+                    "pass2_completed": 0,
+                },
+                "nodes": {
+                    "aaaa1111-2222-3333-4444-555566667777": {
+                        "notion_id": "aaaa1111-2222-3333-4444-555566667777",
+                        "confluence_id": "cp-shell-a",
+                        "title": "Subtree A",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/cp-shell-a",
+                        "node_type": "page",
+                        "shell_created": True,
+                        "pass1_done": False,
+                    },
+                    "bbbb1111-2222-3333-4444-555566667777__details": {
+                        "notion_id": "bbbb1111-2222-3333-4444-555566667777__details",
+                        "confluence_id": "cp-shell-agg",
+                        "title": "Sub DB - 詳細ページ一覧",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/cp-shell-agg",
+                        "node_type": "page",
+                        "shell_created": True,
+                        "pass1_done": False,
+                    },
+                },
+            }
+            cp_path.write_text(json.dumps(cp_payload), encoding="utf-8")
+
+            mock_extractor = MagicMock()
+            mock_extractor.extract_tree.return_value = top_node
+
+            with patch("migrate.MultiZipExtractor", return_value=mock_extractor), \
+                 patch("src.importer.ConfluenceClient") as mock_client_cls, \
+                 patch.dict("os.environ", {
+                     "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                     "CONFLUENCE_USERNAME": "u@example.com",
+                     "CONFLUENCE_API_TOKEN": "tok",
+                     "CONFLUENCE_SPACE_KEY": "TEST",
+                 }), \
+                 patch.object(sys, "argv", [
+                     "migrate.py", "--zip", str(zip_path),
+                     "--rollback-subtree", "Subtree A",
+                     "--registry", str(reg_path),
+                     "--checkpoint", str(cp_path),
+                 ]):
+                mock_client = mock_client_cls.return_value
+                mock_client.delete_page.return_value = True
+                mock_client.delete_database.return_value = True
+                mock_client.get_page_by_id.return_value = {"id": "p-top", "title": "Top", "version": {"number": 1}, "body": {"storage": {"value": ""}}}
+                migrate.main()
+
+            mock_client.delete_page.assert_any_call("cp-shell-a")
+            mock_client.delete_page.assert_any_call("cp-shell-agg")
+            cp_after = json.loads(cp_path.read_text(encoding="utf-8"))
+            self.assertEqual(cp_after["nodes"], {})
+            self.assertEqual(cp_after["stats"]["shell_created"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

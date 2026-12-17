@@ -410,6 +410,7 @@ class ConfluenceClient:
             or hasattr(requests.get, "assert_called")
             or hasattr(requests.post, "assert_called")
             or hasattr(requests.put, "assert_called")
+            or hasattr(requests.delete, "assert_called")
         ):
             return requests
         sess = getattr(self._thread_local, "session", None)
@@ -417,6 +418,14 @@ class ConfluenceClient:
             sess = requests.Session()
             self._thread_local.session = sess
         return sess
+
+    def _set_last_lookup_error(self, had_error: bool) -> None:
+        """直前の検索/存在確認API呼び出しで一時エラー（非404エラーや例外）が発生したかをスレッドローカルに記録する。"""
+        self._thread_local.last_lookup_error = bool(had_error)
+
+    def had_last_lookup_error(self) -> bool:
+        """直前の検索/存在確認API呼び出しでエラーが発生したかを返す。"""
+        return bool(getattr(self._thread_local, "last_lookup_error", False))
 
     def mark_page_attachments_empty(self, page_id: str) -> None:
         """新規作成直後のページについて既存添付ファイルが0件であることをキャッシュに登録する。"""
@@ -512,6 +521,7 @@ class ConfluenceClient:
     def get_page_by_title(
         self, space_key: str, title: str, title_prefix: str = "", cql_fallback: bool = False, use_cache: bool = False
     ) -> Optional[Dict[str, Any]]:
+        self._set_last_lookup_error(False)
         cache_key = (space_key, "page", title, title_prefix)
         if use_cache and cache_key in self._space_title_cache:
             return self._space_title_cache[cache_key]
@@ -523,6 +533,7 @@ class ConfluenceClient:
             "title": title,
             "expand": "version,ancestors",
         }
+        had_error = False
         try:
             res = self._get_with_transient_retry(url, params=params, timeout=30)
             if res.status_code == 200:
@@ -531,7 +542,10 @@ class ConfluenceClient:
                     if use_cache:
                         self._space_title_cache[cache_key] = results[0]
                     return results[0]
+            elif res.status_code != 404:
+                had_error = True
         except Exception as e:
+            had_error = True
             logger.warning(f"Page lookup failed for [{title[:80]}]: {e}")
 
         # title_prefix がある場合のフォールバック検索
@@ -549,7 +563,10 @@ class ConfluenceClient:
                         if use_cache:
                             self._space_title_cache[cache_key] = results_pref[0]
                         return results_pref[0]
+                elif res_pref.status_code != 404:
+                    had_error = True
             except Exception as e:
+                had_error = True
                 logger.warning(f"Prefixed page lookup failed for [{prefixed[:80]}]: {e}")
 
         # CQLによる柔軟なタイトル検索フォールバック (オプトイン)
@@ -581,18 +598,23 @@ class ConfluenceClient:
                                 if use_cache:
                                     self._space_title_cache[cache_key] = r
                                 return r
+                elif cql_res.status_code != 404:
+                    had_error = True
             except Exception as e:
+                had_error = True
                 logger.debug(f"CQL page search error for [{title}]: {e}")
 
-        if use_cache:
+        self._set_last_lookup_error(had_error)
+        if use_cache and not had_error:
             self._space_title_cache[cache_key] = None
         return None
 
     def _get_page_by_id_v2(self, page_id: str, expand: str = "version,ancestors") -> Optional[Dict[str, Any]]:
+        self._set_last_lookup_error(False)
         v2_url = f"{self.base_url}/api/v2/pages/{page_id}"
         v2_params = {"body-format": "storage"} if "body.storage" in (expand or "") else {}
         try:
-            v2_res = requests.get(v2_url, params=v2_params, auth=self.auth, timeout=30)
+            v2_res = self._http().get(v2_url, params=v2_params, auth=self.auth, timeout=30)
             if v2_res.status_code == 200:
                 v2_data = v2_res.json() or {}
                 parent_id = v2_data.get("parentId")
@@ -609,21 +631,25 @@ class ConfluenceClient:
                     "space": {"id": v2_data.get("spaceId", "")},
                 }
             if v2_res.status_code != 404:
+                self._set_last_lookup_error(True)
                 logger.warning(f"Failed to get page {page_id} via v2: HTTP {v2_res.status_code}")
         except Exception as e:
+            self._set_last_lookup_error(True)
             logger.warning(f"Exception getting page {page_id} via v2: {e}")
         return None
 
     def get_page_by_id(self, page_id: str, expand: str = "version,ancestors") -> Optional[Dict[str, Any]]:
+        self._set_last_lookup_error(False)
         if self._prefer_v2_content_read:
             return self._get_page_by_id_v2(page_id, expand=expand)
         url = f"{self.base_url}/rest/api/content/{page_id}"
         params = {"expand": expand}
         retryable_statuses = (429, 500, 502, 503, 504)
         max_attempts = 4
+        http = self._http()
         for attempt in range(max_attempts):
             try:
-                res = requests.get(url, params=params, auth=self.auth, timeout=30)
+                res = http.get(url, params=params, auth=self.auth, timeout=30)
                 if res.status_code == 200:
                     return res.json()
                 if res.status_code in retryable_statuses and attempt < max_attempts - 1:
@@ -643,30 +669,56 @@ class ConfluenceClient:
                     self._prefer_v2_content_read = True
                     return self._get_page_by_id_v2(page_id, expand=expand)
                 if res.status_code != 404:
+                    self._set_last_lookup_error(True)
                     logger.warning(f"Failed to get page {page_id}: HTTP {res.status_code}")
                 return None
             except Exception as e:
                 if attempt < max_attempts - 1:
                     time.sleep(1.0 * (2 ** attempt))
                     continue
+                self._set_last_lookup_error(True)
                 logger.warning(f"Exception getting page {page_id}: {e}")
                 return None
+        self._set_last_lookup_error(True)
         return None
 
     def get_database_by_id(self, database_id: str) -> Optional[Dict[str, Any]]:
         """Confluence Databases (v2) を ID から取得する。存在しない場合は None を返す。"""
+        self._set_last_lookup_error(False)
         url = f"{self.base_url}/api/v2/databases/{database_id}"
-        try:
-            res = requests.get(url, auth=self.auth, timeout=30)
-            if res.status_code == 200:
-                return res.json()
-            # v1 content API でもフォールバック確認
-            url_v1 = f"{self.base_url}/rest/api/content/{database_id}"
-            res_v1 = requests.get(url_v1, auth=self.auth, timeout=30)
-            if res_v1.status_code == 200:
-                return res_v1.json()
-        except Exception as e:
-            logger.warning(f"Error checking database {database_id} existence: {e}")
+        url_v1 = f"{self.base_url}/rest/api/content/{database_id}"
+        retryable_statuses = (429, 500, 502, 503, 504)
+        max_attempts = 4
+        http = self._http()
+        for attempt in range(max_attempts):
+            try:
+                res = http.get(url, auth=self.auth, timeout=30)
+                if res.status_code == 200:
+                    return res.json()
+                if res.status_code in retryable_statuses and attempt < max_attempts - 1:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                if res.status_code in retryable_statuses:
+                    self._set_last_lookup_error(True)
+                    return None
+                # v1 content API でもフォールバック確認
+                res_v1 = http.get(url_v1, auth=self.auth, timeout=30)
+                if res_v1.status_code == 200:
+                    return res_v1.json()
+                if res_v1.status_code in retryable_statuses and attempt < max_attempts - 1:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                if res.status_code != 404 and res_v1.status_code != 404:
+                    self._set_last_lookup_error(True)
+                return None
+            except Exception as e:
+                if attempt < max_attempts - 1:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                self._set_last_lookup_error(True)
+                logger.warning(f"Error checking database {database_id} existence: {e}")
+                return None
+        self._set_last_lookup_error(True)
         return None
 
     def _get_page_attachments_v2(self, page_id: str) -> List[Dict[str, Any]]:
@@ -745,7 +797,7 @@ class ConfluenceClient:
         """ページをターゲットページに対して相対配置（before / after / append）で並び替える。"""
         url = f"{self.base_url}/rest/api/content/{page_id}/move/{position}/{target_id}"
         try:
-            res = requests.put(url, auth=self.auth, timeout=15)
+            res = self._http().put(url, auth=self.auth, timeout=15)
             return res.ok
         except Exception as e:
             logger.warning(f"Failed to move page {page_id} {position} {target_id}: {e}")
@@ -778,7 +830,7 @@ class ConfluenceClient:
         max_retries = 4
         for attempt in range(max_retries):
             try:
-                res = requests.post(url, json=payload, auth=self.auth, headers=self.headers, timeout=30)
+                res = self._http().post(url, json=payload, auth=self.auth, headers=self.headers, timeout=30)
             except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout) as e:
                 if attempt < max_retries - 1:
                     backoff = (2 ** attempt) + random.uniform(0.3, 1.0)
@@ -819,7 +871,7 @@ class ConfluenceClient:
                 }
             },
         }
-        res = requests.post(url, json=payload, auth=self.auth, headers=self.headers, timeout=30)
+        res = self._http().post(url, json=payload, auth=self.auth, headers=self.headers, timeout=30)
         if res.status_code not in (200, 201):
             logger.warning(f"Failed to add comment to page {page_id}: {res.status_code} - {res.text}")
             return {}
@@ -867,7 +919,7 @@ class ConfluenceClient:
                     logger.warning(f"Could not fetch latest page version for [{title}] ({page_id}): {ve}")
 
             try:
-                res = requests.put(url, json=payload, auth=self.auth, headers=self.headers, timeout=put_timeout)
+                res = self._http().put(url, json=payload, auth=self.auth, headers=self.headers, timeout=put_timeout)
             except requests.exceptions.RequestException as req_err:
                 if attempt < max_retries - 1:
                     backoff = min(15.0, (2 ** attempt) + random.uniform(1.0, 2.5))
@@ -994,10 +1046,11 @@ class ConfluenceClient:
         for attempt in range(max_retries):
             try:
                 existing = self._get_page_property_v2(page_id, prop_key)
+                http = self._http()
                 if existing and existing.get("id"):
                     prop_id = existing["id"]
                     version = ((existing.get("version") or {}).get("number") or 1) + 1
-                    res = requests.put(
+                    res = http.put(
                         f"{base_v2_url}/{prop_id}",
                         json={"key": prop_key, "value": prop_value, "version": {"number": version, "message": ""}},
                         auth=self.auth,
@@ -1005,7 +1058,7 @@ class ConfluenceClient:
                         timeout=15,
                     )
                 else:
-                    res = requests.post(
+                    res = http.post(
                         base_v2_url,
                         json={"key": prop_key, "value": prop_value},
                         auth=self.auth,
@@ -1038,9 +1091,10 @@ class ConfluenceClient:
             return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
         retryable_statuses = (409, 429, 502, 503, 504)
         url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
+        http = self._http()
         for attempt in range(max_retries):
             try:
-                get_res = requests.get(url, auth=self.auth, timeout=15)
+                get_res = http.get(url, auth=self.auth, timeout=15)
                 if get_res.status_code in (401, 403):
                     self._prefer_v2_content_read = True
                     return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
@@ -1050,7 +1104,7 @@ class ConfluenceClient:
                 if get_res.status_code == 200:
                     prop_data = get_res.json()
                     version = prop_data.get("version", {}).get("number", 1) + 1
-                    res = requests.put(
+                    res = http.put(
                         url,
                         json={"key": prop_key, "value": prop_value, "version": {"number": version}},
                         auth=self.auth,
@@ -1059,7 +1113,7 @@ class ConfluenceClient:
                     )
                 else:
                     post_url = f"{self.base_url}/rest/api/content/{page_id}/property"
-                    res = requests.post(
+                    res = http.post(
                         post_url,
                         json={"key": prop_key, "value": prop_value},
                         auth=self.auth,
@@ -1118,7 +1172,7 @@ class ConfluenceClient:
     def _get_page_property_v2(self, page_id: str, prop_key: str) -> Optional[Dict[str, Any]]:
         v2_url = f"{self.base_url}/api/v2/pages/{page_id}/properties"
         try:
-            res_v2 = requests.get(v2_url, params={"key": prop_key}, auth=self.auth, timeout=15)
+            res_v2 = self._http().get(v2_url, params={"key": prop_key}, auth=self.auth, timeout=15)
             if res_v2.status_code == 200:
                 for item in (res_v2.json() or {}).get("results", []):
                     if isinstance(item, dict) and item.get("key") == prop_key:
@@ -1133,7 +1187,7 @@ class ConfluenceClient:
             return self._get_page_property_v2(page_id, prop_key)
         url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
         try:
-            res = requests.get(url, auth=self.auth, timeout=15)
+            res = self._http().get(url, auth=self.auth, timeout=15)
             if res.status_code == 200:
                 return res.json()
             if res.status_code in (401, 403):
@@ -1146,13 +1200,14 @@ class ConfluenceClient:
     def delete_page(self, page_id: str) -> bool:
         """Confluenceページを削除する。"""
         url = f"{self.base_url}/rest/api/content/{page_id}"
-        res = requests.delete(url, auth=self.auth, timeout=30)
+        http = self._http()
+        res = http.delete(url, auth=self.auth, timeout=30)
         self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/rest/api/content/{page_id}"
-            res2 = requests.delete(fallback_url, auth=self._db_put_auth, timeout=30)
+            res2 = http.delete(fallback_url, auth=self._db_put_auth, timeout=30)
             self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):
                 return True
@@ -1172,6 +1227,7 @@ class ConfluenceClient:
         allow_fuzzy_suffix: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Confluence Databases (type: database) をタイトルとスペースから検索する。"""
+        self._set_last_lookup_error(False)
         cache_key = (space_key, "database", title, title_prefix, allow_fuzzy_suffix)
         if use_cache and cache_key in self._space_title_cache:
             return self._space_title_cache[cache_key]
@@ -1183,11 +1239,15 @@ class ConfluenceClient:
         safe_space = space_key.replace('\\', '\\\\').replace('"', '\\"')
         cql = f'type = database AND space = "{safe_space}" AND title ~ "{safe_title}"'
         results = []
+        had_error = False
         try:
             res = self._get_with_transient_retry(url, params={"cql": cql}, timeout=30)
             if res.status_code == 200:
                 results = res.json().get("results", [])
+            elif res.status_code != 404:
+                had_error = True
         except Exception as e:
+            had_error = True
             logger.warning(f"Database lookup failed for [{title[:80]}]: {e}")
 
         # もし見つからず title_prefix がある場合、prefix 付き CQL も試行
@@ -1199,7 +1259,10 @@ class ConfluenceClient:
                 res_pref = self._get_with_transient_retry(url, params={"cql": cql_pref}, timeout=30)
                 if res_pref.status_code == 200:
                     results = res_pref.json().get("results", [])
+                elif res_pref.status_code != 404:
+                    had_error = True
             except Exception as e:
+                had_error = True
                 logger.warning(f"Prefixed database lookup failed for [{pref_title[:80]}]: {e}")
 
         if results:
@@ -1269,14 +1332,15 @@ class ConfluenceClient:
                             self._space_title_cache[cache_key] = r
                         return r
 
-        if use_cache:
+        self._set_last_lookup_error(had_error)
+        if use_cache and not had_error:
             self._space_title_cache[cache_key] = None
         return None
 
     def get_space_id(self, space_key: str) -> Optional[str]:
         """スペースキーからSpace IDを取得する。"""
         url = f"{self.base_url}/rest/api/space/{space_key}"
-        res = requests.get(url, auth=self.auth, timeout=30)
+        res = self._http().get(url, auth=self.auth, timeout=30)
         if res.status_code == 200:
             s_id = res.json().get("id")
             return str(s_id) if s_id is not None else None
@@ -1304,7 +1368,7 @@ class ConfluenceClient:
         if parent_id:
             payload["parentId"] = str(parent_id)
 
-        res = requests.post(url, json=payload, auth=self.auth, timeout=60)
+        res = self._http().post(url, json=payload, auth=self.auth, timeout=60)
         if res.status_code in (200, 201):
             return res.json()
 
@@ -1357,13 +1421,14 @@ class ConfluenceClient:
     def delete_database(self, database_id: str) -> bool:
         """Confluence Databases を削除する（スコープ付きトークンで401/403時はClassic認証へフォールバック）。"""
         url = f"{self.base_url}/api/v2/databases/{database_id}"
-        res = requests.delete(url, auth=self.auth, timeout=30)
+        http = self._http()
+        res = http.delete(url, auth=self.auth, timeout=30)
         self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
-            res2 = requests.delete(fallback_url, auth=self._db_put_auth, timeout=30)
+            res2 = http.delete(fallback_url, auth=self._db_put_auth, timeout=30)
             self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):
                 return True
@@ -1451,12 +1516,13 @@ class ConfluenceClient:
                 all_results: List[Dict[str, Any]] = []
                 next_url: Optional[str] = base_entries_url
                 is_first = True
+                http = self._http()
                 while next_url:
                     if is_first:
-                        res = requests.get(next_url, params={"limit": 100}, auth=self.auth, timeout=15)
+                        res = http.get(next_url, params={"limit": 100}, auth=self.auth, timeout=15)
                         is_first = False
                     else:
-                        res = requests.get(next_url, auth=self.auth, timeout=15)
+                        res = http.get(next_url, auth=self.auth, timeout=15)
                     if not res.ok:
                         break
                     data = res.json()
@@ -1815,7 +1881,7 @@ class ConfluenceClient:
         url = f"{self.base_url}/rest/api/content/{page_id}/label"
         payload = [{"prefix": "global", "name": re.sub(r'[^a-zA-Z0-9_\-]', '', lbl.lower().replace(' ', '-'))} for lbl in labels]
         try:
-            res = requests.post(url, json=payload, auth=self.auth, headers=self.headers, timeout=15)
+            res = self._http().post(url, json=payload, auth=self.auth, headers=self.headers, timeout=15)
             if res.status_code == 200:
                 logger.debug(f"Added labels {labels} to page {page_id}")
             else:
@@ -1827,7 +1893,7 @@ class ConfluenceClient:
         """CQLクエリでConfluenceユーザーを検索する (Task B.11)。"""
         url = f"{self.base_url}/rest/api/search/user"
         try:
-            res = requests.get(url, params={"cql": cql}, auth=self.auth, timeout=15)
+            res = self._http().get(url, params={"cql": cql}, auth=self.auth, timeout=15)
             if res.ok:
                 return res.json().get("results", [])
         except Exception as e:
@@ -1856,7 +1922,7 @@ class ConfluenceClient:
         url = f"{self.base_url}/rest/api/content/search"
         page_ids: List[str] = []
         try:
-            res = requests.get(url, params={"cql": cql, "limit": limit}, auth=self.auth, timeout=20)
+            res = self._http().get(url, params={"cql": cql, "limit": limit}, auth=self.auth, timeout=20)
             if res.ok:
                 for item in res.json().get("results", []) or []:
                     pid = str(item.get("id") or "").strip()
@@ -1875,7 +1941,7 @@ class ConfluenceClient:
         start = 0
         try:
             while True:
-                res = requests.get(url, params={"limit": limit, "start": start}, auth=self.auth, timeout=20)
+                res = self._http().get(url, params={"limit": limit, "start": start}, auth=self.auth, timeout=20)
                 if not res.ok:
                     break
                 data = res.json() or {}
@@ -1895,7 +1961,7 @@ class ConfluenceClient:
         """現在のAPI認証ユーザー情報を取得する。"""
         url = f"{self.base_url}/rest/api/user/current"
         try:
-            res = requests.get(url, auth=self.auth, timeout=15)
+            res = self._http().get(url, auth=self.auth, timeout=15)
             if res.ok:
                 return res.json()
             logger.warning(f"Failed to get current user: {res.status_code} - {res.text}")
@@ -1931,7 +1997,7 @@ class ConfluenceClient:
             },
         ]
         try:
-            res = requests.put(url, json=payload, auth=self.auth, headers=self.headers, timeout=15)
+            res = self._http().put(url, json=payload, auth=self.auth, headers=self.headers, timeout=15)
             if res.ok:
                 logger.info(f"Successfully set private restriction (read/update) for page {page_id} to user {account_id}")
                 return True
@@ -1963,6 +2029,56 @@ def _compute_subtree_weights(root_node: Any) -> Dict[int, int]:
     return weights
 
 
+def _compute_attachment_priority_stats(
+    root_node: Any,
+) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int]]:
+    """ツリー全体の各ノードについて (direct_att, peak_att, subtree_att) をボトムアップで算出する。
+    - direct_att : 当該ノード自身の添付ファイル件数
+    - peak_att   : 当該ノードまたは配下単一ノードに存在する最大直接添付件数
+    - subtree_att: 当該ノード＋全子孫の添付ファイル合計件数
+    """
+    direct_counts: Dict[int, int] = {}
+    peak_counts: Dict[int, int] = {}
+    subtree_counts: Dict[int, int] = {}
+    if not root_node:
+        return direct_counts, peak_counts, subtree_counts
+    stack: List[Tuple[Any, bool]] = [(root_node, False)]
+    while stack:
+        cur, visited = stack.pop()
+        if visited:
+            own_direct = _count_blocks_attachments(getattr(cur, "blocks", None))
+            seen_child_ids: Set[int] = set()
+            for sub in (getattr(cur, "_aggregated_subpages", None) or []):
+                sid = id(sub)
+                if sid in seen_child_ids:
+                    continue
+                seen_child_ids.add(sid)
+                own_direct += _count_row_attachments(sub)
+            total_sub = own_direct
+            max_peak = own_direct
+            for ch in (getattr(cur, "children", None) or []):
+                cid = id(ch)
+                if cid in seen_child_ids:
+                    continue
+                seen_child_ids.add(cid)
+                total_sub += subtree_counts.get(cid, 0)
+                max_peak = max(max_peak, peak_counts.get(cid, 0))
+            nid = id(cur)
+            direct_counts[nid] = own_direct
+            peak_counts[nid] = max_peak
+            subtree_counts[nid] = total_sub
+        else:
+            stack.append((cur, True))
+            for ch in (getattr(cur, "children", None) or []):
+                stack.append((ch, False))
+    return direct_counts, peak_counts, subtree_counts
+
+
+def _compute_subtree_attachments(root_node: Any) -> Dict[int, int]:
+    """ツリー全体の各ノードのサブツリー内添付ファイル合計件数（自ノード＋全子孫）をボトムアップで算出する。"""
+    return _compute_attachment_priority_stats(root_node)[2]
+
+
 class _SiblingReorderTracker:
     """同一親配下の子タスク群が全件完了したタイミングで1回だけ並び替えコールバックを実行するトラッカー。"""
 
@@ -1987,15 +2103,19 @@ class _SiblingReorderTracker:
 class _Pass1PriorityScheduler:
     """Pass 1 の並行タスクを単一ワーカースレッドプール＋優先度付きキューで実行するスケジューラ。
     優先度:
-      1. depth 降順（深いノードを優先＝DFS方向・空ページ早期確定・メモリ早期解放）
-      2. subtree_weight 降順（配下規模が大きいブランチを先行させ終盤の片寄りを防ぐ）
-      3. seq 昇順（投入順）
+      1. peak_attachment_count 降順（配下または自身に最大級の添付ファイルを持つページを最優先）
+      2. ページ枠作成済みかつ直接添付あり（即アップロード開始できるページを親通過より先行）
+      3. direct_attachment_count 降順（ページ自身の直接添付数が多い方を優先）
+      4. attachment_count 降順（サブツリー全体の添付数合計が多いブランチを先行）
+      5. depth 降順（深いノードを優先＝DFS方向・空ページ早期確定・メモリ早期解放）
+      6. subtree_weight 降順（配下規模が大きいブランチを先行させ終盤の片寄りを防ぐ）
+      7. seq 昇順（投入順）
     """
 
     def __init__(self, importer: "ConfluenceImporter", max_workers: int):
         self._importer = importer
         self._max_workers = max(1, int(max_workers))
-        self._pq: "queue.PriorityQueue[Tuple[Tuple[int, int, int], Any, str, str]]" = queue.PriorityQueue()
+        self._pq: "queue.PriorityQueue[Tuple[Tuple[int, int, int, int, int, int, int], Any, str, str]]" = queue.PriorityQueue()
         self._seq = itertools.count()
         self._cond = threading.Condition()
         self._in_flight = 0
@@ -2012,12 +2132,39 @@ class _Pass1PriorityScheduler:
         with self._cond:
             return bool(self._closed or self._first_error is not None)
 
-    def submit(self, fn, depth: int, weight: int, label: str = "", node_type: str = "page") -> bool:
+    def submit(
+        self,
+        fn,
+        depth: int,
+        weight: int,
+        label: str = "",
+        node_type: str = "page",
+        attachment_count: int = 0,
+        direct_attachment_count: Optional[int] = None,
+        peak_attachment_count: Optional[int] = None,
+        has_shell: bool = False,
+    ) -> bool:
         with self._cond:
             if self._closed or self._first_error is not None:
                 return False
             self._in_flight += 1
-            prio = (-int(depth), -int(weight), next(self._seq))
+            sub_att = int(attachment_count)
+            dir_att = int(direct_attachment_count) if direct_attachment_count is not None else 0
+            peak_att = (
+                int(peak_attachment_count)
+                if peak_attachment_count is not None
+                else max(sub_att, dir_att)
+            )
+            shelled_with_att = 1 if (has_shell and dir_att > 0) else 0
+            prio = (
+                -peak_att,
+                -shelled_with_att,
+                -dir_att,
+                -sub_att,
+                -int(depth),
+                -int(weight),
+                next(self._seq),
+            )
             self._pq.put((prio, fn, label, node_type))
             self._cond.notify_all()
             return True
@@ -2186,16 +2333,21 @@ class ConfluenceImporter:
         self.timezone = resolve_timezone(timezone)
         self._lock = threading.RLock()
         self._slot_lock = threading.Lock()
+        self._converter_lock = threading.Lock()
         self._defer_db_view_provisioning: bool = False
         self._pending_db_view_tasks: List[Dict[str, Any]] = []
         self._pass1_scheduler: Optional["_Pass1PriorityScheduler"] = None
         self._subtree_weights: Dict[int, int] = {}
+        self._direct_attachments: Dict[int, int] = {}
+        self._peak_attachments: Dict[int, int] = {}
+        self._subtree_attachments: Dict[int, int] = {}
         self._available_parallel_slots = self.page_workers
         self._parent_locks: Dict[str, threading.Lock] = {}
         self._reserved_titles: Set[str] = set()
         self._node_to_title: Dict[str, str] = {}
         self._attachment_page_titles: Dict[str, str] = {}
         self._attachment_progress: Dict[str, Dict[str, int]] = {}
+        self._verified_resume_remote: Dict[str, bool] = {}
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
         self._row_subpage_agg_nodes: List[PageNode] = []
@@ -2231,6 +2383,8 @@ class ConfluenceImporter:
         self.converter.emit_unresolved_markers = bool(self.registry_path)
         self.migration_map: Dict[str, Dict[str, Any]] = {}
         self._shell_created_claims: Dict[str, str] = {}
+        self._resumed_remote_misses: Set[Tuple[str, str]] = set()
+        self._resumed_remote_resolved: Dict[str, Dict[str, Any]] = {}
 
         if self.checkpoint:
             existing_map = self.checkpoint.get_migration_map()
@@ -2257,6 +2411,18 @@ class ConfluenceImporter:
                         self._shell_created_claims[norm_nid] = str(c_id)
                 if shell_map:
                     logger.info(f"Reserved {len(shell_map)} shell_created page title(s)/ID(s) from checkpoint.")
+            get_rrc = getattr(self.checkpoint, "get_remote_resolution_cache", None)
+            if callable(get_rrc):
+                try:
+                    cached_misses, cached_resolved = get_rrc()
+                    if isinstance(cached_misses, set):
+                        self._resumed_remote_misses = set(cached_misses)
+                    if isinstance(cached_resolved, dict):
+                        self._resumed_remote_resolved = {
+                            str(k): dict(v) for k, v in cached_resolved.items() if isinstance(v, dict)
+                        }
+                except Exception as e:
+                    logger.debug(f"Could not load remote resolution cache from checkpoint: {e}")
 
         if external_mapping:
             self._preload_external_mapping(external_mapping)
@@ -2536,10 +2702,14 @@ class ConfluenceImporter:
 
         # Confluence API による検索（ロック外で並行実行可能にする）
         found_db = None
+        lookup_had_error = False
+        had_err_fn = getattr(self.client, "had_last_lookup_error", None)
         if candidate_title:
             found_db = self.client.get_database_by_title(
                 self.space_key, candidate_title, title_prefix=getattr(self, "title_prefix", ""), use_cache=True
             )
+            if not found_db and callable(had_err_fn) and had_err_fn() is True:
+                lookup_had_error = True
 
         if not found_db and lookup_titles:
             for known_title in lookup_titles:
@@ -2548,9 +2718,11 @@ class ConfluenceImporter:
                 )
                 if found_db:
                     break
+                if callable(had_err_fn) and had_err_fn() is True:
+                    lookup_had_error = True
 
         if not found_db:
-            if miss_cache is not None:
+            if miss_cache is not None and not lookup_had_error:
                 with self._lock:
                     miss_cache.add(miss_key)
             return None
@@ -2644,10 +2816,14 @@ class ConfluenceImporter:
                     lookup_titles.append(known_title)
 
         found_p = None
+        lookup_had_error = False
+        had_err_fn = getattr(self.client, "had_last_lookup_error", None)
         if candidate_title:
             found_p = self.client.get_page_by_title(
                 self.space_key, candidate_title, title_prefix=getattr(self, "title_prefix", ""), cql_fallback=True, use_cache=True
             )
+            if not found_p and callable(had_err_fn) and had_err_fn() is True:
+                lookup_had_error = True
 
         if not found_p and lookup_titles:
             for known_title in lookup_titles:
@@ -2656,9 +2832,11 @@ class ConfluenceImporter:
                 )
                 if found_p:
                     break
+                if callable(had_err_fn) and had_err_fn() is True:
+                    lookup_had_error = True
 
         if not found_p:
-            if miss_cache is not None:
+            if miss_cache is not None and not lookup_had_error:
                 with self._lock:
                     miss_cache.add(miss_key)
             return None
@@ -2751,7 +2929,46 @@ class ConfluenceImporter:
                     return True
             return False
 
-        miss_cache: Set[Tuple[str, str]] = set()
+        miss_cache: Set[Tuple[str, str]] = set(getattr(self, "_resumed_remote_misses", set()) or set())
+        prev_misses: Set[Tuple[str, str]] = set(miss_cache)
+        prev_remote_count = 0
+        resumed_resolved = getattr(self, "_resumed_remote_resolved", {}) or {}
+        prev_resolved: Dict[str, Dict[str, Any]] = {
+            str(k): dict(v) for k, v in resumed_resolved.items() if isinstance(v, dict)
+        }
+        if resumed_resolved:
+            with self._lock:
+                for r_cid, r_entry in resumed_resolved.items():
+                    norm_rcid = str(r_cid).replace("-", "").lower()
+                    if r_cid in local_node_ids or norm_rcid in local_node_ids:
+                        continue
+                    if not isinstance(r_entry, dict) or not r_entry.get("confluence_id"):
+                        continue
+                    restored_entry = dict(r_entry)
+                    self.migration_map.setdefault(r_cid, restored_entry)
+                    if norm_rcid:
+                        self.migration_map.setdefault(norm_rcid, restored_entry)
+                    r_title = restored_entry.get("title")
+                    if r_title:
+                        self._node_to_title.setdefault(r_cid, r_title)
+                        if norm_rcid:
+                            self._node_to_title.setdefault(norm_rcid, r_title)
+                        self._reserved_titles.add(r_title)
+                        if hasattr(self, "converter"):
+                            if not hasattr(self.converter, "id_to_title_map") or self.converter.id_to_title_map is None:
+                                self.converter.id_to_title_map = {}
+                            self.converter.id_to_title_map.setdefault(r_cid, r_title)
+                            if norm_rcid:
+                                self.converter.id_to_title_map.setdefault(norm_rcid, r_title)
+                    prev_remote_count += 1
+            if hasattr(self, "converter"):
+                self.converter.migration_map = self.migration_map
+        if prev_misses or prev_remote_count:
+            logger.info(
+                f"[RESUME] Restored remote resolution cache from checkpoint: "
+                f"resolved={prev_remote_count}, misses={len(prev_misses)}"
+            )
+
         pending_lookups: Dict[Tuple[str, str], Tuple[str, List[str], Optional[str]]] = {}
 
         def _make_lookup_key(kind: str, c_ids: List[str], title_str: Optional[str]) -> Tuple[str, str]:
@@ -2778,7 +2995,7 @@ class ConfluenceImporter:
                                 src_name = ds["name"]
                     if not _is_local_db(c_ids, src_name):
                         key = _make_lookup_key("database", c_ids, src_name)
-                        if key not in pending_lookups:
+                        if key not in pending_lookups and key not in miss_cache:
                             pending_lookups[key] = ("database", c_ids, src_name)
 
                 elif b_type == "child_page" and b.get("_is_unresolved_external_page"):
@@ -2787,7 +3004,7 @@ class ConfluenceImporter:
                     c_ids = [c_id] if c_id else []
                     if not _is_local_node(c_ids, c_title):
                         key = _make_lookup_key("page", c_ids, c_title)
-                        if key not in pending_lookups:
+                        if key not in pending_lookups and key not in miss_cache:
                             pending_lookups[key] = ("page", c_ids, c_title)
 
                 elif b_type == "link_to_page":
@@ -2797,7 +3014,7 @@ class ConfluenceImporter:
                     if t_id and not (_is_local_db([t_id], t_title) or _is_local_node([t_id], t_title)):
                         for k_kind in ("database", "page"):
                             key = _make_lookup_key(k_kind, [t_id], t_title)
-                            if key not in pending_lookups:
+                            if key not in pending_lookups and key not in miss_cache:
                                 pending_lookups[key] = (k_kind, [t_id], t_title)
 
                 data = b.get(b_type, {})
@@ -2815,7 +3032,7 @@ class ConfluenceImporter:
                             candidate_ids = ([p_id] if p_id else []) + uuids
                             if not _is_local_node(candidate_ids, plain):
                                 key = _make_lookup_key("page", candidate_ids, plain)
-                                if key not in pending_lookups:
+                                if key not in pending_lookups and key not in miss_cache:
                                     pending_lookups[key] = ("page", candidate_ids, plain)
 
                 if b.get("children_blocks"):
@@ -2966,6 +3183,22 @@ class ConfluenceImporter:
                 _scan_blocks(n.blocks)
             if self.dashboard and (idx % 50 == 0 or idx == total_scan):
                 self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 ({idx}/{total_scan} ページ)")
+
+        set_rrc = getattr(self.checkpoint, "set_remote_resolution_cache", None) if self.checkpoint else None
+        if callable(set_rrc):
+            with self._lock:
+                remote_resolved = {
+                    str(mid): dict(minfo)
+                    for mid, minfo in self.migration_map.items()
+                    if isinstance(minfo, dict) and minfo.get("_is_remote_resolved")
+                }
+            if miss_cache != prev_misses or remote_resolved != prev_resolved:
+                try:
+                    set_rrc(miss_cache, remote_resolved, force_save=True)
+                except CheckpointWriteError:
+                    raise
+                except Exception as e:
+                    logger.debug(f"Could not save remote resolution cache: {e}")
 
     @staticmethod
     def _extract_db_field_values(db_node: PageNode, field_name: str) -> List[str]:
@@ -3545,6 +3778,75 @@ class ConfluenceImporter:
                     f"(Notion type: {v_type} -> {target_layout}, filters={filters}, sorts={sorts}, hidden_fields={hidden_fields}) の作成に失敗しました。"
                 )
 
+    def _prefetch_resume_remote_verification(self, root_node: PageNode) -> None:
+        """--resume 時（verify_resume_remote=True）に pass1_done ノードのサーバー生存確認を並列プリフェッチする。"""
+        self._verified_resume_remote = {}
+        if not self.checkpoint or not self.verify_resume_remote or not root_node:
+            return
+        targets: List[Tuple[str, str, str]] = []
+        seen_nids: Set[str] = set()
+
+        def _collect(n: PageNode) -> None:
+            if not n:
+                return
+            if not getattr(n, "_is_virtual_container", False):
+                nid = getattr(n, "id", None)
+                if nid and nid not in seen_nids:
+                    norm_nid = normalize_notion_id(nid)
+                    skip_ext = self.only_unmigrated or (norm_nid and norm_nid in self.skip_notion_ids)
+                    if not (skip_ext and self._lookup_external_entry([nid], allowed_types=("page", "database", "database_row"))):
+                        if self.checkpoint.is_pass1_done(nid):
+                            cached = self.checkpoint.get_node_info(nid) or {}
+                            cid = cached.get("confluence_id")
+                            if cid:
+                                seen_nids.add(nid)
+                                targets.append((nid, getattr(n, "node_type", "page"), str(cid)))
+            for ch in getattr(n, "children", None) or []:
+                _collect(ch)
+
+        _collect(root_node)
+        if len(targets) < 2:
+            return
+
+        total = len(targets)
+        if self.dashboard:
+            self.dashboard.set_main_task(f"レジューム確認中: 移行済みノードの生存確認 (0/{total} 件)")
+
+        def _check_one(item: Tuple[str, str, str]) -> Tuple[str, Optional[bool]]:
+            if self.cancel_manager:
+                self.cancel_manager.check_cancelled()
+            nid, ntype, cid = item
+            try:
+                remote = (
+                    self.client.get_database_by_id(cid)
+                    if ntype == "database"
+                    else self.client.get_page_by_id(cid)
+                )
+                if remote:
+                    return nid, True
+                had_err_fn = getattr(self.client, "had_last_lookup_error", None)
+                if callable(had_err_fn) and had_err_fn() is True:
+                    return nid, None
+                return nid, False
+            except Exception:
+                return nid, None
+
+        workers = min(8, max(2, getattr(self, "page_workers", 4)), total)
+        done_cnt = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futs = [executor.submit(_check_one, it) for it in targets]
+            for fut in concurrent.futures.as_completed(futs):
+                if self.cancel_manager:
+                    self.cancel_manager.check_cancelled()
+                nid, exists = fut.result()
+                if exists is not None:
+                    self._verified_resume_remote[nid] = exists
+                done_cnt += 1
+                if self.dashboard and (done_cnt % 50 == 0 or done_cnt == total):
+                    self.dashboard.set_main_task(
+                        f"レジューム確認中: 移行済みノードの生存確認 ({done_cnt}/{total} 件)"
+                    )
+
     def import_tree(
         self,
         root_node: PageNode,
@@ -3638,7 +3940,13 @@ class ConfluenceImporter:
         self._defer_db_view_provisioning = True
         with self._lock:
             self._pending_db_view_tasks = []
+        self._prefetch_resume_remote_verification(root_node)
         self._subtree_weights = _compute_subtree_weights(root_node)
+        (
+            self._direct_attachments,
+            self._peak_attachments,
+            self._subtree_attachments,
+        ) = _compute_attachment_priority_stats(root_node)
         scheduler: Optional[_Pass1PriorityScheduler] = None
         if self.page_workers > 1:
             scheduler = _Pass1PriorityScheduler(self, max_workers=self.page_workers)
@@ -4976,84 +5284,134 @@ class ConfluenceImporter:
         return resolved_ids
 
     def _update_aggregated_detail_page_pass2(self, db_node: PageNode):
-        """Pass 2: 集約方式のDB詳細まとめページ（分割対応・並行実行）に解決済みリンクと?entryId=戻りリンクを反映する。"""
-        with self._lock:
-            db_info = self.migration_map.get(db_node.id)
-        if not db_info:
+        """Pass 2: 集約方式のDB詳細まとめページ（単一DB互換ラッパー）に解決済みリンクと?entryId=戻りリンクを反映する。"""
+        self._update_aggregated_detail_pages_pass2([db_node])
+
+    def _update_aggregated_detail_pages_pass2(self, db_nodes: List[PageNode]):
+        """Pass 2: 複数の集約方式DBの詳細まとめページ群を横断して並行更新する。"""
+        if not db_nodes:
             return
 
-        db_conf_id = str(db_info["confluence_id"])
-        db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{db_conf_id}"
-        body_children = [
-            c for c in (db_node.children or [])
-            if not self.is_empty_database_row(c) and (
-                database_row_has_substantive_body(c) or bool(getattr(c, "_aggregated_subpages", None))
-            )
-        ]
-        if not body_children:
-            return
+        # (db_node, db_conf_id, db_web_url, p_node_id, p_conf_id, p_title, chunk_rows)
+        all_tasks: List[Tuple[PageNode, str, str, str, str, str, List[PageNode]]] = []
+        dbs_needing_entry_lookup: List[Tuple[PageNode, str, List[PageNode]]] = []
+        distinct_db_ids: Set[str] = set()
 
-        pages_meta = (
-            getattr(db_node, "_aggregated_detail_pages", None)
-            or db_info.get("aggregated_detail_pages")
-        )
-        if not pages_meta:
-            agg_id = db_info.get("aggregated_detail_page_id") or getattr(db_node, "_aggregated_detail_page_id", None)
-            if not agg_id:
-                return
-            agg_title = db_info.get("aggregated_detail_page_title") or getattr(
-                db_node, "_aggregated_detail_page_title", f"{db_node.title} - 詳細ページ一覧"
-            )
-            pages_meta = [{
-                "node_id": f"{db_node.id}__details",
-                "confluence_id": str(agg_id),
-                "title": agg_title,
-                "row_ids": [c.id for c in body_children],
-            }]
-
-        row_by_id = {c.id: c for c in body_children}
-        pending_tasks: List[Tuple[str, str, str, List[PageNode]]] = []
-        for pm in pages_meta:
-            p_node_id = str(pm["node_id"])
-            p_conf_id = str(pm["confluence_id"])
-            p_title = str(pm.get("title") or f"{db_node.title} - 詳細ページ一覧")
-            if self.checkpoint and self.checkpoint.is_pass2_done(p_node_id):
-                if self.dashboard:
-                    self.dashboard.record_pass2_skip(p_title)
+        for db_node in db_nodes:
+            with self._lock:
+                db_info = self.migration_map.get(db_node.id)
+            if not db_info:
                 continue
-            r_ids = pm.get("row_ids") or []
-            chunk_rows = [row_by_id[rid] for rid in r_ids if rid in row_by_id] if r_ids else body_children
-            if chunk_rows:
-                pending_tasks.append((p_node_id, p_conf_id, p_title, chunk_rows))
 
-        if not pending_tasks:
+            db_conf_id = str(db_info["confluence_id"])
+            db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{db_conf_id}"
+            body_children = [
+                c for c in (db_node.children or [])
+                if not self.is_empty_database_row(c) and (
+                    database_row_has_substantive_body(c) or bool(getattr(c, "_aggregated_subpages", None))
+                )
+            ]
+            if not body_children:
+                continue
+
+            pages_meta = (
+                getattr(db_node, "_aggregated_detail_pages", None)
+                or db_info.get("aggregated_detail_pages")
+            )
+            if not pages_meta:
+                agg_id = db_info.get("aggregated_detail_page_id") or getattr(db_node, "_aggregated_detail_page_id", None)
+                if not agg_id:
+                    continue
+                agg_title = db_info.get("aggregated_detail_page_title") or getattr(
+                    db_node, "_aggregated_detail_page_title", f"{db_node.title} - 詳細ページ一覧"
+                )
+                pages_meta = [{
+                    "node_id": f"{db_node.id}__details",
+                    "confluence_id": str(agg_id),
+                    "title": agg_title,
+                    "row_ids": [c.id for c in body_children],
+                }]
+
+            row_by_id = {c.id: c for c in body_children}
+            db_pending: List[Tuple[PageNode, str, str, str, str, str, List[PageNode]]] = []
+            for pm in pages_meta:
+                p_node_id = str(pm["node_id"])
+                p_conf_id = str(pm["confluence_id"])
+                p_title = str(pm.get("title") or f"{db_node.title} - 詳細ページ一覧")
+                if self.checkpoint and self.checkpoint.is_pass2_done(p_node_id):
+                    if self.dashboard:
+                        self.dashboard.record_pass2_skip(p_title)
+                    continue
+                r_ids = pm.get("row_ids") or []
+                chunk_rows = [row_by_id[rid] for rid in r_ids if rid in row_by_id] if r_ids else body_children
+                if chunk_rows:
+                    db_pending.append((db_node, db_conf_id, db_web_url, p_node_id, p_conf_id, p_title, chunk_rows))
+
+            if not db_pending:
+                continue
+
+            distinct_db_ids.add(db_conf_id)
+            all_tasks.extend(db_pending)
+            if any(not getattr(c, "entry_id", None) for c in body_children):
+                dbs_needing_entry_lookup.append((db_node, db_conf_id, body_children))
+
+        if not all_tasks:
             return
 
-        # entry_id が未解決の行があれば Pass 2 時点で再取得を試みる
-        if any(not getattr(c, "entry_id", None) for c in body_children):
+        # entry_id が未解決のDBがあれば Pass 2 時点で再取得を試みる（DB単位で並行取得）
+        def _resolve_db_entries(item: Tuple[PageNode, str, List[PageNode]]) -> None:
+            if self.cancel_manager:
+                self.cancel_manager.check_cancelled()
+            d_node, d_conf_id, b_children = item
             try:
-                entries = self.client.get_database_entries(db_conf_id, expected_count=len(db_node.children or []), timeout_sec=10)
+                entries = self.client.get_database_entries(
+                    d_conf_id,
+                    expected_count=len(d_node.children or []),
+                    timeout_sec=10,
+                )
                 text_to_entry = self._build_text_key_to_entry_map(entries)
-                for c in body_children:
+                for c in b_children:
                     if not getattr(c, "entry_id", None):
                         eid = text_to_entry.get((c.title or "").strip())
                         if eid:
                             c.entry_id = eid
             except Exception as e:
-                logger.debug(f"Pass 2 entryId lookup skipped for aggregated DB [{db_node.title}]: {e}")
+                logger.debug(f"Pass 2 entryId lookup skipped for aggregated DB [{d_node.title}]: {e}")
 
-        # converter の共有状態をスレッド競合させないため、HTML生成は直列で事前構築する
-        rendered_tasks: List[Tuple[str, str, str, str]] = []
-        for p_node_id, p_conf_id, p_title, chunk_rows in pending_tasks:
-            row_entries = [(c, getattr(c, "entry_id", None)) for c in chunk_rows]
-            agg_body = self.converter.generate_aggregated_database_details_html(db_node, db_web_url, row_entries)
-            rendered_tasks.append((p_node_id, p_conf_id, p_title, agg_body))
+        if len(dbs_needing_entry_lookup) > 1 and self.page_workers > 1:
+            lookup_workers = min(self.page_workers, len(dbs_needing_entry_lookup))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=lookup_workers) as executor:
+                futs = [executor.submit(_resolve_db_entries, item) for item in dbs_needing_entry_lookup]
+                for fut in concurrent.futures.as_completed(futs):
+                    if self.cancel_manager:
+                        self.cancel_manager.check_cancelled()
+                    fut.result()
+        else:
+            for item in dbs_needing_entry_lookup:
+                _resolve_db_entries(item)
 
-        def _update_one(task: Tuple[str, str, str, str]) -> None:
-            p_node_id, p_conf_id, p_title, agg_body = task
+        # レコード数・添付件数の多い集約詳細ページから先行させる
+        all_tasks.sort(
+            key=lambda t: (
+                -sum(_count_row_attachments(c) for c in t[6]),
+                -len(t[6]),
+            )
+        )
+
+        conv_lock = getattr(self, "_converter_lock", None)
+
+        def _update_one(task: Tuple[PageNode, str, str, str, str, str, List[PageNode]]) -> None:
+            db_node, db_conf_id, db_web_url, p_node_id, p_conf_id, p_title, chunk_rows = task
+            if self.cancel_manager:
+                self.cancel_manager.check_cancelled()
             try:
                 if self.dashboard:
                     self.dashboard.set_worker_busy(p_title, node_type="page")
+                row_entries = [(c, getattr(c, "entry_id", None)) for c in chunk_rows]
+                # converter の共有状態（current_node_id 等）をスレッド競合させないためロック下でXHTML生成する
+                with (conv_lock if conv_lock is not None else contextlib.nullcontext()):
+                    agg_body = self.converter.generate_aggregated_database_details_html(db_node, db_web_url, row_entries)
+
                 latest = self.client.get_page_by_id(p_conf_id, expand="version")
                 if latest:
                     current_ver = latest.get("version", {}).get("number", 1)
@@ -5093,15 +5451,26 @@ class ConfluenceImporter:
                 if self.dashboard:
                     self.dashboard.set_worker_idle()
 
-        workers = min(self.page_workers, len(rendered_tasks))
+        workers = min(self.page_workers, len(all_tasks))
         if workers > 1:
-            logger.info(f"Pass 2: Concurrently updating {len(rendered_tasks)} aggregated detail page(s) for [{db_node.title}] with {workers} workers...")
+            logger.info(
+                f"Pass 2: Concurrently updating {len(all_tasks)} aggregated detail page(s) "
+                f"across {len(distinct_db_ids)} DB(s) with {workers} workers..."
+            )
+            if self.dashboard:
+                self.dashboard.set_main_task(
+                    f"Pass 2: 集約詳細ページ並行更新中 ({len(all_tasks)} ページ / {len(distinct_db_ids)} DB)"
+                )
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                futures = [executor.submit(_update_one, t) for t in rendered_tasks]
+                futures = [executor.submit(_update_one, t) for t in all_tasks]
                 for future in concurrent.futures.as_completed(futures):
                     future.result()
         else:
-            for t in rendered_tasks:
+            if self.dashboard:
+                self.dashboard.set_main_task(
+                    f"Pass 2: 集約詳細ページ更新中 ({len(all_tasks)} ページ / {len(distinct_db_ids)} DB)"
+                )
+            for t in all_tasks:
                 _update_one(t)
 
     def _populate_consolidated_aliases(self, root_node: PageNode) -> None:
@@ -5251,8 +5620,8 @@ class ConfluenceImporter:
             for n in all_nodes:
                 self._resolve_and_update_single_node(n)
 
-        for db_n in aggregated_dbs:
-            self._update_aggregated_detail_page_pass2(db_n)
+        if aggregated_dbs:
+            self._update_aggregated_detail_pages_pass2(aggregated_dbs)
 
         self._update_row_subpage_agg_pages_pass2()
 
@@ -5664,13 +6033,40 @@ class ConfluenceImporter:
                 base_title = f"{db_node.title} - 詳細ページ一覧 ({idx_1based}/{num_chunks})"
 
             cached_agg = self.checkpoint.get_node_info(agg_node_id) if self.checkpoint else None
-            if self.checkpoint and self.checkpoint.is_pass1_done(agg_node_id) and cached_agg and cached_agg.get("confluence_id"):
+            already_pass1_done = bool(
+                self.checkpoint
+                and self.checkpoint.is_pass1_done(agg_node_id)
+                and cached_agg
+                and cached_agg.get("confluence_id")
+            )
+            already_shell_created = bool(
+                (not already_pass1_done)
+                and self.checkpoint
+                and self.checkpoint.is_shell_created(agg_node_id)
+                and cached_agg
+                and cached_agg.get("confluence_id")
+            )
+            if already_pass1_done:
                 agg_page_id = str(cached_agg["confluence_id"])
                 agg_page_title = cached_agg.get("title") or base_title
                 agg_page_url = cached_agg.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{agg_page_id}"
                 with self._lock:
                     self._reserved_titles.add(agg_page_title)
                     self._node_to_title[agg_node_id] = agg_page_title
+                if self.dashboard:
+                    self.dashboard.record_pass1_skip(agg_page_title)
+            elif already_shell_created:
+                agg_page_id = str(cached_agg["confluence_id"])
+                agg_page_title = cached_agg.get("title") or base_title
+                agg_page_url = cached_agg.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{agg_page_id}"
+                norm_agg_nid = normalize_notion_id(agg_node_id) or agg_node_id
+                with self._lock:
+                    self._reserved_titles.add(agg_page_title)
+                    self._node_to_title[agg_node_id] = agg_page_title
+                    self._shell_created_claims[norm_agg_nid] = agg_page_id
+                logger.info(
+                    f"Resuming aggregated detail page from shell_created checkpoint: [{agg_page_title}] (ID: {agg_page_id})"
+                )
             elif is_resume:
                 if not (cached_agg and cached_agg.get("confluence_id")):
                     return None
@@ -5723,20 +6119,21 @@ class ConfluenceImporter:
                         self.client.mark_page_attachments_empty(agg_page_id)
                     agg_webui = agg_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{agg_page_id}")
                 agg_page_url = f"{self._web_base_url()}{agg_webui}"
+                norm_agg_nid = normalize_notion_id(agg_node_id) or agg_node_id
+                with self._lock:
+                    self._shell_created_claims[norm_agg_nid] = agg_page_id
                 if self.checkpoint:
-                    self.checkpoint.record_pass1(
+                    self.checkpoint.record_shell_created(
                         node_id=agg_node_id,
                         confluence_id=agg_page_id,
                         title=agg_page_title,
                         url=agg_page_url,
                         node_type="page",
                     )
-                if self.dashboard:
-                    self.dashboard.record_pass1_done(agg_page_title, node_type="page")
 
             def _hydrate_agg_chunk() -> None:
                 pass2_already_done = bool(self.checkpoint and self.checkpoint.is_pass2_done(agg_node_id))
-                if not pass2_already_done:
+                if not already_pass1_done and not pass2_already_done:
                     self._process_aggregated_attachments(chunk, agg_page_id, page_title=agg_page_title)
 
                 for child in chunk:
@@ -5753,8 +6150,24 @@ class ConfluenceImporter:
                             is_resume=is_resume,
                         )
 
+                if not already_pass1_done:
+                    if self.checkpoint:
+                        self.checkpoint.record_pass1(
+                            node_id=agg_node_id,
+                            confluence_id=agg_page_id,
+                            title=agg_page_title,
+                            url=agg_page_url,
+                            node_type="page",
+                        )
+                    if self.dashboard:
+                        self.dashboard.record_pass1_done(agg_page_title, node_type="page")
+
+            has_agg_subpages = any(getattr(c, "_aggregated_subpages", None) for c in chunk)
+            needs_hydrate = (not already_pass1_done) or has_agg_subpages
+
             if sched is None:
-                _hydrate_agg_chunk()
+                if needs_hydrate:
+                    _hydrate_agg_chunk()
 
             return {
                 "node_id": agg_node_id,
@@ -5763,7 +6176,8 @@ class ConfluenceImporter:
                 "url": agg_page_url,
                 "row_ids": [c.id for c in chunk],
                 "_rows": chunk,
-                **({"_hydrate_fn": _hydrate_agg_chunk} if sched is not None else {}),
+                "_already_pass1_done": already_pass1_done,
+                **({"_hydrate_fn": _hydrate_agg_chunk} if (sched is not None and needs_hydrate) else {}),
             }
 
         results_by_idx: Dict[int, Dict[str, Any]] = {}
@@ -5802,13 +6216,15 @@ class ConfluenceImporter:
         db_node._aggregated_detail_page_title = first_page["title"]
         db_node._aggregated_detail_page_url = first_page["url"]
 
-        deferred_hydrates: List[Tuple[str, Any, int]] = []
+        deferred_hydrates: List[Tuple[str, Any, int, int]] = []
         with self._lock:
             for pm in ordered_pages:
                 chunk_rows = pm.pop("_rows", [])
+                already_p1 = bool(pm.pop("_already_pass1_done", False))
                 hydrate_fn = pm.pop("_hydrate_fn", None)
                 if hydrate_fn is not None:
-                    deferred_hydrates.append((pm["title"], hydrate_fn, max(1, len(chunk_rows))))
+                    chunk_att = 0 if already_p1 else sum(_count_row_attachments(c) for c in chunk_rows)
+                    deferred_hydrates.append((pm["title"], hydrate_fn, max(1, len(chunk_rows)), chunk_att))
                 public_pages_meta.append(pm)
                 self.migration_map[pm["node_id"]] = {
                     "confluence_id": pm["confluence_id"],
@@ -5831,8 +6247,9 @@ class ConfluenceImporter:
                     }
 
         db_node._aggregated_detail_pages = public_pages_meta
+        deferred_hydrates.sort(key=lambda item: (-item[3], -item[2]))
         if sched is not None:
-            for agg_title, h_fn, h_weight in deferred_hydrates:
+            for agg_title, h_fn, h_weight, h_att in deferred_hydrates:
                 def _make_agg_task(fn=h_fn, title=agg_title):
                     def _task():
                         try:
@@ -5853,10 +6270,14 @@ class ConfluenceImporter:
                     weight=h_weight,
                     label=agg_title,
                     node_type="page",
+                    attachment_count=h_att,
+                    direct_attachment_count=h_att,
+                    peak_attachment_count=h_att,
+                    has_shell=True,
                 ):
                     break
         else:
-            for _, h_fn, _ in deferred_hydrates:
+            for _, h_fn, _, _ in deferred_hydrates:
                 h_fn()
         return public_pages_meta
 
@@ -6089,10 +6510,11 @@ class ConfluenceImporter:
         return sub_agg_id
 
     def _update_row_subpage_agg_pages_pass2(self) -> None:
-        """Pass 2: DBレコード単位の独立した子ページ集約ページを相互リンク解決済みHTMLで1回ずつ更新する。"""
+        """Pass 2: DBレコード単位の独立した子ページ集約ページを相互リンク解決済みHTMLで並行更新する。"""
         with self._lock:
             nodes_snapshot = list(self._row_subpage_agg_nodes)
         seen_row_ids: Set[str] = set()
+        pending_items: List[Tuple[str, str, str, PageNode]] = []
         for row_node in nodes_snapshot:
             if row_node.id in seen_row_ids:
                 continue
@@ -6106,13 +6528,27 @@ class ConfluenceImporter:
                 if self.dashboard:
                     self.dashboard.record_pass2_skip(sub_agg_title)
                 continue
+            pending_items.append((sub_agg_node_id, str(sub_agg_id), str(sub_agg_title), row_node))
+
+        if not pending_items:
+            return
+
+        conv_lock = getattr(self, "_converter_lock", None)
+
+        def _update_one_subagg(item: Tuple[str, str, str, PageNode]) -> None:
+            sub_agg_node_id, sub_agg_id, sub_agg_title, row_node = item
+            if self.cancel_manager:
+                self.cancel_manager.check_cancelled()
             try:
-                body_html = self.converter.generate_row_subpage_aggregation_html(
-                    row_node,
-                    parent_title=getattr(row_node, "_subpages_agg_parent_title", row_node.title),
-                    parent_url=getattr(row_node, "_subpages_agg_parent_url", None),
-                    parent_anchor=getattr(row_node, "_subpages_agg_parent_anchor", None),
-                )
+                if self.dashboard:
+                    self.dashboard.set_worker_busy(sub_agg_title, node_type="page")
+                with (conv_lock if conv_lock is not None else contextlib.nullcontext()):
+                    body_html = self.converter.generate_row_subpage_aggregation_html(
+                        row_node,
+                        parent_title=getattr(row_node, "_subpages_agg_parent_title", row_node.title),
+                        parent_url=getattr(row_node, "_subpages_agg_parent_url", None),
+                        parent_anchor=getattr(row_node, "_subpages_agg_parent_anchor", None),
+                    )
                 latest = self.client.get_page_by_id(sub_agg_id, expand="version")
                 if latest:
                     cur_ver = latest.get("version", {}).get("number", 1)
@@ -6127,6 +6563,12 @@ class ConfluenceImporter:
                         self.checkpoint.record_pass2(sub_agg_node_id)
                     if self.dashboard:
                         self.dashboard.record_pass2_done(sub_agg_title)
+            except CheckpointWriteError as ce:
+                if self.cancel_manager:
+                    self.cancel_manager.trigger_error_halt(
+                        f"Checkpoint write error during Pass 2 row subpage agg [{sub_agg_title}]: {ce}"
+                    )
+                raise
             except Exception as e:
                 logger.error(f"Pass 2 update error for row subpage aggregation [{sub_agg_title}] ({sub_agg_id}): {e}")
                 with self._lock:
@@ -6135,6 +6577,28 @@ class ConfluenceImporter:
                         "page_id": str(sub_agg_id),
                         "error": str(e),
                     })
+                if self.telemetry:
+                    self.telemetry.record_error(e, context=f"Pass 2 row subpage agg [{sub_agg_title}] ({sub_agg_id})")
+                if self.dashboard:
+                    self.dashboard.record_error(f"Pass 2 update error: {sub_agg_title}")
+            finally:
+                if self.dashboard:
+                    self.dashboard.set_worker_idle()
+
+        workers = min(self.page_workers, len(pending_items))
+        if workers > 1:
+            logger.info(f"Pass 2: Concurrently updating {len(pending_items)} row subpage aggregation page(s) with {workers} workers...")
+            if self.dashboard:
+                self.dashboard.set_main_task(f"Pass 2: レコード子ページ集約並行更新中 ({len(pending_items)} 件)")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                futs = [executor.submit(_update_one_subagg, item) for item in pending_items]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+        else:
+            if self.dashboard:
+                self.dashboard.set_main_task(f"Pass 2: レコード子ページ集約更新中 ({len(pending_items)} 件)")
+            for item in pending_items:
+                _update_one_subagg(item)
 
     def _get_attachment_error_reason(self, page_id: str, filename: str, default_reason: str = "upload failed") -> str:
         err_map = getattr(self.client, "_last_attachment_error", None)
@@ -6716,11 +7180,14 @@ class ConfluenceImporter:
 
             # Confluenceサーバー上に実在するか確認 (verify_resume_remote=False 時はチェックポイントを信頼してAPI確認を省略)
             if self.verify_resume_remote:
-                remote_item = (
-                    self.client.get_database_by_id(confluence_page_id)
-                    if node.node_type == "database"
-                    else self.client.get_page_by_id(confluence_page_id)
-                )
+                if node.id in self._verified_resume_remote:
+                    remote_item = {"id": confluence_page_id} if self._verified_resume_remote[node.id] else None
+                else:
+                    remote_item = (
+                        self.client.get_database_by_id(confluence_page_id)
+                        if node.node_type == "database"
+                        else self.client.get_page_by_id(confluence_page_id)
+                    )
             else:
                 remote_item = {"id": confluence_page_id}
             if not remote_item:
@@ -7133,10 +7600,14 @@ class ConfluenceImporter:
                             f"Concurrently hydrating {len(shell_items)} individual DB row detail page(s) "
                             f"for [{node.title}] with {row_workers} worker(s)..."
                         )
+                        ordered_shell_items = sorted(
+                            shell_items,
+                            key=lambda it: self._attachment_sort_key(it[0], has_shell=True),
+                        )
                         with concurrent.futures.ThreadPoolExecutor(max_workers=row_workers) as executor:
                             futs = [
                                 executor.submit(_hydrate_child_task, c, cid, curl, ctitle, rem_children)
-                                for c, cid, curl, ctitle, rem_children in shell_items
+                                for c, cid, curl, ctitle, rem_children in ordered_shell_items
                             ]
                             for fut in concurrent.futures.as_completed(futs):
                                 fut.result()
@@ -7158,7 +7629,11 @@ class ConfluenceImporter:
                 sched = self._pass1_scheduler
                 if not sched or not shells:
                     return
-                for c_row, cid, curl, ctitle, rem_children in shells:
+                ordered_shells = sorted(
+                    shells,
+                    key=lambda item: self._attachment_sort_key(item[0], has_shell=True),
+                )
+                for c_row, cid, curl, ctitle, rem_children in ordered_shells:
                     c_row.parent_db_title = node.title
                     if db_web_url_val:
                         c_row.parent_db_url = db_web_url_val
@@ -7194,13 +7669,17 @@ class ConfluenceImporter:
                                 raise
                         return _task
 
-                    w = self._subtree_weights.get(id(c_row), 1)
+                    sub_att, dir_att, peak_att, w = self._get_node_attachment_metrics(c_row)
                     if not sched.submit(
                         _make_row_task(),
                         depth=depth + 1,
                         weight=w,
                         label=c_row.title,
                         node_type="db_row",
+                        attachment_count=sub_att,
+                        direct_attachment_count=dir_att,
+                        peak_attachment_count=peak_att,
+                        has_shell=True,
                     ):
                         break
 
@@ -7942,13 +8421,26 @@ class ConfluenceImporter:
                     self.cancel_manager.trigger_error_halt(err_msg)
                 raise
 
+        def _has_node_shell(c: PageNode) -> bool:
+            if id(c) in preshelled_by_obj_id:
+                return True
+            return bool(self.checkpoint and self.checkpoint.is_shell_created(c.id) is True)
+
+        def _prioritize_children(items: List[PageNode]) -> List[PageNode]:
+            if not any(self._get_node_attachment_metrics(c)[2] > 0 for c in items):
+                return items
+            return sorted(
+                items,
+                key=lambda c: self._attachment_sort_key(c, has_shell=_has_node_shell(c)),
+            )
+
         if scheduler is not None and allow_sub_parallel:
             tracker = (
                 _SiblingReorderTracker(len(children), lambda: self._reorder_sibling_pages(parent_node, children))
                 if len(children) > 1
                 else None
             )
-            for c in children:
+            for c in _prioritize_children(children):
                 def _make_task(cn: PageNode):
                     def _task():
                         ok = False
@@ -7960,13 +8452,17 @@ class ConfluenceImporter:
                                 tracker.mark_one_done(ok=ok)
                     return _task
 
-                weight = self._subtree_weights.get(id(c), 1)
+                sub_att, dir_att, peak_att, weight = self._get_node_attachment_metrics(c)
                 if not scheduler.submit(
                     _make_task(c),
                     depth=depth,
                     weight=weight,
                     label=c.title,
                     node_type=c.node_type,
+                    attachment_count=sub_att,
+                    direct_attachment_count=dir_att,
+                    peak_attachment_count=peak_att,
+                    has_shell=_has_node_shell(c),
                 ):
                     break
             return
@@ -8003,8 +8499,9 @@ class ConfluenceImporter:
                     self.dashboard.set_worker_busy(f"子完了待ち: {parent_node.title}", node_type="wait")
             remaining_slots = granted_slots
             try:
+                exec_children = _prioritize_children(children)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=granted_slots) as executor:
-                    future_to_child = {executor.submit(_child_task, c, True): c for c in children}
+                    future_to_child = {executor.submit(_child_task, c, True): c for c in exec_children}
                     for future in concurrent.futures.as_completed(future_to_child):
                         c = future_to_child[future]
                         if remaining_slots > 0:
@@ -8028,13 +8525,35 @@ class ConfluenceImporter:
                 if self.dashboard and threading.current_thread() is not threading.main_thread():
                     self.dashboard.set_worker_busy(parent_node.title, node_type=parent_node.node_type)
         else:
-            # 深さ優先（DFS）逐次実行
+            # 深さ優先（DFS）逐次実行（添付ファイルが多いブランチがある場合は先行）
             sub_par = allow_sub_parallel
-            for child in children:
+            for child in _prioritize_children(children):
                 _child_task(child, sub_par)
 
         # 並行作成完了後、Notion元の定義順序に合わせてConfluence左ペインの並び順を整列
         self._reorder_sibling_pages(parent_node, children)
+
+    def _get_node_attachment_metrics(self, node: PageNode) -> Tuple[int, int, int, int]:
+        """ノードの (subtree_att, direct_att, peak_att, subtree_weight) を返す。"""
+        nid = id(node)
+        agg_subs = getattr(node, "_aggregated_subpages", None)
+        if agg_subs:
+            dir_att = _count_row_attachments(node)
+        else:
+            dir_att = getattr(self, "_direct_attachments", {}).get(
+                nid,
+                _count_blocks_attachments(getattr(node, "blocks", None)),
+            )
+        sub_att = max(dir_att, getattr(self, "_subtree_attachments", {}).get(nid, 0))
+        peak_att = max(dir_att, getattr(self, "_peak_attachments", {}).get(nid, 0))
+        weight = getattr(self, "_subtree_weights", {}).get(nid, 1)
+        return sub_att, dir_att, peak_att, weight
+
+    def _attachment_sort_key(self, node: PageNode, has_shell: bool = False) -> Tuple[int, int, int, int, int]:
+        """同一親配下またはキュー投入時の添付ファイル優先ソートキーを返す。"""
+        sub_att, dir_att, peak_att, weight = self._get_node_attachment_metrics(node)
+        shelled_with_att = 1 if (has_shell and dir_att > 0) else 0
+        return (-peak_att, -shelled_with_att, -dir_att, -sub_att, -weight)
 
     def _get_parent_lock(self, parent_id: Optional[str]) -> threading.Lock:
         """同一親コンテナに対する並行作成による Confluence 409 Conflict を防ぐための親単位ロックを取得する。"""

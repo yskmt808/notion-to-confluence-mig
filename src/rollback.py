@@ -374,7 +374,9 @@ def _rollback_subtree_impl(
                 cp_space = str(cp_data.get("space_key") or space_key or "")
                 cp_added = 0
                 for nid, item in cp_data["nodes"].items():
-                    if not isinstance(item, dict) or not (item.get("pass1_done") and item.get("confluence_id")):
+                    if not isinstance(item, dict) or not item.get("confluence_id"):
+                        continue
+                    if not (item.get("pass1_done") or item.get("shell_created")):
                         continue
                     norm_nid = normalize_notion_id(nid) or nid
                     if norm_nid not in lookup_nodes and nid not in lookup_nodes:
@@ -389,7 +391,7 @@ def _rollback_subtree_impl(
                         }
                         cp_added += 1
                 if cp_added:
-                    logger.info(f"[Rollback] Loaded {cp_added} Pass 1 node(s) from checkpoint [{checkpoint_path}]")
+                    logger.info(f"[Rollback] Loaded {cp_added} Pass 1 / shell_created node(s) from checkpoint [{checkpoint_path}]")
         except Exception as e:
             logger.warning(f"[Rollback] Failed to read checkpoint [{checkpoint_path}]: {e}")
 
@@ -479,6 +481,11 @@ def _rollback_subtree_impl(
                 cp_data["nodes"] = cleaned_cp_nodes
                 if isinstance(cp_data.get("stats"), dict):
                     cp_data["stats"]["total_recorded_nodes"] = len(cleaned_cp_nodes)
+                    cp_data["stats"]["shell_created"] = sum(
+                        1
+                        for n in cleaned_cp_nodes.values()
+                        if isinstance(n, dict) and n.get("shell_created") and not n.get("pass1_done")
+                    )
                     cp_data["stats"]["pass1_completed"] = sum(1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass1_done"))
                     cp_data["stats"]["pass2_completed"] = sum(1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass2_done"))
                 cp_dir = os.path.dirname(os.path.abspath(checkpoint_path)) or "."
