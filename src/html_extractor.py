@@ -77,10 +77,22 @@ def extract_uuids(text: str) -> List[str]:
 
 
 def normalize_id(raw_id: str) -> str:
-    """32桁の16進数文字列をハイフン付きUUID形式に正規化する。"""
+    """32桁の16進数文字列をハイフン付きUUID形式に正規化する。
+    CSV由来の合成レコードID (<db_uuid>_row_<idx>) はDB本体のUUIDと衝突しないよう接尾辞を保持する。
+    """
     if not raw_id:
         return ""
     unquoted = urllib.parse.unquote(str(raw_id)).strip()
+    m_syn = re.match(
+        r"^([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})(_row_\d+)$",
+        unquoted,
+    )
+    if m_syn:
+        cleaned_syn = m_syn.group(1).replace("-", "").lower()
+        return (
+            f"{cleaned_syn[:8]}-{cleaned_syn[8:12]}-{cleaned_syn[12:16]}-"
+            f"{cleaned_syn[16:20]}-{cleaned_syn[20:]}{m_syn.group(2)}"
+        )
     matches = UUID_PATTERN.findall(unquoted)
     if matches:
         cleaned = matches[-1].replace("-", "").lower()
@@ -4128,10 +4140,22 @@ class MultiZipExtractor:
         return combined_root
 
     @staticmethod
-    def _merge_page_nodes(primary: PageNode, extra: PageNode) -> None:
+    def _merge_page_nodes(
+        primary: PageNode,
+        extra: PageNode,
+        redirect_map: Optional[Dict[int, Tuple[PageNode, PageNode]]] = None,
+        mutated_primaries: Optional[Set[int]] = None,
+    ) -> None:
         """同一Notion IDを持つ2つのPageNode（分割ZIP間で重複した親ノード等）の子孫・本文を統合する。"""
         if primary is extra:
             return
+        if redirect_map is not None:
+            # extra をタプル内に保持することでパス中の GC による id() 再利用を防止する
+            redirect_map[id(extra)] = (extra, primary)
+        if mutated_primaries is not None:
+            mutated_primaries.add(id(primary))
+        if primary.node_type == "page" and extra.node_type == "database":
+            primary.node_type = "database"
         if not primary.blocks and extra.blocks:
             primary.blocks = extra.blocks
         if not primary.properties and extra.properties:
@@ -4143,20 +4167,38 @@ class MultiZipExtractor:
             primary.icon = extra.icon
         if not primary.cover and extra.cover:
             primary.cover = extra.cover
+        if not getattr(primary, "_cover_filename", None) and getattr(extra, "_cover_filename", None):
+            primary._cover_filename = extra._cover_filename
         if not getattr(primary, "comments", None) and getattr(extra, "comments", None):
             primary.comments = list(extra.comments)
+        if not getattr(primary, "created_time", None) and getattr(extra, "created_time", None):
+            primary.created_time = extra.created_time
         if not getattr(primary, "created_by", None) and getattr(extra, "created_by", None):
             primary.created_by = extra.created_by
+        if not getattr(primary, "last_edited_time", None) and getattr(extra, "last_edited_time", None):
+            primary.last_edited_time = extra.last_edited_time
         if not getattr(primary, "last_edited_by", None) and getattr(extra, "last_edited_by", None):
             primary.last_edited_by = extra.last_edited_by
         if not getattr(primary, "external_synced_blocks", None) and getattr(extra, "external_synced_blocks", None):
             primary.external_synced_blocks = list(extra.external_synced_blocks)
-        if not getattr(primary, "_child_dir_ref_ids", None) and getattr(extra, "_child_dir_ref_ids", None):
-            setattr(primary, "_child_dir_ref_ids", set(getattr(extra, "_child_dir_ref_ids")))
+        extra_refs = getattr(extra, "_child_dir_ref_ids", None)
+        if extra_refs:
+            primary_refs = getattr(primary, "_child_dir_ref_ids", None)
+            if primary_refs is None:
+                setattr(primary, "_child_dir_ref_ids", set(extra_refs))
+            else:
+                primary_refs.update(extra_refs)
         if not getattr(primary, "_source_html_path", None) and getattr(extra, "_source_html_path", None):
             setattr(primary, "_source_html_path", getattr(extra, "_source_html_path"))
-        if not getattr(primary, "_child_dir_candidates", None) and getattr(extra, "_child_dir_candidates", None):
-            setattr(primary, "_child_dir_candidates", list(getattr(extra, "_child_dir_candidates")))
+        extra_cands = getattr(extra, "_child_dir_candidates", None)
+        if extra_cands:
+            primary_cands = list(getattr(primary, "_child_dir_candidates", None) or [])
+            seen_cands = set(primary_cands)
+            for cand in extra_cands:
+                if cand not in seen_cands:
+                    primary_cands.append(cand)
+                    seen_cands.add(cand)
+            setattr(primary, "_child_dir_candidates", primary_cands)
 
         existing_by_id: Dict[str, PageNode] = {}
         for ch in primary.children:
@@ -4167,7 +4209,12 @@ class MultiZipExtractor:
         for ch in extra.children:
             nid = normalize_id(ch.id)
             if nid and nid in existing_by_id:
-                MultiZipExtractor._merge_page_nodes(existing_by_id[nid], ch)
+                MultiZipExtractor._merge_page_nodes(
+                    existing_by_id[nid],
+                    ch,
+                    redirect_map=redirect_map,
+                    mutated_primaries=mutated_primaries,
+                )
             else:
                 primary.children.append(ch)
                 if nid:
@@ -4181,12 +4228,41 @@ class MultiZipExtractor:
 
         def _is_descendant(ancestor: PageNode, target: PageNode) -> bool:
             t_id = normalize_id(target.id)
-            for c in ancestor.children:
+            stack = list(ancestor.children)
+            while stack:
+                c = stack.pop()
                 if c is target or (t_id and normalize_id(c.id) == t_id):
                     return True
-                if _is_descendant(c, target):
-                    return True
+                if c.children:
+                    stack.extend(c.children)
             return False
+
+        def _resolve_live(
+            node: Optional[PageNode],
+            redirect_map: Dict[int, Tuple[PageNode, PageNode]],
+        ) -> Optional[PageNode]:
+            if node is None:
+                return None
+            cur = node
+            seen_obj_ids: Set[int] = set()
+            while id(cur) in redirect_map and id(cur) not in seen_obj_ids:
+                seen_obj_ids.add(id(cur))
+                cur = redirect_map[id(cur)][1]
+            return cur
+
+        def _count_tree_ids(nodes_list: List[PageNode]) -> int:
+            seen: Set[str] = set()
+            stack = list(nodes_list)
+            while stack:
+                x = stack.pop()
+                nid_x = normalize_id(x.id)
+                if nid_x:
+                    seen.add(nid_x)
+                if x.children:
+                    stack.extend(x.children)
+            return len(seen)
+
+        logger.warning(f"[MultiZip-Step0] roots={len(roots)}, total_ids={_count_tree_ids(roots)}")
 
         # 1. 各ZIPツリー内の全ノード（特に非ルートの下位ノード）を収集し、同一IDのルートを統合する
         # 外部リンク由来の _zip_deeper_csv_root 側へ実ルートが吸い込まれて削除されないよう、通常ルートを先に処理・索引化する
@@ -4206,23 +4282,26 @@ class MultiZipExtractor:
 
         deduped_roots: List[PageNode] = []
         root_by_id: Dict[str, PageNode] = {}
+        step1_redirect: Dict[int, Tuple[PageNode, PageNode]] = {}
         for r in ordered_roots:
             nid = normalize_id(r.id)
             if nid and nid in nested_by_id:
-                target = nested_by_id[nid]
-                if not _is_descendant(r, target):
-                    MultiZipExtractor._merge_page_nodes(target, r)
+                target = _resolve_live(nested_by_id[nid], step1_redirect)
+                if target is not None and target is not r and not _is_descendant(r, target):
+                    MultiZipExtractor._merge_page_nodes(target, r, redirect_map=step1_redirect)
                     logger.info(f"[MultiZip] Merged split root [{r.title}] ({r.id}) into existing parent tree node.")
                     continue
             if nid and nid in root_by_id:
-                MultiZipExtractor._merge_page_nodes(root_by_id[nid], r)
-                logger.info(f"[MultiZip] Merged duplicate root [{r.title}] ({r.id}) across ZIPs.")
-                continue
+                target_r = _resolve_live(root_by_id[nid], step1_redirect)
+                if target_r is not None and target_r is not r and not _is_descendant(r, target_r):
+                    MultiZipExtractor._merge_page_nodes(target_r, r, redirect_map=step1_redirect)
+                    logger.info(f"[MultiZip] Merged duplicate root [{r.title}] ({r.id}) across ZIPs.")
+                    continue
             deduped_roots.append(r)
             if nid:
                 root_by_id[nid] = r
 
-        logger.warning(f"[MultiZip-Step1] deduped_roots={len(deduped_roots)}")
+        logger.warning(f"[MultiZip-Step1] deduped_roots={len(deduped_roots)}, total_ids={_count_tree_ids(deduped_roots)}")
         if len(deduped_roots) <= 1:
             return deduped_roots
 
@@ -4239,6 +4318,7 @@ class MultiZipExtractor:
             suffix_candidates: Dict[str, List[PageNode]] = {}
             child_ref_to_parent: Dict[str, PageNode] = {}
             short_uid_to_parents: Dict[str, List[PageNode]] = {}
+            step2_redirect: Dict[int, Tuple[PageNode, PageNode]] = {}
 
             def _index_parents(n: PageNode, in_deeper_csv: bool = False) -> None:
                 n_raw_uid = re.sub(r"[^0-9a-fA-F]", "", str(n.id or "")).lower()
@@ -4299,20 +4379,30 @@ class MultiZipExtractor:
                 parent_dir = unicodedata.normalize("NFC", os.path.dirname(src_path.replace("\\", "/")).rstrip("/"))
                 target_parent: Optional[PageNode] = None
                 if parent_dir:
-                    target_parent = dir_to_parent.get(parent_dir)
+                    target_parent = _resolve_live(dir_to_parent.get(parent_dir), step2_redirect)
                     if target_parent is None and "/" in parent_dir:
                         suf = parent_dir.split("/", 1)[1]
-                        cands = suffix_candidates.get(suf) or []
-                        if len(cands) == 1:
-                            target_parent = cands[0]
+                        raw_cands = suffix_candidates.get(suf) or []
+                        live_cands: List[PageNode] = []
+                        seen_live_ids: Set[int] = set()
+                        for cand in raw_cands:
+                            lc = _resolve_live(cand, step2_redirect)
+                            if lc is not None and id(lc) not in seen_live_ids:
+                                seen_live_ids.add(id(lc))
+                                live_cands.append(lc)
+                        if len(live_cands) == 1:
+                            target_parent = live_cands[0]
                 if target_parent is None and parent_dir:
                     m_short = re.search(r"\s+([0-9a-fA-F]{4})-([0-9a-fA-F]{4})$", os.path.basename(parent_dir))
                     if m_short:
                         short_key = f"{m_short.group(1).lower()}-{m_short.group(2).lower()}"
-                        u_cands = [
-                            p for p in short_uid_to_parents.get(short_key, ())
-                            if p is not r and not _is_descendant(r, p)
-                        ]
+                        u_cands: List[PageNode] = []
+                        seen_u_ids: Set[int] = set()
+                        for p in short_uid_to_parents.get(short_key, ()):
+                            lp = _resolve_live(p, step2_redirect)
+                            if lp is not None and id(lp) not in seen_u_ids and lp is not r and not _is_descendant(r, lp):
+                                seen_u_ids.add(id(lp))
+                                u_cands.append(lp)
                         if len(u_cands) == 1:
                             target_parent = u_cands[0]
                         elif len(u_cands) > 1:
@@ -4325,7 +4415,10 @@ class MultiZipExtractor:
                 if target_parent is None:
                     r_nid = normalize_id(r.id)
                     if r_nid:
-                        target_parent = child_ref_to_parent.get(r_nid)
+                        target_parent = _resolve_live(child_ref_to_parent.get(r_nid), step2_redirect)
+
+                if target_parent is not None:
+                    target_parent = _resolve_live(target_parent, step2_redirect)
 
                 if target_parent is not None and target_parent is not r and not _is_descendant(r, target_parent):
                     r_nid = normalize_id(r.id)
@@ -4343,7 +4436,17 @@ class MultiZipExtractor:
                             if r_nid:
                                 p_id_map[r_nid] = existing_child
                     if existing_child is not None:
-                        MultiZipExtractor._merge_page_nodes(existing_child, r)
+                        existing_child = _resolve_live(existing_child, step2_redirect)
+                        mutated_primaries: Set[int] = set()
+                        MultiZipExtractor._merge_page_nodes(
+                            existing_child,
+                            r,
+                            redirect_map=step2_redirect,
+                            mutated_primaries=mutated_primaries,
+                        )
+                        for mp_id in mutated_primaries:
+                            parent_child_by_id.pop(mp_id, None)
+                            db_unhydrated_by_title.pop(mp_id, None)
                     else:
                         if getattr(target_parent, "node_type", "") == "database" and r.node_type == "page":
                             r.node_type = "database_row"
@@ -4381,7 +4484,7 @@ class MultiZipExtractor:
                 _collect_surviving_dirs(r, is_top=True)
 
         logger.warning(
-            f"[MultiZip-Step2] deduped_roots={len(deduped_roots)}, surviving_root_prefixes={sorted(surviving_root_prefixes)[:10]}"
+            f"[MultiZip-Step2] deduped_roots={len(deduped_roots)}, total_ids={_count_tree_ids(deduped_roots)}"
         )
 
         def _find_surviving_ancestor(node_obj: PageNode, src_path: str) -> Optional[PageNode]:
@@ -4426,5 +4529,5 @@ class MultiZipExtractor:
             else:
                 # 外部リンクDBを除外する際も、配下に誤って接続された通常ルート配下ノードがあれば救済する
                 _rescue_target_descendants(r)
-        logger.warning(f"[MultiZip-Step3] final_roots={len(final_roots)}")
+        logger.warning(f"[MultiZip-Step3] final_roots={len(final_roots)}, total_ids={_count_tree_ids(final_roots)}")
         return final_roots

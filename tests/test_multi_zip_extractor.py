@@ -839,6 +839,100 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual(tree.title, "Root")
             self.assertEqual([c.id for c in tree.children], ["44444444-4444-4444-4444-444444444444"])
 
+    def test_step2_redirect_preserves_descendants_when_parent_merges_into_csv_row_stub(self):
+        """Step 2 同一パス内で DB レコードHTMLが既存 CSV スタブへ統合された後、その配下の子DB/子ページがゾンビノードへ吸い込まれず生存すること。"""
+        from src.html_extractor import normalize_id
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+            z3 = os.path.join(tmpdir, "part3.zip")
+
+            def _page(title: str, body: str = "") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>{body}</body></html>"
+                )
+
+            # Part 1: Root -> ParentDB (CSVのみ。RowAlphaは未補完の合成ID _row_0)
+            #         さらに別パスの孫DB (SubDB) が Part 1 に含まれる（deeper_csv=True で ordered_roots 後半に並ぶ）
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                zf.writestr("Root/ParentDB 22222222222222222222222222222222.csv", "Name\nRowAlpha\n")
+                zf.writestr(
+                    "Root/ParentDB/RowAlpha/SubDB 44444444444444444444444444444444.csv",
+                    "Name\nGrandChildTask\n",
+                )
+            # Part 2: RowAlpha の HTML 本体（Part 1 の ParentDB の _row_0 スタブと Step 2 で統合される）
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr(
+                    "Root/ParentDB/RowAlpha 33333333333333333333333333333333.html",
+                    _page("RowAlpha", "<p>Body of RowAlpha</p>"),
+                )
+            # Part 3: SubDB 配下のレコード HTML と RowAlpha 直下の子ページ HTML
+            with zipfile.ZipFile(z3, "w") as zf:
+                zf.writestr(
+                    "Root/ParentDB/RowAlpha/SubDB/GrandChildTask 55555555555555555555555555555555.html",
+                    _page("GrandChildTask", "<p>Deep task body</p>"),
+                )
+                zf.writestr(
+                    "Root/ParentDB/RowAlpha/SiblingNote 66666666666666666666666666666666.html",
+                    _page("SiblingNote", "<p>Note body</p>"),
+                )
+
+            tree = MultiZipExtractor([z1, z2, z3]).extract_tree()
+            self.assertEqual(tree.title, "Root")
+
+            collected_ids = {}
+            def _walk(n):
+                collected_ids[normalize_id(n.id)] = n
+                for c in n.children:
+                    _walk(c)
+            _walk(tree)
+
+            self.assertIn("22222222-2222-2222-2222-222222222222", collected_ids)
+            self.assertIn("33333333-3333-3333-3333-333333333333", collected_ids)
+            self.assertIn("44444444-4444-4444-4444-444444444444", collected_ids)
+            self.assertIn("55555555-5555-5555-5555-555555555555", collected_ids)
+            self.assertIn("66666666-6666-6666-6666-666666666666", collected_ids)
+
+            sub_db = collected_ids["44444444-4444-4444-4444-444444444444"]
+            self.assertEqual(sub_db.node_type, "database")
+            self.assertEqual([c.id for c in sub_db.children], ["55555555-5555-5555-5555-555555555555"])
+
+    def test_normalize_id_preserves_synthetic_row_suffix_and_prevents_db_row_collision(self):
+        """合成レコードID (<db_uuid>_row_N) が DB 本体の UUID と衝突して DB が database_row に潰されないこと。"""
+        from src.html_extractor import normalize_id
+
+        db_id = "12345678-1234-1234-1234-1234567890ab"
+        row0_id = f"{db_id}_row_0"
+        row1_id = f"{db_id}_row_1"
+        self.assertEqual(normalize_id(db_id), db_id)
+        self.assertEqual(normalize_id(row0_id), row0_id)
+        self.assertEqual(normalize_id(row1_id), row1_id)
+        self.assertNotEqual(normalize_id(db_id), normalize_id(row0_id))
+
+        # Step 1 で DB の子 _row_0 が nested_by_id[db_id] を乗っ取らないことを直接検証
+        from src.extractor import PageNode
+
+        parent_root = PageNode(id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", title="Parent", node_type="page")
+        db_in_parent = PageNode(id=db_id, title="ChecklistDB", node_type="database")
+        db_in_parent.children.append(PageNode(id=row0_id, title="Item 0", node_type="database_row"))
+        db_in_parent.children.append(PageNode(id=row1_id, title="Item 1", node_type="database_row"))
+        parent_root.children.append(db_in_parent)
+
+        dup_db_root = PageNode(id=db_id, title="ChecklistDB", node_type="database")
+        dup_db_root.children.append(PageNode(id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", title="Item 2", node_type="database_row"))
+
+        merged = MultiZipExtractor._merge_split_zip_roots([parent_root, dup_db_root])
+        self.assertEqual(len(merged), 1)
+        merged_db = merged[0].children[0]
+        self.assertEqual(merged_db.node_type, "database")
+        child_ids = [c.id for c in merged_db.children]
+        self.assertIn(row0_id, child_ids)
+        self.assertIn(row1_id, child_ids)
+        self.assertIn("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", child_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
