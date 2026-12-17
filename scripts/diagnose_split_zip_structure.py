@@ -205,14 +205,20 @@ def main() -> int:
         HtmlZipExtractor._parse_single_html_payload = _fast_parse
         orig_merge = MultiZipExtractor._merge_split_zip_roots
         pre_merge_ids: Set[str] = set()
+        pre_merge_nodes_by_id: Dict[str, List[str]] = defaultdict(list)
 
         def _wrapped_merge(roots_list):
-            def _w_id(x):
-                pre_merge_ids.add(normalize_id(x.id))
+            def _w_id(x, root_desc):
+                nid_x = normalize_id(x.id)
+                pre_merge_ids.add(nid_x)
+                pre_merge_nodes_by_id[nid_x].append(
+                    f"{x.title}({x.node_type}, deeper_csv={getattr(x, '_zip_deeper_csv_root', False)}, "
+                    f"src={getattr(x, '_source_html_path', None)}, root={root_desc})"
+                )
                 for c in x.children or []:
-                    _w_id(c)
+                    _w_id(c, root_desc)
             for rr in roots_list:
-                _w_id(rr)
+                _w_id(rr, f"{rr.title}(deeper_csv={getattr(rr, '_zip_deeper_csv_root', False)})")
             return orig_merge(roots_list)
 
         MultiZipExtractor._merge_split_zip_roots = staticmethod(_wrapped_merge)
@@ -316,6 +322,12 @@ def main() -> int:
                         break
                 # global_db_csv_map あり vs なし、および _merge_split_zip_roots 前後の切り分け
                 print(f"      MultiZipExtractor 統合前(pre-merge)に本人あり? {sample_nid in getattr(tree, '_debug_pre_merge_ids', set())}")
+                print(f"      pre-merge 本人詳細: {pre_merge_nodes_by_id.get(sample_nid, [])[:3]}")
+                print(f"      target_root._child_dir_candidates: {getattr(target_root, '_child_dir_candidates', None)}")
+                for _, pp in sample_pcands[:2]:
+                    puids = UUID_PATTERN.findall(posixpath.basename(pp))
+                    pnid = normalize_id(puids[-1]) if puids else ""
+                    print(f"      pre-merge 親({pnid})詳細: {pre_merge_nodes_by_id.get(pnid, [])[:3]}")
                 for _, pp in sample_pcands[:2]:
                     puids = UUID_PATTERN.findall(posixpath.basename(pp))
                     pnid = normalize_id(puids[-1]) if puids else ""
