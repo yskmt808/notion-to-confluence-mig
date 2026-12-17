@@ -227,6 +227,264 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertNotIn("multi_block_root_page", mapping)
             self.assertEqual(sorted(created), [("Block A", None), ("Block B", None)])
 
+    def test_split_export_zips_reattach_orphan_subpages_under_parent(self):
+        """分割エクスポートZIP(Part2)に親HTML無しで入った複数下位ページがルートに迷い込まず本来の親配下に差し込まれること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            folder_a_html = (
+                "<!DOCTYPE html><html><head><title>Folder A</title></head>"
+                "<body><header><h1 class='page-title'>Folder A</h1></header>"
+                "<div class='page-body'></div></body></html>"
+            )
+            _write_notion_zip(
+                z1,
+                "Root 11111111111111111111111111111111.html",
+                "Root",
+                extra_entries={
+                    "Root/Folder A 22222222222222222222222222222222.html": folder_a_html,
+                },
+            )
+
+            sub2_html = (
+                "<!DOCTYPE html><html><head><title>Sub 2</title></head>"
+                "<body><header><h1 class='page-title'>Sub 2</h1></header></body></html>"
+            )
+            sub3_html = (
+                "<!DOCTYPE html><html><head><title>Sub 3</title></head>"
+                "<body><header><h1 class='page-title'>Sub 3</h1></header></body></html>"
+            )
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/Folder A/Sub 2 33333333333333333333333333333333.html", sub2_html)
+                zf.writestr("Root/Folder A/Sub 3 44444444444444444444444444444444.html", sub3_html)
+
+            root = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(root.title, "Root")
+            self.assertFalse(getattr(root, "_is_virtual_container", False))
+            self.assertEqual([c.title for c in root.children], ["Folder A"])
+            folder_a = root.children[0]
+            self.assertEqual(sorted(c.title for c in folder_a.children), ["Sub 2", "Sub 3"])
+
+    def test_split_export_zips_merge_duplicate_intermediate_node_and_child_ref(self):
+        """Part2側が途中階層ノードから始まる場合や相対child_dir参照のみの場合でも親配下へ統合されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+            z3 = os.path.join(tmpdir, "part3.zip")
+
+            # Part1: Root -> Folder A (Folder A 内に Child X への相対リンクあり)
+            folder_a_html = (
+                "<!DOCTYPE html><html><head><title>Folder A</title></head>"
+                "<body><header><h1 class='page-title'>Folder A</h1></header>"
+                "<div class='page-body'>"
+                "<figure class='link-to-page'><a href='Folder A/Child X 55555555555555555555555555555555.html'>Child X</a></figure>"
+                "</div></body></html>"
+            )
+            _write_notion_zip(
+                z1,
+                "Root 11111111111111111111111111111111.html",
+                "Root",
+                extra_entries={
+                    "Root/Folder A 22222222222222222222222222222222.html": folder_a_html,
+                },
+            )
+            # Part2: 途中階層 Folder A 自身がルートになっている
+            _write_notion_zip(
+                z2,
+                "Folder A 22222222222222222222222222222222.html",
+                "Folder A",
+                extra_entries={
+                    "Folder A/Sub from Part2 44444444444444444444444444444444.html": (
+                        "<!DOCTYPE html><html><head><title>Sub from Part2</title></head><body></body></html>"
+                    )
+                },
+            )
+            # Part3: パス階層を失った Child X が単体ルートになっている（Folder A からの相対参照で親特定）
+            _write_notion_zip(
+                z3,
+                "Child X 55555555555555555555555555555555.html",
+                "Child X",
+            )
+
+            root = MultiZipExtractor([z1, z2, z3]).extract_tree()
+            self.assertEqual(root.title, "Root")
+            self.assertFalse(getattr(root, "_is_virtual_container", False))
+            self.assertEqual([c.title for c in root.children], ["Folder A"])
+            folder_a = root.children[0]
+            self.assertEqual(sorted(c.title for c in folder_a.children), ["Child X", "Sub from Part2"])
+
+    def test_independent_subtree_zips_with_external_link_remain_separate_roots(self):
+        """別サブツリーZIP間で外部 link-to-page があっても親子に誤統合されず並列ルートのまま維持されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "sub_a.zip")
+            z2 = os.path.join(tmpdir, "sub_b.zip")
+            _write_notion_zip(
+                z1,
+                "Subtree A 11111111111111111111111111111111.html",
+                "Subtree A",
+                body_html="<figure class='link-to-page'><a href='https://www.notion.so/22222222222222222222222222222222'>Subtree B</a></figure>",
+            )
+            _write_notion_zip(
+                z2,
+                "Subtree B 22222222222222222222222222222222.html",
+                "Subtree B",
+            )
+
+            root = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertTrue(getattr(root, "_is_virtual_container", False))
+            self.assertEqual([c.title for c in root.children], ["Subtree A", "Subtree B"])
+
+    def test_split_export_zips_hydrate_database_row_htmls_from_second_zip(self):
+        """DBフォルダが複数ZIPにまたがった際、後半ZIP内のレコードHTML群がルートに迷い込まず全件DB行の本文/子ページへ統合されること"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            db_id = "22222222222222222222222222222222"
+            db_html = (
+                "<!DOCTYPE html><html><head><title>Tasks</title></head>"
+                "<body><header><h1 class='page-title'>Tasks</h1></header></body></html>"
+            )
+            db_csv = "名前,状態\nRow 1,Open\nRow 2,WIP\nRow 3,Done\n".encode("utf-8-sig")
+            row1_html = (
+                "<!DOCTYPE html><html><head><title>Row 1</title></head>"
+                "<body><header><h1 class='page-title'>Row 1</h1></header>"
+                "<div class='page-body'><p>Body for Row 1</p></div></body></html>"
+            )
+            _write_notion_zip(
+                z1,
+                "Root 11111111111111111111111111111111.html",
+                "Root",
+                extra_entries={
+                    f"Root/Tasks {db_id}.csv": db_csv,
+                    f"Root/Tasks {db_id}.html": db_html,
+                    "Root/Tasks/Row 1 aaaa1111111111111111111111111111.html": row1_html,
+                },
+            )
+
+            row2_html = (
+                "<!DOCTYPE html><html><head><title>Row 2</title></head>"
+                "<body><header><h1 class='page-title'>Row 2</h1></header>"
+                "<div class='page-body'><p>Body for Row 2</p></div></body></html>"
+            )
+            row2_sub_html = (
+                "<!DOCTYPE html><html><head><title>Nested Sub</title></head>"
+                "<body><header><h1 class='page-title'>Nested Sub</h1></header></body></html>"
+            )
+            row3_html = (
+                "<!DOCTYPE html><html><head><title>Row 3</title></head>"
+                "<body><header><h1 class='page-title'>Row 3</h1></header>"
+                "<div class='page-body'><p>Body for Row 3</p></div></body></html>"
+            )
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/Tasks/Row 2 bbbb2222222222222222222222222222.html", row2_html)
+                zf.writestr("Root/Tasks/Row 2/Nested Sub cccc3333333333333333333333333333.html", row2_sub_html)
+                zf.writestr("Root/Tasks/Row 3 dddd4444444444444444444444444444.html", row3_html)
+
+            root = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(root.title, "Root")
+            self.assertFalse(getattr(root, "_is_virtual_container", False))
+            self.assertEqual([c.title for c in root.children], ["Tasks"])
+
+            db_node = root.children[0]
+            self.assertEqual(db_node.node_type, "database")
+            self.assertEqual([r.title for r in db_node.children], ["Row 1", "Row 2", "Row 3"])
+            self.assertTrue(all(r.node_type == "database_row" for r in db_node.children))
+
+            r2 = db_node.children[1]
+            r3 = db_node.children[2]
+            self.assertEqual(r2.id, "bbbb2222-2222-2222-2222-222222222222")
+            self.assertEqual(r3.id, "dddd4444-4444-4444-4444-444444444444")
+            self.assertTrue(any("Body for Row 2" in str(b) for b in r2.blocks))
+            self.assertTrue(any("Body for Row 3" in str(b) for b in r3.blocks))
+            self.assertEqual([c.title for c in r2.children], ["Nested Sub"])
+
+    def test_single_or_split_zip_with_db_csv_shallower_than_row_html_builds_database_root(self):
+        """DBのHTMLが存在せず、CSVだけが最浅階層にありレコードHTMLがその配下にある場合でもDBが無視されず正しく構築されること"""
+        from src.html_extractor import HtmlZipExtractor
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z_single = os.path.join(tmpdir, "db_only.zip")
+            db_id = "22222222222222222222222222222222"
+            db_csv = "名前,状態\nRow 1,Open\nRow 2,Done\n".encode("utf-8-sig")
+            r1_html = (
+                "<!DOCTYPE html><html><head><title>Row 1</title></head>"
+                "<body><header><h1 class='page-title'>Row 1</h1></header>"
+                "<div class='page-body'><p>R1</p></div></body></html>"
+            )
+            r2_html = (
+                "<!DOCTYPE html><html><head><title>Row 2</title></head>"
+                "<body><header><h1 class='page-title'>Row 2</h1></header>"
+                "<div class='page-body'><p>R2</p></div></body></html>"
+            )
+            with zipfile.ZipFile(z_single, "w") as zf:
+                zf.writestr(f"Tasks {db_id}.csv", db_csv)
+                zf.writestr("Tasks/Row 1 aaaa1111111111111111111111111111.html", r1_html)
+                zf.writestr("Tasks/Row 2 bbbb2222222222222222222222222222.html", r2_html)
+
+            tree = HtmlZipExtractor(z_single).extract_tree()
+            self.assertEqual(tree.node_type, "database")
+            self.assertEqual(tree.title, "Tasks")
+            self.assertEqual([r.title for r in tree.children], ["Row 1", "Row 2"])
+            self.assertTrue(all(r.node_type == "database_row" for r in tree.children))
+
+            # 分割ZIPのPart2側にCSV+レコードHTMLのみ（DBのHTML無し）が入った場合もPart1のRoot配下にDBとして差し込まれること
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+            _write_notion_zip(z1, "Root 11111111111111111111111111111111.html", "Root")
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr(f"Root/Tasks {db_id}.csv", db_csv)
+                zf.writestr("Root/Tasks/Row 1 aaaa1111111111111111111111111111.html", r1_html)
+                zf.writestr("Root/Tasks/Row 2 bbbb2222222222222222222222222222.html", r2_html)
+
+            merged = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(merged.title, "Root")
+            self.assertEqual(len(merged.children), 1)
+            db_child = merged.children[0]
+            self.assertEqual(db_child.node_type, "database")
+            self.assertEqual(db_child.title, "Tasks")
+            self.assertEqual([r.title for r in db_child.children], ["Row 1", "Row 2"])
+
+    def test_unparented_shallower_mystery_folder_does_not_shadow_deeper_real_root_in_same_zip(self):
+        """親HTML/CSV無しの謎フォルダ内の浅いHTMLがあっても、同ZIP内のより深い実ルート/サブツリーが無視されないこと"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            folder_a_html = (
+                "<!DOCTYPE html><html><head><title>Folder A</title></head>"
+                "<body><header><h1 class='page-title'>Folder A</h1></header></body></html>"
+            )
+            _write_notion_zip(
+                z1,
+                "RealRoot 11111111111111111111111111111111.html",
+                "RealRoot",
+                extra_entries={
+                    "RealRoot/Folder A 22222222222222222222222222222222.html": folder_a_html,
+                },
+            )
+
+            orphan_html = (
+                "<!DOCTYPE html><html><head><title>Mystery Child</title></head>"
+                "<body><header><h1 class='page-title'>Mystery Child</h1></header></body></html>"
+            )
+            sub_html = (
+                "<!DOCTYPE html><html><head><title>Real Subpage</title></head>"
+                "<body><header><h1 class='page-title'>Real Subpage</h1></header></body></html>"
+            )
+            with zipfile.ZipFile(z2, "w") as zf:
+                # 謎フォルダ配下に depth=1 のHTMLがある一方、本来のページは depth=2 に存在する
+                zf.writestr("MysteryFolder/Mystery Child 99999999999999999999999999999999.html", orphan_html)
+                zf.writestr("RealRoot/Folder A/Real Subpage 33333333333333333333333333333333.html", sub_html)
+
+            root = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertTrue(getattr(root, "_is_virtual_container", False))
+            self.assertEqual([c.title for c in root.children], ["Mystery Child", "RealRoot"])
+            real_root = next(c for c in root.children if c.title == "RealRoot")
+            self.assertEqual([c.title for c in real_root.children], ["Folder A"])
+            self.assertEqual([c.title for c in real_root.children[0].children], ["Real Subpage"])
+
 
 if __name__ == "__main__":
     unittest.main()

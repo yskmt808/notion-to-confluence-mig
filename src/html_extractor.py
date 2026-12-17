@@ -371,8 +371,33 @@ class HtmlZipExtractor:
         if self._resolved_attachments_count % 100 == 0:
             logger.info(f"添付ファイル・メディア読み込み進捗: {self._resolved_attachments_count} 件解決済み...")
 
-    def extract_tree(self) -> PageNode:
-        """ZIPファイル全体を解析し、ルートPageNodeを返す。"""
+    @staticmethod
+    def _compute_child_dir_candidates(parent_html_file: str) -> List[str]:
+        """親HTMLファイルに対応する Notion エクスポート仕様の子ディレクトリ候補リストを返す。"""
+        norm_parent = parent_html_file.replace("\\", "/")
+        stripped_base = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", norm_parent)
+        if stripped_base == norm_parent:
+            stripped_base = os.path.splitext(norm_parent)[0]
+
+        parent_base_uids = UUID_PATTERN.findall(os.path.basename(norm_parent))
+        raw_uid = re.sub(r"[^0-9a-fA-F]", "", parent_base_uids[-1]).lower() if parent_base_uids else ""
+
+        dir_candidates: List[str] = []
+        if len(raw_uid) == 32:
+            for cand in (
+                f"{stripped_base} {raw_uid[:4]}-{raw_uid[-4:]}/",
+                f"{stripped_base} {raw_uid}/",
+                os.path.splitext(norm_parent)[0] + "/",
+            ):
+                if cand not in dir_candidates:
+                    dir_candidates.append(cand)
+        unsuffixed_sub_dir = f"{stripped_base}/"
+        if unsuffixed_sub_dir not in dir_candidates:
+            dir_candidates.append(unsuffixed_sub_dir)
+        return dir_candidates
+
+    def extract_root_nodes(self, include_deeper_unparented: bool = False) -> List[PageNode]:
+        """ZIPファイル全体を解析し、親HTML/DBがZIP内に存在しないルートPageNodeリストを返す。"""
         self._resolved_attachments_count = 0
         logger.info(f"Opening and scanning Notion HTML export ZIP: {self.zip_path}")
         with zipfile.ZipFile(self.zip_path, "r") as zf:
@@ -409,18 +434,40 @@ class HtmlZipExtractor:
             html_files = [f for f in file_list if f.endswith(".html")]
             csv_files = [f for f in file_list if f.endswith(".csv")]
 
-            # 2. ルートHTMLファイルを特定（パスのスラッシュが最も少ないファイル）
-            root_candidates = sorted(html_files, key=lambda f: f.count("/"))
-            if not root_candidates:
+            # 2. ルートHTMLファイルおよび最浅DB CSVの特定
+            root_candidates = sorted(html_files, key=lambda f: (f.replace("\\", "/").count("/"), f))
+            sorted_csv_files = sorted(csv_files, key=lambda x: (1 if x.endswith("_all.csv") else 0, x))
+
+            def _is_root_db_csv_candidate(c_path: str) -> bool:
+                b_name = os.path.basename(c_path)
+                if re.search(r"\s+[0-9a-fA-F]{32}(?:_all)?\.csv$", b_name, re.IGNORECASE):
+                    return True
+                fake_html = re.sub(r"_all$", "", os.path.splitext(c_path.replace("\\", "/"))[0]) + ".html"
+                for cand_dir in self._compute_child_dir_candidates(fake_html):
+                    if cand_dir in self._known_dirs or self._dir_direct_children.get(cand_dir):
+                        return True
+                return False
+
+            db_csv_candidates = [c for c in sorted_csv_files if _is_root_db_csv_candidate(c)]
+            if not root_candidates and not db_csv_candidates:
                 raise ValueError("No HTML files found in ZIP archive.")
-            root_file = root_candidates[0]
-            logger.info(f"Identified root HTML file: {root_file}")
+
+            min_html_depth = root_candidates[0].replace("\\", "/").count("/") if root_candidates else 10**9
+            min_csv_depth = (
+                min(c.replace("\\", "/").count("/") for c in db_csv_candidates)
+                if db_csv_candidates
+                else 10**9
+            )
+            min_depth = min(min_html_depth, min_csv_depth)
+            top_root_files = [f for f in root_candidates if f.replace("\\", "/").count("/") == min_depth]
+            if top_root_files:
+                logger.info(
+                    f"Identified shallowest HTML file(s): {top_root_files[0]}"
+                    + (f" (+{len(top_root_files) - 1} at depth {min_depth})" if len(top_root_files) > 1 else "")
+                )
 
             # 3. データベースの特定: CSVファイルと同名(拡張子違い)のHTML、またはUUID一致するCSVをデータベースと判定
-            # Note: Notionエクスポートでは `{DB名} {UUID}.csv` と `{DB名} {UUID}_all.csv` の両方が出力される場合があるため、
-            # `_all.csv` よりも通常の `.csv` を優先してマッピングする。
             db_csv_map = dict(self.global_db_csv_map)  # グローバルDBマップを引き継ぐ
-            sorted_csv_files = sorted(csv_files, key=lambda x: (1 if x.endswith("_all.csv") else 0, x))
             for c in sorted_csv_files:
                 base_c = os.path.splitext(c)[0]
                 clean_base_c = re.sub(r"_all$", "", base_c)
@@ -429,7 +476,6 @@ class HtmlZipExtractor:
                     db_id = normalize_id(db_id_match[-1])
                     if db_id not in db_csv_map or not c.endswith("_all.csv"):
                         db_csv_map[db_id] = c
-                # UUIDがない場合でも、拡張子を除いたファイルパスでマッピング
                 if base_c not in db_csv_map or not c.endswith("_all.csv"):
                     db_csv_map[base_c] = c
                 if clean_base_c not in db_csv_map or not c.endswith("_all.csv"):
@@ -445,13 +491,81 @@ class HtmlZipExtractor:
 
             logger.info(f"Detected {len(db_csv_map)} database CSV mappings in ZIP.")
 
-            # 4. 全ファイルからPageNodeを再帰的に構築
-            root_node = self._build_page_node(zf, root_file, db_csv_map)
+            # 4. 浅い階層から順に未到達（親HTML/DBがZIP内に存在しない）全PageNodeを構築
+            self._consumed_files: Set[str] = set()
+            root_nodes: List[PageNode] = []
+            seen_root_ids: Set[str] = set()
+            seen_root_bases: Set[str] = set()
+            owned_dir_prefixes: Set[str] = set()
+
+            ordered_items: List[Tuple[int, int, str, str]] = []
+            for rf in root_candidates:
+                ordered_items.append((rf.replace("\\", "/").count("/"), 0, rf, "html"))
+            for rc in db_csv_candidates:
+                ordered_items.append((rc.replace("\\", "/").count("/"), 1, rc, "csv"))
+            ordered_items.sort()
+
+            def _is_under_owned_dir(file_path: str) -> bool:
+                if not owned_dir_prefixes:
+                    return False
+                p_norm = unicodedata.normalize("NFC", file_path.replace("\\", "/"))
+                return any(p_norm.startswith(pref) for pref in owned_dir_prefixes)
+
+            def _register_owned_dirs(node_obj: PageNode) -> None:
+                for d in getattr(node_obj, "_child_dir_candidates", None) or []:
+                    d_norm = unicodedata.normalize("NFC", d.replace("\\", "/"))
+                    if d_norm:
+                        owned_dir_prefixes.add(d_norm)
+
+            for item_depth, _, item_path, item_kind in ordered_items:
+                if not include_deeper_unparented and item_depth != min_depth:
+                    continue
+                if item_path in self._consumed_files or _is_under_owned_dir(item_path):
+                    continue
+                if item_kind == "html":
+                    rn = self._build_page_node(zf, item_path, db_csv_map)
+                    root_nodes.append(rn)
+                    _register_owned_dirs(rn)
+                    seen_root_bases.add(re.sub(r"_all$", "", os.path.splitext(item_path.replace("\\", "/"))[0]))
+                    if getattr(rn, "id", None):
+                        seen_root_ids.add(normalize_id(rn.id))
+                else:
+                    clean_base = re.sub(r"_all$", "", os.path.splitext(item_path.replace("\\", "/"))[0])
+                    rc_uids = extract_uuids(item_path)
+                    rc_norm_id = normalize_id(rc_uids[-1]) if rc_uids else ""
+                    if clean_base in seen_root_bases or (rc_norm_id and rc_norm_id in seen_root_ids):
+                        continue
+                    db_root = self._build_database_node_from_csv(zf, item_path, db_csv_map=db_csv_map)
+                    if item_depth > min_depth:
+                        setattr(db_root, "_zip_deeper_csv_root", True)
+                    root_nodes.append(db_root)
+                    _register_owned_dirs(db_root)
+                    seen_root_bases.add(clean_base)
+                    if getattr(db_root, "id", None):
+                        seen_root_ids.add(normalize_id(db_root.id))
             if self._resolved_attachments_count > 0:
                 logger.info(f"添付ファイル・メディア読み込み完了: 合計 {self._resolved_attachments_count} 件")
             if self.mark_unresolved:
-                mark_unresolved_external_references(root_node)
-            return root_node
+                for rn in root_nodes:
+                    mark_unresolved_external_references(rn)
+            return root_nodes
+
+    def extract_tree(self) -> PageNode:
+        """ZIPファイル全体を解析し、ルートPageNodeを返す。"""
+        root_nodes = self.extract_root_nodes()
+        if len(root_nodes) == 1:
+            return root_nodes[0]
+        container = PageNode(
+            id="multi_block_root_page",
+            title=os.path.splitext(os.path.basename(self.zip_path))[0],
+            node_type="page",
+            icon="🌐",
+            properties={},
+            blocks=[],
+            children=root_nodes,
+        )
+        setattr(container, "_is_virtual_container", True)
+        return container
 
     def _extract_icon_from_soup(self, soup: BeautifulSoup) -> Optional[str]:
         """BeautifulSoupオブジェクトからNotionのページアイコン（絵文字またはNotion標準SVG）を抽出する。"""
@@ -600,6 +714,8 @@ class HtmlZipExtractor:
         parent_dir: str = "",
     ) -> PageNode:
         """指定されたHTMLファイルをパースしてPageNodeを構築し、配下の子ページ・子DBを再帰的に紐付ける。"""
+        if hasattr(self, "_consumed_files"):
+            self._consumed_files.add(html_file)
         raw_html = zf.read(html_file).decode("utf-8")
         soup = BeautifulSoup(raw_html, _BS4_PARSER)
 
@@ -720,6 +836,25 @@ class HtmlZipExtractor:
             last_edited_by=page_last_edited_by,
             external_synced_blocks=ext_synced,
         )
+        dir_cands = self._compute_child_dir_candidates(html_file)
+        setattr(node, "_source_html_path", html_file.replace("\\", "/"))
+        setattr(node, "_child_dir_candidates", dir_cands)
+        if not is_database and raw_html:
+            dir_basenames = {unicodedata.normalize("NFC", os.path.basename(d.rstrip("/"))) for d in dir_cands if d}
+            child_ref_ids: Set[str] = set()
+            for m_href in re.finditer(r'href=["\']([^"\']+)["\']', raw_html, re.IGNORECASE):
+                raw_href = m_href.group(1).strip()
+                if not raw_href or raw_href.startswith(("http://", "https://", "#", "mailto:", "tel:")):
+                    continue
+                clean_href = urllib.parse.unquote(raw_href.split("?", 1)[0].split("#", 1)[0]).replace("\\", "/").lstrip("./")
+                if "/" not in clean_href:
+                    continue
+                first_seg = unicodedata.normalize("NFC", clean_href.split("/", 1)[0])
+                if first_seg in dir_basenames:
+                    for u in UUID_PATTERN.findall(clean_href):
+                        child_ref_ids.add(normalize_id(u))
+            if child_ref_ids:
+                setattr(node, "_child_dir_ref_ids", child_ref_ids)
 
         # BeautifulSoup DOMツリーを明示的に破棄して循環参照を切り離す
         soup.decompose()
@@ -727,6 +862,8 @@ class HtmlZipExtractor:
         # データベースの場合、CSVから各行レコードを抽出して子ノードとして追加
         if is_database:
             csv_path = db_csv_map[node_id]
+            if hasattr(self, "_consumed_files"):
+                self._consumed_files.add(csv_path)
             self._attach_database_rows(zf, node, csv_path, html_file, db_csv_map=db_csv_map)
             return node
 
@@ -745,27 +882,9 @@ class HtmlZipExtractor:
         import html as _html
         import unicodedata as _ud
 
-        # Notionエクスポートでは `{タイトル} {ID}.html` に対して `{タイトル}/` または
-        # 同名フォルダ衝突時の `{タイトル} {UUID先頭4桁}-{UUID末尾4桁}/` 等に配下の子ファイルが格納される
-        stripped_base = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", parent_html_file)
-        if stripped_base == parent_html_file:
-            stripped_base = os.path.splitext(parent_html_file)[0]
-
-        parent_base_uids = UUID_PATTERN.findall(os.path.basename(parent_html_file))
-        raw_uid = re.sub(r"[^0-9a-fA-F]", "", parent_base_uids[-1]).lower() if parent_base_uids else ""
-
-        dir_candidates: List[str] = []
-        if len(raw_uid) == 32:
-            for cand in (
-                f"{stripped_base} {raw_uid[:4]}-{raw_uid[-4:]}/",
-                f"{stripped_base} {raw_uid}/",
-                os.path.splitext(parent_html_file)[0] + "/",
-            ):
-                if cand not in dir_candidates:
-                    dir_candidates.append(cand)
-        unsuffixed_sub_dir = f"{stripped_base}/"
-        if unsuffixed_sub_dir not in dir_candidates:
-            dir_candidates.append(unsuffixed_sub_dir)
+        dir_candidates = self._compute_child_dir_candidates(parent_html_file)
+        unsuffixed_sub_dir = dir_candidates[-1]
+        stripped_base = unsuffixed_sub_dir.rstrip("/")
 
         has_dir_map = hasattr(self, "_dir_direct_children")
         dir_map = getattr(self, "_dir_direct_children", {})
@@ -944,8 +1063,10 @@ class HtmlZipExtractor:
         db_csv_map: Optional[Dict[str, str]] = None,
     ) -> PageNode:
         """HTMLファイルが存在しない単独のCSVファイルから直接データベースPageNodeを構築する。"""
+        if hasattr(self, "_consumed_files"):
+            self._consumed_files.add(csv_file)
         filename = os.path.basename(csv_file)
-        base_name = os.path.splitext(filename)[0]
+        base_name = re.sub(r"_all$", "", os.path.splitext(filename)[0])
 
         # タイトルとIDの抽出
         uid_matches = UUID_PATTERN.findall(filename)
@@ -973,7 +1094,10 @@ class HtmlZipExtractor:
         db_node._is_synthetic_csv_db = is_synthetic_csv_db
 
         # レコードの読み込み（仮想的なHTMLパスを渡して同名フォルダ内の行HTMLも探す）
-        fake_html_path = os.path.splitext(csv_file)[0] + ".html"
+        clean_csv_stem = re.sub(r"_all$", "", os.path.splitext(csv_file.replace("\\", "/"))[0])
+        fake_html_path = clean_csv_stem + ".html"
+        setattr(db_node, "_source_html_path", fake_html_path)
+        setattr(db_node, "_child_dir_candidates", self._compute_child_dir_candidates(fake_html_path))
         self._attach_database_rows(zf, db_node, csv_file, fake_html_path, db_csv_map=db_csv_map)
         logger.info(f"Built database PageNode from standalone CSV: [{db_node.title}] (ID: {db_id}, {len(db_node.children)} rows)")
         return db_node
@@ -1091,6 +1215,8 @@ class HtmlZipExtractor:
         else:
             target_db_html = db_html_path if db_html_path in zf.namelist() else (clean_db_path if clean_db_path in zf.namelist() else None)
         if target_db_html:
+            if hasattr(self, "_consumed_files"):
+                self._consumed_files.add(target_db_html)
             try:
                 db_soup = BeautifulSoup(zf.read(target_db_html).decode("utf-8"), _BS4_PARSER)
                 for cell in db_soup.find_all(class_=lambda c: c and "cell-title" in c):
@@ -1297,6 +1423,8 @@ class HtmlZipExtractor:
             row_children: List[PageNode] = []
             row_html_props: Dict[str, Dict[str, Any]] = {}
             if row_html_file and (row_html_file in file_set if file_set is not None else row_html_file in zf.namelist()):
+                if hasattr(self, "_consumed_files"):
+                    self._consumed_files.add(row_html_file)
                 row_raw_html = zf.read(row_html_file).decode("utf-8")
                 row_soup = BeautifulSoup(row_raw_html, _BS4_PARSER)
                 row_icon = self._extract_icon_from_soup(row_soup)
@@ -1330,6 +1458,7 @@ class HtmlZipExtractor:
                 "row_id": row_id,
                 "row_title": row_title,
                 "raw_title": raw_title,
+                "row_html_file": row_html_file,
                 "clean_row": clean_row,
                 "row_html_props": row_html_props,
                 "row_blocks": row_blocks,
@@ -1540,6 +1669,10 @@ class HtmlZipExtractor:
                 last_edited_by=row_last_edited_by,
                 external_synced_blocks=row_ext_synced,
             )
+            r_html = staged.get("row_html_file")
+            if r_html:
+                setattr(row_node, "_source_html_path", r_html.replace("\\", "/"))
+                setattr(row_node, "_child_dir_candidates", self._compute_child_dir_candidates(r_html))
             db_node.children.append(row_node)
 
         if len(rows) >= 500:
@@ -3417,9 +3550,9 @@ class MultiZipExtractor:
         logger.info(f"検出されたグローバルDB定義数: {len(global_db_csv_map)} 件")
 
         # 2. 各ZIPを並行してアンパック＆PageNode構築
-        def _parse_single_zip(z_path: str) -> PageNode:
+        def _parse_single_zip(z_path: str) -> List[PageNode]:
             extractor = HtmlZipExtractor(z_path, global_db_csv_map=global_db_csv_map, mark_unresolved=False)
-            return extractor.extract_tree()
+            return extractor.extract_root_nodes(include_deeper_unparented=True)
 
         block_nodes: List[PageNode] = []
         total_zips = len(self.zip_paths)
@@ -3431,13 +3564,15 @@ class MultiZipExtractor:
             done_cnt = 0
             for fut in as_completed(future_to_zip):
                 zp = future_to_zip[fut]
-                block_node = fut.result()
-                block_nodes.append(block_node)
+                zip_roots = fut.result()
+                block_nodes.extend(zip_roots)
                 done_cnt += 1
+                titles_disp = ", ".join(f"[{rn.title}]" for rn in zip_roots)
                 logger.info(
-                    f"  [{done_cnt}/{total_zips}] ZIP抽出完了: {os.path.basename(zp)} -> "
-                    f"[{block_node.title}] (子要素数: {len(block_node.children)})"
+                    f"  [{done_cnt}/{total_zips}] ZIP抽出完了: {os.path.basename(zp)} -> {titles_disp}"
                 )
+
+        block_nodes = self._merge_split_zip_roots(block_nodes)
 
         # ブロックノードをタイトル順にソート（Block A, Block B...）
         block_nodes.sort(key=lambda n: n.title)
@@ -3445,6 +3580,11 @@ class MultiZipExtractor:
         logger.info(f"全 {len(block_nodes)} ブロックの並行抽出が完了しました:")
         for idx, bn in enumerate(block_nodes, 1):
             logger.info(f"  [{idx}] {bn.title} (ID: {bn.id}, 子要素数: {len(bn.children)})")
+
+        if len(block_nodes) == 1:
+            single_root = block_nodes[0]
+            mark_unresolved_external_references(single_root)
+            return single_root
 
         # 3. 仮想統合ルートPageNodeを構築
         summary_blocks = [
@@ -3493,3 +3633,186 @@ class MultiZipExtractor:
         mark_unresolved_external_references(combined_root)
 
         return combined_root
+
+    @staticmethod
+    def _merge_page_nodes(primary: PageNode, extra: PageNode) -> None:
+        """同一Notion IDを持つ2つのPageNode（分割ZIP間で重複した親ノード等）の子孫・本文を統合する。"""
+        if primary is extra:
+            return
+        if not primary.blocks and extra.blocks:
+            primary.blocks = extra.blocks
+        if not primary.properties and extra.properties:
+            primary.properties = extra.properties
+        elif isinstance(primary.properties, dict) and isinstance(extra.properties, dict):
+            for pk, pv in extra.properties.items():
+                primary.properties.setdefault(pk, pv)
+        if not primary.icon and extra.icon:
+            primary.icon = extra.icon
+        if not primary.cover and extra.cover:
+            primary.cover = extra.cover
+        if not getattr(primary, "comments", None) and getattr(extra, "comments", None):
+            primary.comments = list(extra.comments)
+        if not getattr(primary, "created_by", None) and getattr(extra, "created_by", None):
+            primary.created_by = extra.created_by
+        if not getattr(primary, "last_edited_by", None) and getattr(extra, "last_edited_by", None):
+            primary.last_edited_by = extra.last_edited_by
+        if not getattr(primary, "external_synced_blocks", None) and getattr(extra, "external_synced_blocks", None):
+            primary.external_synced_blocks = list(extra.external_synced_blocks)
+        if not getattr(primary, "_child_dir_ref_ids", None) and getattr(extra, "_child_dir_ref_ids", None):
+            setattr(primary, "_child_dir_ref_ids", set(getattr(extra, "_child_dir_ref_ids")))
+        if not getattr(primary, "_source_html_path", None) and getattr(extra, "_source_html_path", None):
+            setattr(primary, "_source_html_path", getattr(extra, "_source_html_path"))
+        if not getattr(primary, "_child_dir_candidates", None) and getattr(extra, "_child_dir_candidates", None):
+            setattr(primary, "_child_dir_candidates", list(getattr(extra, "_child_dir_candidates")))
+
+        existing_by_id: Dict[str, PageNode] = {}
+        for ch in primary.children:
+            nid = normalize_id(ch.id)
+            if nid:
+                existing_by_id[nid] = ch
+
+        for ch in extra.children:
+            nid = normalize_id(ch.id)
+            if nid and nid in existing_by_id:
+                MultiZipExtractor._merge_page_nodes(existing_by_id[nid], ch)
+            else:
+                primary.children.append(ch)
+                if nid:
+                    existing_by_id[nid] = ch
+
+    @staticmethod
+    def _merge_split_zip_roots(roots: List[PageNode]) -> List[PageNode]:
+        """分割エクスポートZIP間で分断された同一IDノードや親サブフォルダ配下の子ノードを統合する。"""
+        if len(roots) <= 1:
+            return roots
+
+        def _is_descendant(ancestor: PageNode, target: PageNode) -> bool:
+            t_id = normalize_id(target.id)
+            for c in ancestor.children:
+                if c is target or (t_id and normalize_id(c.id) == t_id):
+                    return True
+                if _is_descendant(c, target):
+                    return True
+            return False
+
+        # 1. 各ZIPツリー内の全ノード（特に非ルートの下位ノード）を収集し、同一IDのルートを統合する
+        nested_by_id: Dict[str, PageNode] = {}
+
+        def _index_nested(n: PageNode, is_root: bool) -> None:
+            nid = normalize_id(n.id)
+            if not is_root and nid and nid not in nested_by_id:
+                nested_by_id[nid] = n
+            for c in n.children:
+                _index_nested(c, is_root=False)
+
+        for r in roots:
+            _index_nested(r, is_root=True)
+
+        deduped_roots: List[PageNode] = []
+        root_by_id: Dict[str, PageNode] = {}
+        for r in roots:
+            nid = normalize_id(r.id)
+            if nid and nid in nested_by_id:
+                target = nested_by_id[nid]
+                if not _is_descendant(r, target):
+                    MultiZipExtractor._merge_page_nodes(target, r)
+                    logger.info(f"[MultiZip] Merged split root [{r.title}] ({r.id}) into existing parent tree node.")
+                    continue
+            if nid and nid in root_by_id:
+                MultiZipExtractor._merge_page_nodes(root_by_id[nid], r)
+                logger.info(f"[MultiZip] Merged duplicate root [{r.title}] ({r.id}) across ZIPs.")
+                continue
+            deduped_roots.append(r)
+            if nid:
+                root_by_id[nid] = r
+
+        if len(deduped_roots) <= 1:
+            return deduped_roots
+
+        # 2. パス一致および親HTML内の相対サブディレクトリリンク一致で孤立ルートを本来の親へ差し込む
+        while True:
+            dir_to_parent: Dict[str, PageNode] = {}
+            suffix_candidates: Dict[str, List[PageNode]] = {}
+            child_ref_to_parent: Dict[str, PageNode] = {}
+
+            def _index_parents(n: PageNode) -> None:
+                for d in getattr(n, "_child_dir_candidates", None) or []:
+                    d_norm = unicodedata.normalize("NFC", d.replace("\\", "/").rstrip("/"))
+                    if d_norm and d_norm not in dir_to_parent:
+                        dir_to_parent[d_norm] = n
+                    if "/" in d_norm:
+                        sub_suf = d_norm.split("/", 1)[1]
+                        if sub_suf:
+                            suffix_candidates.setdefault(sub_suf, []).append(n)
+                for ref_uid in getattr(n, "_child_dir_ref_ids", None) or set():
+                    if ref_uid and ref_uid not in child_ref_to_parent:
+                        child_ref_to_parent[ref_uid] = n
+                for c in n.children:
+                    _index_parents(c)
+
+            for r in deduped_roots:
+                _index_parents(r)
+
+            attached_any = False
+            next_roots: List[PageNode] = []
+            for r in deduped_roots:
+                src_path = getattr(r, "_source_html_path", "") or ""
+                parent_dir = unicodedata.normalize("NFC", os.path.dirname(src_path.replace("\\", "/")).rstrip("/"))
+                target_parent: Optional[PageNode] = None
+                if parent_dir:
+                    target_parent = dir_to_parent.get(parent_dir)
+                    if target_parent is None and "/" in parent_dir:
+                        suf = parent_dir.split("/", 1)[1]
+                        cands = suffix_candidates.get(suf) or []
+                        if len(cands) == 1:
+                            target_parent = cands[0]
+                if target_parent is None:
+                    r_nid = normalize_id(r.id)
+                    if r_nid:
+                        target_parent = child_ref_to_parent.get(r_nid)
+
+                if target_parent is not None and target_parent is not r and not _is_descendant(r, target_parent):
+                    r_nid = normalize_id(r.id)
+                    existing_child = next(
+                        (c for c in target_parent.children if r_nid and normalize_id(c.id) == r_nid),
+                        None,
+                    )
+                    if existing_child is None and getattr(target_parent, "node_type", "") == "database":
+                        # DB配下へ差し込む際、CSV側から合成ID(_row_N)で作られた未補完レコードがあればタイトル一致で補完統合する
+                        def _norm_row_key(s: str) -> str:
+                            return re.sub(r"\s+", " ", unicodedata.normalize("NFC", (s or "").strip())).lower()
+
+                        r_key = _norm_row_key(r.title)
+                        existing_child = next(
+                            (
+                                c for c in target_parent.children
+                                if getattr(c, "node_type", "") == "database_row"
+                                and (
+                                    "_row_" in str(c.id)
+                                    or not c.blocks
+                                )
+                                and _norm_row_key(c.title) == r_key
+                            ),
+                            None,
+                        )
+                        if existing_child is not None and "_row_" in str(existing_child.id) and r.id:
+                            existing_child.id = r.id
+                    if existing_child is not None:
+                        MultiZipExtractor._merge_page_nodes(existing_child, r)
+                    else:
+                        if getattr(target_parent, "node_type", "") == "database" and r.node_type == "page":
+                            r.node_type = "database_row"
+                        target_parent.children.append(r)
+                    logger.info(
+                        f"[MultiZip] Re-attached split-export child [{r.title}] ({r.id}) under parent [{target_parent.title}] ({target_parent.id})."
+                    )
+                    attached_any = True
+                else:
+                    next_roots.append(r)
+
+            deduped_roots = next_roots
+            if not attached_any or len(deduped_roots) <= 1:
+                break
+
+        deduped_roots = [r for r in deduped_roots if not getattr(r, "_zip_deeper_csv_root", False)]
+        return deduped_roots
