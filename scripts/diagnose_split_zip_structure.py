@@ -177,10 +177,10 @@ def main() -> int:
         from src.html_extractor import MultiZipExtractor
 
         logging.basicConfig(
-            level=logging.INFO,
+            level=logging.WARNING,
             format="%(asctime)s [%(levelname)s] %(message)s",
         )
-        print("\n--- --trace-fast: HTML本文パース省略による高速ツリー結合トレース ---")
+        print("\n--- --trace-fast: HTML本文パース省略による高速ツリー結合トレース (実行中...) ---", flush=True)
         orig_parse = HtmlZipExtractor._parse_single_html_payload
 
         def _fast_parse(self, zf, html_file, db_csv_map, force_parse_body=False):
@@ -245,7 +245,16 @@ def main() -> int:
                 f"pre_roots={len(roots_list)}, post_roots={len(res)}, "
                 f"pre_ids={len(pre_merge_ids)}, post_ids={len(post_ids)}, dropped={len(dropped_roots)}"
             )
-            _debug_merge_summary["dropped"] = dropped_roots[:15]
+            _debug_merge_summary["dropped"] = dropped_roots[:10]
+            _debug_merge_summary["dropped_infra_root"] = [
+                f"{rr.title}({normalize_id(rr.id)}, deeper_csv={getattr(rr, '_zip_deeper_csv_root', False)}, src={getattr(rr, '_source_html_path', None)})"
+                for rr in roots_list
+                if normalize_id(rr.id) not in post_ids
+                and any(
+                    (getattr(rr, "_source_html_path", "") or "").startswith(pref.rstrip("/"))
+                    for pref in root_prefixes
+                )
+            ][:10]
             return res
 
         _debug_merge_summary: Dict[str, Any] = {}
@@ -368,6 +377,8 @@ def main() -> int:
                         f"deeper_csv={getattr(pn, '_zip_deeper_csv_root', False)}"
                     )
                 print(f"      [merge-summary] {_debug_merge_summary.get('text')}")
+                for dr in _debug_merge_summary.get("dropped_infra_root") or []:
+                    print(f"      [dropped-target-root] {dr}")
                 for dr in _debug_merge_summary.get("dropped") or []:
                     print(f"      [dropped-root] {dr}")
 
