@@ -325,6 +325,7 @@ def _request_db_v2_with_retry(
     auth: Any = None,
     timeout: int = 30,
     max_retries: int = 4,
+    http_client: Any = None,
     **kwargs,
 ) -> requests.Response:
     """
@@ -332,7 +333,8 @@ def _request_db_v2_with_retry(
     Timeout / ConnectionError および 429 / 5xx 発生時に指数バックオフで再試行する。
     """
     m = method.upper()
-    fn = requests.get if m == "GET" else requests.put
+    client = http_client if http_client is not None else requests
+    fn = client.get if m == "GET" else client.put
     last_exc: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
@@ -394,17 +396,70 @@ class ConfluenceClient:
         self._last_views_error_status: Dict[str, int] = {}
         self._last_attachment_error: Dict[str, str] = {}
         self._batch_view_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._batch_db_version_cache: Dict[str, int] = {}
         self._prefer_v2_content_read: bool = False
         self._database_put_unsupported: bool = False
+        self._thread_local = threading.local()
+        self._page_attachments_cache: Dict[str, Dict[str, str]] = {}
+        self._cache_lock = threading.Lock()
+
+    def _http(self):
+        """スレッドローカルな requests.Session を返し、TLS/TCPコネクションを再利用する（モック時は requests を返す）。"""
+        if (
+            not isinstance(getattr(requests, "Session", None), type)
+            or hasattr(requests.get, "assert_called")
+            or hasattr(requests.post, "assert_called")
+            or hasattr(requests.put, "assert_called")
+        ):
+            return requests
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._thread_local.session = sess
+        return sess
+
+    def mark_page_attachments_empty(self, page_id: str) -> None:
+        """新規作成直後のページについて既存添付ファイルが0件であることをキャッシュに登録する。"""
+        if not page_id:
+            return
+        with self._cache_lock:
+            if len(self._page_attachments_cache) >= 2000:
+                self._page_attachments_cache.pop(next(iter(self._page_attachments_cache)), None)
+            self._page_attachments_cache[str(page_id)] = {}
+
+    def prefetch_page_attachments_map(self, page_id: str) -> Dict[str, str]:
+        """既存ページの添付ファイル一覧を1回だけ取得し {filename: attachment_id} マップをキャッシュする。"""
+        pid = str(page_id)
+        with self._cache_lock:
+            if pid in self._page_attachments_cache:
+                return self._page_attachments_cache[pid]
+        att_map: Dict[str, str] = {}
+        for att in self.get_page_attachments(pid):
+            if isinstance(att, dict) and att.get("title") and att.get("id"):
+                att_map[str(att["title"])] = str(att["id"])
+        with self._cache_lock:
+            if len(self._page_attachments_cache) >= 2000:
+                self._page_attachments_cache.pop(next(iter(self._page_attachments_cache)), None)
+            self._page_attachments_cache[pid] = att_map
+        return att_map
+
+    def clear_page_attachments_cache(self, page_id: str) -> None:
+        """ページ単位の添付キャッシュを解放する。"""
+        with self._cache_lock:
+            self._page_attachments_cache.pop(str(page_id), None)
 
     @contextlib.contextmanager
     def batch_view_context(self, database_id: str, existing_views: List[Dict[str, Any]]):
-        """同一DBへの連続ビュー作成時に、取得済みビュー一覧を共有して重複GETを省くコンテキスト。"""
-        self._batch_view_cache[str(database_id)] = list(existing_views or [])
+        """同一DBへの連続ビュー作成時に、取得済みビュー一覧・DBバージョンを共有して重複GETを省くコンテキスト。"""
+        did = str(database_id)
+        with self._cache_lock:
+            self._batch_view_cache[did] = list(existing_views or [])
         try:
             yield
         finally:
-            self._batch_view_cache.pop(str(database_id), None)
+            with self._cache_lock:
+                self._batch_view_cache.pop(did, None)
+                self._batch_db_version_cache.pop(did, None)
 
     def _resolve_next_link(self, next_link: str) -> str:
         """ページネーションの _links.next を base_url (/ex/confluence/{cloudId}/wiki 等) を保ったまま解決する。"""
@@ -440,9 +495,10 @@ class ConfluenceClient:
 
     def _get_with_transient_retry(self, url: str, params: Dict[str, Any], timeout: int = 30, max_attempts: int = 3):
         """一時的な SSL/接続エラー時に短いバックオフで再試行する GET ヘルパー。"""
+        http = self._http()
         for attempt in range(max_attempts):
             try:
-                return requests.get(url, params=params, auth=self.auth, timeout=timeout)
+                return http.get(url, params=params, auth=self.auth, timeout=timeout)
             except _TRANSIENT_HTTP_ERRORS as e:
                 if attempt < max_attempts - 1:
                     wait_s = 0.5 * (2 ** attempt)
@@ -618,15 +674,16 @@ class ConfluenceClient:
         all_results: List[Dict[str, Any]] = []
         v2_first = True
         v2_visited: Set[str] = set()
+        http = self._http()
         try:
             for _ in range(50):
                 if not v2_att_url or v2_att_url in v2_visited:
                     break
                 v2_visited.add(v2_att_url)
                 v2_res = (
-                    requests.get(v2_att_url, params={"limit": 100}, auth=self.auth, timeout=30)
+                    http.get(v2_att_url, params={"limit": 100}, auth=self.auth, timeout=30)
                     if v2_first
-                    else requests.get(v2_att_url, auth=self.auth, timeout=30)
+                    else http.get(v2_att_url, auth=self.auth, timeout=30)
                 )
                 v2_first = False
                 if v2_res.status_code != 200:
@@ -653,16 +710,17 @@ class ConfluenceClient:
         next_url: Optional[str] = base_att_url
         visited_urls: Set[str] = set()
         is_first = True
+        http = self._http()
         try:
             for _ in range(50):
                 if not next_url or next_url in visited_urls:
                     break
                 visited_urls.add(next_url)
                 if is_first:
-                    res = requests.get(next_url, params={"limit": 100}, auth=self.auth, timeout=30)
+                    res = http.get(next_url, params={"limit": 100}, auth=self.auth, timeout=30)
                     is_first = False
                 else:
-                    res = requests.get(next_url, auth=self.auth, timeout=30)
+                    res = http.get(next_url, auth=self.auth, timeout=30)
                 if res.status_code in (401, 403) and not all_results and next_url == base_att_url:
                     # スコープ付きトークン等で v1 が 401/403 の場合、以降は v2 を優先し /api/v2/pages/{id}/attachments へ切り替え
                     self._prefer_v2_content_read = True
@@ -846,31 +904,45 @@ class ConfluenceClient:
         url = f"{self.base_url}/rest/api/content/{page_id}/child/attachment"
         headers = {"X-Atlassian-Token": "nocheck"}
         files = {"file": (filename, file_bytes, mime_type)}
+        http = self._http()
+        pid = str(page_id)
+
+        # ページ単位キャッシュがあれば事前 GET を省略して高速化する
+        cached_map: Optional[Dict[str, str]] = None
+        if hasattr(self, "_cache_lock") and hasattr(self, "_page_attachments_cache"):
+            with self._cache_lock:
+                cached_map = self._page_attachments_cache.get(pid)
 
         # 既存添付ファイルがあるか確認
-        try:
-            att_id = None
+        def _lookup_existing_att_id() -> Optional[str]:
             if self._prefer_v2_content_read:
                 for att in self._get_page_attachments_v2(page_id):
                     if att.get("title") == filename and att.get("id"):
-                        att_id = att["id"]
-                        break
+                        return str(att["id"])
+                return None
+            get_res = http.get(url, params={"filename": filename}, auth=self.auth, timeout=30)
+            if get_res.status_code == 200:
+                results = get_res.json().get("results", [])
+                if results:
+                    return str(results[0]["id"])
+            elif get_res.status_code in (401, 403):
+                self._prefer_v2_content_read = True
+                for att in self._get_page_attachments_v2(page_id):
+                    if att.get("title") == filename and att.get("id"):
+                        return str(att["id"])
+            return None
+
+        att_id = None
+        try:
+            if cached_map is not None:
+                with self._cache_lock:
+                    att_id = cached_map.get(filename)
             else:
-                get_res = requests.get(url, params={"filename": filename}, auth=self.auth, timeout=30)
-                if get_res.status_code == 200:
-                    results = get_res.json().get("results", [])
-                    if results:
-                        att_id = results[0]["id"]
-                elif get_res.status_code in (401, 403):
-                    self._prefer_v2_content_read = True
-                    for att in self._get_page_attachments_v2(page_id):
-                        if att.get("title") == filename and att.get("id"):
-                            att_id = att["id"]
-                            break
+                att_id = _lookup_existing_att_id()
             if att_id:
                 # 既存添付ファイルを更新アップロード
                 update_url = f"{url}/{att_id}/data"
-                res = requests.post(update_url, auth=self.auth, headers=headers, files=files, timeout=60)
+                res = http.post(update_url, auth=self.auth, headers=headers, files=files, timeout=60)
                 if res.status_code == 200:
                     return res.json()
         except Exception as e:
@@ -879,13 +951,35 @@ class ConfluenceClient:
         att_err_key = f"{page_id}:{filename}"
         if hasattr(self, "_last_attachment_error"):
             self._last_attachment_error.pop(att_err_key, None)
-        res = requests.post(url, auth=self.auth, headers=headers, files=files, timeout=60)
+        res = http.post(url, auth=self.auth, headers=headers, files=files, timeout=60)
+        # キャッシュ未登録で POST が 400（同名添付既存）になった場合は 1 回だけ GET → /data 更新へフォールバック
+        if res.status_code == 400 and cached_map is not None and att_id is None:
+            try:
+                fb_att_id = _lookup_existing_att_id()
+                if fb_att_id:
+                    with self._cache_lock:
+                        cached_map[filename] = fb_att_id
+                    update_url = f"{url}/{fb_att_id}/data"
+                    fb_res = http.post(update_url, auth=self.auth, headers=headers, files=files, timeout=60)
+                    if fb_res.status_code == 200:
+                        return fb_res.json()
+            except Exception as e:
+                logger.warning(f"Fallback attachment update failed for {filename}: {e}")
         if res.status_code not in (200, 201):
             extra = " (v2に添付アップロードAPIが無いため、Scopedトークンに write:confluence-content / write:attachment:confluence が必要です)" if res.status_code in (401, 403) else ""
             if hasattr(self, "_last_attachment_error"):
                 self._last_attachment_error[att_err_key] = f"HTTP {res.status_code}"
             logger.warning(f"Failed to upload attachment [{filename}] to page {page_id}: {res.status_code} - {res.text}{extra}")
-        return res.json() if res.status_code in (200, 201) else None
+            return None
+        res_json = res.json()
+        if cached_map is not None and isinstance(res_json, dict):
+            results_list = res_json.get("results")
+            if isinstance(results_list, list) and results_list and isinstance(results_list[0], dict):
+                new_id = results_list[0].get("id")
+                if new_id:
+                    with self._cache_lock:
+                        cached_map[filename] = str(new_id)
+        return res_json
 
     def _upsert_page_property_v2(
         self,
@@ -1400,11 +1494,12 @@ class ConfluenceClient:
                 last_status: Optional[int] = None
                 last_body: str = ""
                 last_headers: Dict[str, Any] = {}
+                http = self._http()
                 for _ in range(50):
                     if not next_url or next_url in visited_urls:
                         break
                     visited_urls.add(next_url)
-                    res = requests.get(next_url, auth=self.auth, timeout=15)
+                    res = http.get(next_url, auth=self.auth, timeout=15)
                     last_status = res.status_code
                     last_headers = getattr(res, "headers", None) or {}
                     if not res.ok:
@@ -1477,7 +1572,7 @@ class ConfluenceClient:
         """Confluence Databases のフィールド定義一覧 (/api/v2/databases/{id}/fields) を取得する。"""
         url = f"{self.base_url}/api/v2/databases/{database_id}/fields"
         try:
-            res = requests.get(url, auth=self.auth, timeout=15)
+            res = self._http().get(url, auth=self.auth, timeout=15)
             if res.ok:
                 results = res.json().get("results", [])
                 return results if isinstance(results, list) else []
@@ -1499,8 +1594,65 @@ class ConfluenceClient:
             auth=self._db_put_auth,
             timeout=timeout,
             max_retries=max_retries,
+            http_client=self._http(),
             **kwargs,
         )
+
+    def put_database_csv_metadata(
+        self,
+        database_id: str,
+        csv_body: str,
+        timeout: int = 60,
+    ) -> Tuple[Optional[requests.Response], Optional[int]]:
+        """
+        Databases v2 の CSV メタデータ更新 (GET -> PUT) を実行する共通ヘルパー。
+        batch_view_context 内では DB バージョンキャッシュを再利用し、409 発生時のみ再取得リトライする。
+        Returns: (r_put, get_error_status)
+        """
+        did = str(database_id)
+        url_get = f"{self._db_put_base_url}/api/v2/databases/{did}"
+        used_cached_version = False
+        with self._cache_lock:
+            in_batch = did in self._batch_view_cache
+            cached_ver = self._batch_db_version_cache.get(did) if in_batch else None
+        if in_batch and cached_ver is not None:
+            cur_version = cached_ver
+            used_cached_version = True
+        else:
+            r_get = self._request_db_v2_with_retry("GET", url_get, timeout=30)
+            if not r_get.ok:
+                return None, r_get.status_code
+            cur_version = r_get.json().get("version", {}).get("number", 1)
+            if in_batch:
+                with self._cache_lock:
+                    self._batch_db_version_cache[did] = cur_version
+
+        payload = {
+            "id": did,
+            "version": {"number": cur_version + 1},
+            "body": {"representation": "csv", "value": csv_body},
+        }
+        r_put = self._request_db_v2_with_retry("PUT", url_get, json=payload, timeout=timeout)
+        if not r_put.ok and r_put.status_code == 409 and used_cached_version:
+            with self._cache_lock:
+                self._batch_db_version_cache.pop(did, None)
+            r_get = self._request_db_v2_with_retry("GET", url_get, timeout=30)
+            if r_get.ok:
+                cur_version = r_get.json().get("version", {}).get("number", 1)
+                payload["version"] = {"number": cur_version + 1}
+                r_put = self._request_db_v2_with_retry("PUT", url_get, json=payload, timeout=timeout)
+
+        if r_put.ok and in_batch:
+            try:
+                put_ver = (r_put.json() or {}).get("version", {}).get("number")
+            except Exception:
+                put_ver = None
+            with self._cache_lock:
+                self._batch_db_version_cache[did] = int(put_ver) if isinstance(put_ver, int) else (cur_version + 1)
+        elif not r_put.ok and in_batch:
+            with self._cache_lock:
+                self._batch_db_version_cache.pop(did, None)
+        return r_put, None
 
     def create_database_view(
         self,
@@ -1522,21 +1674,15 @@ class ConfluenceClient:
         if self._database_put_unsupported:
             return None
         norm_view_name = view_name.strip()
-        in_batch = str(database_id) in self._batch_view_cache
-        existing_views = self._batch_view_cache[str(database_id)] if in_batch else self.get_database_views(database_id)
+        did = str(database_id)
+        with self._cache_lock:
+            in_batch = did in self._batch_view_cache
+            existing_views = list(self._batch_view_cache[did]) if in_batch else None
+        if existing_views is None:
+            existing_views = self.get_database_views(database_id)
         for v in existing_views:
             if (v.get("name") or "").strip() == norm_view_name:
                 return v
-
-        url_get = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
-        r_get = self._request_db_v2_with_retry("GET", url_get, timeout=30)
-        if not r_get.ok:
-            logger.warning(
-                f"Failed to fetch database [{database_id}] before creating view [{view_name}]: "
-                f"HTTP {r_get.status_code} - {r_get.text}"
-            )
-            return None
-        cur_version = r_get.json().get("version", {}).get("number", 1)
 
         add_view_line = f"add_view,{view_name},{layout}"
         if hidden_fields:
@@ -1572,12 +1718,13 @@ class ConfluenceClient:
             "</data>",
         ]
         csv_body = "\n".join(metadata_lines + data_lines)
-        payload = {
-            "id": str(database_id),
-            "version": {"number": cur_version + 1},
-            "body": {"representation": "csv", "value": csv_body},
-        }
-        r_put = self._request_db_v2_with_retry("PUT", url_get, json=payload, timeout=60)
+        r_put, get_err_status = self.put_database_csv_metadata(did, csv_body, timeout=60)
+        if r_put is None:
+            logger.warning(
+                f"Failed to fetch database [{database_id}] before creating view [{view_name}]: "
+                f"HTTP {get_err_status}"
+            )
+            return None
         if not r_put.ok:
             if r_put.status_code in (401, 403):
                 self._database_put_unsupported = True
@@ -1588,7 +1735,9 @@ class ConfluenceClient:
             return None
 
         if in_batch:
-            self._batch_view_cache[str(database_id)].append({"id": None, "name": view_name, "type": layout})
+            with self._cache_lock:
+                if did in self._batch_view_cache:
+                    self._batch_view_cache[did].append({"id": None, "name": view_name, "type": layout})
             if return_pending_on_put_ok:
                 return {"id": None, "name": view_name, "_pending_async_index": True}
 
@@ -1633,15 +1782,9 @@ class ConfluenceClient:
                 views_to_create.append(val)
 
         if views_to_create:
-            url_get = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
             chunk_size = 15
             for idx in range(0, len(views_to_create), chunk_size):
                 chunk_vals = views_to_create[idx : idx + chunk_size]
-                r_get = self._request_db_v2_with_retry("GET", url_get, timeout=30)
-                if not r_get.ok:
-                    logger.warning(f"Failed to fetch database [{database_id}] for grouped views: HTTP {r_get.status_code}")
-                    break
-                cur_version = r_get.json().get("version", {}).get("number", 1)
                 metadata_lines = ["<metadata>"]
                 for val in chunk_vals:
                     vname = f"{group_field}: {val}"
@@ -1650,12 +1793,10 @@ class ConfluenceClient:
                 metadata_lines.append("</metadata>")
                 data_lines = ["<data>", "operation_type,entry_index", "</data>"]
                 csv_body = "\n".join(metadata_lines + data_lines)
-                payload = {
-                    "id": str(database_id),
-                    "version": {"number": cur_version + 1},
-                    "body": {"representation": "csv", "value": csv_body},
-                }
-                r_put = self._request_db_v2_with_retry("PUT", url_get, json=payload, timeout=60)
+                r_put, get_err_status = self.put_database_csv_metadata(database_id, csv_body, timeout=60)
+                if r_put is None:
+                    logger.warning(f"Failed to fetch database [{database_id}] for grouped views: HTTP {get_err_status}")
+                    break
                 if not r_put.ok:
                     logger.warning(f"Failed to create grouped views on database [{database_id}]: HTTP {r_put.status_code} - {r_put.text}")
             time.sleep(2)
@@ -3161,15 +3302,6 @@ class ConfluenceImporter:
         ) -> None:
             if not view_filters and not view_sorts:
                 return
-            url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
-            r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
-            if not r_get.ok:
-                _record_view_warning(
-                    f"DB [{node.title}] ({confluence_page_id}) の既存ビュー [{view_name}] へのフィルタ/ソート適用に失敗しました "
-                    f"(DB取得 HTTP {r_get.status_code})"
-                )
-                return
-            cur_v = r_get.json().get("version", {}).get("number", 1)
             metadata_lines = ["<metadata>"]
             if view_filters:
                 filter_exprs = []
@@ -3187,13 +3319,31 @@ class ConfluenceImporter:
                 metadata_lines.append(f'add_sort,{view_name},{field},"[\'{field}\' {direction}]"')
             metadata_lines.append("</metadata>")
             csv_body = "\n".join(metadata_lines + ["<data>", "operation_type,entry_index", "</data>"])
-            r_put = _request_db_v2_with_retry(
-                "PUT",
-                url_get,
-                auth=self.client._db_put_auth,
-                json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": csv_body}},
-                timeout=60,
-            )
+            if isinstance(self.client, ConfluenceClient):
+                r_put, get_err_status = self.client.put_database_csv_metadata(confluence_page_id, csv_body, timeout=60)
+                if r_put is None:
+                    _record_view_warning(
+                        f"DB [{node.title}] ({confluence_page_id}) の既存ビュー [{view_name}] へのフィルタ/ソート適用に失敗しました "
+                        f"(DB取得 HTTP {get_err_status})"
+                    )
+                    return
+            else:
+                url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
+                if not r_get.ok:
+                    _record_view_warning(
+                        f"DB [{node.title}] ({confluence_page_id}) の既存ビュー [{view_name}] へのフィルタ/ソート適用に失敗しました "
+                        f"(DB取得 HTTP {r_get.status_code})"
+                    )
+                    return
+                cur_v = r_get.json().get("version", {}).get("number", 1)
+                r_put = _request_db_v2_with_retry(
+                    "PUT",
+                    url_get,
+                    auth=self.client._db_put_auth,
+                    json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": csv_body}},
+                    timeout=60,
+                )
             if r_put.ok:
                 logger.info(
                     f"Applied filters/sorts to existing view [{view_name}] on DB [{node.title}] "
@@ -3271,25 +3421,33 @@ class ConfluenceImporter:
                     )
                     continue
                 if board_view_name not in existing_board_names:
-                    url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
-                    r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
-                    if r_get.ok:
-                        cur_v = r_get.json().get("version", {}).get("number", 1)
-                        b_meta = ["<metadata>", f"add_view,{board_view_name},board,{gb_field}"]
-                        if filters:
-                            f_exprs = [f"['{f['field']}' {f.get('operator', '=')} '{f['value']}']" for f in filters]
-                            b_meta.append(f'add_filter,{board_view_name},{filters[0]["field"]},"{",".join(f_exprs)}"')
-                        for s in sorts:
-                            b_meta.append(f'add_sort,{board_view_name},{s["field"]},"[\'{s["field"]}\' {s.get("direction", "asc")}]"')
-                        b_meta.append("</metadata>")
-                        b_csv = "\n".join(b_meta + ["<data>", "operation_type,entry_index", "</data>"])
-                        r_put = _request_db_v2_with_retry(
-                            "PUT",
-                            url_get,
-                            auth=self.client._db_put_auth,
-                            json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                            timeout=60,
-                        )
+                    b_meta = ["<metadata>", f"add_view,{board_view_name},board,{gb_field}"]
+                    if filters:
+                        f_exprs = [f"['{f['field']}' {f.get('operator', '=')} '{f['value']}']" for f in filters]
+                        b_meta.append(f'add_filter,{board_view_name},{filters[0]["field"]},"{",".join(f_exprs)}"')
+                    for s in sorts:
+                        b_meta.append(f'add_sort,{board_view_name},{s["field"]},"[\'{s["field"]}\' {s.get("direction", "asc")}]"')
+                    b_meta.append("</metadata>")
+                    b_csv = "\n".join(b_meta + ["<data>", "operation_type,entry_index", "</data>"])
+                    if isinstance(self.client, ConfluenceClient):
+                        r_put, get_err_status = self.client.put_database_csv_metadata(confluence_page_id, b_csv, timeout=60)
+                    else:
+                        url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                        r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
+                        if r_get.ok:
+                            cur_v = r_get.json().get("version", {}).get("number", 1)
+                            r_put = _request_db_v2_with_retry(
+                                "PUT",
+                                url_get,
+                                auth=self.client._db_put_auth,
+                                json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
+                                timeout=60,
+                            )
+                            get_err_status = None
+                        else:
+                            r_put = None
+                            get_err_status = r_get.status_code
+                    if r_put is not None:
                         if r_put.ok:
                             existing_names.add(board_view_name)
                             existing_board_names.add(board_view_name)
@@ -3303,7 +3461,7 @@ class ConfluenceImporter:
                             )
                     else:
                         _record_view_warning(
-                            f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました (DB取得 HTTP {r_get.status_code})"
+                            f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました (DB取得 HTTP {get_err_status})"
                         )
                 elif filters or sorts:
                     _apply_filters_sorts_to_existing_view(board_view_name, filters, sorts)
@@ -4587,20 +4745,26 @@ class ConfluenceImporter:
                     v_group = cv.get("group_by")
                     if v_layout == "board" and v_group:
                         if v_name not in existing_board_names:
-                            url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
-                            r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
-                            if r_get.ok:
-                                cur_v = r_get.json().get("version", {}).get("number", 1)
-                                b_csv = f"<metadata>\nadd_view,{v_name},board,{v_group}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
-                                _request_db_v2_with_retry(
-                                    "PUT",
-                                    url_get,
-                                    auth=self.client._db_put_auth,
-                                    json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                                    timeout=60,
-                                )
-                                views_modified = True
-                                logger.info(f"Created confirmed board view [{v_name}] on database [{node.title}]")
+                            b_csv = f"<metadata>\nadd_view,{v_name},board,{v_group}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
+                            if isinstance(self.client, ConfluenceClient):
+                                r_put, _ = self.client.put_database_csv_metadata(confluence_page_id, b_csv, timeout=60)
+                                if r_put is not None:
+                                    views_modified = True
+                                    logger.info(f"Created confirmed board view [{v_name}] on database [{node.title}]")
+                            else:
+                                url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                                r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
+                                if r_get.ok:
+                                    cur_v = r_get.json().get("version", {}).get("number", 1)
+                                    _request_db_v2_with_retry(
+                                        "PUT",
+                                        url_get,
+                                        auth=self.client._db_put_auth,
+                                        json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
+                                        timeout=60,
+                                    )
+                                    views_modified = True
+                                    logger.info(f"Created confirmed board view [{v_name}] on database [{node.title}]")
                     elif v_layout == "gallery":
                         if not has_gallery_view:
                             self.client.create_database_view(confluence_page_id, view_name=v_name, layout="gallery")
@@ -4646,20 +4810,26 @@ class ConfluenceImporter:
                     if self.dashboard:
                         self.dashboard.set_worker_busy(f"{node.title}: {board_view_name}", node_type="db_view")
 
-                    url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
-                    r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
-                    if r_get.ok:
-                        cur_v = r_get.json().get("version", {}).get("number", 1)
-                        b_csv = f"<metadata>\nadd_view,{board_view_name},board,{s_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
-                        _request_db_v2_with_retry(
-                            "PUT",
-                            url_get,
-                            auth=self.client._db_put_auth,
-                            json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
-                            timeout=60,
-                        )
-                        views_modified = True
-                        logger.info(f"Created board view [{board_view_name}] on database [{node.title}]")
+                    b_csv = f"<metadata>\nadd_view,{board_view_name},board,{s_field}\n</metadata>\n<data>\noperation_type,entry_index\n</data>"
+                    if isinstance(self.client, ConfluenceClient):
+                        r_put, _ = self.client.put_database_csv_metadata(confluence_page_id, b_csv, timeout=60)
+                        if r_put is not None:
+                            views_modified = True
+                            logger.info(f"Created board view [{board_view_name}] on database [{node.title}]")
+                    else:
+                        url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                        r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
+                        if r_get.ok:
+                            cur_v = r_get.json().get("version", {}).get("number", 1)
+                            _request_db_v2_with_retry(
+                                "PUT",
+                                url_get,
+                                auth=self.client._db_put_auth,
+                                json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
+                                timeout=60,
+                            )
+                            views_modified = True
+                            logger.info(f"Created board view [{board_view_name}] on database [{node.title}]")
 
                 if db_req.get("needs_gallery"):
                     if not has_gallery_view:
@@ -5549,6 +5719,8 @@ class ConfluenceImporter:
                                 continue
                             raise
                     agg_page_id = str(agg_res["id"])
+                    if hasattr(self.client, "mark_page_attachments_empty"):
+                        self.client.mark_page_attachments_empty(agg_page_id)
                     agg_webui = agg_res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{agg_page_id}")
                 agg_page_url = f"{self._web_base_url()}{agg_webui}"
                 if self.checkpoint:
@@ -5759,10 +5931,15 @@ class ConfluenceImporter:
         descendants = [sp for sp in self._iter_aggregated_subpage_descendants(subpages) if getattr(sp, "blocks", None)]
         if page_title:
             self._attachment_page_titles[page_id] = page_title
+        total_atts = sum(_count_blocks_attachments(sp.blocks) for sp in descendants)
         self._attachment_progress[page_id] = {
             "done": 0,
-            "total": sum(_count_blocks_attachments(sp.blocks) for sp in descendants),
+            "total": total_atts,
         }
+        if (total_atts >= 2 or getattr(self.client, "_prefer_v2_content_read", False)) and hasattr(
+            self.client, "prefetch_page_attachments_map"
+        ):
+            self.client.prefetch_page_attachments_map(page_id)
         try:
             for sp in descendants:
                 if row_idx is not None and uploaded_filenames is not None:
@@ -5774,6 +5951,8 @@ class ConfluenceImporter:
                 )
         finally:
             self._attachment_progress.pop(page_id, None)
+            if hasattr(self.client, "clear_page_attachments_cache"):
+                self.client.clear_page_attachments_cache(page_id)
 
     def _process_aggregated_attachments(
         self,
@@ -5785,10 +5964,15 @@ class ConfluenceImporter:
         agg_uploaded_filenames: Set[str] = set()
         if page_title:
             self._attachment_page_titles[agg_page_id] = page_title
+        total_atts = sum(_count_blocks_attachments(getattr(c, "blocks", None)) for c in body_children)
         self._attachment_progress[agg_page_id] = {
             "done": 0,
-            "total": sum(_count_blocks_attachments(getattr(c, "blocks", None)) for c in body_children),
+            "total": total_atts,
         }
+        if (total_atts >= 2 or getattr(self.client, "_prefer_v2_content_read", False)) and hasattr(
+            self.client, "prefetch_page_attachments_map"
+        ):
+            self.client.prefetch_page_attachments_map(agg_page_id)
         try:
             for idx, child in enumerate(body_children, start=1):
                 if getattr(child, "blocks", None):
@@ -5800,6 +5984,8 @@ class ConfluenceImporter:
                     )
         finally:
             self._attachment_progress.pop(agg_page_id, None)
+            if hasattr(self.client, "clear_page_attachments_cache"):
+                self.client.clear_page_attachments_cache(agg_page_id)
 
     def _provision_row_subpage_agg_page(
         self,
@@ -5847,6 +6033,8 @@ class ConfluenceImporter:
                         parent_id=parent_id,
                     )
                 sub_agg_id = str(created["id"])
+                if hasattr(self.client, "mark_page_attachments_empty"):
+                    self.client.mark_page_attachments_empty(sub_agg_id)
                 sub_webui = created.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
             sub_agg_url = f"{self._web_base_url()}{sub_webui}"
 
@@ -5974,7 +6162,12 @@ class ConfluenceImporter:
         page_title = self._attachment_page_titles.get(page_id)
         owns_progress = page_id not in self._attachment_progress
         if owns_progress:
-            self._attachment_progress[page_id] = {"done": 0, "total": _count_blocks_attachments(blocks)}
+            total_atts = _count_blocks_attachments(blocks)
+            self._attachment_progress[page_id] = {"done": 0, "total": total_atts}
+            if (total_atts >= 2 or getattr(self.client, "_prefer_v2_content_read", False)) and hasattr(
+                self.client, "prefetch_page_attachments_map"
+            ):
+                self.client.prefetch_page_attachments_map(page_id)
         progress_state = self._attachment_progress[page_id]
 
         def _on_att_progress():
@@ -5996,6 +6189,8 @@ class ConfluenceImporter:
         finally:
             if owns_progress:
                 self._attachment_progress.pop(page_id, None)
+                if hasattr(self.client, "clear_page_attachments_cache"):
+                    self.client.clear_page_attachments_cache(page_id)
 
     def _process_attachments_inner(
         self,
@@ -7468,12 +7663,16 @@ class ConfluenceImporter:
         depth: int = 0,
     ) -> str:
         """確定済みの Confluence ページに対してカバー・添付・本文・属性・コメント・子ページを反映する。"""
-        self._process_cover(node, confluence_page_id)
-        if node.blocks:
-            self._attachment_page_titles[confluence_page_id] = target_title
-            self._process_attachments(node.blocks, confluence_page_id)
-            if self.dashboard:
-                self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
+        try:
+            self._process_cover(node, confluence_page_id)
+            if node.blocks:
+                self._attachment_page_titles[confluence_page_id] = target_title
+                self._process_attachments(node.blocks, confluence_page_id)
+                if self.dashboard:
+                    self.dashboard.set_worker_busy(target_title, node_type=node.node_type)
+        finally:
+            if hasattr(self.client, "clear_page_attachments_cache"):
+                self.client.clear_page_attachments_cache(confluence_page_id)
         if node.node_type == "database_row" and getattr(node, "_aggregated_subpages", None):
             self._provision_row_subpage_agg_page(
                 row_node=node,
@@ -7863,6 +8062,8 @@ class ConfluenceImporter:
                 parent_id=parent_id,
             )
         page_id = res["id"]
+        if hasattr(self.client, "mark_page_attachments_empty"):
+            self.client.mark_page_attachments_empty(page_id)
         webui = res.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{page_id}")
         page_url = f"{self._web_base_url()}{webui}"
         return page_id, page_url

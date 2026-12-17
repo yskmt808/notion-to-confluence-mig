@@ -267,6 +267,53 @@ class TestUploadAttachment(ClientTestCase):
         self.req.post.return_value = R(413, text="too large")
         self.assertIsNone(self.client.upload_attachment("12", "a.png", b"x", "image/png"))
 
+    def test_mark_page_attachments_empty_skips_lookup_gets(self):
+        self.client.mark_page_attachments_empty("12")
+        self.req.post.return_value = R(200, {"results": [{"id": "att-new"}]})
+        out1 = self.client.upload_attachment("12", "a.png", b"1", "image/png")
+        out2 = self.client.upload_attachment("12", "b.png", b"2", "image/png")
+        self.assertEqual(out1, {"results": [{"id": "att-new"}]})
+        self.assertEqual(out2, {"results": [{"id": "att-new"}]})
+        self.req.get.assert_not_called()
+        self.assertEqual(self.req.post.call_count, 2)
+
+    def test_prefetch_page_attachments_map_uses_single_get_for_multiple_uploads(self):
+        self.req.get.return_value = R(200, {"results": [{"id": "att-1", "title": "a.png"}]})
+        self.req.post.return_value = R(200, {"results": [{"id": "att-2"}]})
+        att_map = self.client.prefetch_page_attachments_map("12")
+        self.assertEqual(att_map, {"a.png": "att-1"})
+        self.client.upload_attachment("12", "a.png", b"1", "image/png")
+        self.client.upload_attachment("12", "b.png", b"2", "image/png")
+        # 事前取得の1回のみ GET が呼ばれること
+        self.assertEqual(self.req.get.call_count, 1)
+        self.assertEqual(self.req.post.call_args_list[0].args[0], f"{self.URL}/att-1/data")
+        self.assertEqual(self.req.post.call_args_list[1].args[0], self.URL)
+        self.client.clear_page_attachments_cache("12")
+
+    def test_cached_empty_attachment_falls_back_to_data_update_on_400(self):
+        self.client.mark_page_attachments_empty("12")
+        self.req.post.side_effect = [
+            R(400, text="duplicate attachment"),
+            R(200, {"id": "att-dup", "updated": True}),
+        ]
+        self.req.get.return_value = R(200, {"results": [{"id": "att-dup", "title": "a.png"}]})
+        out = self.client.upload_attachment("12", "a.png", b"x", "image/png")
+        self.assertEqual(out, {"id": "att-dup", "updated": True})
+        self.assertEqual(self.req.get.call_count, 1)
+        self.assertEqual(self.req.post.call_args_list[1].args[0], f"{self.URL}/att-dup/data")
+        self.assertEqual(self.client._page_attachments_cache["12"].get("a.png"), "att-dup")
+
+    def test_http_reuses_thread_local_session_when_real_requests_used(self):
+        import requests as real_requests
+        from src.importer import ConfluenceClient
+
+        c = ConfluenceClient("https://example.atlassian.net", "u", "t")
+        with patch("src.importer.requests", real_requests):
+            s1 = c._http()
+            s2 = c._http()
+            self.assertIsInstance(s1, real_requests.Session)
+            self.assertIs(s1, s2)
+
 
 class TestSetPageEmoji(ClientTestCase):
     def _props(self):
@@ -771,6 +818,31 @@ class TestDatabaseViews(ClientTestCase):
         with patch.object(self.client, "get_database_views", side_effect=[[], []]):
             pending = self.client.create_database_view("d1", "V", return_pending_on_put_ok=True)
             self.assertEqual(pending, {"id": None, "name": "V", "_pending_async_index": True})
+
+    def test_batch_view_context_caches_db_version_and_recovers_on_409(self):
+        self.req.get.side_effect = [
+            R(200, {"version": {"number": 5}}),   # V1 用 GET
+            R(200, {"version": {"number": 10}}),  # V3 が 409 になった後の再取得 GET
+        ]
+        self.req.put.side_effect = [
+            R(200, {"version": {"number": 6}}),   # V1 PUT 成功 -> version 6 キャッシュ
+            R(200, {"version": {"number": 7}}),   # V2 PUT 成功 (GET スキップ) -> version 7 キャッシュ
+            R(409, text="conflict"),              # V3 PUT 409 -> 再取得後にリトライ
+            R(200, {"version": {"number": 11}}),  # V3 PUT リトライ成功
+        ]
+        with self.client.batch_view_context("d1", []):
+            v1 = self.client.create_database_view("d1", "V1", return_pending_on_put_ok=True)
+            v2 = self.client.create_database_view("d1", "V2", return_pending_on_put_ok=True)
+            v3 = self.client.create_database_view("d1", "V3", return_pending_on_put_ok=True)
+
+        self.assertEqual(v1["name"], "V1")
+        self.assertEqual(v2["name"], "V2")
+        self.assertEqual(v3["name"], "V3")
+        # V2 では GET がスキップされ、V3 の 409 復旧分と合わせて GET は計 2 回のみ
+        self.assertEqual(self.req.get.call_count, 2)
+        self.assertEqual(self.req.put.call_count, 4)
+        self.assertEqual(self.req.put.call_args_list[1].kwargs["json"]["version"]["number"], 7)
+        self.assertEqual(self.req.put.call_args_list[3].kwargs["json"]["version"]["number"], 11)
 
     def test_setup_grouped_views_reuses_existing_without_put(self):
         existing = [{"id": "v1", "name": "状態: A"}, {"id": "v2", "name": "状態: B"}]
