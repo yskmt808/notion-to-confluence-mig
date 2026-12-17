@@ -1056,6 +1056,109 @@ class TestMultiZipExtractor(unittest.TestCase):
             # ffff-9999 配下の OtherCase は Meet bbbb-2222 / dddd-4444 に誤結合されていないこと
             self.assertNotIn("77778888-9999-0000-1111-222233334444", by_id)
 
+    def test_trailing_space_dir_and_actual_ancestor_short_uid_tiebreak(self):
+        """ディレクトリ名末尾スペースの吸収、および先祖フォルダ無印時にツリー上の実先祖 Short-UUID で正しい親DBを選ぶこと。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str, body: str = "") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>{body}</body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                # 1) 末尾スペースを含むタイトル（CSVファイル名は空白が剥がれるがフォルダ名には末尾スペースが残るケース）
+                zf.writestr(
+                    "Root/Service 7900  aaaa1111aaaa1111aaaa1111aaaa1111.csv",
+                    "Name\nItemA\n",
+                )
+                # 2) 同名タスク行配下の同名 Progress DB（両方とも Part1 内では親フォルダが無印 Task/）
+                zf.writestr(
+                    "Root/Tasks bbbb2222bbbb2222bbbb2222bbbb2222.csv",
+                    "Name\nTask\nTask\n",
+                )
+                zf.writestr(
+                    "Root/Tasks/Task 1a1a0001111111111111111111110001.html",
+                    _page("Task"),
+                )
+                zf.writestr(
+                    "Root/Tasks/Task 1a1a-0001/Progress cccc1111cccc1111cccc1111cccc0001.csv",
+                    "Name\nLog\n",
+                )
+                zf.writestr(
+                    "Root/Tasks/Task 2b2b0002222222222222222222220002.html",
+                    _page("Task"),
+                )
+                zf.writestr(
+                    "Root/Tasks/Task 2b2b-0002/Progress cccc2222cccc2222cccc2222cccc0002.csv",
+                    "Name\nLog\n",
+                )
+
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr(
+                    "Root/Service 7900 /ItemA dddd1111dddd1111dddd1111dddd1111.html",
+                    _page("ItemA", "<p>BodyA</p>"),
+                )
+                # Part2 では Part1 と同じタスクに所属するが、親側の Progress DB パスは親フォルダの Short-UUID で区別が必要
+                # （Step2 内の canon_dir 上はどちらも Root/Tasks/Task/Progress になる状況を先祖短縮UUIDを消して再現するため、
+                #  さらに1階層挟んで Task 1a1a-0001 側 vs Task 2b2b-0002 側を分岐させる）
+                zf.writestr(
+                    "Root/Tasks/Task 2b2b-0002/Progress/Log eeee2222eeee2222eeee2222eeee0002.html",
+                    _page("Log", "<p>LogB</p>"),
+                )
+
+            # さらに Task 側の親フォルダが無印だった場合を検証するため、Progress CSV を無印 Task フォルダに置いた追加ケース
+            z3 = os.path.join(tmpdir, "part3.zip")
+            z4 = os.path.join(tmpdir, "part4.zip")
+            with zipfile.ZipFile(z3, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                zf.writestr(
+                    "Root/Parent 1a1a0001111111111111111111110001.html",
+                    _page("Parent", "<a href='Parent/Progress%201a1a1111111111111111111111110001.html'>P1</a>"),
+                )
+                zf.writestr(
+                    "Root/Parent 2b2b0002222222222222222222220002.html",
+                    _page("Parent", "<a href='Parent/Progress%202b2b2222222222222222222222220002.html'>P2</a>"),
+                )
+                zf.writestr(
+                    "Root/Parent/Progress 1a1a1111111111111111111111110001.csv",
+                    "Name\nSameTitle\n",
+                )
+                zf.writestr(
+                    "Root/Parent/Progress 2b2b2222222222222222222222220002.csv",
+                    "Name\nSameTitle\n",
+                )
+            with zipfile.ZipFile(z4, "w") as zf:
+                zf.writestr(
+                    "Root/Parent 2b2b-0002/Progress/SameTitle ffff2222ffff2222ffff2222ffff0002.html",
+                    _page("SameTitle", "<p>Match2</p>"),
+                )
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertFalse(getattr(tree, "_is_virtual_container", False))
+            by_id = {}
+            def _walk(n):
+                by_id[n.id] = n
+                for c in n.children:
+                    _walk(c)
+            _walk(tree)
+            self.assertIn("dddd1111-dddd-1111-dddd-1111dddd1111", by_id)
+            self.assertIn("eeee2222-eeee-2222-eeee-2222eeee0002", by_id)
+
+            tree2 = MultiZipExtractor([z3, z4]).extract_tree()
+            self.assertFalse(getattr(tree2, "_is_virtual_container", False))
+            by_id2 = {}
+            def _walk2(n):
+                by_id2[n.id] = n
+                for c in n.children:
+                    _walk2(c)
+            _walk2(tree2)
+            prog2 = by_id2["2b2b2222-2222-2222-2222-222222220002"]
+            self.assertEqual([c.id for c in prog2.children], ["ffff2222-ffff-2222-ffff-2222ffff0002"])
+
 
 if __name__ == "__main__":
     unittest.main()

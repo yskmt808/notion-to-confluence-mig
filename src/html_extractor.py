@@ -21,7 +21,7 @@ import urllib.parse
 from datetime import datetime
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 from bs4 import BeautifulSoup, NavigableString, Tag
 from src.user_mapper import DELETED_USER_LABEL, is_uuid_like_user_label
 
@@ -4345,10 +4345,11 @@ class MultiZipExtractor:
                     continue
                 m_s = _dir_seg_uuid_suffix_re.search(seg)
                 if m_s and seg[:m_s.start()].strip():
-                    base = seg[:m_s.start()]
+                    base = seg[:m_s.start()].strip()
                     suf = m_s.group(0).strip().lower()
                 else:
-                    base = seg
+                    trimmed = seg.strip()
+                    base = trimmed if trimmed else seg
                     suf = ""
                 parsed_segs.append((base, suf))
                 canon_segs.append(base)
@@ -4359,6 +4360,7 @@ class MultiZipExtractor:
         def _segs_compatible(
             child_segs: Tuple[Tuple[str, str], ...],
             cand_segs: Tuple[Tuple[str, str], ...],
+            cand_anc_uids: FrozenSet[str] = frozenset(),
         ) -> Tuple[bool, int]:
             if len(child_segs) != len(cand_segs):
                 return False, -1
@@ -4370,7 +4372,11 @@ class MultiZipExtractor:
                     if cs != ps:
                         return False, -1
                     score += 2
-                elif cs or ps:
+                elif cs:
+                    # 子パス側のみ短縮UUIDがある場合、候補の実ツリー上の先祖UUID集合に含まれれば加点
+                    if cs in cand_anc_uids:
+                        score += 4
+                elif ps:
                     score += 0
                 else:
                     score += 1
@@ -4382,16 +4388,22 @@ class MultiZipExtractor:
             if len(deduped_roots) >= 100:
                 logger.info(f"  🔗 ルート統合パス {merge_pass}: 対象 {len(deduped_roots)} 件を索引化・結合中...")
             dir_to_parent: Dict[str, PageNode] = {}
-            canon_dir_to_parents: Dict[str, List[Tuple[PageNode, Tuple[Tuple[str, str], ...]]]] = {}
+            canon_dir_to_parents: Dict[str, List[Tuple[PageNode, Tuple[Tuple[str, str], ...], FrozenSet[str]]]] = {}
             suffix_candidates: Dict[str, List[PageNode]] = {}
             child_ref_to_parent: Dict[str, PageNode] = {}
             short_uid_to_parents: Dict[str, List[PageNode]] = {}
             step2_redirect: Dict[int, Tuple[PageNode, PageNode]] = {}
 
-            def _index_parents(n: PageNode, in_deeper_csv: bool = False) -> None:
+            def _index_parents(
+                n: PageNode,
+                in_deeper_csv: bool = False,
+                anc_uids: FrozenSet[str] = frozenset(),
+            ) -> None:
                 n_raw_uid = re.sub(r"[^0-9a-fA-F]", "", str(n.id or "")).lower()
-                if not in_deeper_csv and len(n_raw_uid) == 32:
-                    short_uid_to_parents.setdefault(f"{n_raw_uid[:4]}-{n_raw_uid[-4:]}", []).append(n)
+                n_short = f"{n_raw_uid[:4]}-{n_raw_uid[-4:]}" if len(n_raw_uid) == 32 else ""
+                if not in_deeper_csv and n_short:
+                    short_uid_to_parents.setdefault(n_short, []).append(n)
+                cur_anc_uids = (anc_uids | {n_short}) if n_short else anc_uids
                 for d in getattr(n, "_child_dir_candidates", None) or []:
                     d_norm = unicodedata.normalize("NFC", d.replace("\\", "/").rstrip("/"))
                     if d_norm and d_norm not in dir_to_parent:
@@ -4399,7 +4411,7 @@ class MultiZipExtractor:
                     if not in_deeper_csv and d_norm:
                         c_dir, c_segs = _canon_dir_and_segs(d_norm)
                         if c_dir:
-                            canon_dir_to_parents.setdefault(c_dir, []).append((n, c_segs))
+                            canon_dir_to_parents.setdefault(c_dir, []).append((n, c_segs, cur_anc_uids))
                     if not in_deeper_csv and "/" in d_norm:
                         sub_suf = d_norm.split("/", 1)[1]
                         if sub_suf:
@@ -4409,7 +4421,7 @@ class MultiZipExtractor:
                         if ref_uid and ref_uid not in child_ref_to_parent:
                             child_ref_to_parent[ref_uid] = n
                 for c in n.children:
-                    _index_parents(c, in_deeper_csv=in_deeper_csv)
+                    _index_parents(c, in_deeper_csv=in_deeper_csv, anc_uids=cur_anc_uids)
 
             for r in deduped_roots:
                 _index_parents(r, in_deeper_csv=bool(getattr(r, "_zip_deeper_csv_root", False)))
@@ -4457,8 +4469,8 @@ class MultiZipExtractor:
                         raw_canon_cands = canon_dir_to_parents.get(c_parent_dir)
                         if raw_canon_cands:
                             best_by_pid: Dict[int, Tuple[int, PageNode]] = {}
-                            for cand_node, cand_segs in raw_canon_cands:
-                                ok, score = _segs_compatible(c_parent_segs, cand_segs)
+                            for cand_node, cand_segs, cand_anc_uids in raw_canon_cands:
+                                ok, score = _segs_compatible(c_parent_segs, cand_segs, cand_anc_uids)
                                 if not ok:
                                     continue
                                 lc = _resolve_live(cand_node, step2_redirect)
