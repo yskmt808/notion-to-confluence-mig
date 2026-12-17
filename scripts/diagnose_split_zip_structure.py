@@ -235,7 +235,15 @@ def main() -> int:
             print(f"  [merge-debug] pre_roots={len(roots_list)}, post_roots={len(res)}, pre_ids={len(pre_merge_ids)}, post_ids={len(post_ids)}, dropped_root_ids={len(dropped_roots)}")
             for dr in dropped_roots[:10]:
                 print(f"    [dropped-root] {dr}")
+            setattr(tree, "_debug_dropped_roots", dropped_roots) if False else None
+            _debug_merge_summary["text"] = (
+                f"pre_roots={len(roots_list)}, post_roots={len(res)}, "
+                f"pre_ids={len(pre_merge_ids)}, post_ids={len(post_ids)}, dropped={len(dropped_roots)}"
+            )
+            _debug_merge_summary["dropped"] = dropped_roots[:15]
             return res
+
+        _debug_merge_summary: Dict[str, Any] = {}
 
         MultiZipExtractor._merge_split_zip_roots = staticmethod(_wrapped_merge)
         try:
@@ -354,6 +362,9 @@ def main() -> int:
                         f"children={len(getattr(pn, 'children', []) or [])}, "
                         f"deeper_csv={getattr(pn, '_zip_deeper_csv_root', False)}"
                     )
+                print(f"      [merge-summary] {_debug_merge_summary.get('text')}")
+                for dr in _debug_merge_summary.get("dropped") or []:
+                    print(f"      [dropped-root] {dr}")
 
     return 0
 
