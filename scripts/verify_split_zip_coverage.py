@@ -283,15 +283,20 @@ def inspect_split_zips(
     # ID単位で突合（_all.csv と通常 .csv の重複をまとめる）
     missing_under_root: List[Dict[str, Any]] = []
     misplaced_under_root: List[Dict[str, Any]] = []
+    non_notion_attachment_files: List[Dict[str, Any]] = []
     covered_under_root_ids: Set[str] = set()
 
     seen_missing_keys: Set[str] = set()
     for e in under_root_entries:
-        key = e.norm_id or f"{e.kind}:{e.entry_path}"
-        if e.norm_id and e.norm_id in target_nodes_by_id:
+        if not e.norm_id:
+            # 32桁Notion UUIDを持たない .csv / .html はページ・DBではなくページに添付された一般ファイル
+            non_notion_attachment_files.append(asdict(e))
+            continue
+        key = e.norm_id
+        if e.norm_id in target_nodes_by_id:
             covered_under_root_ids.add(e.norm_id)
             continue
-        if e.norm_id and e.norm_id in all_extracted_by_id:
+        if e.norm_id in all_extracted_by_id:
             landed_root_title, landed_node = all_extracted_by_id[e.norm_id]
             if key not in seen_missing_keys:
                 seen_missing_keys.add(key)
@@ -366,6 +371,7 @@ def inspect_split_zips(
             "covered_under_root_unique_ids": len(covered_under_root_ids),
             "missing_under_root": missing_under_root,
             "misplaced_under_root": misplaced_under_root,
+            "non_notion_attachment_files_under_root": non_notion_attachment_files,
             "outside_root_extracted": outside_extracted_elsewhere,
             "outside_root_unextracted_html": outside_html_unextracted,
             "outside_root_unextracted_csv": outside_csv_unextracted,
@@ -400,6 +406,7 @@ def _print_report(report: Dict[str, Any], max_list: int = 30) -> None:
     cov = report["coverage"]
     print("-" * 72)
     print(f"指定ルート配下の取り込み済みユニークID数: {cov['covered_under_root_unique_ids']}")
+    print(f"指定ルート配下の添付HTML/CSV (UUIDなし除外): {len(cov.get('non_notion_attachment_files_under_root') or [])} 件")
     print(f"指定ルート配下の取り込み漏れ (MISSING)  : {len(cov['missing_under_root'])} 件")
     for item in cov["missing_under_root"][:max_list]:
         print(
