@@ -6955,8 +6955,9 @@ class ConfluenceImporter:
             existing_item = target_same_type_existing if can_overwrite else None
 
             if has_conflict:
+                resolved_conflict_title: Optional[str] = None
                 suffix = 2
-                while suffix < 500:
+                while suffix <= 50:
                     candidate = f"{cleaned_title} ({suffix})"
                     if len(candidate) > 255:
                         candidate = candidate[:255]
@@ -6968,7 +6969,7 @@ class ConfluenceImporter:
                         # 異種コンテンツが存在しない場合のみ候補とする
                         if cand_diff is None:
                             if cand_same is None:
-                                target_title = candidate
+                                resolved_conflict_title = candidate
                                 existing_item = None
                                 break
                             elif allow_existing_overwrite:
@@ -6984,10 +6985,29 @@ class ConfluenceImporter:
                                     for mid, minfo in list(map_dict.items())
                                 )
                                 if not cand_claimed:
-                                    target_title = candidate
+                                    resolved_conflict_title = candidate
                                     existing_item = cand_same
                                     break
                     suffix += 1
+
+                if resolved_conflict_title is None:
+                    # 連番 (2)..(50) がすべて埋まっている場合は Notion ID 短縮サフィックスで確実に一意化
+                    short_nid = re.sub(r"[^0-9a-fA-F]", "", str(notion_node_id or ""))[:8] or uuid.uuid4().hex[:8]
+                    base_trim = cleaned_title[:235].strip()
+                    for extra_idx in range(1, 20):
+                        tag = f"({short_nid})" if extra_idx == 1 else f"({short_nid}-{extra_idx})"
+                        candidate = f"{base_trim} {tag}"[:255]
+                        if candidate not in self._reserved_titles and not _is_title_claimed_externally(candidate):
+                            cand_p, cand_d = _inspect_existing(candidate)
+                            if cand_p is None and cand_d is None:
+                                resolved_conflict_title = candidate
+                                existing_item = None
+                                break
+                    if resolved_conflict_title is None:
+                        resolved_conflict_title = f"{base_trim} ({uuid.uuid4().hex[:8]})"[:255]
+                        existing_item = None
+
+                target_title = resolved_conflict_title
 
                 conflict_reason = (
                     f"conflict with existing {'page' if is_database else 'database'}"
@@ -7760,7 +7780,7 @@ class ConfluenceImporter:
                 try:
                     db_res = None
                     orig_db_title = node.title
-                    for _db_dup_try in range(4):
+                    for _db_dup_try in range(8):
                         try:
                             with self._get_parent_lock(db_parent_id):
                                 db_res = self.client.create_database(
@@ -7772,16 +7792,35 @@ class ConfluenceImporter:
                             break
                         except Exception as db_err:
                             db_err_l = str(db_err).lower()
-                            if ("already exists" in db_err_l or "duplicate" in db_err_l or ("title" in db_err_l and "400" in db_err_l)) and _db_dup_try < 3:
+                            is_dup_err = (
+                                "already exists" in db_err_l
+                                or "duplicate" in db_err_l
+                                or "conflict" in db_err_l
+                                or ("title" in db_err_l and ("400" in db_err_l or "409" in db_err_l))
+                            )
+                            if is_dup_err and _db_dup_try < 7:
                                 with self._lock:
                                     self._reserved_titles.add(node.title)
                                     self._node_to_title.pop(node.id, None)
-                                new_db_title, _ = self._resolve_unique_page_title(
-                                    base_title=orig_db_title,
-                                    notion_node_id=node.id,
-                                    allow_existing_overwrite=False,
-                                    is_database=True,
-                                )
+                                if _db_dup_try >= 2:
+                                    # 検索インデックスの遅延等で連番 (2)(3) も連続衝突する場合は短いNotion IDで確実に一意化
+                                    short_nid = re.sub(r"[^0-9a-fA-F]", "", str(node.id or ""))[:6] or uuid.uuid4().hex[:6]
+                                    base_trim = (orig_db_title or "Untitled Database")[:235].strip()
+                                    suffix_tag = f" ({short_nid})" if _db_dup_try == 2 else f" ({short_nid}-{_db_dup_try})"
+                                    cand_title = f"{base_trim}{suffix_tag}"
+                                    new_db_title, _ = self._resolve_unique_page_title(
+                                        base_title=cand_title,
+                                        notion_node_id=node.id,
+                                        allow_existing_overwrite=False,
+                                        is_database=True,
+                                    )
+                                else:
+                                    new_db_title, _ = self._resolve_unique_page_title(
+                                        base_title=orig_db_title,
+                                        notion_node_id=node.id,
+                                        allow_existing_overwrite=False,
+                                        is_database=True,
+                                    )
                                 logger.warning(
                                     f"Confluence rejected duplicate database title [{node.title}] ({db_err}); "
                                     f"retrying with [{new_db_title}]."

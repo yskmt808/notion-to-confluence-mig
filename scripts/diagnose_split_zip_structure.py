@@ -40,6 +40,11 @@ def main() -> int:
     parser.add_argument("--zip-dir", required=True, help="ZIPディレクトリパス")
     parser.add_argument("--root", required=True, help="ルートページ名または32桁ID")
     parser.add_argument("--grep", default="", help="詳細表示するパス部分文字列（例: 楽々チェックシート）")
+    parser.add_argument(
+        "--trace-fast",
+        action="store_true",
+        help="HTML本文パースをスキップしてMultiZipExtractorのツリー結合結果だけを高速トレースする",
+    )
     args = parser.parse_args()
 
     zip_paths = sorted(glob.glob(os.path.join(args.zip_dir, "*.zip")))
@@ -166,6 +171,101 @@ def main() -> int:
             by_zip_dir[(zn, posixpath.dirname(p), ext)] += 1
         for (zn, d, ext), cnt in sorted(by_zip_dir.items())[:30]:
             print(f"  [{cnt:5d} {ext}] {zn} :: {d}")
+
+    if args.trace_fast:
+        from src.html_extractor import MultiZipExtractor
+
+        print("\n--- --trace-fast: HTML本文パース省略による高速ツリー結合トレース ---")
+        orig_parse = HtmlZipExtractor._parse_single_html_payload
+
+        def _fast_parse(self, zf, html_file, db_csv_map, force_parse_body=False):
+            uids = UUID_PATTERN.findall(html_file)
+            nid = normalize_id(uids[-1]) if uids else "root"
+            is_db = (nid in db_csv_map) and not force_parse_body
+            stem = posixpath.splitext(posixpath.basename(html_file))[0]
+            title = _clean_title(stem)
+            return {
+                "node_id": nid,
+                "is_database": is_db,
+                "title": title,
+                "icon": None,
+                "has_explicit_icon": False,
+                "cover": None,
+                "blocks": [],
+                "comments": [],
+                "page_properties": {},
+                "col_html_types": {},
+                "ext_synced": [],
+                "dir_cands": self._compute_child_dir_candidates(html_file),
+                "child_ref_ids": set(),
+            }
+
+        prev_min = os.environ.get("NOTION_MIG_ZIP_MP_MIN_FILES")
+        os.environ["NOTION_MIG_ZIP_MP_MIN_FILES"] = "999999999"
+        HtmlZipExtractor._parse_single_html_payload = _fast_parse
+        try:
+            tree = MultiZipExtractor(zip_paths).extract_tree()
+        finally:
+            HtmlZipExtractor._parse_single_html_payload = orig_parse
+            if prev_min is None:
+                os.environ.pop("NOTION_MIG_ZIP_MP_MIN_FILES", None)
+            else:
+                os.environ["NOTION_MIG_ZIP_MP_MIN_FILES"] = prev_min
+
+        top_roots = list(tree.children or []) if getattr(tree, "_is_virtual_container", False) else [tree]
+        target_root = next(
+            (r for r in top_roots if (root_id and normalize_id(r.id) == root_id) or (not root_id and r.title.lower() == root_title.lower())),
+            None,
+        )
+
+        def _collect_map(n):
+            m = {}
+            def _w(x):
+                m[normalize_id(x.id)] = x
+                for c in x.children or []:
+                    _w(c)
+            _w(n)
+            return m
+
+        target_map = _collect_map(target_root) if target_root else {}
+        all_map = {}
+        for tr in top_roots:
+            all_map.update(_collect_map(tr))
+
+        missing_samples = []
+        missing_cnt = 0
+        misplaced_cnt = 0
+        seen_ids = set()
+        for zn, p in under_root:
+            uids = UUID_PATTERN.findall(posixpath.basename(p))
+            nid = normalize_id(uids[-1]) if uids else None
+            if not nid or nid in seen_ids:
+                continue
+            seen_ids.add(nid)
+            if nid in target_map:
+                continue
+            if nid in all_map:
+                misplaced_cnt += 1
+                continue
+            missing_cnt += 1
+            if len(missing_samples) < 10:
+                missing_samples.append((zn, p, nid))
+
+        print(f"高速トレース結果: top_roots={len(top_roots)}, target_ids={len(target_map)}, MISSING={missing_cnt}, MISPLACED={misplaced_cnt}")
+        for zn, p, nid in missing_samples:
+            parent_d = posixpath.dirname(p)
+            parent_cands = candidate_dir_to_parents.get(parent_d, [])
+            parent_status = []
+            for pzn, pp in parent_cands[:3]:
+                puids = UUID_PATTERN.findall(posixpath.basename(pp))
+                pnid = normalize_id(puids[-1]) if puids else ""
+                pnode = all_map.get(pnid)
+                parent_status.append(
+                    f"{pzn}:{posixpath.basename(pp)} -> in_tree={pnode is not None}, "
+                    f"node_type={getattr(pnode, 'node_type', None)}, children={len(getattr(pnode, 'children', []) or [])}"
+                )
+            print(f"  [TRACE-MISSING] {zn} :: {p} (id={nid})")
+            print(f"      親候補({parent_d}): {parent_status or ['なし']}")
 
     return 0
 
