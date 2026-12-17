@@ -306,7 +306,7 @@ def main() -> int:
             return None
 
         missing_samples = []
-        misplaced_samples = []
+        misplaced_sample_by_tr: Dict[str, Tuple[str, str, str, Any]] = {}
         misplaced_by_top_root: Dict[str, int] = defaultdict(int)
         missing_cnt = 0
         misplaced_cnt = 0
@@ -331,19 +331,21 @@ def main() -> int:
                 else:
                     tr_label = "<unknown>"
                 misplaced_by_top_root[tr_label] += 1
-                if len(misplaced_samples) < 10:
-                    misplaced_samples.append((zn, p, nid, tr_dest))
+                if tr_label not in misplaced_sample_by_tr:
+                    misplaced_sample_by_tr[tr_label] = (zn, p, nid, tr_dest)
                 continue
             missing_cnt += 1
             if len(missing_samples) < 10:
                 missing_samples.append((zn, p, nid))
 
         print(f"高速トレース結果: top_roots={len(top_roots)}, target_ids={len(target_map)}, MISSING={missing_cnt}, MISPLACED={misplaced_cnt}")
-        if misplaced_by_top_root:
+        top_misplaced_groups = sorted(misplaced_by_top_root.items(), key=lambda x: -x[1])[:10]
+        if top_misplaced_groups:
             print("  [MISPLACED 迷い込み先トップルート Top 10]")
-            for tr_label, cnt in sorted(misplaced_by_top_root.items(), key=lambda x: -x[1])[:10]:
+            for tr_label, cnt in top_misplaced_groups:
                 print(f"    {cnt:6d} 件 -> {tr_label}")
-        for zn, p, nid, tr_dest in misplaced_samples:
+        for tr_label, _cnt in top_misplaced_groups:
+            zn, p, nid, tr_dest = misplaced_sample_by_tr[tr_label]
             parent_d = posixpath.dirname(p)
             parent_cands = candidate_dir_to_parents.get(parent_d, [])
             parent_status = []
@@ -358,9 +360,32 @@ def main() -> int:
                 )
             dest_trail = _find_node_trail(tr_dest, nid) if tr_dest is not None else None
             actual_node = all_map.get(nid)
-            print(f"  [TRACE-MISPLACED] {zn} :: {p} (id={nid}, src={getattr(actual_node, '_source_html_path', None)})")
+            print(f"  [TRACE-MISPLACED ({_cnt}件グループの代表)] {zn} :: {p} (id={nid}, src={getattr(actual_node, '_source_html_path', None)})")
             print(f"      実際の配置パス: {dest_trail}")
             print(f"      本来の親候補({parent_d}): {parent_status or ['なし']}")
+            # 親が見つからない or ターゲットルート外の場合、最大4階層上までの親ディレクトリ存在ファイルとツリー配置を確認
+            cur_anc_d = parent_d
+            for hop in range(1, 5):
+                if not cur_anc_d or cur_anc_d == ".":
+                    break
+                anc_cands = candidate_dir_to_parents.get(cur_anc_d, [])
+                anc_info = []
+                for azn, ap in anc_cands[:3]:
+                    auids = UUID_PATTERN.findall(posixpath.basename(ap))
+                    anid = normalize_id(auids[-1]) if auids else ""
+                    anode = all_map.get(anid)
+                    atr = id_to_top_root.get(anid)
+                    anc_info.append(
+                        f"{azn}:{posixpath.basename(ap)}(in_target={anid in target_map}, "
+                        f"top_root={getattr(atr, 'title', None)}, type={getattr(anode, 'node_type', None)})"
+                    )
+                up_d = posixpath.dirname(cur_anc_d)
+                sib_files = []
+                if up_d and up_d != ".":
+                    for szn, sp in (html_by_norm_dir.get(up_d, []) + csv_by_norm_dir.get(up_d, []))[:5]:
+                        sib_files.append(f"{szn}:{posixpath.basename(sp)}")
+                print(f"      [祖先+{hop}] dir={cur_anc_d} -> 親候補={anc_info or ['なし']}, 上位フォルダ内={sib_files or ['空']}")
+                cur_anc_d = up_d
         for zn, p, nid in missing_samples:
             parent_d = posixpath.dirname(p)
             parent_cands = candidate_dir_to_parents.get(parent_d, [])

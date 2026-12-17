@@ -933,6 +933,59 @@ class TestMultiZipExtractor(unittest.TestCase):
         self.assertIn(row1_id, child_ids)
         self.assertIn("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", child_ids)
 
+    def test_untitled_html_with_leading_space_uuid_does_not_claim_parent_directory(self):
+        """先頭スペース+UUIDの無題HTML (` <uuid>.html`) が親ディレクトリ自身を子フォルダとして誤認・乗っ取りしないこと。"""
+        from src.html_extractor import HtmlZipExtractor
+
+        cands = HtmlZipExtractor._compute_child_dir_candidates(
+            "Root/ParentSub/ 33333333333333333333333333333333.html"
+        )
+        self.assertNotIn("Root/ParentSub/", cands)
+        self.assertNotIn("Root/ParentSub", [c.rstrip("/") for c in cands])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str, body: str = "") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>{body}</body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                zf.writestr("Root/ParentSub 22222222222222222222222222222222.html", _page("ParentSub"))
+                zf.writestr(
+                    "Root/ParentSub/ 33333333333333333333333333333333.html",
+                    _page("Untitled"),
+                )
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/ParentSub/SiblingDB 44444444444444444444444444444444.csv", "Name\nRow1\n")
+                zf.writestr(
+                    "Root/ParentSub/SiblingPage 55555555555555555555555555555555.html",
+                    _page("SiblingPage"),
+                )
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(tree.title, "Root")
+            self.assertFalse(getattr(tree, "_is_virtual_container", False))
+            self.assertEqual([c.id for c in tree.children], ["22222222-2222-2222-2222-222222222222"])
+            parent_sub = tree.children[0]
+            child_ids = {c.id for c in parent_sub.children}
+            self.assertEqual(
+                child_ids,
+                {
+                    "33333333-3333-3333-3333-333333333333",
+                    "44444444-4444-4444-4444-444444444444",
+                    "55555555-5555-5555-5555-555555555555",
+                },
+            )
+            untitled_node = next(
+                c for c in parent_sub.children if c.id == "33333333-3333-3333-3333-333333333333"
+            )
+            self.assertEqual(untitled_node.children, [])
+
 
 if __name__ == "__main__":
     unittest.main()

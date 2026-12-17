@@ -5,6 +5,7 @@ PageNode ツリーを構築するオフライン抽出モジュール。
 """
 
 import os
+import posixpath
 import re
 import csv
 import io
@@ -658,28 +659,58 @@ class HtmlZipExtractor:
             logger.info(f"添付ファイル・メディア読み込み進捗: {self._resolved_attachments_count} 件解決済み...")
 
     @staticmethod
+    def _strip_html_title_base(html_path: str) -> Tuple[str, bool]:
+        """HTMLパスから末尾UUIDを除去したベースパスと、タイトル部が非空か否かを返す。
+        無題ページ（`<space><32hex>.html` / `<32hex>.html`）で親フォルダ自身が誤認されるのを防ぐ。
+        """
+        norm_p = html_path.replace("\\", "/")
+        dir_part, base_part = posixpath.split(norm_p)
+        prefix = f"{dir_part}/" if dir_part else ""
+        m_uid = re.match(r"^(.*?)\s+[0-9a-fA-F]{32}\.html$", base_part)
+        if m_uid:
+            title_part = m_uid.group(1)
+            has_title = bool(title_part.strip())
+            return f"{prefix}{title_part}", has_title
+        if re.match(r"^[0-9a-fA-F]{32}\.html$", base_part):
+            return prefix.rstrip("/"), False
+        stem = os.path.splitext(base_part)[0]
+        return f"{prefix}{stem}", bool(stem.strip())
+
+    @staticmethod
     def _compute_child_dir_candidates(parent_html_file: str) -> List[str]:
         """親HTMLファイルに対応する Notion エクスポート仕様の子ディレクトリ候補リストを返す。"""
         norm_parent = parent_html_file.replace("\\", "/")
-        stripped_base = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", norm_parent)
-        if stripped_base == norm_parent:
-            stripped_base = os.path.splitext(norm_parent)[0]
+        stripped_base, has_title = HtmlZipExtractor._strip_html_title_base(norm_parent)
 
-        parent_base_uids = UUID_PATTERN.findall(os.path.basename(norm_parent))
+        parent_base_uids = UUID_PATTERN.findall(posixpath.basename(norm_parent))
         raw_uid = re.sub(r"[^0-9a-fA-F]", "", parent_base_uids[-1]).lower() if parent_base_uids else ""
 
         dir_candidates: List[str] = []
-        if len(raw_uid) == 32:
-            for cand in (
-                f"{stripped_base} {raw_uid[:4]}-{raw_uid[-4:]}/",
-                f"{stripped_base} {raw_uid}/",
-                os.path.splitext(norm_parent)[0] + "/",
-            ):
-                if cand not in dir_candidates:
-                    dir_candidates.append(cand)
-        unsuffixed_sub_dir = f"{stripped_base}/"
-        if unsuffixed_sub_dir not in dir_candidates:
-            dir_candidates.append(unsuffixed_sub_dir)
+        if has_title:
+            if len(raw_uid) == 32:
+                for cand in (
+                    f"{stripped_base} {raw_uid[:4]}-{raw_uid[-4:]}/",
+                    f"{stripped_base} {raw_uid}/",
+                    os.path.splitext(norm_parent)[0] + "/",
+                ):
+                    if cand not in dir_candidates:
+                        dir_candidates.append(cand)
+            unsuffixed_sub_dir = f"{stripped_base}/"
+            if unsuffixed_sub_dir not in dir_candidates:
+                dir_candidates.append(unsuffixed_sub_dir)
+        else:
+            # タイトルが空のページ（` <32hex>.html` 等）は親ディレクトリ自身を子フォルダ候補にしてはならない
+            dir_part = posixpath.dirname(norm_parent)
+            prefix = f"{dir_part}/" if dir_part else ""
+            if len(raw_uid) == 32:
+                for cand in (
+                    f"{prefix} {raw_uid[:4]}-{raw_uid[-4:]}/",
+                    os.path.splitext(norm_parent)[0] + "/",
+                ):
+                    if cand not in dir_candidates:
+                        dir_candidates.append(cand)
+            else:
+                dir_candidates.append(os.path.splitext(norm_parent)[0] + "/")
         return dir_candidates
 
     def extract_root_nodes(self, include_deeper_unparented: bool = False) -> List[PageNode]:
@@ -1233,8 +1264,8 @@ class HtmlZipExtractor:
         import unicodedata as _ud
 
         dir_candidates = self._compute_child_dir_candidates(parent_html_file)
-        unsuffixed_sub_dir = dir_candidates[-1]
-        stripped_base = unsuffixed_sub_dir.rstrip("/")
+        stripped_base, parent_has_title = self._strip_html_title_base(parent_html_file)
+        unsuffixed_sub_dir = f"{stripped_base}/" if parent_has_title else dir_candidates[-1]
 
         has_dir_map = hasattr(self, "_dir_direct_children")
         dir_map = getattr(self, "_dir_direct_children", {})
@@ -1279,7 +1310,7 @@ class HtmlZipExtractor:
         parent_raw = ""
         # 同一親ディレクトリ内に同名HTML（同じ stripped_base に帰着する兄弟）が複数あり、
         # かつ共有の無印フォルダ `{タイトル}/` を参照している場合は、各親HTML内のリンク有無で所属先を切り分ける
-        if sub_dir == unsuffixed_sub_dir and dir_children:
+        if parent_has_title and sub_dir == unsuffixed_sub_dir and dir_children:
             if parent_raw_html is not None:
                 parent_raw = parent_raw_html
             else:
@@ -1302,10 +1333,8 @@ class HtmlZipExtractor:
             for sib in sibling_entries:
                 if not sib.endswith(".html") or sib == parent_html_file:
                     continue
-                sib_stripped = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", sib)
-                if sib_stripped == sib:
-                    sib_stripped = os.path.splitext(sib)[0]
-                if sib_stripped != stripped_base:
+                sib_stripped, sib_has_title = self._strip_html_title_base(sib)
+                if not sib_has_title or sib_stripped != stripped_base:
                     continue
                 sib_uids = UUID_PATTERN.findall(os.path.basename(sib))
                 sib_uid = re.sub(r"[^0-9a-fA-F]", "", sib_uids[-1]).lower() if sib_uids else ""
@@ -1500,20 +1529,9 @@ class HtmlZipExtractor:
         reader = csv.DictReader(io.StringIO(raw_csv, newline=""))
         rows = list(reader)
 
-        # 同名ディレクトリ内の各行HTMLファイルをインデックス化
+        # 同名ディレクトリ内の各行HTMLファイルをインデックス化（無題DBで親ディレクトリを誤認しないよう共通ヘルパーを利用）
         clean_db_path = re.sub(r"_all\.html$", ".html", db_html_path)
-        base_no_slash = re.sub(r"\s+[0-9a-fA-F]{32}\.html$", "", clean_db_path)
-        if base_no_slash.endswith(".html"):
-            base_no_slash = os.path.splitext(base_no_slash)[0]
-        base_no_slash = base_no_slash.rstrip("/")
-
-        # Notion ZIPでは同名フォルダ衝突時に `<DB名> <UUID先頭4桁>-<UUID末尾4桁>/` が作られるため最優先で探索
-        raw_uid = re.sub(r"[^0-9a-fA-F]", "", str(getattr(db_node, "id", "") or "")).lower()
-        dir_candidates = []
-        if len(raw_uid) == 32:
-            dir_candidates.append(f"{base_no_slash} {raw_uid[:4]}-{raw_uid[-4:]}/")
-            dir_candidates.append(f"{base_no_slash} {raw_uid}/")
-        dir_candidates.append(f"{base_no_slash}/")
+        dir_candidates = self._compute_child_dir_candidates(clean_db_path)
 
         dir_map = getattr(self, "_dir_direct_children", {})
         base_dir = dir_candidates[-1]
