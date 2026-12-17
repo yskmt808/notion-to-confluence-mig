@@ -670,6 +670,38 @@ class TestMultiZipExtractor(unittest.TestCase):
                 sorted(c.id for c in mp_root.children),
             )
 
+    def test_deeper_descendant_in_same_zip_as_root_with_intermediate_in_other_zip(self):
+        from scripts.verify_split_zip_coverage import inspect_split_zips
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str) -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header></body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                zf.writestr("Root/Middle/Leaf 33333333333333333333333333333333.html", _page("Leaf"))
+                # 余剰ルート(Mystery)も入れて multi_block_root_page が返るケースを検証
+                zf.writestr("MysteryFolder/Mystery 99999999999999999999999999999999.html", _page("Mystery"))
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/Middle 22222222222222222222222222222222.html", _page("Middle"))
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertTrue(getattr(tree, "_is_virtual_container", False))
+            real_root = next(c for c in tree.children if c.title == "Root")
+            self.assertEqual([c.title for c in real_root.children], ["Middle"])
+            self.assertEqual([c.title for c in real_root.children[0].children], ["Leaf"])
+
+            report = inspect_split_zips([z1, z2], "Root")
+            self.assertTrue(report["extracted"]["target_root_found"])
+            self.assertEqual(report["coverage"]["missing_under_root"], [])
+            self.assertEqual(report["coverage"]["misplaced_under_root"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

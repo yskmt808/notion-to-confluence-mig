@@ -264,7 +264,7 @@ def inspect_split_zips(
 
     # MultiZipExtractor で実際の統合ツリーを構築
     tree = MultiZipExtractor(zip_paths, max_workers=max_workers).extract_tree()
-    if tree.id == "multi_zip_root":
+    if getattr(tree, "_is_virtual_container", False) or tree.id in ("multi_zip_root", "multi_block_root_page"):
         top_roots = list(tree.children or [])
     else:
         top_roots = [tree]

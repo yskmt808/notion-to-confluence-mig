@@ -775,7 +775,6 @@ class HtmlZipExtractor:
             root_nodes: List[PageNode] = []
             seen_root_ids: Set[str] = set()
             seen_root_bases: Set[str] = set()
-            owned_dir_prefixes: Set[str] = set()
 
             ordered_items: List[Tuple[int, int, str, str]] = []
             for rf in root_candidates:
@@ -784,33 +783,15 @@ class HtmlZipExtractor:
                 ordered_items.append((rc.replace("\\", "/").count("/"), 1, rc, "csv"))
             ordered_items.sort()
 
-            def _is_under_owned_dir(file_path: str) -> bool:
-                if not owned_dir_prefixes:
-                    return False
-                p_norm = unicodedata.normalize("NFC", file_path.replace("\\", "/"))
-                idx = p_norm.find("/")
-                while idx != -1:
-                    if p_norm[: idx + 1] in owned_dir_prefixes:
-                        return True
-                    idx = p_norm.find("/", idx + 1)
-                return False
-
-            def _register_owned_dirs(node_obj: PageNode) -> None:
-                for d in getattr(node_obj, "_child_dir_candidates", None) or []:
-                    d_norm = unicodedata.normalize("NFC", d.replace("\\", "/"))
-                    if d_norm:
-                        owned_dir_prefixes.add(d_norm)
-
             try:
                 for item_depth, _, item_path, item_kind in ordered_items:
                     if not include_deeper_unparented and item_depth != min_depth:
                         continue
-                    if item_path in self._consumed_files or _is_under_owned_dir(item_path):
+                    if item_path in self._consumed_files:
                         continue
                     if item_kind == "html":
                         rn = self._build_page_node(zf, item_path, db_csv_map)
                         root_nodes.append(rn)
-                        _register_owned_dirs(rn)
                         seen_root_bases.add(re.sub(r"_all$", "", os.path.splitext(item_path.replace("\\", "/"))[0]))
                         if getattr(rn, "id", None):
                             seen_root_ids.add(normalize_id(rn.id))
@@ -824,7 +805,6 @@ class HtmlZipExtractor:
                         if item_depth > min_depth:
                             setattr(db_root, "_zip_deeper_csv_root", True)
                         root_nodes.append(db_root)
-                        _register_owned_dirs(db_root)
                         seen_root_bases.add(clean_base)
                         if getattr(db_root, "id", None):
                             seen_root_ids.add(normalize_id(db_root.id))
