@@ -485,6 +485,33 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual([c.title for c in real_root.children], ["Folder A"])
             self.assertEqual([c.title for c in real_root.children[0].children], ["Real Subpage"])
 
+    def test_db_html_and_csv_in_different_zips_does_not_fail(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+            root_html = (
+                "<!DOCTYPE html><html><head><title>Root</title></head>"
+                "<body><header><h1 class='page-title'>Root</h1></header>"
+                "<a href='Root/Tasks%2022222222222222222222222222222222.html'>Tasks</a>"
+                "</body></html>"
+            )
+            db_html = (
+                "<!DOCTYPE html><html><head><title>Tasks</title></head>"
+                "<body><header><h1 class='page-title'>Tasks</h1></header></body></html>"
+            )
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", root_html)
+                zf.writestr("Root/Tasks 22222222222222222222222222222222.html", db_html)
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/Tasks 22222222222222222222222222222222.csv", "Name,Status\nItem 1,Open\n")
+
+            root = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(root.title, "Root")
+            self.assertEqual(len(root.children), 1)
+            db_node = root.children[0]
+            self.assertEqual(db_node.node_type, "database")
+            self.assertEqual([r.title for r in db_node.children], ["Item 1"])
+
 
 if __name__ == "__main__":
     unittest.main()

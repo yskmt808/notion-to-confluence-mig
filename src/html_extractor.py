@@ -352,9 +352,11 @@ class HtmlZipExtractor:
         zip_path: str,
         global_db_csv_map: Optional[Dict[str, str]] = None,
         mark_unresolved: bool = True,
+        global_db_csv_zip_map: Optional[Dict[str, str]] = None,
     ):
         self.zip_path = os.path.abspath(zip_path)
         self.global_db_csv_map = global_db_csv_map or {}
+        self.global_db_csv_zip_map = global_db_csv_zip_map or {}
         self.mark_unresolved = mark_unresolved
         self._resolved_attachments_count = 0
         if not os.path.exists(self.zip_path):
@@ -509,7 +511,12 @@ class HtmlZipExtractor:
                 if not owned_dir_prefixes:
                     return False
                 p_norm = unicodedata.normalize("NFC", file_path.replace("\\", "/"))
-                return any(p_norm.startswith(pref) for pref in owned_dir_prefixes)
+                idx = p_norm.find("/")
+                while idx != -1:
+                    if p_norm[: idx + 1] in owned_dir_prefixes:
+                        return True
+                    idx = p_norm.find("/", idx + 1)
+                return False
 
             def _register_owned_dirs(node_obj: PageNode) -> None:
                 for d in getattr(node_obj, "_child_dir_candidates", None) or []:
@@ -1126,7 +1133,27 @@ class HtmlZipExtractor:
         db_csv_map: Optional[Dict[str, str]] = None,
     ):
         """CSVおよび同名ディレクトリ内の行レコードHTMLファイルを解析し、db_node.childrenに格納する。"""
-        raw_csv = self._decode_csv_bytes(zf.read(csv_path))
+        file_set = getattr(self, "_file_set", None)
+        if (file_set is not None and csv_path in file_set) or (file_set is None and csv_path in zf.namelist()):
+            raw_csv = self._decode_csv_bytes(zf.read(csv_path))
+        else:
+            alt_zip_path = getattr(self, "global_db_csv_zip_map", {}).get(csv_path)
+            if alt_zip_path and os.path.exists(alt_zip_path):
+                with zipfile.ZipFile(alt_zip_path, "r") as alt_zf:
+                    if csv_path in alt_zf.namelist():
+                        raw_csv = self._decode_csv_bytes(alt_zf.read(csv_path))
+                    else:
+                        logger.warning(
+                            f"DB CSV '{csv_path}' not found in {self.zip_path} or {alt_zip_path}; "
+                            f"skipping CSV rows for [{db_node.title}] ({db_node.id})."
+                        )
+                        return
+            else:
+                logger.warning(
+                    f"DB CSV '{csv_path}' not found in {self.zip_path}; "
+                    f"skipping CSV rows for [{db_node.title}] ({db_node.id})."
+                )
+                return
         reader = csv.DictReader(io.StringIO(raw_csv, newline=""))
         rows = list(reader)
 
@@ -3533,16 +3560,20 @@ class MultiZipExtractor:
 
         # 1. 全ZIPを事前スキャンし、グローバルなDB CSVマップを構築
         global_db_csv_map: Dict[str, str] = {}
+        global_db_csv_zip_map: Dict[str, str] = {}
         for z_path in self.zip_paths:
             try:
                 with zipfile.ZipFile(z_path, "r") as zf:
                     for f in zf.namelist():
                         if f.endswith(".csv"):
+                            global_db_csv_zip_map.setdefault(f, z_path)
                             db_id_match = UUID_PATTERN.findall(f)
                             if db_id_match:
                                 db_id = normalize_id(db_id_match[-1])
-                                global_db_csv_map[db_id] = f
-                            global_db_csv_map[os.path.splitext(f)[0]] = f
+                                if db_id not in global_db_csv_map or not f.endswith("_all.csv"):
+                                    global_db_csv_map[db_id] = f
+                            if os.path.splitext(f)[0] not in global_db_csv_map or not f.endswith("_all.csv"):
+                                global_db_csv_map[os.path.splitext(f)[0]] = f
             except Exception as e:
                 logger.error(f"ZIP事前スキャンエラー ({z_path}): {e}")
                 raise
@@ -3551,7 +3582,12 @@ class MultiZipExtractor:
 
         # 2. 各ZIPを並行してアンパック＆PageNode構築
         def _parse_single_zip(z_path: str) -> List[PageNode]:
-            extractor = HtmlZipExtractor(z_path, global_db_csv_map=global_db_csv_map, mark_unresolved=False)
+            extractor = HtmlZipExtractor(
+                z_path,
+                global_db_csv_map=global_db_csv_map,
+                mark_unresolved=False,
+                global_db_csv_zip_map=global_db_csv_zip_map,
+            )
             return extractor.extract_root_nodes(include_deeper_unparented=True)
 
         block_nodes: List[PageNode] = []
