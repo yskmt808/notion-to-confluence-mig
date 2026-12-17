@@ -288,10 +288,26 @@ def main() -> int:
 
         target_map = _collect_map(target_root) if target_root else {}
         all_map = {}
+        id_to_top_root = {}
         for tr in top_roots:
-            all_map.update(_collect_map(tr))
+            tr_map = _collect_map(tr)
+            all_map.update(tr_map)
+            for k_id in tr_map:
+                id_to_top_root[k_id] = tr
+
+        def _find_node_trail(root_n, target_nid: str) -> Optional[str]:
+            stack = [(root_n, [f"{root_n.title}({root_n.node_type}, id={normalize_id(root_n.id)})"])]
+            while stack:
+                cur, trail = stack.pop()
+                if normalize_id(cur.id) == target_nid:
+                    return " -> ".join(trail)
+                for ch in reversed(cur.children or []):
+                    stack.append((ch, trail + [f"{ch.title}({ch.node_type}, id={normalize_id(ch.id)})"]))
+            return None
 
         missing_samples = []
+        misplaced_samples = []
+        misplaced_by_top_root: Dict[str, int] = defaultdict(int)
         missing_cnt = 0
         misplaced_cnt = 0
         seen_ids = set()
@@ -305,12 +321,46 @@ def main() -> int:
                 continue
             if nid in all_map:
                 misplaced_cnt += 1
+                tr_dest = id_to_top_root.get(nid)
+                if tr_dest is not None:
+                    tr_label = (
+                        f"{tr_dest.title} (id={normalize_id(tr_dest.id)}, "
+                        f"type={tr_dest.node_type}, deeper_csv={getattr(tr_dest, '_zip_deeper_csv_root', False)}, "
+                        f"src={getattr(tr_dest, '_source_html_path', None)})"
+                    )
+                else:
+                    tr_label = "<unknown>"
+                misplaced_by_top_root[tr_label] += 1
+                if len(misplaced_samples) < 10:
+                    misplaced_samples.append((zn, p, nid, tr_dest))
                 continue
             missing_cnt += 1
             if len(missing_samples) < 10:
                 missing_samples.append((zn, p, nid))
 
         print(f"高速トレース結果: top_roots={len(top_roots)}, target_ids={len(target_map)}, MISSING={missing_cnt}, MISPLACED={misplaced_cnt}")
+        if misplaced_by_top_root:
+            print("  [MISPLACED 迷い込み先トップルート Top 10]")
+            for tr_label, cnt in sorted(misplaced_by_top_root.items(), key=lambda x: -x[1])[:10]:
+                print(f"    {cnt:6d} 件 -> {tr_label}")
+        for zn, p, nid, tr_dest in misplaced_samples:
+            parent_d = posixpath.dirname(p)
+            parent_cands = candidate_dir_to_parents.get(parent_d, [])
+            parent_status = []
+            for pzn, pp in parent_cands[:3]:
+                puids = UUID_PATTERN.findall(posixpath.basename(pp))
+                pnid = normalize_id(puids[-1]) if puids else ""
+                pnode = all_map.get(pnid)
+                in_target = pnid in target_map
+                parent_status.append(
+                    f"{pzn}:{posixpath.basename(pp)} -> in_target={in_target}, in_all={pnode is not None}, "
+                    f"node_type={getattr(pnode, 'node_type', None)}, children={len(getattr(pnode, 'children', []) or [])}"
+                )
+            dest_trail = _find_node_trail(tr_dest, nid) if tr_dest is not None else None
+            actual_node = all_map.get(nid)
+            print(f"  [TRACE-MISPLACED] {zn} :: {p} (id={nid}, src={getattr(actual_node, '_source_html_path', None)})")
+            print(f"      実際の配置パス: {dest_trail}")
+            print(f"      本来の親候補({parent_d}): {parent_status or ['なし']}")
         for zn, p, nid in missing_samples:
             parent_d = posixpath.dirname(p)
             parent_cands = candidate_dir_to_parents.get(parent_d, [])
