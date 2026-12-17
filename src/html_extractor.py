@@ -4222,6 +4222,7 @@ class MultiZipExtractor:
             if nid:
                 root_by_id[nid] = r
 
+        logger.warning(f"[MultiZip-Step1] deduped_roots={len(deduped_roots)}")
         if len(deduped_roots) <= 1:
             return deduped_roots
 
@@ -4379,6 +4380,10 @@ class MultiZipExtractor:
             if not getattr(r, "_zip_deeper_csv_root", False):
                 _collect_surviving_dirs(r, is_top=True)
 
+        logger.warning(
+            f"[MultiZip-Step2] deduped_roots={len(deduped_roots)}, surviving_root_prefixes={sorted(surviving_root_prefixes)[:10]}"
+        )
+
         def _find_surviving_ancestor(node_obj: PageNode, src_path: str) -> Optional[PageNode]:
             cur_dir = os.path.dirname(src_path).rstrip("/")
             while cur_dir:
@@ -4421,4 +4426,5 @@ class MultiZipExtractor:
             else:
                 # 外部リンクDBを除外する際も、配下に誤って接続された通常ルート配下ノードがあれば救済する
                 _rescue_target_descendants(r)
+        logger.warning(f"[MultiZip-Step3] final_roots={len(final_roots)}")
         return final_roots
