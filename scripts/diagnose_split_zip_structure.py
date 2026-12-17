@@ -339,53 +339,71 @@ def main() -> int:
                 missing_samples.append((zn, p, nid))
 
         print(f"高速トレース結果: top_roots={len(top_roots)}, target_ids={len(target_map)}, MISSING={missing_cnt}, MISPLACED={misplaced_cnt}")
-        top_misplaced_groups = sorted(misplaced_by_top_root.items(), key=lambda x: -x[1])[:10]
-        if top_misplaced_groups:
-            print("  [MISPLACED 迷い込み先トップルート Top 10]")
-            for tr_label, cnt in top_misplaced_groups:
-                print(f"    {cnt:6d} 件 -> {tr_label}")
-        for tr_label, _cnt in top_misplaced_groups:
-            zn, p, nid, tr_dest = misplaced_sample_by_tr[tr_label]
-            parent_d = posixpath.dirname(p)
-            parent_cands = candidate_dir_to_parents.get(parent_d, [])
-            parent_status = []
-            for pzn, pp in parent_cands[:3]:
-                puids = UUID_PATTERN.findall(posixpath.basename(pp))
-                pnid = normalize_id(puids[-1]) if puids else ""
-                pnode = all_map.get(pnid)
-                in_target = pnid in target_map
-                parent_status.append(
-                    f"{pzn}:{posixpath.basename(pp)} -> in_target={in_target}, in_all={pnode is not None}, "
-                    f"node_type={getattr(pnode, 'node_type', None)}, children={len(getattr(pnode, 'children', []) or [])}"
-                )
-            dest_trail = _find_node_trail(tr_dest, nid) if tr_dest is not None else None
-            actual_node = all_map.get(nid)
-            print(f"  [TRACE-MISPLACED ({_cnt}件グループの代表)] {zn} :: {p} (id={nid}, src={getattr(actual_node, '_source_html_path', None)})")
-            print(f"      実際の配置パス: {dest_trail}")
-            print(f"      本来の親候補({parent_d}): {parent_status or ['なし']}")
-            # 親が見つからない or ターゲットルート外の場合、最大4階層上までの親ディレクトリ存在ファイルとツリー配置を確認
-            cur_anc_d = parent_d
-            for hop in range(1, 5):
-                if not cur_anc_d or cur_anc_d == ".":
-                    break
-                anc_cands = candidate_dir_to_parents.get(cur_anc_d, [])
-                anc_info = []
-                for azn, ap in anc_cands[:3]:
-                    auids = UUID_PATTERN.findall(posixpath.basename(ap))
-                    anid = normalize_id(auids[-1]) if auids else ""
-                    anode = all_map.get(anid)
-                    atr = id_to_top_root.get(anid)
-                    anc_info.append(
-                        f"{azn}:{posixpath.basename(ap)}(in_target={anid in target_map}, "
-                        f"top_root={getattr(atr, 'title', None)}, type={getattr(anode, 'node_type', None)})"
+
+        # 全ZIPエントリに対するタイトル / 短縮UUID逆引き（迷い込みトップルート自身の親探し用）
+        entries_by_short_uid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        entries_by_title: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        for ezn, ep in all_entries:
+            ebase = posixpath.basename(ep)
+            euids = UUID_PATTERN.findall(ebase)
+            if euids:
+                raw_u = re.sub(r"[^0-9a-fA-F]", "", euids[-1]).lower()
+                if len(raw_u) == 32:
+                    entries_by_short_uid[f"{raw_u[:4]}-{raw_u[-4:]}"].append((ezn, ep))
+            et = _clean_title(posixpath.splitext(ebase)[0])
+            if et:
+                entries_by_title[et].append((ezn, ep))
+
+        # 迷い込み先トップルートの「親ディレクトリ」パターン別に集計（類似ルートを1グループへ集約）
+        misplaced_by_tr_parent_dir: Dict[str, int] = defaultdict(int)
+        rep_tr_by_parent_dir: Dict[str, Any] = {}
+        for tr_label, cnt in misplaced_by_top_root.items():
+            _, _, _, tr_dest = misplaced_sample_by_tr[tr_label]
+            tr_src = (getattr(tr_dest, "_source_html_path", "") or "").replace("\\", "/")
+            tr_pdir = posixpath.dirname(tr_src) or "<no_src>"
+            misplaced_by_tr_parent_dir[tr_pdir] += cnt
+            if tr_pdir not in rep_tr_by_parent_dir:
+                rep_tr_by_parent_dir[tr_pdir] = tr_dest
+
+        top_pdir_groups = sorted(misplaced_by_tr_parent_dir.items(), key=lambda x: -x[1])[:8]
+        if top_pdir_groups:
+            print("  [MISPLACED トップルート親フォルダ別集計 Top 8]")
+            for tr_pdir, cnt in top_pdir_groups:
+                tr_dest = rep_tr_by_parent_dir[tr_pdir]
+                tr_src = (getattr(tr_dest, "_source_html_path", "") or "").replace("\\", "/")
+                print(f"    {cnt:6d} 件 | pdir={tr_pdir}")
+                print(f"             代表top_root: {tr_dest.title} (id={normalize_id(tr_dest.id)}, type={tr_dest.node_type}, src={tr_src})")
+                # 親フォルダ〜最大3階層上の各フォルダ名について、candidate_dir / short_uid / title 一致を探す
+                cur_d = tr_pdir if tr_pdir != "<no_src>" else ""
+                for hop in range(1, 4):
+                    if not cur_d or cur_d == ".":
+                        break
+                    bname = posixpath.basename(cur_d)
+                    m_s = re.search(r"\s+([0-9a-fA-F]{4}-[0-9a-fA-F]{4})$", bname)
+                    short_hits = entries_by_short_uid.get(m_s.group(1).lower(), []) if m_s else []
+                    base_title = re.sub(r"\s+[0-9a-fA-F]{4}-[0-9a-fA-F]{4}$", "", bname).strip()
+                    title_hits = [x for x in entries_by_title.get(base_title, []) if x[1] != tr_src]
+                    # 上位1階層目ディレクトリに一致するものに絞る
+                    up_d = posixpath.dirname(cur_d)
+                    up_title = re.sub(r"\s+[0-9a-fA-F]{4}-[0-9a-fA-F]{4}$", "", posixpath.basename(up_d)).strip() if up_d else ""
+                    if up_title:
+                        near_title_hits = [x for x in title_hits if f"/{up_title}" in x[1]]
+                        if near_title_hits:
+                            title_hits = near_title_hits
+                    cand_p = candidate_dir_to_parents.get(cur_d, [])
+                    def _fmt_hits(hits):
+                        out = []
+                        for hzn, hp in hits[:2]:
+                            hu = UUID_PATTERN.findall(posixpath.basename(hp))
+                            hnid = normalize_id(hu[-1]) if hu else ""
+                            out.append(f"{hzn}:{hp}(in_target={hnid in target_map})")
+                        return out
+                    print(
+                        f"             [祖+{hop}] {bname} -> dir候補={len(cand_p)}, "
+                        f"shortUUID一致={_fmt_hits(short_hits) or 'なし'}, "
+                        f"同名一致={_fmt_hits(title_hits) or 'なし'}"
                     )
-                up_d = posixpath.dirname(cur_anc_d)
-                sib_files = []
-                if up_d and up_d != ".":
-                    for szn, sp in (html_by_norm_dir.get(up_d, []) + csv_by_norm_dir.get(up_d, []))[:5]:
-                        sib_files.append(f"{szn}:{posixpath.basename(sp)}")
-                print(f"      [祖先+{hop}] dir={cur_anc_d} -> 親候補={anc_info or ['なし']}, 上位フォルダ内={sib_files or ['空']}")
-                cur_anc_d = up_d
+                    cur_d = up_d
         for zn, p, nid in missing_samples:
             parent_d = posixpath.dirname(p)
             parent_cands = candidate_dir_to_parents.get(parent_d, [])
