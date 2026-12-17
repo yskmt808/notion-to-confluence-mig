@@ -759,6 +759,37 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual([c.title for c in real_root.children], ["MyDB"])
             self.assertEqual([r.id for r in real_root.children[0].children], ["33333333-3333-3333-3333-333333333333"])
 
+    def test_split_db_with_identical_title_empty_body_rows_does_not_collapse_ids(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str) -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header></body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                zf.writestr("Root/Logs 22222222222222222222222222222222.csv", "Name,V\nSame,1\nSame,2\nSame,3\n")
+                zf.writestr("Root/Logs/Same aaaa0001000000000000000000000001.html", _page("Same"))
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/Logs/Same aaaa0002000000000000000000000002.html", _page("Same"))
+                zf.writestr("Root/Logs/Same aaaa0003000000000000000000000003.html", _page("Same"))
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(tree.title, "Root")
+            db_node = tree.children[0]
+            self.assertEqual(
+                sorted(r.id for r in db_node.children),
+                [
+                    "aaaa0001-0000-0000-0000-000000000001",
+                    "aaaa0002-0000-0000-0000-000000000002",
+                    "aaaa0003-0000-0000-0000-000000000003",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

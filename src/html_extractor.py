@@ -4259,7 +4259,7 @@ class MultiZipExtractor:
 
             # 親ノードごとの子ID / DB未補完行タイトルのインデックスを遅延構築（O(N^2)スキャン回避）
             parent_child_by_id: Dict[int, Dict[str, PageNode]] = {}
-            db_unhydrated_by_title: Dict[int, Dict[str, PageNode]] = {}
+            db_unhydrated_by_title: Dict[int, Dict[str, List[PageNode]]] = {}
 
             def _get_parent_id_map(p_node: PageNode) -> Dict[str, PageNode]:
                 pid_key = id(p_node)
@@ -4273,16 +4273,17 @@ class MultiZipExtractor:
                     parent_child_by_id[pid_key] = m
                 return m
 
-            def _get_db_title_map(db_node: PageNode) -> Dict[str, PageNode]:
+            def _get_db_title_map(db_node: PageNode) -> Dict[str, List[PageNode]]:
                 pid_key = id(db_node)
                 m = db_unhydrated_by_title.get(pid_key)
                 if m is None:
                     m = {}
                     for ch in db_node.children:
-                        if getattr(ch, "node_type", "") == "database_row" and ("_row_" in str(ch.id) or not ch.blocks):
+                        # 合成ID(_row_N)の未補完レコードのみ対象（実UUID済み行同士の誤統合を防止）
+                        if getattr(ch, "node_type", "") == "database_row" and "_row_" in str(ch.id):
                             rk = _norm_row_key(ch.title)
-                            if rk and rk not in m:
-                                m[rk] = ch
+                            if rk:
+                                m.setdefault(rk, []).append(ch)
                     db_unhydrated_by_title[pid_key] = m
                 return m
 
@@ -4326,12 +4327,14 @@ class MultiZipExtractor:
                     p_id_map = _get_parent_id_map(target_parent)
                     existing_child = p_id_map.get(r_nid) if r_nid else None
                     if existing_child is None and getattr(target_parent, "node_type", "") == "database":
-                        # DB配下へ差し込む際、CSV側から合成ID(_row_N)で作られた未補完レコードがあればタイトル一致で補完統合する
+                        # DB配下へ差し込む際、CSV側から合成ID(_row_N)で作られた未補完レコードがあればタイトル一致で1件ずつ消費統合する
                         r_key = _norm_row_key(r.title)
                         db_t_map = _get_db_title_map(target_parent)
-                        existing_child = db_t_map.get(r_key)
-                        if existing_child is not None and "_row_" in str(existing_child.id) and r.id:
-                            existing_child.id = r.id
+                        slot_list = db_t_map.get(r_key)
+                        if slot_list:
+                            existing_child = slot_list.pop(0)
+                            if r.id:
+                                existing_child.id = r.id
                             if r_nid:
                                 p_id_map[r_nid] = existing_child
                     if existing_child is not None:
