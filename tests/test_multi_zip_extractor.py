@@ -813,6 +813,32 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual(tree.title, "Root")
             self.assertEqual([c.id for c in tree.children], ["33333333-3333-3333-3333-333333333333"])
 
+    def test_real_page_attached_via_ref_to_external_deeper_csv_is_not_dropped(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str, body: str = "") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>{body}</body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                # 外部謎フォルダ配下のDBが、Root配下の子ページ(4444...)へのリンクを伴うか、あるいはフォルダ階層一致で参照している
+                zf.writestr("ExtTop/ExtMid/ExtDB 99999999999999999999999999999999.csv", "Name\nRow1\n")
+                zf.writestr(
+                    "ExtTop/ExtMid/ExtDB/Row1 88888888888888888888888888888888.html",
+                    _page("Row1", "<a href='Row1/ChildPage%2044444444444444444444444444444444.html'>Child</a>"),
+                )
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/ChildPage 44444444444444444444444444444444.html", _page("ChildPage"))
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(tree.title, "Root")
+            self.assertEqual([c.id for c in tree.children], ["44444444-4444-4444-4444-444444444444"])
+
 
 if __name__ == "__main__":
     unittest.main()

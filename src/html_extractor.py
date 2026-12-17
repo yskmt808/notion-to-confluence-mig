@@ -4239,26 +4239,27 @@ class MultiZipExtractor:
             child_ref_to_parent: Dict[str, PageNode] = {}
             short_uid_to_parents: Dict[str, List[PageNode]] = {}
 
-            def _index_parents(n: PageNode) -> None:
+            def _index_parents(n: PageNode, in_deeper_csv: bool = False) -> None:
                 n_raw_uid = re.sub(r"[^0-9a-fA-F]", "", str(n.id or "")).lower()
-                if len(n_raw_uid) == 32:
+                if not in_deeper_csv and len(n_raw_uid) == 32:
                     short_uid_to_parents.setdefault(f"{n_raw_uid[:4]}-{n_raw_uid[-4:]}", []).append(n)
                 for d in getattr(n, "_child_dir_candidates", None) or []:
                     d_norm = unicodedata.normalize("NFC", d.replace("\\", "/").rstrip("/"))
                     if d_norm and d_norm not in dir_to_parent:
                         dir_to_parent[d_norm] = n
-                    if "/" in d_norm:
+                    if not in_deeper_csv and "/" in d_norm:
                         sub_suf = d_norm.split("/", 1)[1]
                         if sub_suf:
                             suffix_candidates.setdefault(sub_suf, []).append(n)
-                for ref_uid in getattr(n, "_child_dir_ref_ids", None) or set():
-                    if ref_uid and ref_uid not in child_ref_to_parent:
-                        child_ref_to_parent[ref_uid] = n
+                if not in_deeper_csv:
+                    for ref_uid in getattr(n, "_child_dir_ref_ids", None) or set():
+                        if ref_uid and ref_uid not in child_ref_to_parent:
+                            child_ref_to_parent[ref_uid] = n
                 for c in n.children:
-                    _index_parents(c)
+                    _index_parents(c, in_deeper_csv=in_deeper_csv)
 
             for r in deduped_roots:
-                _index_parents(r)
+                _index_parents(r, in_deeper_csv=bool(getattr(r, "_zip_deeper_csv_root", False)))
 
             # 親ノードごとの子ID / DB未補完行タイトルのインデックスを遅延構築（O(N^2)スキャン回避）
             parent_child_by_id: Dict[int, Dict[str, PageNode]] = {}
@@ -4378,6 +4379,30 @@ class MultiZipExtractor:
             if not getattr(r, "_zip_deeper_csv_root", False):
                 _collect_surviving_dirs(r, is_top=True)
 
+        def _find_surviving_ancestor(node_obj: PageNode, src_path: str) -> Optional[PageNode]:
+            cur_dir = os.path.dirname(src_path).rstrip("/")
+            while cur_dir:
+                cand_anc = surviving_dir_to_node.get(cur_dir)
+                if cand_anc is not None and cand_anc is not node_obj and not _is_descendant(node_obj, cand_anc):
+                    return cand_anc
+                next_dir = os.path.dirname(cur_dir).rstrip("/")
+                if next_dir == cur_dir:
+                    break
+                cur_dir = next_dir
+            return None
+
+        def _rescue_target_descendants(node_obj: PageNode) -> None:
+            for ch in list(node_obj.children):
+                ch_src = unicodedata.normalize("NFC", (getattr(ch, "_source_html_path", "") or "").replace("\\", "/"))
+                if ch_src and any(ch_src.startswith(pref) for pref in surviving_root_prefixes):
+                    anc = _find_surviving_ancestor(ch, ch_src)
+                    if anc is not None:
+                        anc.children.append(ch)
+                    else:
+                        final_roots.append(ch)
+                else:
+                    _rescue_target_descendants(ch)
+
         final_roots: List[PageNode] = []
         for r in deduped_roots:
             if not getattr(r, "_zip_deeper_csv_root", False):
@@ -4387,20 +4412,13 @@ class MultiZipExtractor:
             # 既存HTMLルートの配下に属している場合は最近接祖先へ接続して保持
             ancestor_target: Optional[PageNode] = None
             if src_p and any(src_p.startswith(pref) for pref in surviving_root_prefixes):
-                cur_dir = os.path.dirname(src_p).rstrip("/")
-                while cur_dir:
-                    cand_anc = surviving_dir_to_node.get(cur_dir)
-                    if cand_anc is not None and cand_anc is not r and not _is_descendant(r, cand_anc):
-                        ancestor_target = cand_anc
-                        break
-                    next_dir = os.path.dirname(cur_dir).rstrip("/")
-                    if next_dir == cur_dir:
-                        break
-                    cur_dir = next_dir
+                ancestor_target = _find_surviving_ancestor(r, src_p)
             if ancestor_target is not None:
                 ancestor_target.children.append(r)
                 logger.info(
                     f"[MultiZip] Re-attached deeper CSV DB [{r.title}] ({r.id}) to nearest ancestor [{ancestor_target.title}] ({ancestor_target.id})."
                 )
-            # いずれのHTMLルート配下にも属さない場合のみ外部リンクDBとして除外
+            else:
+                # 外部リンクDBを除外する際も、配下に誤って接続された通常ルート配下ノードがあれば救済する
+                _rescue_target_descendants(r)
         return final_roots
