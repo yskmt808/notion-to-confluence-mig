@@ -218,8 +218,24 @@ def main() -> int:
                 for c in x.children or []:
                     _w_id(c, root_desc)
             for rr in roots_list:
-                _w_id(rr, f"{rr.title}(deeper_csv={getattr(rr, '_zip_deeper_csv_root', False)})")
-            return orig_merge(roots_list)
+                _w_id(rr, f"{rr.title}({normalize_id(rr.id)}, deeper_csv={getattr(rr, '_zip_deeper_csv_root', False)})")
+            res = orig_merge(roots_list)
+            post_ids = set()
+            def _p_id(x):
+                post_ids.add(normalize_id(x.id))
+                for c in x.children or []:
+                    _p_id(c)
+            for rr in res:
+                _p_id(rr)
+            dropped_roots = [
+                f"{rr.title}({normalize_id(rr.id)}, deeper_csv={getattr(rr, '_zip_deeper_csv_root', False)}, src={getattr(rr, '_source_html_path', None)})"
+                for rr in roots_list
+                if normalize_id(rr.id) not in post_ids
+            ]
+            print(f"  [merge-debug] pre_roots={len(roots_list)}, post_roots={len(res)}, pre_ids={len(pre_merge_ids)}, post_ids={len(post_ids)}, dropped_root_ids={len(dropped_roots)}")
+            for dr in dropped_roots[:10]:
+                print(f"    [dropped-root] {dr}")
+            return res
 
         MultiZipExtractor._merge_split_zip_roots = staticmethod(_wrapped_merge)
         try:
