@@ -790,6 +790,29 @@ class TestMultiZipExtractor(unittest.TestCase):
                 ],
             )
 
+    def test_real_page_is_not_swallowed_by_external_deeper_csv_root(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str) -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header></body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                # 謎フォルダ配下の外部DB CSV（depth=2 > min_depth=0）が、実ページのID(3333...)を行として参照している
+                zf.writestr("ExtTop/ExtMid/ExtDB 99999999999999999999999999999999.csv", "Name\nSharedTarget\n")
+                zf.writestr("ExtTop/ExtMid/ExtDB/SharedTarget 33333333333333333333333333333333.html", _page("SharedTarget"))
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/SharedTarget 33333333333333333333333333333333.html", _page("SharedTarget"))
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertEqual(tree.title, "Root")
+            self.assertEqual([c.id for c in tree.children], ["33333333-3333-3333-3333-333333333333"])
+
 
 if __name__ == "__main__":
     unittest.main()

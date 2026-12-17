@@ -4189,6 +4189,8 @@ class MultiZipExtractor:
             return False
 
         # 1. 各ZIPツリー内の全ノード（特に非ルートの下位ノード）を収集し、同一IDのルートを統合する
+        # 外部リンク由来の _zip_deeper_csv_root 側へ実ルートが吸い込まれて削除されないよう、通常ルートを先に処理・索引化する
+        ordered_roots = sorted(roots, key=lambda x: 1 if getattr(x, "_zip_deeper_csv_root", False) else 0)
         nested_by_id: Dict[str, PageNode] = {}
 
         def _index_nested(n: PageNode, is_root: bool) -> None:
@@ -4198,12 +4200,13 @@ class MultiZipExtractor:
             for c in n.children:
                 _index_nested(c, is_root=False)
 
-        for r in roots:
-            _index_nested(r, is_root=True)
+        for r in ordered_roots:
+            if not getattr(r, "_zip_deeper_csv_root", False):
+                _index_nested(r, is_root=True)
 
         deduped_roots: List[PageNode] = []
         root_by_id: Dict[str, PageNode] = {}
-        for r in roots:
+        for r in ordered_roots:
             nid = normalize_id(r.id)
             if nid and nid in nested_by_id:
                 target = nested_by_id[nid]
