@@ -986,6 +986,76 @@ class TestMultiZipExtractor(unittest.TestCase):
             )
             self.assertEqual(untitled_node.children, [])
 
+    def test_ancestor_short_uuid_mismatch_between_split_zips_reattaches_safely(self):
+        """分割ZIP間で途中階層の短縮UUID有無が異なっても結合され、異なる短縮UUID同士は誤結合しないこと。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str, body: str = "") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>{body}</body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                zf.writestr(
+                    "Root/MeetDB aaaa1111aaaa1111aaaa1111aaaa1111.csv",
+                    "Name\nMeet\nMeet\n",
+                )
+                zf.writestr(
+                    "Root/MeetDB aaaa-1111/Meet bbbb2222bbbb2222bbbb2222bbbb2222.html",
+                    _page("Meet"),
+                )
+                zf.writestr(
+                    "Root/MeetDB aaaa-1111/Meet bbbb-2222/Cases cccc3333cccc3333cccc3333cccc3333.csv",
+                    "Name\nCaseA\n",
+                )
+                zf.writestr(
+                    "Root/MeetDB aaaa-1111/Meet dddd4444dddd4444dddd4444dddd4444.html",
+                    _page("Meet"),
+                )
+                zf.writestr(
+                    "Root/MeetDB aaaa-1111/Meet dddd-4444/Cases eeee5555eeee5555eeee5555eeee5555.csv",
+                    "Name\nCaseB\n",
+                )
+
+            with zipfile.ZipFile(z2, "w") as zf:
+                # 1) 途中階層 MeetDB の短縮UUID (aaaa-1111) が欠落しているが Meet bbbb-2222 は一致 -> Cases(cccc) 配下へ
+                zf.writestr(
+                    "Root/MeetDB/Meet bbbb-2222/Cases/CaseA 11112222333344445555666677778888.html",
+                    _page("CaseA", "<p>BodyA</p>"),
+                )
+                # 2) MeetDB・Meet 両方の短縮UUIDが欠落しているが、CSV行タイトル一致 (CaseB) で Cases(eeee) 配下へ解決
+                zf.writestr(
+                    "Root/MeetDB/Meet/Cases/CaseB 99990000111122223333444455556666.html",
+                    _page("CaseB", "<p>BodyB</p>"),
+                )
+                # 3) 同一階層に異なる短縮UUID (ffff-9999) を持つ別フォルダは bbbb-2222 / dddd-4444 と誤結合されない
+                zf.writestr(
+                    "Root/MeetDB/Meet ffff-9999/Cases/OtherCase 77778888999900001111222233334444.html",
+                    _page("OtherCase", "<p>Other</p>"),
+                )
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            self.assertTrue(getattr(tree, "_is_virtual_container", False))
+            root_node = next(c for c in tree.children if c.id == "11111111-1111-1111-1111-111111111111")
+
+            by_id = {}
+            def _walk(n):
+                by_id[n.id] = n
+                for c in n.children:
+                    _walk(c)
+            _walk(root_node)
+
+            cases_c = by_id["cccc3333-cccc-3333-cccc-3333cccc3333"]
+            cases_e = by_id["eeee5555-eeee-5555-eeee-5555eeee5555"]
+            self.assertEqual([c.id for c in cases_c.children], ["11112222-3333-4444-5555-666677778888"])
+            self.assertEqual([c.id for c in cases_e.children], ["99990000-1111-2222-3333-444455556666"])
+            # ffff-9999 配下の OtherCase は Meet bbbb-2222 / dddd-4444 に誤結合されていないこと
+            self.assertNotIn("77778888-9999-0000-1111-222233334444", by_id)
+
 
 if __name__ == "__main__":
     unittest.main()

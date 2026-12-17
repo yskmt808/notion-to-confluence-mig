@@ -4327,12 +4327,62 @@ class MultiZipExtractor:
         def _norm_row_key(s: str) -> str:
             return re.sub(r"\s+", " ", unicodedata.normalize("NFC", (s or "").strip())).lower()
 
+        _dir_seg_uuid_suffix_re = re.compile(r"\s+(?:[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{32})$")
+        _canon_cache: Dict[str, Tuple[str, Tuple[Tuple[str, str], ...]]] = {}
+
+        def _canon_dir_and_segs(d_norm: str) -> Tuple[str, Tuple[Tuple[str, str], ...]]:
+            cached = _canon_cache.get(d_norm)
+            if cached is not None:
+                return cached
+            if not d_norm:
+                res_empty: Tuple[str, Tuple[Tuple[str, str], ...]] = ("", ())
+                _canon_cache[d_norm] = res_empty
+                return res_empty
+            parsed_segs: List[Tuple[str, str]] = []
+            canon_segs: List[str] = []
+            for seg in d_norm.split("/"):
+                if not seg:
+                    continue
+                m_s = _dir_seg_uuid_suffix_re.search(seg)
+                if m_s and seg[:m_s.start()].strip():
+                    base = seg[:m_s.start()]
+                    suf = m_s.group(0).strip().lower()
+                else:
+                    base = seg
+                    suf = ""
+                parsed_segs.append((base, suf))
+                canon_segs.append(base)
+            res = ("/".join(canon_segs), tuple(parsed_segs))
+            _canon_cache[d_norm] = res
+            return res
+
+        def _segs_compatible(
+            child_segs: Tuple[Tuple[str, str], ...],
+            cand_segs: Tuple[Tuple[str, str], ...],
+        ) -> Tuple[bool, int]:
+            if len(child_segs) != len(cand_segs):
+                return False, -1
+            score = 0
+            for (cb, cs), (pb, ps) in zip(child_segs, cand_segs):
+                if cb != pb:
+                    return False, -1
+                if cs and ps:
+                    if cs != ps:
+                        return False, -1
+                    score += 2
+                elif cs or ps:
+                    score += 0
+                else:
+                    score += 1
+            return True, score
+
         merge_pass = 0
         while True:
             merge_pass += 1
             if len(deduped_roots) >= 100:
                 logger.info(f"  🔗 ルート統合パス {merge_pass}: 対象 {len(deduped_roots)} 件を索引化・結合中...")
             dir_to_parent: Dict[str, PageNode] = {}
+            canon_dir_to_parents: Dict[str, List[Tuple[PageNode, Tuple[Tuple[str, str], ...]]]] = {}
             suffix_candidates: Dict[str, List[PageNode]] = {}
             child_ref_to_parent: Dict[str, PageNode] = {}
             short_uid_to_parents: Dict[str, List[PageNode]] = {}
@@ -4346,6 +4396,10 @@ class MultiZipExtractor:
                     d_norm = unicodedata.normalize("NFC", d.replace("\\", "/").rstrip("/"))
                     if d_norm and d_norm not in dir_to_parent:
                         dir_to_parent[d_norm] = n
+                    if not in_deeper_csv and d_norm:
+                        c_dir, c_segs = _canon_dir_and_segs(d_norm)
+                        if c_dir:
+                            canon_dir_to_parents.setdefault(c_dir, []).append((n, c_segs))
                     if not in_deeper_csv and "/" in d_norm:
                         sub_suf = d_norm.split("/", 1)[1]
                         if sub_suf:
@@ -4398,6 +4452,46 @@ class MultiZipExtractor:
                 target_parent: Optional[PageNode] = None
                 if parent_dir:
                     target_parent = _resolve_live(dir_to_parent.get(parent_dir), step2_redirect)
+                    if target_parent is None:
+                        c_parent_dir, c_parent_segs = _canon_dir_and_segs(parent_dir)
+                        raw_canon_cands = canon_dir_to_parents.get(c_parent_dir)
+                        if raw_canon_cands:
+                            best_by_pid: Dict[int, Tuple[int, PageNode]] = {}
+                            for cand_node, cand_segs in raw_canon_cands:
+                                ok, score = _segs_compatible(c_parent_segs, cand_segs)
+                                if not ok:
+                                    continue
+                                lc = _resolve_live(cand_node, step2_redirect)
+                                if lc is None or lc is r or _is_descendant(r, lc):
+                                    continue
+                                prev = best_by_pid.get(id(lc))
+                                if prev is None or score > prev[0]:
+                                    best_by_pid[id(lc)] = (score, lc)
+                            if best_by_pid:
+                                max_score = max(v[0] for v in best_by_pid.values())
+                                top_cands = [v[1] for v in best_by_pid.values() if v[0] == max_score]
+                                if len(top_cands) == 1:
+                                    target_parent = top_cands[0]
+                                else:
+                                    r_nid_tmp = normalize_id(r.id)
+                                    r_key_tmp = _norm_row_key(r.title)
+                                    ref_matched = [
+                                        c for c in top_cands
+                                        if r_nid_tmp and r_nid_tmp in (getattr(c, "_child_dir_ref_ids", None) or set())
+                                    ]
+                                    if len(ref_matched) == 1:
+                                        target_parent = ref_matched[0]
+                                    else:
+                                        db_matched = [
+                                            c for c in top_cands
+                                            if getattr(c, "node_type", "") == "database"
+                                            and r_key_tmp
+                                            and _get_db_title_map(c).get(r_key_tmp)
+                                        ]
+                                        if len(db_matched) == 1:
+                                            target_parent = db_matched[0]
+                                        elif len({normalize_id(c.id) for c in top_cands if c.id}) == 1:
+                                            target_parent = top_cands[0]
                     if target_parent is None and "/" in parent_dir:
                         suf = parent_dir.split("/", 1)[1]
                         raw_cands = suffix_candidates.get(suf) or []
@@ -4425,9 +4519,10 @@ class MultiZipExtractor:
                             target_parent = u_cands[0]
                         elif len(u_cands) > 1:
                             grand_dir = os.path.dirname(parent_dir)
+                            c_grand_dir, _ = _canon_dir_and_segs(grand_dir)
                             for p in u_cands:
                                 p_src = unicodedata.normalize("NFC", os.path.dirname((getattr(p, "_source_html_path", "") or "").replace("\\", "/")).rstrip("/"))
-                                if p_src == grand_dir:
+                                if p_src == grand_dir or (c_grand_dir and _canon_dir_and_segs(p_src)[0] == c_grand_dir):
                                     target_parent = p
                                     break
                 if target_parent is None:
