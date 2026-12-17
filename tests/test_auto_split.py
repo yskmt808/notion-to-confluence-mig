@@ -1,0 +1,348 @@
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from src.auto_split import (
+    count_subtree_nodes,
+    find_cross_batch_consolidations,
+    get_batch_checkpoint_path,
+    get_split_progress_path,
+    load_split_progress,
+    plan_subtree_batches,
+    reorder_split_parent_siblings,
+    resolve_batch_parent_confluence_id,
+    save_split_progress,
+)
+from src.extractor import PageNode
+from src.project_manager import add_group, build_migrate_cli_args, init_project
+from src.registry import save_registry_file
+
+
+def _make_page_tree(prefix: str, num_leaves: int) -> PageNode:
+    children = [
+        PageNode(id=f"{prefix}-leaf-{i}", title=f"{prefix}-Leaf-{i}", node_type="page")
+        for i in range(num_leaves)
+    ]
+    return PageNode(id=f"{prefix}-root", title=f"{prefix} Root", node_type="page", children=children)
+
+
+class TestAutoSplit(unittest.TestCase):
+    def test_plan_subtree_batches_packs_siblings_around_huge_page_and_preserves_top_down_order(self):
+        # 兄弟に [small_a(801), huge_parent(3705), small_b(901), db_node(aggregated)] が混在するケース
+        small_a = _make_page_tree("A", 800)      # 801
+        small_b = _make_page_tree("B", 900)      # 901
+        huge_sub1 = _make_page_tree("H1", 1200)  # 1201
+        huge_sub2 = _make_page_tree("H2", 1300)  # 1301
+        huge_sub3 = _make_page_tree("H3", 1200)  # 1201
+        huge_parent = PageNode(
+            id="huge-parent",
+            title="Huge Parent",
+            node_type="page",
+            children=[
+                PageNode(id="hp-leaf", title="HP Leaf", node_type="page"),
+                huge_sub1,
+                huge_sub2,
+                huge_sub3,
+            ],
+        )  # 3705 (> 3000)
+
+        db_node = PageNode(
+            id="big-db",
+            title="Big DB",
+            node_type="database",
+            children=[
+                PageNode(id=f"row-{i}", title=f"Row {i}", node_type="database_row")
+                for i in range(250)
+            ],
+        )  # 本文なし行なので migratable = 1 (DB本体のみ)
+
+        root = PageNode(
+            id="top-root",
+            title="Top Root",
+            node_type="page",
+            children=[
+                PageNode(id="top-leaf", title="Top Leaf", node_type="page"),
+                small_a,
+                huge_parent,
+                small_b,
+                db_node,
+            ],
+        )
+
+        total = count_subtree_nodes(root)
+        batches = plan_subtree_batches(root, min_pages=1000, max_pages=3000)
+
+        # 全移行対象ノード数が一致すること
+        self.assertEqual(sum(b["estimated_pages"] for b in batches), total)
+
+        # 最初のバッチは top-root の親本体のみ (--exclude-child-subtrees)
+        self.assertEqual(batches[0]["subtree_ids"], ["top-root"])
+        self.assertTrue(batches[0]["exclude_child_subtrees"])
+        self.assertIsNone(batches[0]["parent_notion_id"])
+
+        # huge_parent を挟んでいた small_a と small_b と db_node が1バッチにまとまっていること
+        self.assertEqual(batches[1]["subtree_ids"], ["A-root", "B-root", "big-db"])
+        self.assertEqual(batches[1]["parent_notion_id"], "top-root")
+        self.assertFalse(batches[1]["exclude_child_subtrees"])
+
+        # huge_parent は 3705 > 3000 なので親本体バッチが先に出る
+        huge_parent_idx = next(i for i, b in enumerate(batches) if b["subtree_ids"] == ["huge-parent"])
+        self.assertTrue(batches[huge_parent_idx]["exclude_child_subtrees"])
+        self.assertEqual(batches[huge_parent_idx]["parent_notion_id"], "top-root")
+
+        # huge_parent の子 (H1, H2, H3) は huge_parent バッチの後に配置される
+        h1_idx = next(i for i, b in enumerate(batches) if "H1-root" in b["subtree_ids"])
+        self.assertGreater(h1_idx, huge_parent_idx)
+        self.assertEqual(batches[h1_idx]["parent_notion_id"], "huge-parent")
+
+        # DB内部は分割されないこと
+        db_batches = [b for b in batches if "big-db" in b["subtree_ids"]]
+        self.assertEqual(len(db_batches), 1)
+        for b in batches:
+            if not b["exclude_child_subtrees"]:
+                self.assertLessEqual(b["estimated_pages"], 3000)
+
+    def test_db_triage_skip_and_cross_batch_consolidation_warning(self):
+        db_copy = PageNode(
+            id="db-copy-1",
+            title="Copy DB",
+            node_type="database",
+            children=[PageNode(id="r1", title="R1", node_type="database_row")],
+        )
+        db_target = PageNode(
+            id="db-target-1",
+            title="Target DB",
+            node_type="database",
+            children=[PageNode(id="r2", title="R2", node_type="database_row")],
+        )
+        db_skip = PageNode(
+            id="db-skip-1",
+            title="Skip DB",
+            node_type="database",
+            children=[PageNode(id="r3", title="R3", node_type="database_row")],
+        )
+        p1 = PageNode(id="p1", title="P1", node_type="page", children=[db_copy, PageNode(id="p1a", title="P1A", node_type="page")])
+        p2 = PageNode(id="p2", title="P2", node_type="page", children=[db_target, PageNode(id="p2a", title="P2A", node_type="page")])
+        root = PageNode(id="root", title="Root", node_type="page", children=[p1, p2, db_skip])
+
+        overrides = {"db-skip-1": "skip", "db-copy-1": "consolidate"}
+        # db-skip-1 と db-copy-1 は skip/consolidate のため 0 件カウント
+        self.assertEqual(count_subtree_nodes(db_skip, db_mode_overrides=overrides), 0)
+        batches = plan_subtree_batches(root, min_pages=1, max_pages=3, db_mode_overrides=overrides)
+        # db-skip-1 はバッチに含まれない
+        all_sids = [sid for b in batches for sid in b["subtree_ids"]]
+        self.assertNotIn("db-skip-1", all_sids)
+
+        # db_copy (p1) と db_target (p2) が別バッチなら検知されること
+        cross = find_cross_batch_consolidations(root, batches, {"db-copy-1": "db-target-1"})
+        self.assertEqual(len(cross), 1)
+        self.assertEqual(cross[0]["copy_id"], "db-copy-1")
+        self.assertEqual(cross[0]["target_id"], "db-target-1")
+        self.assertNotEqual(cross[0]["copy_batch"], cross[0]["target_batch"])
+
+    def test_progress_roundtrip_and_parent_resolution(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = get_split_progress_path(tmpdir, "test", "G1", "pre")
+            data = {"version": 1, "batches": [{"index": 1, "status": "completed"}]}
+            save_split_progress(p, data)
+            loaded = load_split_progress(p)
+            self.assertEqual(loaded, data)
+
+            reg_nodes = {
+                "aaaa1111222233334444555566667777": {
+                    "notion_id": "aaaa1111-2222-3333-4444-555566667777",
+                    "confluence_id": "999888",
+                }
+            }
+            cid = resolve_batch_parent_confluence_id("aaaa1111-2222-3333-4444-555566667777", reg_nodes)
+            self.assertEqual(cid, "999888")
+
+    def test_build_migrate_cli_args_overrides(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = init_project(tmpdir, "p1", test_space_key="TESTSP")
+            add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path="/tmp/zips", subtree_ids="orig-1")
+            cli = build_migrate_cli_args(
+                proj,
+                "G1",
+                env="test",
+                override_subtree_ids=["sub-1", "sub-2"],
+                override_exclude_child_subtrees=True,
+                override_parent_id="conf-parent-77",
+                override_checkpoint_path="/tmp/batch002_cp.json",
+            )
+            self.assertIn("sub-1", cli)
+            self.assertIn("sub-2", cli)
+            self.assertNotIn("orig-1", cli)
+            self.assertIn("--exclude-child-subtrees", cli)
+            idx = cli.index("--confluence-parent-id")
+            self.assertEqual(cli[idx + 1], "conf-parent-77")
+            cp_idx = cli.index("--checkpoint")
+            self.assertEqual(cli[cp_idx + 1], "/tmp/batch002_cp.json")
+
+    def test_project_run_auto_split_rejects_final_phase(self):
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = init_project(os.path.join(tmpdir, "p1"), "p1", test_space_key="TESTSP", prod_space_key="PRODSP")
+            add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path="/tmp/zips")
+            rc = proj_cli.main([
+                "--base-dir", tmpdir, "run", "p1", "G1", "--env", "prod", "--phase", "final",
+                "--auto-split", "--apply",
+            ])
+            self.assertEqual(rc, 1)
+
+    def test_project_run_auto_split_resumes_with_isolated_checkpoints_and_preserves_state(self):
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = init_project(os.path.join(tmpdir, "p1"), "p1", test_space_key="TESTSP", test_parent_id="100")
+            add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path="/tmp/zips")
+
+            sub1 = _make_page_tree("S1", 10)
+            sub2 = _make_page_tree("S2", 10)
+            root = PageNode(id="root-1", title="Root", node_type="page", children=[sub1, sub2])
+
+            recorded_cmds = []
+            reg_path = os.path.join(proj, "test", "registry.json")
+            base_cp = os.path.join(proj, "test", "checkpoints", "G1_checkpoint.json")
+            batch2_cp = get_batch_checkpoint_path(base_cp, "pre", 2)
+
+            def fake_subproc(cmd, *args, **kwargs):
+                recorded_cmds.append(list(cmd))
+                res = MagicMock()
+                call_idx = len(recorded_cmds)
+                if call_idx == 1:
+                    # Batch 1 が root-1 をレジストリに書き込んだ状態を模擬
+                    save_registry_file(reg_path, {
+                        "version": 1,
+                        "nodes": {"root-1": {"confluence_id": "conf-root-1", "title": "Root", "node_type": "page"}},
+                    })
+                    res.returncode = 0
+                elif call_idx == 2:
+                    # Batch 2 が途中失敗し、Batch 2 固有チェックポイントが残った状態を模擬
+                    os.makedirs(os.path.dirname(batch2_cp), exist_ok=True)
+                    with open(batch2_cp, "w", encoding="utf-8") as f:
+                        json.dump({"status": "INTERRUPTED", "nodes": {}}, f)
+                    res.returncode = 1
+                else:
+                    # Batch 2 リトライ・Batch 3 成功時にノード追記を模擬
+                    cur = json.load(open(reg_path, "r", encoding="utf-8"))
+                    cur["nodes"][f"node-call-{call_idx}"] = {"confluence_id": f"conf-{call_idx}", "title": f"N{call_idx}", "node_type": "page"}
+                    save_registry_file(reg_path, cur)
+                    res.returncode = 0
+                return res
+
+            def fake_report_collect(report_dir):
+                if "batch001" in report_dir:
+                    return 0, ["batch1-warn-413"]
+                return 0, []
+
+            with patch.object(proj_cli, "_extract_group_tree", return_value=root), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=fake_subproc), \
+                 patch.object(proj_cli, "_load_migration_result_mapping", return_value=({}, 1.0)), \
+                 patch.object(proj_cli, "_collect_warnings_and_errors_from_report_dir", side_effect=fake_report_collect), \
+                 patch.object(proj_cli, "save_snapshot"), \
+                 patch.object(proj_cli, "build_tree_snapshot", return_value={"nodes": {}}):
+                # 1回目: Batch 1 成功, Batch 2 失敗 -> returncode 1
+                rc1 = proj_cli.main([
+                    "--base-dir", tmpdir, "run", "p1", "G1", "--env", "test",
+                    "--auto-split", "--split-min-pages", "5", "--split-max-pages", "12", "--apply",
+                ])
+                self.assertEqual(rc1, 1)
+                self.assertEqual(len(recorded_cmds), 2)
+
+                # Batch 1 と Batch 2 は独立したチェックポイントを使うこと
+                cp1 = recorded_cmds[0][recorded_cmds[0].index("--checkpoint") + 1]
+                cp2 = recorded_cmds[1][recorded_cmds[1].index("--checkpoint") + 1]
+                self.assertNotEqual(cp1, cp2)
+                self.assertTrue(cp1.endswith("_pre_batch001.json"))
+                self.assertTrue(cp2.endswith("_pre_batch002.json"))
+                self.assertNotIn("--resume", recorded_cmds[1])
+
+                # Batch 2 には親ページ conf-root-1 が引き継がれていること
+                p2 = recorded_cmds[1][recorded_cmds[1].index("--confluence-parent-id") + 1]
+                self.assertEqual(p2, "conf-root-1")
+
+                # 2回目: Batch 1 はスキップ、Batch 2 は --resume 付きで再開、Batch 3 完了
+                rc2 = proj_cli.main([
+                    "--base-dir", tmpdir, "run", "p1", "G1", "--env", "test",
+                    "--auto-split", "--split-min-pages", "5", "--split-max-pages", "12", "--apply",
+                ])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(len(recorded_cmds), 4)
+                # Batch 2 リトライでは batch2_cp が存在するため --resume が付与されること
+                self.assertIn("--resume", recorded_cmds[2])
+                # Batch 3 初回実行では --resume が付かないこと
+                self.assertNotIn("--resume", recorded_cmds[3])
+
+                # 最終マニフェストに Batch 1 の root-1 と警告 batch1-warn-413 が保持されていること
+                runs_dir = os.path.join(proj, "test", "runs")
+                manifests = [
+                    os.path.join(r, "run_manifest.json")
+                    for r, _, fs in os.walk(runs_dir)
+                    if "run_manifest.json" in fs
+                ]
+                self.assertEqual(len(manifests), 1)
+                mf = json.load(open(manifests[0], "r", encoding="utf-8"))
+                created_ids = {n.get("notion_id") or n.get("confluence_id") for n in mf.get("created_nodes") or []}
+                self.assertIn("conf-root-1", {n.get("confluence_id") for n in mf.get("created_nodes") or []})
+                self.assertIn("batch1-warn-413", mf.get("warnings") or [])
+
+    def test_project_run_auto_split_keyboard_interrupt_returns_130(self):
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = init_project(os.path.join(tmpdir, "p1"), "p1", test_space_key="TESTSP")
+            add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path="/tmp/zips")
+            root = _make_page_tree("R", 5)
+
+            with patch.object(proj_cli, "_extract_group_tree", return_value=root), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=KeyboardInterrupt()):
+                rc = proj_cli.main([
+                    "--base-dir", tmpdir, "run", "p1", "G1", "--env", "test",
+                    "--auto-split", "--apply",
+                ])
+                self.assertEqual(rc, 130)
+
+    def test_reorder_split_parent_siblings_best_effort_and_bails_out(self):
+        c1 = PageNode(id="c1", title="C1", node_type="page")
+        c2 = PageNode(id="c2", title="C2", node_type="database")
+        c3 = PageNode(id="c3", title="C3", node_type="page")
+        c4 = PageNode(id="c4", title="C4", node_type="page")
+        c5 = PageNode(id="c5", title="C5", node_type="page")
+        root = PageNode(id="root-1", title="Root", node_type="page", children=[c1, c2, c3, c4, c5])
+
+        batches = [
+            {"index": 1, "subtree_ids": ["root-1"], "exclude_child_subtrees": True, "parent_notion_id": None},
+            {"index": 2, "subtree_ids": ["c2", "c3"], "exclude_child_subtrees": False, "parent_notion_id": "root-1"},
+        ]
+        reg_nodes = {
+            "c1": {"confluence_id": "101"},
+            "c2": {"confluence_id": "202", "wrapper_page_id": "200"},
+            "c3": {"confluence_id": "303"},
+            "c4": {"confluence_id": "404"},
+            "c5": {"confluence_id": "505"},
+        }
+
+        client = MagicMock()
+        # 1回目成功(200 after 101)、2回目False、3回目例外 -> 連続2回失敗で打ち切り(505は試さない)
+        client.move_page_position.side_effect = [True, False, RuntimeError("too large subtree")]
+
+        stats = reorder_split_parent_siblings(
+            root_node=root,
+            batches=batches,
+            registry_nodes=reg_nodes,
+            confluence_client=client,
+            max_consecutive_failures=2,
+        )
+        self.assertEqual(stats, {"parents": 1, "moved": 1, "failed": 2})
+        self.assertEqual(client.move_page_position.call_count, 3)
+        self.assertEqual(client.move_page_position.call_args_list[0].args, ("200", "after", "101"))
+        self.assertEqual(client.move_page_position.call_args_list[1].args, ("303", "after", "200"))
+        self.assertEqual(client.move_page_position.call_args_list[2].args, ("404", "after", "303"))
+
+
+if __name__ == "__main__":
+    unittest.main()

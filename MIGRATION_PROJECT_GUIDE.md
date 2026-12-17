@@ -156,6 +156,26 @@ python project.py run fy2026_mig grp_sales --env prod --phase pre --apply
    - `groups.csv` の `pre_source_path` が指す ZIP ファイルを上書き配置する（または `pre_source_path` を新しい ZIP のパスへ更新する）。
 3. 再度 `python project.py run <project_id> <group_id> --env prod --phase pre --apply` を実行する（前回の `pre_snapshot.json` との差分のみが転送され、スナップショットも最新化されます）。
 
+### 5.2 大規模グループの自動サブツリー分割実行（`--auto-split`）
+10,000 ページ規模など 1 つのグループが大きすぎる場合は、`--auto-split` を指定することで **1,000〜3,000 ページ規模のサブツリーバッチへ自動分割し、バッチ単位で進捗を保存しながら別プロセスで順次実行** できます（`--phase pre` / `--env test` 専用）。
+
+```bash
+# 1. 分割計画の事前確認（DRY-RUN）
+python project.py run fy2026_mig grp_sales --env test --auto-split
+
+# 2. 自動分割実行（途中停止・Ctrl+C時は同じコマンド再実行で未完了バッチから再開）
+python project.py run fy2026_mig grp_sales --env test --auto-split --apply
+
+# オプション例（分割幅調整・計画作り直し）
+python project.py run fy2026_mig grp_sales --env prod --phase pre --auto-split --split-min-pages 1000 --split-max-pages 3000 --apply
+python project.py run fy2026_mig grp_sales --env test --auto-split --reset-split --apply
+```
+
+- **分割と親子順の保証**: `max_pages`（既定 3,000）を超えるページは親本体（＋直下の葉ページ）を `--exclude-child-subtrees` で先に作成し、配下の子サブツリーを後続バッチへ分解して親 Confluence ID（`registry.json`）を引き継ぎます。DB の内部は分割されません。
+- **進捗保存とレジューム**: 分割計画と各バッチの進捗は `<env>/runs/auto_split_progress_<env>_<group_id>_<phase>.json` に保存され、チェックポイントもバッチごとに分離されます（例: `*_pre_batch001.json`）。途中エラーや `Ctrl+C` で中断しても、同じコマンドを再実行すれば完了済みバッチをスキップし、中断バッチには `--resume` を自動付与して再開します。
+- **`db_triage.csv` 連携・並び順調整**: `count_migratable_nodes` 基準で見積もりを行い、`consolidate` ペアが別バッチに分断される場合は事前に警告を表示します。全バッチ完了後は分割された親配下の並び順をベストエフォートで調整します（大きなサブツリー移動でエラーが出ても深追いせずスキップします）。
+- **大規模実行時のログ・メモリ運用**: `migration.log` およびプロジェクト実行ログは `RotatingFileHandler`（20MB × 5 世代）で自動ローテーションされ、`.vscode/settings.json` で監視・検索から除外されています。実行中にログを確認する場合はエディタで開いたままにせず、別ターミナルで `tail -f migration.log` 等を利用してください。
+
 ---
 
 ## 6. Phase 4: 本番 最終切替（Notion 書き込み禁止の運用段取り）

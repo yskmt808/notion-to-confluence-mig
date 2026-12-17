@@ -489,4 +489,15 @@ python migrate.py --zip export.zip --show-all-pages
 * **権限設定失敗時の非致命的警告ハンドリング**:
   - API権限不足・HTTPエラー・ネットワーク例外・`accountId` 取得不可等により `set_page_private()` が失敗（`False` 返却）した場合でも移行プロセス自体は中断せず、警告ログ（`logger.warning`）およびテレメトリ／ダッシュボード警告（`record_warning`）へ記録した上で移行処理を継続する。
 
+### 7.4 大規模移行向けログローテーション・自動サブツリー分割実行（`project.py --auto-split`）
+
+* **ログファイルローテーションとメモリ解放**:
+  - `migrate.py`（`setup_logger`）および `project.py`（`_setup_project_run_logger`）は `logging.handlers.RotatingFileHandler`（1ファイル `20MB`・最大 `5` 世代）を使用し、長時間の大量移行でも単一ログファイルが無制限に肥大化しない。
+  - `.vscode/settings.json` で `migration.log*`・`projects/**/runs/**`・Step 1 キャッシュ・チェックポイントを `files.watcherExclude` / `search.exclude` に設定済み。
+  - `migrate.py` は Step 2 完了直後にメモリ上の `PageNode.blocks` / `properties` を解放して `gc.collect()` を実行し、後続パス（`--repair-inpage-links` / Step 3 検証）のピークメモリを抑える。
+* **自動サブツリー分割実行（[src/auto_split.py](file:///Users/yskmt/notion-to-confluence-mig/src/auto_split.py) / `project.py run --auto-split`）**:
+  - `--phase pre` 実行時に `count_migratable_nodes` ベースでツリーを計測し、`--split-min-pages`〜`--split-max-pages`（既定 `1000`〜`3000`）のバッチ列へトップダウンで自動分割する（DB 内部は分割せず、同一親配下の小サブツリーはバッチへ集約）。
+  - 進捗は `runs/auto_split_progress_<env>_<group_id>_<phase>.json` にアトミック保存され、各バッチは独立チェックポイント（`*_pre_batchNNN.json`）かつ別プロセス（`migrate.py`）で実行される。途中失敗・`Ctrl+C` 時は同一コマンドの再実行で未完了バッチから自動再開する。
+  - 全バッチ完了後に、分割された親配下の兄弟ページ並び順を `reorder_split_parent_siblings` によりベストエフォートで調整する（大きなサブツリー移動でのエラー時はリトライせず、連続失敗上限で打ち切る）。
+
 

@@ -347,6 +347,10 @@ def build_migrate_cli_args(
     dry_run: bool = False,
     triage_only: bool = False,
     extra_args: Optional[List[str]] = None,
+    override_subtree_ids: Optional[List[str]] = None,
+    override_exclude_child_subtrees: Optional[bool] = None,
+    override_parent_id: Optional[str] = None,
+    override_checkpoint_path: Optional[str] = None,
 ) -> List[str]:
     """
     project.json + groups.csv + グループ別 db_triage.csv から migrate.py 用のCLI引数リストを自動構築する。
@@ -371,6 +375,8 @@ def build_migrate_cli_args(
     if space_key:
         args.extend(["--confluence-space", space_key])
 
+    if override_parent_id is not None:
+        parent_id = str(override_parent_id).strip()
     if parent_id:
         args.extend(["--confluence-parent-id", parent_id])
 
@@ -379,14 +385,25 @@ def build_migrate_cli_args(
         args.extend(["--title-prefix", title_prefix])
 
     args.extend(["--registry", paths["registry"]])
-    args.extend(["--checkpoint", paths["checkpoint"]])
+    cp_path = str(override_checkpoint_path).strip() if override_checkpoint_path else paths["checkpoint"]
+    args.extend(["--checkpoint", cp_path])
 
-    subtree_raw = (group.get("subtree_ids") or "").strip()
-    if subtree_raw:
-        for sid in [s.strip() for s in subtree_raw.split(",") if s.strip()]:
-            args.extend(["--subtree-id", sid])
+    if override_subtree_ids is not None:
+        for sid in override_subtree_ids:
+            if str(sid).strip():
+                args.extend(["--subtree-id", str(sid).strip()])
+    else:
+        subtree_raw = (group.get("subtree_ids") or "").strip()
+        if subtree_raw:
+            for sid in [s.strip() for s in subtree_raw.split(",") if s.strip()]:
+                args.extend(["--subtree-id", sid])
 
-    if _parse_bool(group.get("exclude_child_subtrees"), False):
+    use_exclude_child = (
+        bool(override_exclude_child_subtrees)
+        if override_exclude_child_subtrees is not None
+        else _parse_bool(group.get("exclude_child_subtrees"), False)
+    )
+    if use_exclude_child:
         args.append("--exclude-child-subtrees")
 
     triage_rel = (group.get("db_triage_csv") or f"triage/{group_id}_db_triage.csv").strip()

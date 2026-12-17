@@ -11,6 +11,7 @@ DBトリアージCSV・テスト/本番レジストリ・スナップショッ�
 from __future__ import annotations
 
 import argparse
+import gc
 import glob
 import json
 import logging
@@ -64,6 +65,18 @@ from src.project_manager import (
 )
 from src.project_rollback import rollback_group
 from src.registry import load_registry_file, save_registry_file
+from src.auto_split import (
+    count_subtree_nodes,
+    find_cross_batch_consolidations,
+    get_batch_checkpoint_path,
+    get_split_progress_path,
+    load_split_progress,
+    plan_subtree_batches,
+    reorder_split_parent_siblings,
+    resolve_batch_parent_confluence_id,
+    save_split_progress,
+)
+from src.step1_cache import default_step1_cache_path, load_step1_cache, save_step1_cache
 
 load_dotenv()
 
@@ -94,28 +107,47 @@ def _build_confluence_client_from_env() -> Any:
 
 
 def _extract_group_tree(project_dir: str, group_row: Dict[str, str], phase: str) -> Any:
-    """グループのソース(ZIPまたはZIPディレクトリ)から PageNode ツリーを抽出する。"""
+    """グループのソース(ZIPまたはZIPディレクトリ)から PageNode ツリーを抽出する（Step 1 キャッシュ再利用対応）。"""
+    from src.extractor import subtree_contains_database
+
     src_flag, src_path = resolve_group_source(project_dir, group_row, phase=phase)
     if not os.path.exists(src_path):
         raise FileNotFoundError(f"ソースパスが見つかりません: {src_path}")
 
     if src_flag == "--zip":
-        extractor = HtmlZipExtractor(src_path)
+        zip_files = [src_path]
     else:
         zip_files = sorted(glob.glob(os.path.join(src_path, "*.zip")))
         if not zip_files:
             raise FileNotFoundError(f"ディレクトリ内に .zip ファイルが見つかりません: {src_path}")
+
+    cache_path = default_step1_cache_path(zip_files, enriched=False)
+    tree = load_step1_cache(cache_path, zip_files)
+    if tree is not None:
+        print(f"⚡ Step 1 キャッシュから解析済みツリーを高速復元しました: {cache_path}")
+    else:
         if len(zip_files) == 1:
             extractor = HtmlZipExtractor(zip_files[0])
         else:
             extractor = MultiZipExtractor(zip_files)
+        tree = extractor.extract_tree()
+        save_step1_cache(cache_path, zip_files, tree)
 
-    tree = extractor.extract_tree()
     subtree_raw = (group_row.get("subtree_ids") or "").strip()
     if subtree_raw:
         queries = [s.strip() for s in subtree_raw.split(",") if s.strip()]
         exclude_child = str(group_row.get("exclude_child_subtrees") or "").strip().lower() in ("true", "1", "yes")
-        tree = extract_subtrees_container(tree, queries, exclude_child_subtrees=exclude_child)
+        tree, _ = extract_subtrees_container(tree, queries)
+        if exclude_child:
+            targets = list(tree.children) if getattr(tree, "_is_virtual_container", False) else [tree]
+            for t_root in targets:
+                t_root.children = [
+                    ch
+                    for ch in (getattr(t_root, "children", None) or [])
+                    if getattr(ch, "node_type", "") == "page"
+                    and not getattr(ch, "children", None)
+                    and not subtree_contains_database(ch)
+                ]
     return tree
 
 
@@ -983,6 +1015,320 @@ def _run_final_via_api_inner(
     return 0 if errors_count == 0 else 1
 
 
+def _run_auto_split(
+    args: argparse.Namespace,
+    proj_dir: str,
+    cfg: Dict[str, Any],
+    group: Dict[str, str],
+    paths: Dict[str, str],
+    phase: str,
+    extra_args: List[str],
+    pre_registry_ids: Set[str],
+) -> int:
+    """1,000〜3,000ページ規模のサブツリーバッチへ自動分割し、進捗保存しながら順次実行する。"""
+    if phase == "final":
+        print(
+            "❌ --auto-split は初回・大規模転送（--phase pre）専用です。\n"
+            "   最終差分移行（--phase final）は変更差分のみを対象とするため、通常の run または --via-api を実行してください。"
+        )
+        return 1
+
+    min_pages = max(1, int(getattr(args, "split_min_pages", 1000) or 1000))
+    max_pages = max(min_pages, int(getattr(args, "split_max_pages", 3000) or 3000))
+    progress_path = get_split_progress_path(paths["runs_dir"], args.env, args.group_id, phase)
+
+    defaults = cfg.get("defaults") or {}
+    agg_row_subpages = str(defaults.get("aggregate_row_subpages", True)).strip().lower() not in ("false", "0", "no")
+    row_sub_max_blocks = int(defaults.get("row_subpage_max_blocks") or 50)
+    db_mode_overrides: Dict[str, str] = {}
+    db_consolidations: Dict[str, str] = {}
+    triage_rel = (group.get("db_triage_csv") or f"triage/{args.group_id}_db_triage.csv").strip()
+    triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(proj_dir, triage_rel))
+    if os.path.exists(triage_abs):
+        try:
+            db_mode_overrides, db_consolidations = load_db_triage_config(triage_abs)
+        except Exception as e:
+            print(f"⚠️ db_triage.csv の読み込みをスキップしました ({triage_abs}): {e}")
+
+    progress = None if getattr(args, "reset_split", False) else load_split_progress(progress_path)
+    has_incomplete = bool(
+        progress and any(b.get("status") != "completed" for b in progress.get("batches", []))
+    )
+
+    cross_consolidations: List[Dict[str, Any]] = []
+    if not has_incomplete:
+        full_tree = _extract_group_tree(proj_dir, group, phase=phase)
+        total_pages = count_subtree_nodes(
+            full_tree,
+            db_mode_overrides=db_mode_overrides or None,
+            aggregate_row_subpages=agg_row_subpages,
+            row_subpage_max_blocks=row_sub_max_blocks,
+        )
+        batches = plan_subtree_batches(
+            full_tree,
+            min_pages=min_pages,
+            max_pages=max_pages,
+            db_mode_overrides=db_mode_overrides or None,
+            aggregate_row_subpages=agg_row_subpages,
+            row_subpage_max_blocks=row_sub_max_blocks,
+        )
+        if db_consolidations:
+            cross_consolidations = find_cross_batch_consolidations(full_tree, batches, db_consolidations)
+        del full_tree
+        gc.collect()
+        progress = {
+            "version": 1,
+            "env": args.env,
+            "group_id": args.group_id,
+            "phase": phase,
+            "min_pages": min_pages,
+            "max_pages": max_pages,
+            "total_pages": total_pages,
+            "pre_registry_ids": sorted(pre_registry_ids),
+            "cross_batch_consolidations": cross_consolidations,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "batches": batches,
+        }
+        save_split_progress(progress_path, progress)
+    else:
+        print(f"♻️ 既存の自動分割進捗ファイルを読み込みました: {progress_path}")
+        if isinstance(progress.get("pre_registry_ids"), list):
+            pre_registry_ids = set(progress["pre_registry_ids"])
+        cross_consolidations = list(progress.get("cross_batch_consolidations") or [])
+
+    batches = progress["batches"]
+    total_batches = len(batches)
+    print(
+        f"🧩 自動サブツリー分割計画 [{args.env}/{args.group_id}/{phase}]: "
+        f"全 {progress.get('total_pages', 0)} ページ -> {total_batches} バッチ "
+        f"(目標範囲: {min_pages}〜{max_pages} ページ/バッチ)"
+    )
+    for b in batches:
+        titles_preview = ", ".join(b.get("titles") or [])
+        if len(titles_preview) > 80:
+            titles_preview = titles_preview[:77] + "..."
+        excl_tag = " [親本体のみ]" if b.get("exclude_child_subtrees") else ""
+        print(
+            f"   Batch {b['index']}/{total_batches} [{b.get('status', 'pending')}]: "
+            f"~{b.get('estimated_pages', 0)}件{excl_tag} | {titles_preview}"
+        )
+
+    if cross_consolidations:
+        print("⚠️ 警告: db_triage.csv の consolidate 設定で、コピー元DBと統合先DBが別バッチに分断されています:")
+        for cp in cross_consolidations:
+            print(
+                f"   - コピー元 [{cp.get('copy_title')}] (Batch {cp.get('copy_batch')}) -> "
+                f"統合先 [{cp.get('target_title')}] (Batch {cp.get('target_batch')})"
+            )
+        print("   👉 統合行マージを有効にするには、--split-max-pages を広げるか同一グループで実行してください。")
+
+    is_dry_run = not bool(getattr(args, "apply", False))
+    if is_dry_run:
+        print("💡 実際に自動分割移行を実行するには --apply を付けて再実行してください。")
+        return 0
+
+    migrate_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.py")
+    total_elapsed = 0.0
+    total_errors = 0
+    all_warnings: List[str] = []
+
+    for b in batches:
+        if b.get("status") == "completed":
+            print(f"⏭️ Batch {b['index']}/{total_batches}: 完了済みのためスキップ")
+            total_elapsed += float(b.get("elapsed_sec") or 0.0)
+            total_errors += int(b.get("errors_count") or 0)
+            all_warnings.extend(b.get("warnings") or [])
+            continue
+
+        override_parent_id: Optional[str] = None
+        if b.get("parent_notion_id"):
+            reg_nodes = (
+                load_registry_file(paths["registry"]).get("nodes") or {}
+                if os.path.exists(paths["registry"])
+                else {}
+            )
+            override_parent_id = resolve_batch_parent_confluence_id(b["parent_notion_id"], reg_nodes)
+            if not override_parent_id:
+                print(
+                    f"❌ Batch {b['index']}/{total_batches}: 親ページ ({b['parent_notion_id']}) の "
+                    f"Confluence ID がレジストリに見つかりません。先行バッチが完了しているか確認してください。"
+                )
+                return 1
+
+        run_ts = time.strftime("%Y%m%d_%H%M%S")
+        report_dir = os.path.join(
+            paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_batch{b['index']:03d}_reports"
+        )
+        os.makedirs(report_dir, exist_ok=True)
+        batch_cp_path = get_batch_checkpoint_path(paths["checkpoint"], phase, int(b["index"]))
+        extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
+        if b.get("status") in ("running", "failed") and os.path.exists(batch_cp_path):
+            if "--resume" not in extra_with_report:
+                extra_with_report.append("--resume")
+
+        cli_args = build_migrate_cli_args(
+            project_dir=proj_dir,
+            group_id=args.group_id,
+            env=args.env,
+            phase=phase,
+            dry_run=False,
+            extra_args=extra_with_report,
+            override_subtree_ids=list(b["subtree_ids"]),
+            override_exclude_child_subtrees=bool(b.get("exclude_child_subtrees")),
+            override_parent_id=override_parent_id,
+            override_checkpoint_path=batch_cp_path,
+        )
+
+        b["status"] = "running"
+        b["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        save_split_progress(progress_path, progress)
+
+        cmd = [sys.executable, migrate_script, *cli_args]
+        print(
+            f"\n🚀 Batch {b['index']}/{total_batches} を実行します "
+            f"(推定 {b.get('estimated_pages', 0)}件): {' '.join(cmd)}"
+        )
+        t0 = time.time()
+        try:
+            proc = subprocess.run(cmd)
+        except KeyboardInterrupt:
+            wall_elapsed = time.time() - t0
+            b["status"] = "running"
+            b["elapsed_sec"] = round(wall_elapsed, 2)
+            save_split_progress(progress_path, progress)
+            print(
+                f"\n🛑 Ctrl+C により Batch {b['index']}/{total_batches} で中断しました。\n"
+                f"   進捗は保存済みです: {progress_path}\n"
+                f"   同じコマンド (--auto-split --apply) を再実行すると Batch {b['index']} から再開できます。"
+            )
+            return 130
+        wall_elapsed = time.time() - t0
+
+        if proc.returncode != 0:
+            b["status"] = "failed"
+            b["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            b["elapsed_sec"] = round(wall_elapsed, 2)
+            save_split_progress(progress_path, progress)
+            print(
+                f"❌ Batch {b['index']}/{total_batches} が終了コード {proc.returncode} で停止しました。\n"
+                f"   進捗は保存済みです: {progress_path}\n"
+                f"   同じコマンド (--auto-split --apply) を再実行すると Batch {b['index']} から再開できます。"
+            )
+            return int(proc.returncode)
+
+        batch_mapping, result_elapsed = _load_migration_result_mapping("migration_result.json")
+        batch_elapsed = result_elapsed or wall_elapsed
+        b_errors, b_warnings = _collect_warnings_and_errors_from_report_dir(report_dir)
+        b["status"] = "completed"
+        b["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        b["elapsed_sec"] = round(batch_elapsed, 2)
+        b["migrated_count"] = len(batch_mapping)
+        b["errors_count"] = b_errors
+        b["warnings"] = list(b_warnings)
+        save_split_progress(progress_path, progress)
+
+        total_elapsed += batch_elapsed
+        total_errors += b_errors
+        all_warnings.extend(b_warnings)
+        print(
+            f"✅ Batch {b['index']}/{total_batches} 完了: "
+            f"移行={len(batch_mapping)}件, エラー={b_errors}件, 所要時間={batch_elapsed:.1f}s"
+        )
+
+    reg_all = (
+        load_registry_file(paths["registry"]).get("nodes") or {}
+        if os.path.exists(paths["registry"])
+        else {}
+    )
+    created_nodes = _diff_created_nodes(pre_registry_ids, reg_all)
+    manifest_path = save_run_manifest(
+        project_dir=proj_dir,
+        env=args.env,
+        group_id=args.group_id,
+        phase=phase,
+        created_nodes=created_nodes,
+        elapsed_sec=total_elapsed,
+        errors_count=total_errors,
+        warnings_count=len(all_warnings),
+        warnings_list=all_warnings,
+    )
+    print(f"\n📝 自動分割実行マニフェストを保存しました: {manifest_path} (新規作成ノード: {len(created_nodes)}件)")
+
+    snap_tree = None
+    if phase == "pre":
+        try:
+            snap_tree = _extract_group_tree(proj_dir, group, phase=phase)
+            snapshot = build_tree_snapshot(snap_tree, migration_map=reg_all, group_id=args.group_id)
+            save_snapshot(paths["snapshot"], snapshot)
+            print(f"📸 スナップショットを保存しました: {paths['snapshot']} ({len(snapshot['nodes'])}ノード)")
+        except Exception as e:
+            print(f"⚠️ スナップショット保存に失敗しました: {e}")
+
+        if snap_tree is not None:
+            try:
+                nm_cfg = cfg.get("notion_mark") or {}
+                est = estimate_notion_mark_targets(
+                    snap_tree,
+                    reg_all,
+                    rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
+                )
+                est_min = est["estimated_seconds"] / 60.0
+                print(
+                    f"🏷️ Notion 移行済みマーク付与予定: 合計 {est['total']}件 "
+                    f"(通常ページ={est['pages']}, DB={est['databases']}, 外部参照DB行等={est['external_ref_rows']}) / "
+                    f"推定所要時間: 約 {est['estimated_seconds']:.1f} 秒 (約 {est_min:.1f} 分)"
+                )
+                update_group_fields(
+                    proj_dir,
+                    args.group_id,
+                    {
+                        "estimated_mark_targets": str(est["total"]),
+                        "estimated_mark_sec": f"{est['estimated_seconds']:.1f}",
+                    },
+                )
+            except Exception as e:
+                print(f"⚠️ 移行済みマーク予定件数の算出に失敗しました: {e}")
+
+            try:
+                conf_client = _build_confluence_client_from_env()
+                r_stats = reorder_split_parent_siblings(
+                    root_node=snap_tree,
+                    batches=batches,
+                    registry_nodes=reg_all,
+                    confluence_client=conf_client,
+                )
+                if r_stats["parents"] > 0:
+                    print(
+                        f"🔀 分割親配下の並び順をベストエフォート調整しました: "
+                        f"対象親={r_stats['parents']}件, 成功={r_stats['moved']}件, スキップ/失敗={r_stats['failed']}件"
+                    )
+            except Exception as e:
+                print(f"⚠️ 分割親配下の並び順調整をスキップしました（移行結果には影響なし）: {e}")
+            finally:
+                del snap_tree
+                gc.collect()
+
+    if args.env == "test":
+        fb = record_test_run_feedback(
+            project_dir=proj_dir,
+            group_id=args.group_id,
+            elapsed_sec=total_elapsed,
+            nodes_count=len(reg_all),
+            errors_count=total_errors,
+            warnings_list=all_warnings,
+            apply_triage_suggestions=bool(getattr(args, "apply_triage_suggestions", False)),
+        )
+        print(
+            f"📋 groups.csv にテスト結果を自動反映しました "
+            f"(状態={fb['group']['phase_status']}, 所要時間={total_elapsed:.1f}s, "
+            f"エラー={total_errors}, 警告={len(all_warnings)})"
+        )
+    elif args.env == "prod" and phase == "pre":
+        update_group_fields(proj_dir, args.group_id, {"phase_status": "pre_transferred"})
+
+    return 0 if total_errors == 0 else 1
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
     cfg = load_project_config(proj_dir)
@@ -1003,6 +1349,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         for k in (reg_before.get("nodes") or {}).keys():
             nk = normalize_notion_id(k) or str(k)
             pre_registry_ids.add(nk)
+
+    if getattr(args, "auto_split", False):
+        return _run_auto_split(
+            args=args,
+            proj_dir=proj_dir,
+            cfg=cfg,
+            group=group,
+            paths=paths,
+            phase=phase,
+            extra_args=extra_args,
+            pre_registry_ids=pre_registry_ids,
+        )
 
     delta_summary: Optional[Dict[str, Any]] = None
     final_tree = None
@@ -1372,6 +1730,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--full",
         action="store_true",
         help="phase=pre で既存スナップショットが存在する場合でも、差分スキップせず全件フル転送を実行する",
+    )
+    p_run.add_argument(
+        "--auto-split",
+        action="store_true",
+        help="1,000〜3,000ページ単位のサブツリーバッチへ自動分割し、進捗記録しながら順次実行する",
+    )
+    p_run.add_argument(
+        "--split-min-pages",
+        type=int,
+        default=1000,
+        help="--auto-split 時の1バッチあたり最小目標ページ数 (既定: 1000)",
+    )
+    p_run.add_argument(
+        "--split-max-pages",
+        type=int,
+        default=3000,
+        help="--auto-split 時の1バッチあたり最大目標ページ数 (既定: 3000)",
+    )
+    p_run.add_argument(
+        "--reset-split",
+        action="store_true",
+        help="既存の自動分割進捗ファイルを破棄して最初から分割計画を作り直す",
     )
     p_run.set_defaults(func=cmd_run)
 

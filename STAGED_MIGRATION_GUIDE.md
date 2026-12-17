@@ -196,6 +196,8 @@ for ref in reg.get("unresolved_references", []):
 ```
 
 ### 運用上の注意
+- **`project.py` を利用する場合の自動分割（`--auto-split`）**:
+  - `project.py run <project_id> <group_id> --env test|prod --phase pre --auto-split` を使うと、手動で `--subtree-id` やバッチ別 `--checkpoint` を管理しなくても、1,000〜3,000 ページ単位のサブツリーバッチへ自動分割・進捗保存・レジューム実行できます（詳細は `MIGRATION_PROJECT_GUIDE.md` 参照）。
 - **タイトル接頭辞（`--title-prefix`）やチェックポイント（`--checkpoint`）**:
   - 各サブツリー実行ごとに処理対象が異なるため、`--checkpoint` を使う場合はサブツリーごとに別ファイル（例: `reports/cp_sub_a.json`, `reports/cp_sub_b.json`）を指定してください。
   - `--registry` は全実行で**同一のファイルパス**（例: `reports/registry.json`）を指定し続けてください。
