@@ -173,8 +173,13 @@ def main() -> int:
             print(f"  [{cnt:5d} {ext}] {zn} :: {d}")
 
     if args.trace_fast:
+        import logging
         from src.html_extractor import MultiZipExtractor
 
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(message)s",
+        )
         print("\n--- --trace-fast: HTML本文パース省略による高速ツリー結合トレース ---")
         orig_parse = HtmlZipExtractor._parse_single_html_payload
 
