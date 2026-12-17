@@ -203,9 +203,24 @@ def main() -> int:
         prev_min = os.environ.get("NOTION_MIG_ZIP_MP_MIN_FILES")
         os.environ["NOTION_MIG_ZIP_MP_MIN_FILES"] = "999999999"
         HtmlZipExtractor._parse_single_html_payload = _fast_parse
+        orig_merge = MultiZipExtractor._merge_split_zip_roots
+        pre_merge_ids: Set[str] = set()
+
+        def _wrapped_merge(roots_list):
+            def _w_id(x):
+                pre_merge_ids.add(normalize_id(x.id))
+                for c in x.children or []:
+                    _w_id(c)
+            for rr in roots_list:
+                _w_id(rr)
+            return orig_merge(roots_list)
+
+        MultiZipExtractor._merge_split_zip_roots = staticmethod(_wrapped_merge)
         try:
             tree = MultiZipExtractor(zip_paths).extract_tree()
+            setattr(tree, "_debug_pre_merge_ids", pre_merge_ids)
         finally:
+            MultiZipExtractor._merge_split_zip_roots = orig_merge
             HtmlZipExtractor._parse_single_html_payload = orig_parse
             if prev_min is None:
                 os.environ.pop("NOTION_MIG_ZIP_MP_MIN_FILES", None)
@@ -285,6 +300,22 @@ def main() -> int:
                     z_map.update(_collect_map(zr))
                 print(f"      consumed_filesに本人あり? {sample_p in getattr(ex, '_consumed_files', set())}")
                 print(f"      単体抽出ツリーに本人あり? {sample_nid in z_map}")
+                # 本人が単体抽出ツリーのどの親配下にいるかパス表示
+                def _find_path(node, target_id, trail):
+                    if normalize_id(node.id) == target_id:
+                        return trail + [f"{node.title}({node.node_type}, deeper_csv={getattr(node, '_zip_deeper_csv_root', False)})"]
+                    for ch in node.children or []:
+                        res = _find_path(ch, target_id, trail + [f"{node.title}({node.node_type}, deeper_csv={getattr(node, '_zip_deeper_csv_root', False)})"])
+                        if res:
+                            return res
+                    return None
+                for zr in z_roots:
+                    p_trail = _find_path(zr, sample_nid, [])
+                    if p_trail:
+                        print(f"      単体抽出内の親パス: {' -> '.join(p_trail)}")
+                        break
+                # global_db_csv_map あり vs なし、および _merge_split_zip_roots 前後の切り分け
+                print(f"      MultiZipExtractor 統合前(pre-merge)に本人あり? {sample_nid in getattr(tree, '_debug_pre_merge_ids', set())}")
                 for _, pp in sample_pcands[:2]:
                     puids = UUID_PATTERN.findall(posixpath.basename(pp))
                     pnid = normalize_id(puids[-1]) if puids else ""
