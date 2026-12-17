@@ -11,13 +11,16 @@ import io
 import uuid
 import base64
 import hashlib
+import time
+import atexit
 import zipfile
 import logging
 import unicodedata
 import urllib.parse
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple, Union
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from bs4 import BeautifulSoup, NavigableString, Tag
 from src.user_mapper import DELETED_USER_LABEL, is_uuid_like_user_label
 
@@ -344,6 +347,260 @@ class AttachmentBlockDict(dict):
         return super().pop(key, *args)
 
 
+def _build_zip_db_csv_map(
+    file_list: List[str],
+    base_db_csv_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """ZIP内のCSV/HTMLエントリ一覧から db_csv_map を構築する。"""
+    db_csv_map = dict(base_db_csv_map or {})
+    csv_files = [f for f in file_list if f.endswith(".csv")]
+    html_files = [f for f in file_list if f.endswith(".html")]
+    sorted_csv_files = sorted(csv_files, key=lambda x: (1 if x.endswith("_all.csv") else 0, x))
+    for c in sorted_csv_files:
+        base_c = os.path.splitext(c)[0]
+        clean_base_c = re.sub(r"_all$", "", base_c)
+        db_id_match = extract_uuids(c)
+        if db_id_match:
+            db_id = normalize_id(db_id_match[-1])
+            if db_id not in db_csv_map or not c.endswith("_all.csv"):
+                db_csv_map[db_id] = c
+        if base_c not in db_csv_map or not c.endswith("_all.csv"):
+            db_csv_map[base_c] = c
+        if clean_base_c not in db_csv_map or not c.endswith("_all.csv"):
+            db_csv_map[clean_base_c] = c
+    for h in html_files:
+        base_h = os.path.splitext(h)[0]
+        if base_h in db_csv_map:
+            h_uid = extract_uuids(h)
+            if h_uid:
+                db_csv_map[normalize_id(h_uid[-1])] = db_csv_map[base_h]
+    return db_csv_map
+
+
+def _resolve_zip_parse_workers(total_tasks: int, requested_workers: Optional[int] = None) -> int:
+    """HTML並列パースに用いるワーカープロセス数を決定する。"""
+    if requested_workers is not None:
+        if requested_workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {requested_workers}")
+        workers = int(requested_workers)
+    else:
+        env_val = (os.environ.get("NOTION_MIG_ZIP_WORKERS") or "").strip()
+        if env_val.isdigit() and int(env_val) >= 1:
+            workers = int(env_val)
+        else:
+            # メモリ/IPC常駐負荷を抑えるためデフォルト上限は6ワーカーとする
+            workers = min(os.cpu_count() or 4, 6)
+    if total_tasks <= 0:
+        return 1
+    max_useful = max(1, total_tasks // 15) if total_tasks >= 30 else total_tasks
+    return max(1, min(workers, max_useful))
+
+
+class _MemoryLogCaptureHandler(logging.Handler):
+    """ワーカープロセス内で発火した WARNING 以上（または HTML-EXTRACT INFO）のログを収集するハンドラ。"""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.records: List[Tuple[int, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = self.format(record) if self.formatter else record.getMessage()
+        if record.levelno >= logging.WARNING or "[HTML-EXTRACT]" in msg:
+            self.records.append((record.levelno, msg))
+
+
+_MP_WORKER_STATE: Dict[str, Any] = {}
+
+
+def _close_mp_worker_zips() -> None:
+    zf_map = _MP_WORKER_STATE.get("zf_by_zip") or {}
+    for zf in list(zf_map.values()):
+        try:
+            zf.close()
+        except Exception:
+            pass
+    zf_map.clear()
+
+
+atexit.register(_close_mp_worker_zips)
+
+
+def _init_html_worker(
+    base_global_db_csv_map: Optional[Dict[str, str]],
+    global_db_csv_zip_map: Optional[Dict[str, str]],
+    global_attachment_index: Optional[Dict[str, Any]],
+    mark_unresolved: bool,
+) -> None:
+    _close_mp_worker_zips()
+    handler = _MemoryLogCaptureHandler()
+    mod_logger = logging.getLogger(__name__)
+    mod_logger.addHandler(handler)
+    if mod_logger.level == logging.NOTSET or mod_logger.level > logging.INFO:
+        mod_logger.setLevel(logging.INFO)
+    mod_logger.propagate = False
+    _MP_WORKER_STATE.clear()
+    _MP_WORKER_STATE.update(
+        {
+            "base_global_db_csv_map": base_global_db_csv_map or {},
+            "global_db_csv_zip_map": global_db_csv_zip_map or {},
+            "global_attachment_index": global_attachment_index or {},
+            "mark_unresolved": mark_unresolved,
+            "zf_by_zip": {},
+            "extractors_by_zip": {},
+            "db_map_by_zip": {},
+            "log_handler": handler,
+        }
+    )
+
+
+def _worker_parse_html_chunk(chunk: List[Tuple[str, str]]) -> List[Tuple[str, str, Dict[str, Any]]]:
+    base_global_db_csv_map = _MP_WORKER_STATE["base_global_db_csv_map"]
+    global_db_csv_zip_map = _MP_WORKER_STATE["global_db_csv_zip_map"]
+    global_attachment_index = _MP_WORKER_STATE["global_attachment_index"]
+    mark_unresolved = _MP_WORKER_STATE["mark_unresolved"]
+    zf_by_zip = _MP_WORKER_STATE["zf_by_zip"]
+    extractors_by_zip = _MP_WORKER_STATE["extractors_by_zip"]
+    db_map_by_zip = _MP_WORKER_STATE["db_map_by_zip"]
+    log_handler: _MemoryLogCaptureHandler = _MP_WORKER_STATE["log_handler"]
+
+    results: List[Tuple[str, str, Dict[str, Any]]] = []
+    for abs_z_path, html_file in chunk:
+        zf = zf_by_zip.get(abs_z_path)
+        extractor = extractors_by_zip.get(abs_z_path)
+        db_map = db_map_by_zip.get(abs_z_path)
+        if zf is None or extractor is None or db_map is None:
+            zf = zipfile.ZipFile(abs_z_path, "r")
+            zf_by_zip[abs_z_path] = zf
+            z_namelist = zf.namelist()
+            db_map = _build_zip_db_csv_map(z_namelist, base_db_csv_map=base_global_db_csv_map)
+            db_map_by_zip[abs_z_path] = db_map
+            extractor = HtmlZipExtractor(
+                abs_z_path,
+                global_db_csv_map=base_global_db_csv_map,
+                mark_unresolved=mark_unresolved,
+                global_db_csv_zip_map=global_db_csv_zip_map,
+                global_attachment_index=global_attachment_index,
+                _skip_zip_verify=True,
+            )
+            extractor._file_list = z_namelist
+            extractor._suppress_attachment_progress_log = True
+            extractors_by_zip[abs_z_path] = extractor
+
+        log_handler.records.clear()
+        extractor._resolved_attachments_count = 0
+        payload = extractor._parse_single_html_payload(zf, html_file, db_map)
+        payload["resolved_attachments_count"] = extractor._resolved_attachments_count
+        if log_handler.records:
+            payload["logs"] = list(log_handler.records)
+        results.append((abs_z_path, html_file, payload))
+    return results
+
+
+def _terminate_process_pool(executor: ProcessPoolExecutor) -> None:
+    """中断時に残留ワーカープロセスを即座に終了させる。"""
+    procs = getattr(executor, "_processes", None) or {}
+    for proc in list(procs.values()):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+
+
+def _preparse_htmls_multiprocess(
+    tasks: List[Tuple[str, str]],
+    base_global_db_csv_map: Optional[Dict[str, str]] = None,
+    global_db_csv_zip_map: Optional[Dict[str, str]] = None,
+    global_attachment_index: Optional[Dict[str, Any]] = None,
+    mark_unresolved: bool = True,
+    max_workers: Optional[int] = None,
+) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """全HTMLファイルをマルチプロセスで並列プリパースし、{abs_zip_path: {html_file: payload}} を返す。"""
+    preparsed: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    total = len(tasks)
+    if total == 0:
+        return preparsed
+
+    worker_count = _resolve_zip_parse_workers(total, requested_workers=max_workers)
+    if worker_count < 2:
+        return preparsed
+
+    chunk_size = max(10, min(40, (total + worker_count * 4 - 1) // (worker_count * 4)))
+    chunks: List[List[Tuple[str, str]]] = [
+        tasks[i : i + chunk_size] for i in range(0, total, chunk_size)
+    ]
+
+    logger.info(
+        f"⚙️ HTMLマルチコア並列パース開始: {total} 件 "
+        f"(ワーカープロセス数: {worker_count}, チャンク数: {len(chunks)})"
+    )
+    start_ts = time.monotonic()
+    last_log_ts = start_ts
+    last_log_pct = -1.0
+    done = 0
+
+    try:
+        executor = ProcessPoolExecutor(
+            max_workers=worker_count,
+            initializer=_init_html_worker,
+            initargs=(
+                base_global_db_csv_map,
+                global_db_csv_zip_map,
+                global_attachment_index,
+                mark_unresolved,
+            ),
+        )
+    except (PermissionError, OSError, RuntimeError) as e:
+        logger.warning(
+            f"⚠️ マルチプロセス起動に失敗したため通常パースへフォールバックします: {e}"
+        )
+        return {}
+
+    try:
+        futures = [executor.submit(_worker_parse_html_chunk, ch) for ch in chunks]
+        for fut in as_completed(futures):
+            chunk_res = fut.result()
+            for abs_z_path, html_file, payload in chunk_res:
+                preparsed.setdefault(abs_z_path, {})[html_file] = payload
+            done += len(chunk_res)
+            now = time.monotonic()
+            pct = (done * 100.0) / total
+            if done == total or (now - last_log_ts >= 2.0) or (pct - last_log_pct >= 5.0):
+                elapsed = max(0.001, now - start_ts)
+                rate = done / elapsed
+                eta = (total - done) / rate if rate > 0 else 0.0
+                logger.info(
+                    f"  ⏳ HTML解析進捗: {done}/{total} 件 ({pct:.1f}%, "
+                    f"{rate:.1f} pages/s, 経過 {elapsed:.1f}s, 残り約 {eta:.0f}s)"
+                )
+                last_log_ts = now
+                last_log_pct = pct
+        executor.shutdown(wait=True)
+        total_elapsed = max(0.001, time.monotonic() - start_ts)
+        logger.info(
+            f"✅ HTMLマルチコア並列パース完了: {total} 件 "
+            f"({total_elapsed:.1f}s, 平均 {total / total_elapsed:.1f} pages/s)"
+        )
+    except KeyboardInterrupt:
+        logger.warning("🛑 HTML並列パース中に中断要求を受けました。ワーカープロセスを停止します。")
+        _terminate_process_pool(executor)
+        raise
+    except BrokenProcessPool as e:
+        _terminate_process_pool(executor)
+        logger.warning(
+            f"⚠️ ワーカープロセスが異常終了したため通常パースへフォールバックします: {e}"
+        )
+        return {}
+    except Exception:
+        _terminate_process_pool(executor)
+        raise
+
+    return preparsed
+
+
 class HtmlZipExtractor:
     """NotionのHTMLエクスポートZIPファイルを解析してPageNodeツリーを構築するクラス。"""
 
@@ -354,25 +611,38 @@ class HtmlZipExtractor:
         mark_unresolved: bool = True,
         global_db_csv_zip_map: Optional[Dict[str, str]] = None,
         global_attachment_index: Optional[Dict[str, Any]] = None,
+        _preparsed_html_map: Optional[Dict[str, Dict[str, Any]]] = None,
+        max_workers: Optional[int] = None,
+        _skip_zip_verify: bool = False,
     ):
+        if max_workers is not None and max_workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {max_workers}")
         self.zip_path = os.path.abspath(zip_path)
         self.global_db_csv_map = global_db_csv_map or {}
         self.global_db_csv_zip_map = global_db_csv_zip_map or {}
         self.global_attachment_index = global_attachment_index or {}
         self.mark_unresolved = mark_unresolved
+        self._preparsed_html_map = _preparsed_html_map
+        self.max_workers = max_workers
         self._resolved_attachments_count = 0
+        self._suppress_attachment_progress_log = False
+        self._inline_html_parsed_count = 0
+        self._inline_html_total = 0
+        self._inline_html_start_ts = 0.0
+        self._inline_html_last_log_ts = 0.0
         if not os.path.exists(self.zip_path):
             raise FileNotFoundError(f"Export zip file not found: {self.zip_path}")
         if not os.path.isfile(self.zip_path):
             raise IsADirectoryError(f"Export zip path is not a file: {self.zip_path}")
-        with zipfile.ZipFile(self.zip_path, "r"):
-            pass
+        if not _skip_zip_verify:
+            with zipfile.ZipFile(self.zip_path, "r"):
+                pass
 
     def _record_attachment_loaded(self, detail_msg: str):
         """添付ファイル解決ログはDEBUGに抑え、INFOには100件ごとの進捗のみ出力する。"""
         logger.debug(detail_msg)
         self._resolved_attachments_count += 1
-        if self._resolved_attachments_count % 100 == 0:
+        if not getattr(self, "_suppress_attachment_progress_log", False) and self._resolved_attachments_count % 100 == 0:
             logger.info(f"添付ファイル・メディア読み込み進捗: {self._resolved_attachments_count} 件解決済み...")
 
     @staticmethod
@@ -473,29 +743,32 @@ class HtmlZipExtractor:
                 )
 
             # 3. データベースの特定: CSVファイルと同名(拡張子違い)のHTML、またはUUID一致するCSVをデータベースと判定
-            db_csv_map = dict(self.global_db_csv_map)  # グローバルDBマップを引き継ぐ
-            for c in sorted_csv_files:
-                base_c = os.path.splitext(c)[0]
-                clean_base_c = re.sub(r"_all$", "", base_c)
-                db_id_match = extract_uuids(c)
-                if db_id_match:
-                    db_id = normalize_id(db_id_match[-1])
-                    if db_id not in db_csv_map or not c.endswith("_all.csv"):
-                        db_csv_map[db_id] = c
-                if base_c not in db_csv_map or not c.endswith("_all.csv"):
-                    db_csv_map[base_c] = c
-                if clean_base_c not in db_csv_map or not c.endswith("_all.csv"):
-                    db_csv_map[clean_base_c] = c
-
-            # 同名HTMLが存在する場合のマッピング補完
-            for h in html_files:
-                base_h = os.path.splitext(h)[0]
-                if base_h in db_csv_map:
-                    h_uid = extract_uuids(h)
-                    if h_uid:
-                        db_csv_map[normalize_id(h_uid[-1])] = db_csv_map[base_h]
-
+            db_csv_map = _build_zip_db_csv_map(file_list, base_db_csv_map=self.global_db_csv_map)
             logger.info(f"Detected {len(db_csv_map)} database CSV mappings in ZIP.")
+
+            # 単一ZIPでもHTML件数が閾値以上ならマルチコア並列プリパースを実行
+            if self._preparsed_html_map is None:
+                try:
+                    mp_min_files = int((os.environ.get("NOTION_MIG_ZIP_MP_MIN_FILES") or "80").strip())
+                except ValueError:
+                    mp_min_files = 80
+                if len(html_files) >= mp_min_files and _resolve_zip_parse_workers(len(html_files), self.max_workers) >= 2:
+                    preparsed_all = _preparse_htmls_multiprocess(
+                        [(self.zip_path, hf) for hf in html_files],
+                        base_global_db_csv_map=db_csv_map,
+                        global_db_csv_zip_map=self.global_db_csv_zip_map,
+                        global_attachment_index=self.global_attachment_index,
+                        mark_unresolved=self.mark_unresolved,
+                        max_workers=self.max_workers,
+                    )
+                    self._preparsed_html_map = preparsed_all.get(self.zip_path) or {}
+                    if not self._preparsed_html_map:
+                        self._preparsed_html_map = None
+
+            self._inline_html_parsed_count = 0
+            self._inline_html_total = len(html_files) if self._preparsed_html_map is None else 0
+            self._inline_html_start_ts = time.monotonic()
+            self._inline_html_last_log_ts = self._inline_html_start_ts
 
             # 4. 浅い階層から順に未到達（親HTML/DBがZIP内に存在しない）全PageNodeを構築
             self._consumed_files: Set[str] = set()
@@ -528,32 +801,36 @@ class HtmlZipExtractor:
                     if d_norm:
                         owned_dir_prefixes.add(d_norm)
 
-            for item_depth, _, item_path, item_kind in ordered_items:
-                if not include_deeper_unparented and item_depth != min_depth:
-                    continue
-                if item_path in self._consumed_files or _is_under_owned_dir(item_path):
-                    continue
-                if item_kind == "html":
-                    rn = self._build_page_node(zf, item_path, db_csv_map)
-                    root_nodes.append(rn)
-                    _register_owned_dirs(rn)
-                    seen_root_bases.add(re.sub(r"_all$", "", os.path.splitext(item_path.replace("\\", "/"))[0]))
-                    if getattr(rn, "id", None):
-                        seen_root_ids.add(normalize_id(rn.id))
-                else:
-                    clean_base = re.sub(r"_all$", "", os.path.splitext(item_path.replace("\\", "/"))[0])
-                    rc_uids = extract_uuids(item_path)
-                    rc_norm_id = normalize_id(rc_uids[-1]) if rc_uids else ""
-                    if clean_base in seen_root_bases or (rc_norm_id and rc_norm_id in seen_root_ids):
+            try:
+                for item_depth, _, item_path, item_kind in ordered_items:
+                    if not include_deeper_unparented and item_depth != min_depth:
                         continue
-                    db_root = self._build_database_node_from_csv(zf, item_path, db_csv_map=db_csv_map)
-                    if item_depth > min_depth:
-                        setattr(db_root, "_zip_deeper_csv_root", True)
-                    root_nodes.append(db_root)
-                    _register_owned_dirs(db_root)
-                    seen_root_bases.add(clean_base)
-                    if getattr(db_root, "id", None):
-                        seen_root_ids.add(normalize_id(db_root.id))
+                    if item_path in self._consumed_files or _is_under_owned_dir(item_path):
+                        continue
+                    if item_kind == "html":
+                        rn = self._build_page_node(zf, item_path, db_csv_map)
+                        root_nodes.append(rn)
+                        _register_owned_dirs(rn)
+                        seen_root_bases.add(re.sub(r"_all$", "", os.path.splitext(item_path.replace("\\", "/"))[0]))
+                        if getattr(rn, "id", None):
+                            seen_root_ids.add(normalize_id(rn.id))
+                    else:
+                        clean_base = re.sub(r"_all$", "", os.path.splitext(item_path.replace("\\", "/"))[0])
+                        rc_uids = extract_uuids(item_path)
+                        rc_norm_id = normalize_id(rc_uids[-1]) if rc_uids else ""
+                        if clean_base in seen_root_bases or (rc_norm_id and rc_norm_id in seen_root_ids):
+                            continue
+                        db_root = self._build_database_node_from_csv(zf, item_path, db_csv_map=db_csv_map)
+                        if item_depth > min_depth:
+                            setattr(db_root, "_zip_deeper_csv_root", True)
+                        root_nodes.append(db_root)
+                        _register_owned_dirs(db_root)
+                        seen_root_bases.add(clean_base)
+                        if getattr(db_root, "id", None):
+                            seen_root_ids.add(normalize_id(db_root.id))
+            finally:
+                # 消費済み／未到達のプリパースキャッシュを解放
+                self._preparsed_html_map = None
             if self._resolved_attachments_count > 0:
                 logger.info(f"添付ファイル・メディア読み込み完了: 合計 {self._resolved_attachments_count} 件")
             if self.mark_unresolved:
@@ -717,40 +994,31 @@ class HtmlZipExtractor:
             "position": position,
         }
 
-    def _build_page_node(
+    def _parse_single_html_payload(
         self,
         zf: zipfile.ZipFile,
         html_file: str,
         db_csv_map: Dict[str, str],
-        parent_dir: str = "",
-    ) -> PageNode:
-        """指定されたHTMLファイルをパースしてPageNodeを構築し、配下の子ページ・子DBを再帰的に紐付ける。"""
-        if hasattr(self, "_consumed_files"):
-            self._consumed_files.add(html_file)
+        force_parse_body: bool = False,
+    ) -> Dict[str, Any]:
+        """単一HTMLファイルをパースし、再帰構築・DB行統合に必要な属性辞書を返す。"""
         raw_html = zf.read(html_file).decode("utf-8")
         soup = BeautifulSoup(raw_html, _BS4_PARSER)
 
-        # ページIDの抽出 (ファイル名末尾の32桁16進数)
         uid_matches = UUID_PATTERN.findall(html_file)
         node_id = normalize_id(uid_matches[-1]) if uid_matches else "root"
 
-        # ページタイトル
         title = "Untitled Page"
         title_el = soup.find("title") or soup.find(class_="page-title")
         if title_el:
             title = title_el.text.strip()
-        # タイトル末尾に Notion のリンクアーティファクト " (パス/ファイル名.html)" が混入している場合は除去
         title = re.sub(r"\s*\([^)]*\.html\)$", "", title).strip()
         title = urllib.parse.unquote(title)
 
-        # アイコン (絵文字またはNotion標準SVGアイコンを解決)
         icon = self._extract_icon_from_soup(soup)
         has_explicit_icon = bool(icon)
-
-        # カバー画像
         cover = self._extract_cover_from_soup(soup, zf=zf, current_dir=os.path.dirname(html_file))
 
-        # DB等の <header> 内説明文 (page-description / description クラス、認証バッジ等は除外)
         header_description = ""
         header_el = soup.find("header")
         if header_el:
@@ -765,17 +1033,14 @@ class HtmlZipExtractor:
                     header_description = txt
                     break
 
-        # ノードタイプの判定（データベースか通常ページか）
-        is_database = node_id in db_csv_map
-        node_type = "database" if is_database else "page"
+        is_database = (node_id in db_csv_map) and not force_parse_body
         if is_database:
             if not icon:
                 icon = "🗄️"
             if title in ("Untitled Page", "Untitled", ""):
                 title = "Untitled Database"
 
-        # 本文ブロックのパース
-        blocks = []
+        blocks: List[Dict[str, Any]] = []
         page_body = soup.find(class_="page-body")
         if page_body and not is_database:
             blocks = self._parse_elements_to_blocks(page_body, zf, os.path.dirname(html_file), db_csv_map=db_csv_map)
@@ -806,14 +1071,115 @@ class HtmlZipExtractor:
 
         comments = self._extract_page_comments(soup)
 
-        # プロパティテーブルの抽出（存在する場合）
+        col_html_types: Dict[str, str] = {}
         prop_table = soup.find("table", class_="properties")
-        page_properties = self._extract_properties_from_table(prop_table)
+        page_properties = self._extract_properties_from_table(prop_table, col_types_out=col_html_types)
         if is_database:
             if has_explicit_icon:
                 page_properties["_db_has_explicit_icon"] = True
             if header_description:
                 page_properties["_db_description"] = header_description
+
+        ext_synced = collect_external_synced_blocks_from_blocks(blocks)
+        dir_cands = self._compute_child_dir_candidates(html_file)
+        child_ref_ids: Set[str] = set()
+        if not is_database and raw_html:
+            dir_basenames = {unicodedata.normalize("NFC", os.path.basename(d.rstrip("/"))) for d in dir_cands if d}
+            for m_href in re.finditer(r'href=["\']([^"\']+)["\']', raw_html, re.IGNORECASE):
+                raw_href = m_href.group(1).strip()
+                if not raw_href or raw_href.startswith(("http://", "https://", "#", "mailto:", "tel:")):
+                    continue
+                clean_href = urllib.parse.unquote(raw_href.split("?", 1)[0].split("#", 1)[0]).replace("\\", "/").lstrip("./")
+                if "/" not in clean_href:
+                    continue
+                first_seg = unicodedata.normalize("NFC", clean_href.split("/", 1)[0])
+                if first_seg in dir_basenames:
+                    for u in UUID_PATTERN.findall(clean_href):
+                        child_ref_ids.add(normalize_id(u))
+
+        soup.decompose()
+        return {
+            "node_id": node_id,
+            "is_database": is_database,
+            "title": title,
+            "icon": icon,
+            "has_explicit_icon": has_explicit_icon,
+            "cover": cover,
+            "blocks": blocks,
+            "comments": comments,
+            "page_properties": page_properties,
+            "col_html_types": col_html_types,
+            "ext_synced": ext_synced,
+            "dir_cands": dir_cands,
+            "child_ref_ids": child_ref_ids,
+        }
+
+    def _consume_preparsed_payload(
+        self,
+        zf: zipfile.ZipFile,
+        html_file: str,
+        db_csv_map: Dict[str, str],
+        force_parse_body: bool = False,
+    ) -> Dict[str, Any]:
+        preparsed_map = getattr(self, "_preparsed_html_map", None)
+        parsed = preparsed_map.pop(html_file, None) if preparsed_map is not None else None
+        if parsed is not None and not (force_parse_body and parsed.get("is_database")):
+            for lvl, msg in parsed.pop("logs", None) or ():
+                logger.log(lvl, msg)
+            att_inc = int(parsed.pop("resolved_attachments_count", 0) or 0)
+            if att_inc > 0:
+                prev_cnt = self._resolved_attachments_count
+                self._resolved_attachments_count += att_inc
+                if prev_cnt // 100 < self._resolved_attachments_count // 100:
+                    logger.info(
+                        f"添付ファイル・メディア読み込み進捗: {(self._resolved_attachments_count // 100) * 100} 件解決済み..."
+                    )
+            return parsed
+        payload = self._parse_single_html_payload(zf, html_file, db_csv_map, force_parse_body=force_parse_body)
+        if getattr(self, "_inline_html_total", 0) >= 80:
+            self._inline_html_parsed_count += 1
+            now = time.monotonic()
+            if (
+                self._inline_html_parsed_count == self._inline_html_total
+                or self._inline_html_parsed_count % 100 == 0
+                or now - self._inline_html_last_log_ts >= 3.0
+            ):
+                elapsed = max(0.001, now - self._inline_html_start_ts)
+                rate = self._inline_html_parsed_count / elapsed
+                pct = min(100.0, (self._inline_html_parsed_count * 100.0) / self._inline_html_total)
+                logger.info(
+                    f"  ⏳ HTML解析進捗 ({os.path.basename(self.zip_path)}): "
+                    f"{self._inline_html_parsed_count}/{self._inline_html_total} 件 "
+                    f"({pct:.1f}%, {rate:.1f} pages/s)"
+                )
+                self._inline_html_last_log_ts = now
+        return payload
+
+    def _build_page_node(
+        self,
+        zf: zipfile.ZipFile,
+        html_file: str,
+        db_csv_map: Dict[str, str],
+        parent_dir: str = "",
+    ) -> PageNode:
+        """指定されたHTMLファイルをパースしてPageNodeを構築し、配下の子ページ・子DBを再帰的に紐付ける。"""
+        if hasattr(self, "_consumed_files"):
+            self._consumed_files.add(html_file)
+
+        parsed = self._consume_preparsed_payload(zf, html_file, db_csv_map)
+        node_id = parsed["node_id"]
+        is_database = parsed["is_database"]
+        node_type = "database" if is_database else "page"
+        title = parsed["title"]
+        icon = parsed["icon"]
+        cover = parsed["cover"]
+        blocks = parsed["blocks"]
+        comments = parsed["comments"]
+        page_properties = parsed["page_properties"]
+        ext_synced = parsed["ext_synced"]
+        dir_cands = parsed["dir_cands"]
+        child_ref_ids = parsed["child_ref_ids"]
+
         page_created_by = None
         page_last_edited_by = None
         for p_val in page_properties.values():
@@ -827,7 +1193,6 @@ class HtmlZipExtractor:
                     if users_list:
                         page_last_edited_by = users_list[0]
 
-        ext_synced = collect_external_synced_blocks_from_blocks(blocks)
         if ext_synced:
             logger.warning(
                 f"External/unexpanded synced_block detected in [{title}] ({node_id}): {len(ext_synced)} block(s)"
@@ -847,28 +1212,10 @@ class HtmlZipExtractor:
             last_edited_by=page_last_edited_by,
             external_synced_blocks=ext_synced,
         )
-        dir_cands = self._compute_child_dir_candidates(html_file)
         setattr(node, "_source_html_path", html_file.replace("\\", "/"))
         setattr(node, "_child_dir_candidates", dir_cands)
-        if not is_database and raw_html:
-            dir_basenames = {unicodedata.normalize("NFC", os.path.basename(d.rstrip("/"))) for d in dir_cands if d}
-            child_ref_ids: Set[str] = set()
-            for m_href in re.finditer(r'href=["\']([^"\']+)["\']', raw_html, re.IGNORECASE):
-                raw_href = m_href.group(1).strip()
-                if not raw_href or raw_href.startswith(("http://", "https://", "#", "mailto:", "tel:")):
-                    continue
-                clean_href = urllib.parse.unquote(raw_href.split("?", 1)[0].split("#", 1)[0]).replace("\\", "/").lstrip("./")
-                if "/" not in clean_href:
-                    continue
-                first_seg = unicodedata.normalize("NFC", clean_href.split("/", 1)[0])
-                if first_seg in dir_basenames:
-                    for u in UUID_PATTERN.findall(clean_href):
-                        child_ref_ids.add(normalize_id(u))
-            if child_ref_ids:
-                setattr(node, "_child_dir_ref_ids", child_ref_ids)
-
-        # BeautifulSoup DOMツリーを明示的に破棄して循環参照を切り離す
-        soup.decompose()
+        if child_ref_ids:
+            setattr(node, "_child_dir_ref_ids", child_ref_ids)
 
         # データベースの場合、CSVから各行レコードを抽出して子ノードとして追加
         if is_database:
@@ -879,7 +1226,7 @@ class HtmlZipExtractor:
             return node
 
         # 通常ページの場合、同名フォルダ内の子ページ/子データベースを走査
-        node.children.extend(self._collect_child_nodes_in_dir(zf, html_file, db_csv_map, parent_raw_html=raw_html))
+        node.children.extend(self._collect_child_nodes_in_dir(zf, html_file, db_csv_map))
         return node
 
     def _collect_child_nodes_in_dir(
@@ -1456,22 +1803,19 @@ class HtmlZipExtractor:
             if row_html_file and (row_html_file in file_set if file_set is not None else row_html_file in zf.namelist()):
                 if hasattr(self, "_consumed_files"):
                     self._consumed_files.add(row_html_file)
-                row_raw_html = zf.read(row_html_file).decode("utf-8")
-                row_soup = BeautifulSoup(row_raw_html, _BS4_PARSER)
-                row_icon = self._extract_icon_from_soup(row_soup)
-                row_cover = self._extract_cover_from_soup(row_soup, zf=zf, current_dir=os.path.dirname(row_html_file))
-                row_prop_table = row_soup.find("table", class_="properties")
-                if row_prop_table:
-                    row_html_props = self._extract_properties_from_table(row_prop_table, col_types_out=col_html_types)
-                row_body = row_soup.find(class_="page-body")
-                if row_body:
-                    row_blocks = self._parse_elements_to_blocks(
-                        row_body, zf, os.path.dirname(row_html_file), db_csv_map=db_csv_map
-                    )
-                row_comments = self._extract_page_comments(row_soup)
-                row_soup.decompose()
+                row_parsed = self._consume_preparsed_payload(
+                    zf, row_html_file, db_csv_map or {}, force_parse_body=True
+                )
+                row_icon = row_parsed["icon"]
+                row_cover = row_parsed["cover"]
+                row_html_props = row_parsed["page_properties"]
+                for col_k, col_t in (row_parsed.get("col_html_types") or {}).items():
+                    if col_t == "multi_select" or col_k not in col_html_types:
+                        col_html_types[col_k] = col_t
+                row_blocks = row_parsed["blocks"]
+                row_comments = row_parsed["comments"]
                 row_children = self._collect_child_nodes_in_dir(
-                    zf, row_html_file, db_csv_map or {}, parent_raw_html=row_raw_html
+                    zf, row_html_file, db_csv_map or {}
                 )
 
             for col_name, val in clean_row.items():
@@ -3587,9 +3931,16 @@ class HtmlZipExtractor:
 class MultiZipExtractor:
     """複数のNotion HTML/CSVエクスポートZIPファイルを並行解析し、統合PageNodeツリーを構築するクラス。"""
 
-    def __init__(self, zip_paths: List[str], root_title: str = "【統合移行】マルチブロック移行ルート"):
+    def __init__(
+        self,
+        zip_paths: List[str],
+        root_title: str = "【統合移行】マルチブロック移行ルート",
+        max_workers: Optional[int] = None,
+    ):
         if not zip_paths:
             raise FileNotFoundError("有効なZIPファイルが1つも指定されていません。")
+        if max_workers is not None and max_workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {max_workers}")
         validated_paths: List[str] = []
         for p in zip_paths:
             if not os.path.exists(p):
@@ -3601,12 +3952,13 @@ class MultiZipExtractor:
             validated_paths.append(p)
         self.zip_paths = validated_paths
         self.root_title = root_title
+        self.max_workers = max_workers
 
     def extract_tree(self) -> PageNode:
         """全ZIPファイルを並行パースし、相互依存関係を内包する単一の統合PageNodeツリーを返す。"""
         if len(self.zip_paths) == 1:
             logger.info("単一ZIPファイルが指定されたため、通常のHtmlZipExtractorを実行します。")
-            return HtmlZipExtractor(self.zip_paths[0]).extract_tree()
+            return HtmlZipExtractor(self.zip_paths[0], max_workers=self.max_workers).extract_tree()
 
         logger.info(f"🚀 複数エクスポートZIPの並行抽出開始: {len(self.zip_paths)} ファイル")
 
@@ -3617,20 +3969,26 @@ class MultiZipExtractor:
         g_nfc_name_map: Dict[str, Tuple[str, str]] = {}
         g_basename_map: Dict[str, Tuple[str, str]] = {}
         g_nfc_basename_map: Dict[str, List[Tuple[str, str]]] = {}
+        all_html_tasks: List[Tuple[str, str]] = []
         for z_path in self.zip_paths:
             abs_z_path = os.path.abspath(z_path)
             try:
                 with zipfile.ZipFile(abs_z_path, "r") as zf:
                     for f in zf.namelist():
                         if not f.endswith("/"):
-                            norm_f = f.replace("\\", "/")
-                            nfc_norm_f = unicodedata.normalize("NFC", norm_f)
-                            bname = os.path.basename(norm_f)
-                            nfc_bname = unicodedata.normalize("NFC", bname)
-                            g_name_map.setdefault(norm_f, (abs_z_path, f))
-                            g_nfc_name_map.setdefault(nfc_norm_f, (abs_z_path, f))
-                            g_basename_map.setdefault(bname, (abs_z_path, f))
-                            g_nfc_basename_map.setdefault(nfc_bname, []).append((abs_z_path, f))
+                            # ページ本体HTML (.html + 32桁UUID) は添付ファイル探索対象外としてインデックスメモリを節約
+                            is_notion_page_html = f.endswith(".html") and bool(UUID_PATTERN.search(os.path.basename(f)))
+                            if not is_notion_page_html:
+                                norm_f = f.replace("\\", "/")
+                                nfc_norm_f = unicodedata.normalize("NFC", norm_f)
+                                bname = os.path.basename(norm_f)
+                                nfc_bname = unicodedata.normalize("NFC", bname)
+                                g_name_map.setdefault(norm_f, (abs_z_path, f))
+                                g_nfc_name_map.setdefault(nfc_norm_f, (abs_z_path, f))
+                                g_basename_map.setdefault(bname, (abs_z_path, f))
+                                g_nfc_basename_map.setdefault(nfc_bname, []).append((abs_z_path, f))
+                        if f.endswith(".html"):
+                            all_html_tasks.append((abs_z_path, f))
                         if f.endswith(".csv"):
                             global_db_csv_zip_map.setdefault(f, abs_z_path)
                             db_id_match = UUID_PATTERN.findall(f)
@@ -3650,9 +4008,36 @@ class MultiZipExtractor:
             "basename_map": g_basename_map,
             "nfc_basename_map": g_nfc_basename_map,
         }
-        logger.info(f"検出されたグローバルDB定義数: {len(global_db_csv_map)} 件")
+        logger.info(
+            f"事前スキャン完了: HTML {len(all_html_tasks)} 件 / グローバルDB定義 {len(global_db_csv_map)} 件 / "
+            f"添付候補インデックス {len(g_name_map)} 件"
+        )
+
+        # 1.5. 全HTMLファイルをマルチコアで事前並列パース（一定規模以上）
+        try:
+            mp_min_files = int((os.environ.get("NOTION_MIG_ZIP_MP_MIN_FILES") or "80").strip())
+        except ValueError:
+            mp_min_files = 80
+        preparsed_by_zip: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        if len(all_html_tasks) >= mp_min_files and _resolve_zip_parse_workers(len(all_html_tasks), self.max_workers) >= 2:
+            preparsed_by_zip = _preparse_htmls_multiprocess(
+                all_html_tasks,
+                base_global_db_csv_map=global_db_csv_map,
+                global_db_csv_zip_map=global_db_csv_zip_map,
+                global_attachment_index=global_attachment_index,
+                mark_unresolved=False,
+                max_workers=self.max_workers,
+            )
 
         # 2. 各ZIPを並行してアンパック＆PageNode構築
+        total_zips = len(self.zip_paths)
+        logger.info(f"🌳 ZIPツリー構築・DB行結合開始 ({total_zips} ZIP)...")
+        submitted_preparsed = {
+            zp: preparsed_by_zip.pop(os.path.abspath(zp), None)
+            for zp in self.zip_paths
+        }
+        del preparsed_by_zip
+
         def _parse_single_zip(z_path: str) -> List[PageNode]:
             extractor = HtmlZipExtractor(
                 z_path,
@@ -3660,11 +4045,12 @@ class MultiZipExtractor:
                 mark_unresolved=False,
                 global_db_csv_zip_map=global_db_csv_zip_map,
                 global_attachment_index=global_attachment_index,
+                _preparsed_html_map=submitted_preparsed.pop(z_path, None),
+                max_workers=self.max_workers,
             )
             return extractor.extract_root_nodes(include_deeper_unparented=True)
 
         block_nodes: List[PageNode] = []
-        total_zips = len(self.zip_paths)
         with ThreadPoolExecutor(max_workers=min(4, total_zips)) as executor:
             future_to_zip = {
                 executor.submit(_parse_single_zip, zp): zp
@@ -3681,7 +4067,9 @@ class MultiZipExtractor:
                     f"  [{done_cnt}/{total_zips}] ZIP抽出完了: {os.path.basename(zp)} -> {titles_disp}"
                 )
 
+        logger.info(f"🔗 分割ZIPルート統合開始 (抽出ルート候補: {len(block_nodes)} 件)...")
         block_nodes = self._merge_split_zip_roots(block_nodes)
+        logger.info(f"✅ 分割ZIPルート統合完了 (最終ルート数: {len(block_nodes)} 件)")
 
         # ブロックノードをタイトル順にソート（Block A, Block B...）
         block_nodes.sort(key=lambda n: n.title)

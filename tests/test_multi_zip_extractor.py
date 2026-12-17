@@ -536,6 +536,140 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual(img_blocks[0].get("_attachment_zip_path"), os.path.abspath(z2))
             self.assertEqual(img_blocks[0].get("_attachment_zip_entry"), "Root/photo.png")
 
+    def test_multiprocess_parse_matches_single_process_and_logs_progress(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str, body: str = "<p>hello</p>", props: str = "") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>"
+                    f"{props}<div class='page-body'>{body}</div></body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr(
+                    "Root 11111111111111111111111111111111.html",
+                    _page(
+                        "Root",
+                        "<figure class='image'><img src='Root/pic.png'/></figure>"
+                        "<figure class='image'><img src='Root/missing.png'/></figure>",
+                    ),
+                )
+                zf.writestr(
+                    "Root/Tasks 22222222222222222222222222222222.html",
+                    _page("Tasks", ""),
+                )
+                zf.writestr(
+                    "Root/Tasks 22222222222222222222222222222222.csv",
+                    "Name,Tags\nRow 1,Alpha\n",
+                )
+                zf.writestr(
+                    "Root/Tasks/Row 1 33333333333333333333333333333333.html",
+                    _page(
+                        "Row 1",
+                        "<p>row body</p>",
+                        "<table class='properties'><tr class='property-row-multi_select'>"
+                        "<th>Tags</th><td><span class='selected-value'>Alpha</span></td></tr></table>",
+                    ),
+                )
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("Root/pic.png", b"\x89PNG\r\n\x1a\nfake")
+                for idx in range(4, 10):
+                    uid = f"{idx}" * 32
+                    zf.writestr(
+                        f"Root/Child {idx} {uid}.html",
+                        _page(f"Child {idx}"),
+                    )
+
+            prev_min = os.environ.get("NOTION_MIG_ZIP_MP_MIN_FILES")
+            prev_workers = os.environ.get("NOTION_MIG_ZIP_WORKERS")
+            try:
+                os.environ["NOTION_MIG_ZIP_MP_MIN_FILES"] = "2"
+                os.environ["NOTION_MIG_ZIP_WORKERS"] = "1"
+                seq_root = MultiZipExtractor([z1, z2]).extract_tree()
+
+                os.environ["NOTION_MIG_ZIP_WORKERS"] = "2"
+                with self.assertLogs("src.html_extractor", level="INFO") as cm:
+                    mp_root = MultiZipExtractor([z1, z2], max_workers=2).extract_tree()
+            finally:
+                if prev_min is None:
+                    os.environ.pop("NOTION_MIG_ZIP_MP_MIN_FILES", None)
+                else:
+                    os.environ["NOTION_MIG_ZIP_MP_MIN_FILES"] = prev_min
+                if prev_workers is None:
+                    os.environ.pop("NOTION_MIG_ZIP_WORKERS", None)
+                else:
+                    os.environ["NOTION_MIG_ZIP_WORKERS"] = prev_workers
+
+            joined_logs = "\n".join(cm.output)
+            self.assertIn("HTMLマルチコア並列パース開始", joined_logs)
+            self.assertIn("HTML解析進捗", joined_logs)
+            self.assertIn("HTMLマルチコア並列パース完了", joined_logs)
+            self.assertIn("Image attachment not found in ZIP: src='Root/missing.png'", joined_logs)
+
+            def _snapshot(node):
+                return {
+                    "id": node.id,
+                    "title": node.title,
+                    "node_type": node.node_type,
+                    "schema": (node.properties or {}).get("schema"),
+                    "block_types": [b.get("type") for b in (node.blocks or [])],
+                    "att_paths": [
+                        (b.get("_attachment_zip_path"), b.get("_attachment_zip_entry"))
+                        for b in (node.blocks or [])
+                        if b.get("_attachment_zip_entry")
+                    ],
+                    "children": sorted(
+                        (_snapshot(c) for c in (node.children or [])),
+                        key=lambda x: x["id"],
+                    ),
+                }
+
+            self.assertEqual(_snapshot(mp_root), _snapshot(seq_root))
+
+    def test_single_zip_multiprocess_matches_single_process_and_validates_workers(self):
+        from src.html_extractor import HtmlZipExtractor
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "single.zip")
+
+            def _page(title: str, body: str = "<p>hello</p>") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>"
+                    f"<div class='page-body'>{body}</div></body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                for idx in range(2, 8):
+                    uid = f"{idx}" * 32
+                    zf.writestr(f"Root/Sub {idx} {uid}.html", _page(f"Sub {idx}"))
+
+            with self.assertRaises(ValueError):
+                HtmlZipExtractor(z1, max_workers=0)
+            with self.assertRaises(ValueError):
+                MultiZipExtractor([z1], max_workers=0)
+
+            prev_min = os.environ.get("NOTION_MIG_ZIP_MP_MIN_FILES")
+            try:
+                os.environ["NOTION_MIG_ZIP_MP_MIN_FILES"] = "2"
+                seq_root = HtmlZipExtractor(z1, max_workers=1).extract_tree()
+                mp_root = HtmlZipExtractor(z1, max_workers=2).extract_tree()
+            finally:
+                if prev_min is None:
+                    os.environ.pop("NOTION_MIG_ZIP_MP_MIN_FILES", None)
+                else:
+                    os.environ["NOTION_MIG_ZIP_MP_MIN_FILES"] = prev_min
+
+            self.assertEqual(seq_root.id, mp_root.id)
+            self.assertEqual(
+                sorted(c.id for c in seq_root.children),
+                sorted(c.id for c in mp_root.children),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

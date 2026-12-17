@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import logging
 import os
 import posixpath
 import sys
@@ -244,6 +245,7 @@ def _match_extracted_root(
 def inspect_split_zips(
     zip_paths: List[str],
     root_selector: str,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     entries, all_dirs = _scan_zips(zip_paths)
     mystery_dirs = _find_directory_only_folders(entries, all_dirs)
@@ -261,7 +263,7 @@ def inspect_split_zips(
     outside_root_entries = [e for e in entries if not _is_under_target_root(e)]
 
     # MultiZipExtractor で実際の統合ツリーを構築
-    tree = MultiZipExtractor(zip_paths).extract_tree()
+    tree = MultiZipExtractor(zip_paths, max_workers=max_workers).extract_tree()
     if tree.id == "multi_zip_root":
         top_roots = list(tree.children or [])
     else:
@@ -488,7 +490,21 @@ def main() -> int:
         default=30,
         help="各セクションの標準出力最大表示件数 (デフォルト: 30)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="HTML並列パースに使うCPUワーカー数（未指定時はCPUコア数に応じて自動設定）",
+    )
     args = parser.parse_args()
+
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers には 1 以上の整数を指定してください。")
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
 
     zip_paths: List[str] = list(args.zips)
     if args.zip_dir:
@@ -498,7 +514,7 @@ def main() -> int:
     if not zip_paths:
         parser.error("--zip または --zip-dir で少なくとも1つのZIPファイルを指定してください。")
 
-    report = inspect_split_zips(zip_paths, args.root)
+    report = inspect_split_zips(zip_paths, args.root, max_workers=args.workers)
     _print_report(report, max_list=args.max_list)
 
     if args.json_out:
