@@ -267,6 +267,35 @@ def main() -> int:
             print(f"  [TRACE-MISSING] {zn} :: {p} (id={nid})")
             print(f"      親候補({parent_d}): {parent_status or ['なし']}")
 
+        if missing_samples:
+            sample_zn, sample_p, sample_nid = missing_samples[0]
+            sample_zp = next((zp for zp in zip_paths if os.path.basename(zp) == sample_zn), None)
+            sample_pd = posixpath.dirname(sample_p)
+            sample_pcands = candidate_dir_to_parents.get(sample_pd, [])
+            if sample_zp:
+                print(f"\n  [詳細トレース] {sample_zn} 単体抽出時の状態:")
+                ex = HtmlZipExtractor(sample_zp)
+                HtmlZipExtractor._parse_single_html_payload = _fast_parse
+                try:
+                    z_roots = ex.extract_root_nodes(include_deeper_unparented=True)
+                finally:
+                    HtmlZipExtractor._parse_single_html_payload = orig_parse
+                z_map = {}
+                for zr in z_roots:
+                    z_map.update(_collect_map(zr))
+                print(f"      consumed_filesに本人あり? {sample_p in getattr(ex, '_consumed_files', set())}")
+                print(f"      単体抽出ツリーに本人あり? {sample_nid in z_map}")
+                for _, pp in sample_pcands[:2]:
+                    puids = UUID_PATTERN.findall(posixpath.basename(pp))
+                    pnid = normalize_id(puids[-1]) if puids else ""
+                    pn = z_map.get(pnid)
+                    print(
+                        f"      親 {posixpath.basename(pp)} ({pnid}): "
+                        f"in_single_zip={pn is not None}, type={getattr(pn, 'node_type', None)}, "
+                        f"children={len(getattr(pn, 'children', []) or [])}, "
+                        f"deeper_csv={getattr(pn, '_zip_deeper_csv_root', False)}"
+                    )
+
     return 0
 
 
