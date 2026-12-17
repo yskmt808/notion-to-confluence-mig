@@ -39,7 +39,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="分割ZIP構造の高速診断（HTMLパースなし）")
     parser.add_argument("--zip-dir", required=True, help="ZIPディレクトリパス")
     parser.add_argument("--root", required=True, help="ルートページ名または32桁ID")
-    parser.add_argument("--grep", default="", help="詳細表示するパス部分文字列（例: 楽々チェックシート）")
+    parser.add_argument("--grep", default="", help="詳細表示するパス部分文字列（例: Tasks）")
     parser.add_argument(
         "--trace-fast",
         action="store_true",
