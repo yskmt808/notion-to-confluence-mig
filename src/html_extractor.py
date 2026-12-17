@@ -1705,6 +1705,10 @@ class HtmlZipExtractor:
         col_csv_values: Dict[str, List[str]] = {}
         extra_html_cols: List[str] = []
         staged_rows: List[Dict[str, Any]] = []
+        row_html_norm_paths: List[Tuple[str, str, str]] = [
+            (r_id, r_path, _norm_title_key(r_path))
+            for r_id, r_path in row_html_map.items()
+        ]
 
         import gc
         for idx, row in enumerate(rows, 1):
@@ -1764,11 +1768,11 @@ class HtmlZipExtractor:
                     row_html_file = cand_path
 
             # 5. 部分一致
-            if not row_html_file:
-                for r_id, r_path in row_html_map.items():
+            if not row_html_file and norm_k:
+                for r_id, r_path, r_norm_path in row_html_norm_paths:
                     if r_id in used_row_ids:
                         continue
-                    if norm_k and norm_k in _norm_title_key(r_path):
+                    if norm_k in r_norm_path:
                         row_id = r_id
                         row_html_file = r_path
                         break
@@ -4045,7 +4049,7 @@ class MultiZipExtractor:
                 mark_unresolved=False,
                 global_db_csv_zip_map=global_db_csv_zip_map,
                 global_attachment_index=global_attachment_index,
-                _preparsed_html_map=submitted_preparsed.pop(z_path, None),
+                _preparsed_html_map=submitted_preparsed.pop(z_path, {}),
                 max_workers=self.max_workers,
             )
             return extractor.extract_root_nodes(include_deeper_unparented=True)
@@ -4062,7 +4066,11 @@ class MultiZipExtractor:
                 zip_roots = fut.result()
                 block_nodes.extend(zip_roots)
                 done_cnt += 1
-                titles_disp = ", ".join(f"[{rn.title}]" for rn in zip_roots)
+                if len(zip_roots) <= 5:
+                    titles_disp = ", ".join(f"[{rn.title}]" for rn in zip_roots)
+                else:
+                    head_disp = ", ".join(f"[{rn.title}]" for rn in zip_roots[:5])
+                    titles_disp = f"{head_disp}, ... (計 {len(zip_roots)} 件)"
                 logger.info(
                     f"  [{done_cnt}/{total_zips}] ZIP抽出完了: {os.path.basename(zp)} -> {titles_disp}"
                 )
@@ -4227,7 +4235,14 @@ class MultiZipExtractor:
             return deduped_roots
 
         # 2. パス一致および親HTML内の相対サブディレクトリリンク一致で孤立ルートを本来の親へ差し込む
+        def _norm_row_key(s: str) -> str:
+            return re.sub(r"\s+", " ", unicodedata.normalize("NFC", (s or "").strip())).lower()
+
+        merge_pass = 0
         while True:
+            merge_pass += 1
+            if len(deduped_roots) >= 100:
+                logger.info(f"  🔗 ルート統合パス {merge_pass}: 対象 {len(deduped_roots)} 件を索引化・結合中...")
             dir_to_parent: Dict[str, PageNode] = {}
             suffix_candidates: Dict[str, List[PageNode]] = {}
             child_ref_to_parent: Dict[str, PageNode] = {}
@@ -4250,6 +4265,35 @@ class MultiZipExtractor:
             for r in deduped_roots:
                 _index_parents(r)
 
+            # 親ノードごとの子ID / DB未補完行タイトルのインデックスを遅延構築（O(N^2)スキャン回避）
+            parent_child_by_id: Dict[int, Dict[str, PageNode]] = {}
+            db_unhydrated_by_title: Dict[int, Dict[str, PageNode]] = {}
+
+            def _get_parent_id_map(p_node: PageNode) -> Dict[str, PageNode]:
+                pid_key = id(p_node)
+                m = parent_child_by_id.get(pid_key)
+                if m is None:
+                    m = {}
+                    for ch in p_node.children:
+                        cnid = normalize_id(ch.id)
+                        if cnid and cnid not in m:
+                            m[cnid] = ch
+                    parent_child_by_id[pid_key] = m
+                return m
+
+            def _get_db_title_map(db_node: PageNode) -> Dict[str, PageNode]:
+                pid_key = id(db_node)
+                m = db_unhydrated_by_title.get(pid_key)
+                if m is None:
+                    m = {}
+                    for ch in db_node.children:
+                        if getattr(ch, "node_type", "") == "database_row" and ("_row_" in str(ch.id) or not ch.blocks):
+                            rk = _norm_row_key(ch.title)
+                            if rk and rk not in m:
+                                m[rk] = ch
+                    db_unhydrated_by_title[pid_key] = m
+                return m
+
             attached_any = False
             next_roots: List[PageNode] = []
             for r in deduped_roots:
@@ -4270,39 +4314,29 @@ class MultiZipExtractor:
 
                 if target_parent is not None and target_parent is not r and not _is_descendant(r, target_parent):
                     r_nid = normalize_id(r.id)
-                    existing_child = next(
-                        (c for c in target_parent.children if r_nid and normalize_id(c.id) == r_nid),
-                        None,
-                    )
+                    p_id_map = _get_parent_id_map(target_parent)
+                    existing_child = p_id_map.get(r_nid) if r_nid else None
                     if existing_child is None and getattr(target_parent, "node_type", "") == "database":
                         # DB配下へ差し込む際、CSV側から合成ID(_row_N)で作られた未補完レコードがあればタイトル一致で補完統合する
-                        def _norm_row_key(s: str) -> str:
-                            return re.sub(r"\s+", " ", unicodedata.normalize("NFC", (s or "").strip())).lower()
-
                         r_key = _norm_row_key(r.title)
-                        existing_child = next(
-                            (
-                                c for c in target_parent.children
-                                if getattr(c, "node_type", "") == "database_row"
-                                and (
-                                    "_row_" in str(c.id)
-                                    or not c.blocks
-                                )
-                                and _norm_row_key(c.title) == r_key
-                            ),
-                            None,
-                        )
+                        db_t_map = _get_db_title_map(target_parent)
+                        existing_child = db_t_map.get(r_key)
                         if existing_child is not None and "_row_" in str(existing_child.id) and r.id:
                             existing_child.id = r.id
+                            if r_nid:
+                                p_id_map[r_nid] = existing_child
                     if existing_child is not None:
                         MultiZipExtractor._merge_page_nodes(existing_child, r)
                     else:
                         if getattr(target_parent, "node_type", "") == "database" and r.node_type == "page":
                             r.node_type = "database_row"
                         target_parent.children.append(r)
-                    logger.info(
-                        f"[MultiZip] Re-attached split-export child [{r.title}] ({r.id}) under parent [{target_parent.title}] ({target_parent.id})."
-                    )
+                        if r_nid:
+                            p_id_map[r_nid] = r
+                    if len(deduped_roots) < 100:
+                        logger.info(
+                            f"[MultiZip] Re-attached split-export child [{r.title}] ({r.id}) under parent [{target_parent.title}] ({target_parent.id})."
+                        )
                     attached_any = True
                 else:
                     next_roots.append(r)
