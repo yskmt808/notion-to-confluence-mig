@@ -1532,9 +1532,10 @@ class HtmlZipExtractor:
             t = urllib.parse.unquote(t).strip().lower()
             return re.sub(r"[\s_:\-\.,\(\)\[\]#]+", "", t)
 
+        consumed_files = getattr(self, "_consumed_files", None)
         row_html_map: Dict[str, str] = {}  # row_id -> html_path
-        row_html_by_title: Dict[str, Tuple[str, str]] = {}  # norm_title -> (row_id, html_path)
-        row_html_by_stem: Dict[str, Tuple[str, str]] = {}  # norm_stem -> (row_id, html_path)
+        row_html_by_title: Dict[str, List[Tuple[str, str]]] = {}  # norm_title -> [(row_id, html_path), ...]
+        row_html_by_stem: Dict[str, List[Tuple[str, str]]] = {}  # norm_stem -> [(row_id, html_path), ...]
 
         for f in row_candidates:
             if f.endswith(".html"):
@@ -1545,7 +1546,7 @@ class HtmlZipExtractor:
                 # ファイル名ステム
                 stem = os.path.splitext(os.path.basename(f))[0]
                 stem_no_id = re.sub(r"\s+[0-9a-fA-F]{32}$", "", stem).strip()
-                row_html_by_stem[_norm_title_key(stem_no_id)] = (r_id, f)
+                row_html_by_stem.setdefault(_norm_title_key(stem_no_id), []).append((r_id, f))
 
                 # HTML内のタイトルを事前読み込み（BeautifulSoup DOM生成を回避し正規表現で高速・省メモリ抽出）
                 try:
@@ -1557,12 +1558,12 @@ class HtmlZipExtractor:
                         title_raw = title_match.group(1).decode("utf-8", errors="ignore")
                         f_title = re.sub(r"<[^>]+>", "", title_raw).strip()
                         if f_title:
-                            row_html_by_title[_norm_title_key(f_title)] = (r_id, f)
+                            row_html_by_title.setdefault(_norm_title_key(f_title), []).append((r_id, f))
                 except Exception:
                     pass
 
         # DB HTML（テーブル表示用HTML）が存在する場合、cell-title 内のリンクから行タイトルと行UUIDを抽出
-        html_title_to_uuid: Dict[str, str] = {}
+        html_title_to_uuid: Dict[str, List[str]] = {}
         file_set = getattr(self, "_file_set", None)
         target_db_html = None
         if file_set is not None:
@@ -1589,7 +1590,7 @@ class HtmlZipExtractor:
                             if a_uids:
                                 a_target_id = normalize_id(a_uids[-1])
                         if a_target_id and a_txt:
-                            html_title_to_uuid[_norm_title_key(a_txt)] = a_target_id
+                            html_title_to_uuid.setdefault(_norm_title_key(a_txt), []).append(a_target_id)
                 if not html_title_to_uuid and row_html_map:
                     for a_el in db_soup.find_all("a", href=True):
                         a_txt = a_el.get_text(strip=True)
@@ -1597,7 +1598,7 @@ class HtmlZipExtractor:
                         if a_uids and a_txt:
                             a_target_id = normalize_id(a_uids[-1])
                             if a_target_id in row_html_map:
-                                html_title_to_uuid[_norm_title_key(a_txt)] = a_target_id
+                                html_title_to_uuid.setdefault(_norm_title_key(a_txt), []).append(a_target_id)
                 db_soup.decompose()
             except Exception as e:
                 logger.debug(f"Failed parsing db_html_path for row mapping: {e}")
@@ -1728,29 +1729,32 @@ class HtmlZipExtractor:
 
             # 2. DB HTML の cell-title からのマッピング
             if not row_html_file and norm_k in html_title_to_uuid:
-                cand_id = html_title_to_uuid[norm_k]
-                if cand_id in row_html_map and cand_id not in used_row_ids:
-                    row_id = cand_id
-                    row_html_file = row_html_map[cand_id]
+                for cand_id in html_title_to_uuid[norm_k]:
+                    if cand_id in row_html_map and cand_id not in used_row_ids:
+                        row_id = cand_id
+                        row_html_file = row_html_map[cand_id]
+                        break
 
-            # 3. HTML内の <title> 完全一致・正規化一致
+            # 3. HTML内の <title> 完全一致・正規化一致（同名DB間での二重消費を防止）
             if not row_html_file and norm_k in row_html_by_title:
-                cand_id, cand_path = row_html_by_title[norm_k]
-                if cand_id not in used_row_ids:
-                    row_id = cand_id
-                    row_html_file = cand_path
+                for cand_id, cand_path in row_html_by_title[norm_k]:
+                    if cand_id not in used_row_ids and (consumed_files is None or cand_path not in consumed_files):
+                        row_id = cand_id
+                        row_html_file = cand_path
+                        break
 
             # 4. ファイル名ステム一致
             if not row_html_file and norm_k in row_html_by_stem:
-                cand_id, cand_path = row_html_by_stem[norm_k]
-                if cand_id not in used_row_ids:
-                    row_id = cand_id
-                    row_html_file = cand_path
+                for cand_id, cand_path in row_html_by_stem[norm_k]:
+                    if cand_id not in used_row_ids and (consumed_files is None or cand_path not in consumed_files):
+                        row_id = cand_id
+                        row_html_file = cand_path
+                        break
 
             # 5. 部分一致
             if not row_html_file and norm_k:
                 for r_id, r_path, r_norm_path in row_html_norm_paths:
-                    if r_id in used_row_ids:
+                    if r_id in used_row_ids or (consumed_files is not None and r_path in consumed_files):
                         continue
                     if norm_k in r_norm_path:
                         row_id = r_id
@@ -1761,16 +1765,20 @@ class HtmlZipExtractor:
             if not row_html_file and not raw_title:
                 for untitled_key in (_norm_title_key("無題"), _norm_title_key("Untitled"), _norm_title_key("Untitled Page")):
                     if untitled_key in row_html_by_title:
-                        cand_id, cand_path = row_html_by_title[untitled_key]
-                        if cand_id not in used_row_ids:
-                            row_id = cand_id
-                            row_html_file = cand_path
+                        for cand_id, cand_path in row_html_by_title[untitled_key]:
+                            if cand_id not in used_row_ids and (consumed_files is None or cand_path not in consumed_files):
+                                row_id = cand_id
+                                row_html_file = cand_path
+                                break
+                        if row_html_file:
                             break
                     if untitled_key in row_html_by_stem:
-                        cand_id, cand_path = row_html_by_stem[untitled_key]
-                        if cand_id not in used_row_ids:
-                            row_id = cand_id
-                            row_html_file = cand_path
+                        for cand_id, cand_path in row_html_by_stem[untitled_key]:
+                            if cand_id not in used_row_ids and (consumed_files is None or cand_path not in consumed_files):
+                                row_id = cand_id
+                                row_html_file = cand_path
+                                break
+                        if row_html_file:
                             break
 
             if not row_id:
@@ -4226,8 +4234,12 @@ class MultiZipExtractor:
             dir_to_parent: Dict[str, PageNode] = {}
             suffix_candidates: Dict[str, List[PageNode]] = {}
             child_ref_to_parent: Dict[str, PageNode] = {}
+            short_uid_to_parents: Dict[str, List[PageNode]] = {}
 
             def _index_parents(n: PageNode) -> None:
+                n_raw_uid = re.sub(r"[^0-9a-fA-F]", "", str(n.id or "")).lower()
+                if len(n_raw_uid) == 32:
+                    short_uid_to_parents.setdefault(f"{n_raw_uid[:4]}-{n_raw_uid[-4:]}", []).append(n)
                 for d in getattr(n, "_child_dir_candidates", None) or []:
                     d_norm = unicodedata.normalize("NFC", d.replace("\\", "/").rstrip("/"))
                     if d_norm and d_norm not in dir_to_parent:
@@ -4287,6 +4299,23 @@ class MultiZipExtractor:
                         cands = suffix_candidates.get(suf) or []
                         if len(cands) == 1:
                             target_parent = cands[0]
+                if target_parent is None and parent_dir:
+                    m_short = re.search(r"\s+([0-9a-fA-F]{4})-([0-9a-fA-F]{4})$", os.path.basename(parent_dir))
+                    if m_short:
+                        short_key = f"{m_short.group(1).lower()}-{m_short.group(2).lower()}"
+                        u_cands = [
+                            p for p in short_uid_to_parents.get(short_key, ())
+                            if p is not r and not _is_descendant(r, p)
+                        ]
+                        if len(u_cands) == 1:
+                            target_parent = u_cands[0]
+                        elif len(u_cands) > 1:
+                            grand_dir = os.path.dirname(parent_dir)
+                            for p in u_cands:
+                                p_src = unicodedata.normalize("NFC", os.path.dirname((getattr(p, "_source_html_path", "") or "").replace("\\", "/")).rstrip("/"))
+                                if p_src == grand_dir:
+                                    target_parent = p
+                                    break
                 if target_parent is None:
                     r_nid = normalize_id(r.id)
                     if r_nid:
@@ -4325,5 +4354,47 @@ class MultiZipExtractor:
             if not attached_any or len(deduped_roots) <= 1:
                 break
 
-        deduped_roots = [r for r in deduped_roots if not getattr(r, "_zip_deeper_csv_root", False)]
-        return deduped_roots
+        # 3. 既存ルート配下に属する深い単独CSV DB（中間親HTML欠落等）は削除せず最近接祖先へ接続する
+        surviving_dir_to_node: Dict[str, PageNode] = {}
+        surviving_root_prefixes: Set[str] = set()
+
+        def _collect_surviving_dirs(n: PageNode, is_top: bool = False) -> None:
+            for d in getattr(n, "_child_dir_candidates", None) or []:
+                d_norm = unicodedata.normalize("NFC", d.replace("\\", "/").rstrip("/"))
+                if d_norm:
+                    surviving_dir_to_node.setdefault(d_norm, n)
+                    if is_top:
+                        surviving_root_prefixes.add(d_norm + "/")
+            for c in n.children:
+                _collect_surviving_dirs(c, is_top=False)
+
+        for r in deduped_roots:
+            if not getattr(r, "_zip_deeper_csv_root", False):
+                _collect_surviving_dirs(r, is_top=True)
+
+        final_roots: List[PageNode] = []
+        for r in deduped_roots:
+            if not getattr(r, "_zip_deeper_csv_root", False):
+                final_roots.append(r)
+                continue
+            src_p = unicodedata.normalize("NFC", (getattr(r, "_source_html_path", "") or "").replace("\\", "/"))
+            # 既存HTMLルートの配下に属している場合は最近接祖先へ接続して保持
+            ancestor_target: Optional[PageNode] = None
+            if src_p and any(src_p.startswith(pref) for pref in surviving_root_prefixes):
+                cur_dir = os.path.dirname(src_p).rstrip("/")
+                while cur_dir:
+                    cand_anc = surviving_dir_to_node.get(cur_dir)
+                    if cand_anc is not None and cand_anc is not r and not _is_descendant(r, cand_anc):
+                        ancestor_target = cand_anc
+                        break
+                    next_dir = os.path.dirname(cur_dir).rstrip("/")
+                    if next_dir == cur_dir:
+                        break
+                    cur_dir = next_dir
+            if ancestor_target is not None:
+                ancestor_target.children.append(r)
+                logger.info(
+                    f"[MultiZip] Re-attached deeper CSV DB [{r.title}] ({r.id}) to nearest ancestor [{ancestor_target.title}] ({ancestor_target.id})."
+                )
+            # いずれのHTMLルート配下にも属さない場合のみ外部リンクDBとして除外
+        return final_roots

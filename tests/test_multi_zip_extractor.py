@@ -702,6 +702,63 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertEqual(report["coverage"]["missing_under_root"], [])
             self.assertEqual(report["coverage"]["misplaced_under_root"], [])
 
+    def test_duplicate_named_dbs_sharing_folder_with_duplicate_row_titles_do_not_leak_orphans(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "single.zip")
+
+            def _page(title: str) -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header></body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+                zf.writestr("Root/SameDB aaaa1111111111111111111111111111.csv", "Name,V\nWeekly,1\nWeekly,2\n")
+                zf.writestr("Root/SameDB bbbb2222222222222222222222222222.csv", "Name,V\nWeekly,3\n")
+                zf.writestr("Root/SameDB/Weekly cccc0001000000000000000000000001.html", _page("Weekly"))
+                zf.writestr("Root/SameDB/Weekly cccc0002000000000000000000000002.html", _page("Weekly"))
+                zf.writestr("Root/SameDB/Weekly cccc0003000000000000000000000003.html", _page("Weekly"))
+
+            from src.html_extractor import HtmlZipExtractor
+
+            root = HtmlZipExtractor(z1).extract_tree()
+            self.assertEqual(root.id, "11111111-1111-1111-1111-111111111111")
+            self.assertEqual(len(root.children), 2)
+            row_ids = sorted(r.id for db in root.children for r in db.children)
+            self.assertEqual(
+                row_ids,
+                [
+                    "cccc0001-0000-0000-0000-000000000001",
+                    "cccc0002-0000-0000-0000-000000000002",
+                    "cccc0003-0000-0000-0000-000000000003",
+                ],
+            )
+
+    def test_deeper_csv_db_under_existing_root_with_missing_mid_folder_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            z1 = os.path.join(tmpdir, "part1.zip")
+            z2 = os.path.join(tmpdir, "part2.zip")
+
+            def _page(title: str) -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header></body></html>"
+                )
+
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+            with zipfile.ZipFile(z2, "w") as zf:
+                # 謎フォルダ(depth=1)があり、本来のDBは MissingMid 経由で depth=2
+                zf.writestr("Mystery/M 99999999999999999999999999999999.html", _page("M"))
+                zf.writestr("Root/MissingMid/MyDB 22222222222222222222222222222222.csv", "Name\nRow1\n")
+                zf.writestr("Root/MissingMid/MyDB/Row1 33333333333333333333333333333333.html", _page("Row1"))
+
+            tree = MultiZipExtractor([z1, z2]).extract_tree()
+            real_root = next(c for c in tree.children if c.title == "Root")
+            self.assertEqual([c.title for c in real_root.children], ["MyDB"])
+            self.assertEqual([r.id for r in real_root.children[0].children], ["33333333-3333-3333-3333-333333333333"])
+
 
 if __name__ == "__main__":
     unittest.main()
