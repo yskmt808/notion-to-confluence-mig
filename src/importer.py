@@ -48,7 +48,13 @@ from src.extractor import (
 )
 from src.converter import NotionToConfluenceConverter, make_aggregated_row_anchor_id
 from src.checkpoint import CheckpointWriteError
-from src.db_triage import apply_db_consolidations, resolve_db_migration_mode
+from src.db_triage import (
+    DEFAULT_STATIC_TABLE_MAX_COLS,
+    DEFAULT_STATIC_TABLE_MAX_ROWS,
+    apply_db_consolidations,
+    collect_static_table_candidate_ids,
+    resolve_db_migration_mode,
+)
 from src.title_rules import (
     DEFAULT_DUPLICATE_TITLE_THRESHOLD,
     DEFAULT_SEQUENTIAL_CONFLICT_LIMIT,
@@ -2293,6 +2299,9 @@ class ConfluenceImporter:
         duplicate_title_threshold: int = DEFAULT_DUPLICATE_TITLE_THRESHOLD,
         flagged_duplicate_titles: Optional[Set[str]] = None,
         sequential_conflict_limit: int = DEFAULT_SEQUENTIAL_CONFLICT_LIMIT,
+        auto_static_table: bool = False,
+        static_table_max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
+        static_table_max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -2314,6 +2323,10 @@ class ConfluenceImporter:
         self.sequential_conflict_limit: int = max(
             1, int(sequential_conflict_limit or DEFAULT_SEQUENTIAL_CONFLICT_LIMIT)
         )
+        self.auto_static_table: bool = bool(auto_static_table)
+        self.static_table_max_rows: int = max(1, int(static_table_max_rows or DEFAULT_STATIC_TABLE_MAX_ROWS))
+        self.static_table_max_cols: int = max(1, int(static_table_max_cols or DEFAULT_STATIC_TABLE_MAX_COLS))
+        self._auto_static_table_ids: Optional[Set[str]] = None
         self.individual_db_child_threshold = max(0, int(individual_db_child_threshold or 0))
         self.max_db_create_cells: int = (
             MAX_CONFLUENCE_DB_CREATE_CELLS
@@ -3885,6 +3898,17 @@ class ConfluenceImporter:
                 f"[DB Triage] Consolidated {len(self._resolved_consolidations)} copy database(s) into target DB(s) "
                 f"(newest records & union of deleted records preserved)."
             )
+        if self.auto_static_table:
+            self._auto_static_table_ids = collect_static_table_candidate_ids(
+                root_node,
+                max_rows=self.static_table_max_rows,
+                max_cols=self.static_table_max_cols,
+            )
+            if self._auto_static_table_ids:
+                logger.info(
+                    f"[DB Triage] Auto-selected {len(self._auto_static_table_ids)} small unreferenced database(s) "
+                    f"for static_table migration (max_rows={self.static_table_max_rows}, max_cols={self.static_table_max_cols})."
+                )
         self._pre_resolve_duplicate_titles(root_node)
         # 全ノードのNotion ID -> Title マップを構築（リレーションのスマートリンク解決用）
         id_title_map = {}
@@ -4587,18 +4611,22 @@ class ConfluenceImporter:
             node.properties = {}
 
     def _get_db_migration_mode(self, db_node: PageNode) -> str:
-        """DBノードの移行方式 ('aggregated' / 'individual' / 'skip') を返す。"""
+        """DBノードの移行方式 ('aggregated' / 'individual' / 'skip' / 'csv_only' / 'static_table' 等) を返す。"""
         return resolve_db_migration_mode(
             db_node,
             individual_db_child_threshold=self.individual_db_child_threshold,
             mode_overrides=self.db_mode_overrides,
+            auto_static_table=self.auto_static_table,
+            static_table_max_rows=self.static_table_max_rows,
+            static_table_max_cols=self.static_table_max_cols,
+            static_table_candidate_ids=self._auto_static_table_ids,
         )
 
     def _is_aggregated_db(self, db_node: PageNode) -> bool:
-        """DBが1ページ集約方式（本文あり行あり、かつ aggregated / csv_only）かを判定する。"""
+        """DBが1ページ集約方式（本文あり行あり、かつ aggregated / csv_only / static_table）かを判定する。"""
         if analyze_database_child_page_stats(db_node)["skip_child_pages"]:
             return False
-        return self._get_db_migration_mode(db_node) in ("aggregated", "csv_only")
+        return self._get_db_migration_mode(db_node) in ("aggregated", "csv_only", "static_table")
 
     def _get_db_max_create_cells(self, db_node: PageNode) -> int:
         """DBごとの max_db_create_cells 上書き値（未指定時は全体設定）を返す。"""
@@ -4619,8 +4647,10 @@ class ConfluenceImporter:
         allow_sub_parallel: bool = True,
         existing_agg_pages_meta: Optional[List[Dict[str, Any]]] = None,
         skip_nested_children: bool = False,
+        render_mode: str = "csv_only",
     ) -> str:
-        """Confluence DBを作成せず、CSV添付＋ダウンロードブロックを持つ通常ページとaggregate方式のレコード詳細ページを作成する。"""
+        """Confluence DBを作成せず、通常ページ (HTML固定テーブル static_table または CSV添付 csv_only)＋必要時の集約詳細ページを作成する。"""
+        is_static = (render_mode == "static_table")
         target_title, existing_page = self._resolve_unique_page_title(
             base_title=node.title,
             notion_node_id=node.id,
@@ -4629,13 +4659,74 @@ class ConfluenceImporter:
         )
         node.title = target_title
 
+        db_props = getattr(node, "properties", None) or {}
+        db_desc = str(db_props.get("_db_description") or "").strip()
+        has_explicit_icon = bool(db_props.get("_db_has_explicit_icon")) or (
+            bool(getattr(node, "icon", None)) and node.icon != "🗄️"
+        )
+        db_stats = analyze_database_child_page_stats(node)
+        skip_row_pages = bool(db_stats["skip_child_pages"])
+        is_aggregated_mode = not skip_row_pages
+        node._skipped_row_child_pages = skip_row_pages
+        node._aggregated_mode = is_aggregated_mode
+
+        desc_html = (
+            "<p>" + "<br/>".join(html.escape(ln) for ln in db_desc.splitlines()) + "</p>"
+            if db_desc
+            else ""
+        )
+
+        # static_table かつ本文なしレコードのみ (1 DB = 1 ページ新規作成) の場合は
+        # 初期 create_page 1 回でテーブル本文まで書き切り、get_page_by_id + update_page を省略する
+        single_shot_static = is_static and skip_row_pages and not (existing_page and overwrite)
+        if single_shot_static:
+            table_html = self.converter.generate_database_static_table_html(node, {})
+            full_body = f"{desc_html}{table_html}"
+            confluence_page_id, _ = self._create_or_update_page(
+                title=target_title,
+                body=full_body,
+                parent_id=parent_id,
+                overwrite=False,
+            )
+            webui = f"/spaces/{self.space_key}/pages/{confluence_page_id}"
+            confluence_url = f"{self._web_base_url()}{webui}"
+            self._apply_root_private_restriction(node, confluence_page_id)
+            if has_explicit_icon and getattr(node, "icon", None):
+                self.client.set_page_emoji(confluence_page_id, node.icon)
+            if getattr(node, "cover", None):
+                self._process_cover(node, confluence_page_id)
+            self._register_skipped_db_rows(node, confluence_url)
+            logger.info(
+                f"[DB Triage] Migrated database [{node.title}] (ID: {node.id}) as static_table page in single shot "
+                f"(Confluence Page ID: {confluence_page_id}, rows: {db_stats['total_rows']})"
+            )
+            with self._lock:
+                self.migration_map[node.id] = {
+                    "confluence_id": confluence_page_id,
+                    "title": node.title,
+                    "url": confluence_url,
+                    "node_type": "page",
+                }
+                if self.checkpoint:
+                    self.checkpoint.record_pass1(
+                        node_id=node.id,
+                        confluence_id=confluence_page_id,
+                        title=node.title,
+                        url=confluence_url,
+                        node_type="page",
+                    )
+            if self.dashboard:
+                self.dashboard.record_pass1_done(node.title, node_type="page")
+            return confluence_page_id
+
         if existing_page and overwrite:
             confluence_page_id = str(existing_page["id"])
             webui = existing_page.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{confluence_page_id}")
         else:
+            placeholder_body = "<p>テーブルを生成中...</p>" if is_static else "<p>CSVデータを生成中...</p>"
             confluence_page_id, _ = self._create_or_update_page(
                 title=target_title,
-                body="<p>CSVデータを生成中...</p>",
+                body=placeholder_body,
                 parent_id=parent_id,
                 overwrite=False,
             )
@@ -4643,21 +4734,10 @@ class ConfluenceImporter:
         confluence_url = f"{self._web_base_url()}{webui}"
 
         self._apply_root_private_restriction(node, confluence_page_id)
-        db_props = getattr(node, "properties", None) or {}
-        db_desc = str(db_props.get("_db_description") or "").strip()
-        has_explicit_icon = bool(db_props.get("_db_has_explicit_icon")) or (
-            bool(getattr(node, "icon", None)) and node.icon != "🗄️"
-        )
         if has_explicit_icon and getattr(node, "icon", None):
             self.client.set_page_emoji(confluence_page_id, node.icon)
         if getattr(node, "cover", None):
             self._process_cover(node, confluence_page_id)
-
-        db_stats = analyze_database_child_page_stats(node)
-        skip_row_pages = bool(db_stats["skip_child_pages"])
-        is_aggregated_mode = not skip_row_pages
-        node._skipped_row_child_pages = skip_row_pages
-        node._aggregated_mode = is_aggregated_mode
 
         child_link_map: Dict[str, str] = {}
         agg_pages_meta: List[Dict[str, Any]] = []
@@ -4716,50 +4796,54 @@ class ConfluenceImporter:
                         allow_sub_parallel=allow_sub_parallel,
                     )
 
-        csv_body = self.converter.generate_database_csv(
-            node,
-            child_link_map,
-            use_text_title=True,
-            add_hidden_link_col=is_aggregated_mode,
-        )
-        plain_csv, total_data_rows = _extract_plain_csv_from_structured_db_csv(csv_body)
-        safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
-        csv_filename = f"{safe_db_name}.csv"
-        csv_bytes = (plain_csv or "").encode("utf-8-sig")
-
-        attached_ok = False
-        try:
-            att_res = self.client.upload_attachment(
-                confluence_page_id,
-                csv_filename,
-                csv_bytes,
-                mime_type="text/csv",
-            )
-            attached_ok = bool(att_res)
-        except Exception as att_err:
-            logger.warning(f"Failed to attach CSV [{csv_filename}] for csv_only DB [{node.title}]: {att_err}")
-
         body_parts: List[str] = []
-        if db_desc:
-            body_parts.append("<p>" + "<br/>".join(html.escape(ln) for ln in db_desc.splitlines()) + "</p>")
+        if desc_html:
+            body_parts.append(desc_html)
 
-        esc_title = html.escape(node.title)
-        esc_fname = html.escape(csv_filename)
-        if attached_ok:
-            body_parts.append(
-                f'<ac:structured-macro ac:name="info"><ac:rich-text-body>'
-                f"<p><strong>データベース「{esc_title}」（全 {total_data_rows} 件）のCSVデータ</strong></p>"
-                f"<p>このデータベースはConfluenceデータベースを作成せず、CSVファイルとして移行しました: "
-                f'<ac:link><ri:attachment ri:filename="{esc_fname}" />'
-                f"<ac:plain-text-link-body><![CDATA[{csv_filename}]]></ac:plain-text-link-body></ac:link></p>"
-                f"</ac:rich-text-body></ac:structured-macro>"
-            )
+        if is_static:
+            total_data_rows = db_stats["total_rows"]
+            body_parts.append(self.converter.generate_database_static_table_html(node, child_link_map))
         else:
-            body_parts.append(
-                f'<ac:structured-macro ac:name="warning"><ac:rich-text-body>'
-                f"<p>データベース「{esc_title}」のCSVファイル（{esc_fname}）の添付に失敗しました。</p>"
-                f"</ac:rich-text-body></ac:structured-macro>"
+            csv_body = self.converter.generate_database_csv(
+                node,
+                child_link_map,
+                use_text_title=True,
+                add_hidden_link_col=is_aggregated_mode,
             )
+            plain_csv, total_data_rows = _extract_plain_csv_from_structured_db_csv(csv_body)
+            safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (node.title or "database")).strip() or "database"
+            csv_filename = f"{safe_db_name}.csv"
+            csv_bytes = (plain_csv or "").encode("utf-8-sig")
+
+            attached_ok = False
+            try:
+                att_res = self.client.upload_attachment(
+                    confluence_page_id,
+                    csv_filename,
+                    csv_bytes,
+                    mime_type="text/csv",
+                )
+                attached_ok = bool(att_res)
+            except Exception as att_err:
+                logger.warning(f"Failed to attach CSV [{csv_filename}] for csv_only DB [{node.title}]: {att_err}")
+
+            esc_title = html.escape(node.title)
+            esc_fname = html.escape(csv_filename)
+            if attached_ok:
+                body_parts.append(
+                    f'<ac:structured-macro ac:name="info"><ac:rich-text-body>'
+                    f"<p><strong>データベース「{esc_title}」（全 {total_data_rows} 件）のCSVデータ</strong></p>"
+                    f"<p>このデータベースはConfluenceデータベースを作成せず、CSVファイルとして移行しました: "
+                    f'<ac:link><ri:attachment ri:filename="{esc_fname}" />'
+                    f"<ac:plain-text-link-body><![CDATA[{csv_filename}]]></ac:plain-text-link-body></ac:link></p>"
+                    f"</ac:rich-text-body></ac:structured-macro>"
+                )
+            else:
+                body_parts.append(
+                    f'<ac:structured-macro ac:name="warning"><ac:rich-text-body>'
+                    f"<p>データベース「{esc_title}」のCSVファイル（{esc_fname}）の添付に失敗しました。</p>"
+                    f"</ac:rich-text-body></ac:structured-macro>"
+                )
 
         if agg_pages_meta:
             links_li = "".join(
@@ -4779,8 +4863,9 @@ class ConfluenceImporter:
             parent_id=parent_id,
         )
 
+        mode_label = "static_table page" if is_static else "CSV attachment page"
         logger.info(
-            f"[DB Triage] Migrated database [{node.title}] (ID: {node.id}) as CSV attachment page "
+            f"[DB Triage] Migrated database [{node.title}] (ID: {node.id}) as {mode_label} "
             f"(Confluence Page ID: {confluence_page_id}, rows: {total_data_rows}, aggregated_pages: {len(agg_pages_meta)})"
         )
 
@@ -7271,7 +7356,7 @@ class ConfluenceImporter:
                     db_stats = analyze_database_child_page_stats(node)
                     if db_mode in ("skip", "consolidate") or db_stats["skip_child_pages"]:
                         return existing_conf_id
-                    if db_mode in ("aggregated", "csv_only"):
+                    if db_mode in ("aggregated", "csv_only", "static_table"):
                         details_ext = self._lookup_external_entry(
                             [f"{node.id}__details", f"{node.id}__details__1"],
                             allowed_types=("page",),
@@ -7488,12 +7573,13 @@ class ConfluenceImporter:
                     f"(skipping duplicate DB creation; references will become default view embeds)."
                 )
                 return None
-            if db_mode == "csv_only":
+            if db_mode in ("csv_only", "static_table"):
                 return self._import_database_as_csv_page(
                     node=node,
                     parent_id=parent_id,
                     overwrite=overwrite,
                     allow_sub_parallel=allow_sub_parallel,
+                    render_mode=db_mode,
                 )
 
             db_props = getattr(node, "properties", None) or {}

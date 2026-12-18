@@ -107,15 +107,18 @@ python project.py add-group fy2026_mig grp_dev \
 
 ### 4.1 DBトリアージ CSV の出力と編集
 ```bash
-# 規模が大きい場合は --enrich-skip-row-query 併用でAPI補完を高速化可能
-python project.py triage fy2026_mig grp_sales [--enrich-skip-row-query]
+# 規模が大きい場合は --enrich-skip-row-query、小規模独立DBを固定HTMLテーブル化したい場合は --auto-static-table を併用可能
+python project.py triage fy2026_mig grp_sales [--enrich-skip-row-query] [--auto-static-table]
 ```
 以下が出力されます：
 - `projects/fy2026_mig/triage/grp_sales_db_triage.csv`: DB 移行方式トリアージ表
 - `projects/fy2026_mig/triage/grp_sales_title_counts.json`: 通常ページ・DB・個別レコードのタイトル出現数集計（自動生成）
 
 表計算ソフト等で `db_triage.csv` を開き、必要に応じて以下を調整します：
-- `override_mode`: 大規模DBを CSV 添付＋ダウンロードブロック運用にする場合は `csv_only`、`skip` 等を指定
+- `migration_mode`:
+  - `static_table`: ネイティブ DB を作らず通常ページ上の HTML 標準テーブルとして移行（小規模・非参照の細かい DB を高速化したい場合に有効。`--auto-static-table` で自動セット可）
+  - `csv_only`: 大規模 DB をネイティブ DB 化せず CSV 添付＋ダウンロードブロック運用にする場合に指定
+  - `skip` / `consolidate`: 移行除外または同名 DB 統合
 - `max_db_create_cells`: DB 個別にセル数上限を調整したい場合に数値を指定
 
 ### 4.2 重複タイトル（無題ページ・無題DB等）の ID サフィックス確定（プロジェクト横断）

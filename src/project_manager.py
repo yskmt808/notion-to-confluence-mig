@@ -464,6 +464,13 @@ def build_migrate_cli_args(
         max_blk = int(defaults.get("row_subpage_max_blocks") or 50)
         args.extend(["--row-subpage-max-blocks", str(max_blk)])
 
+    if _parse_bool(defaults.get("auto_static_table"), False):
+        args.append("--auto-static-table")
+        if defaults.get("static_table_max_rows") is not None:
+            args.extend(["--static-table-max-rows", str(int(defaults["static_table_max_rows"]))])
+        if defaults.get("static_table_max_cols") is not None:
+            args.extend(["--static-table-max-cols", str(int(defaults["static_table_max_cols"]))])
+
     if not triage_only and _parse_bool(defaults.get("repair_inpage_links"), True):
         args.append("--repair-inpage-links")
 

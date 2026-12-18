@@ -310,6 +310,12 @@ def _collect_migrate_extra_args(args: argparse.Namespace) -> List[str]:
         extra_args.extend(["--enrich-workers", str(args.enrich_workers)])
     if getattr(args, "enrich_rate_limit", None) is not None and "--enrich-rate-limit" not in extra_args:
         extra_args.extend(["--enrich-rate-limit", str(args.enrich_rate_limit)])
+    if getattr(args, "auto_static_table", False) and "--auto-static-table" not in extra_args:
+        extra_args.append("--auto-static-table")
+    if getattr(args, "static_table_max_rows", None) is not None and "--static-table-max-rows" not in extra_args:
+        extra_args.extend(["--static-table-max-rows", str(args.static_table_max_rows)])
+    if getattr(args, "static_table_max_cols", None) is not None and "--static-table-max-cols" not in extra_args:
+        extra_args.extend(["--static-table-max-cols", str(args.static_table_max_cols)])
     return extra_args
 
 
@@ -1754,6 +1760,23 @@ def build_parser() -> argparse.ArgumentParser:
             type=float,
             default=None,
             help="API補完の1秒あたり最大リクエスト数 (migrate.py --enrich-rate-limit へ転送)",
+        )
+        subparser.add_argument(
+            "--auto-static-table",
+            action="store_true",
+            help="小規模・未参照DBをネイティブDBではなく固定HTMLテーブル(static_table)として自動判定・移行する",
+        )
+        subparser.add_argument(
+            "--static-table-max-rows",
+            type=int,
+            default=None,
+            help="--auto-static-table の最大レコード行数上限 (既定: 100)",
+        )
+        subparser.add_argument(
+            "--static-table-max-cols",
+            type=int,
+            default=None,
+            help="--auto-static-table の最大カラム列数上限 (既定: 15)",
         )
 
     # triage

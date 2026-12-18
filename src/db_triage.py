@@ -15,24 +15,124 @@ from src.extractor import (
     normalize_notion_id,
 )
 
-VALID_DB_MODES = ("aggregated", "individual", "skip", "consolidate", "csv_only")
+VALID_DB_MODES = ("aggregated", "individual", "skip", "consolidate", "csv_only", "static_table")
 
 LARGE_DB_ROW_THRESHOLD = 300
 LARGE_DB_BODY_BLOCKS_THRESHOLD = 1000
 SMALL_DB_BODY_ROW_THRESHOLD = 30
+DEFAULT_STATIC_TABLE_MAX_ROWS = 100
+DEFAULT_STATIC_TABLE_MAX_COLS = 15
+
+
+def _count_db_columns(db_node: Any) -> int:
+    """DBが持つプロパティ列数（タイトル列含む）を概算する。"""
+    props = getattr(db_node, "properties", None) or {}
+    schema = props.get("schema") if isinstance(props, dict) else None
+    if isinstance(schema, dict) and schema:
+        return len(schema)
+    cols: Set[str] = set()
+    has_title = False
+    for child in (getattr(db_node, "children", None) or []):
+        if getattr(child, "node_type", "") != "database_row":
+            continue
+        has_title = True
+        cprops = getattr(child, "properties", None) or {}
+        if isinstance(cprops, dict):
+            for k in cprops.keys():
+                if k != "schema":
+                    cols.add(str(k))
+    return max(len(cols), 1 if has_title else 0)
+
+
+def _database_has_rich_views(db_node: Any) -> bool:
+    """DBが board / gallery / timeline / calendar や filter / group_by 等の高度なビュー設定を持つか判定する。"""
+    props = getattr(db_node, "properties", None) or {}
+    views_cfg = (props.get("views_config") or []) if isinstance(props, dict) else []
+    for vc in views_cfg:
+        if not isinstance(vc, dict):
+            continue
+        vtype = str(vc.get("type") or "table").strip().lower()
+        if vtype in ("board", "gallery", "timeline", "calendar"):
+            return True
+        if vc.get("filter") or vc.get("quick_filters"):
+            return True
+        cfg = vc.get("configuration") or {}
+        if isinstance(cfg, dict) and cfg.get("group_by"):
+            return True
+    return False
+
+
+def is_static_table_candidate(
+    total_rows: int,
+    col_count: int,
+    embedded_view_count: int = 0,
+    has_column_ref: bool = False,
+    has_rich_views: bool = False,
+    max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
+    max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
+) -> bool:
+    """小規模・他ページ/他DBから未参照・単純テーブル構成の DB か（static_table 候補）を判定する。"""
+    if embedded_view_count > 0 or has_column_ref or has_rich_views:
+        return False
+    if max_rows > 0 and total_rows > max_rows:
+        return False
+    if max_cols > 0 and col_count > max_cols:
+        return False
+    return True
+
+
+def collect_static_table_candidate_ids(
+    root_node: Any,
+    *,
+    max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
+    max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
+) -> Set[str]:
+    """ツリー全体を走査し、小規模・非参照の static_table 候補 DB の正規化 ID 集合を返す。"""
+    if not root_node:
+        return set()
+    embedded_counts = _count_embedded_db_views(root_node)
+    referenced_db_ids = _collect_column_referenced_db_ids(root_node)
+    candidates: Set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if getattr(node, "node_type", "") == "database":
+            nid = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
+            if nid:
+                stats = analyze_database_child_page_stats(node)
+                col_count = _count_db_columns(node)
+                if is_static_table_candidate(
+                    total_rows=stats["total_rows"],
+                    col_count=col_count,
+                    embedded_view_count=embedded_counts.get(nid, 0),
+                    has_column_ref=(nid in referenced_db_ids),
+                    has_rich_views=_database_has_rich_views(node),
+                    max_rows=max_rows,
+                    max_cols=max_cols,
+                ):
+                    candidates.add(nid)
+        for ch in (getattr(node, "children", None) or []):
+            _walk(ch)
+
+    _walk(root_node)
+    return candidates
 
 
 def resolve_db_migration_mode(
     db_node: Any,
     individual_db_child_threshold: int = 0,
     mode_overrides: Optional[Dict[str, str]] = None,
+    *,
+    auto_static_table: bool = False,
+    static_table_max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
+    static_table_max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
+    static_table_candidate_ids: Optional[Set[str]] = None,
 ) -> str:
-    """DBノードに適用される移行方式 ('aggregated' / 'individual' / 'skip') を解決する。"""
+    """DBノードに適用される移行方式 ('aggregated' / 'individual' / 'skip' / 'csv_only' / 'static_table' 等) を解決する。"""
+    norm_id = normalize_notion_id(getattr(db_node, "id", "") or "")
+    raw_id = getattr(db_node, "id", "") or ""
     if mode_overrides:
-        norm_id = normalize_notion_id(getattr(db_node, "id", "") or "")
         if norm_id in mode_overrides:
             return mode_overrides[norm_id]
-        raw_id = getattr(db_node, "id", "") or ""
         if raw_id in mode_overrides:
             return mode_overrides[raw_id]
     if is_individual_child_pages_database(
@@ -40,6 +140,23 @@ def resolve_db_migration_mode(
         individual_db_child_threshold=individual_db_child_threshold,
     ):
         return "individual"
+    if auto_static_table:
+        if static_table_candidate_ids is not None:
+            if (norm_id and norm_id in static_table_candidate_ids) or (raw_id and raw_id in static_table_candidate_ids):
+                return "static_table"
+        else:
+            stats = analyze_database_child_page_stats(db_node)
+            col_count = _count_db_columns(db_node)
+            if is_static_table_candidate(
+                total_rows=stats["total_rows"],
+                col_count=col_count,
+                embedded_view_count=0,
+                has_column_ref=False,
+                has_rich_views=_database_has_rich_views(db_node),
+                max_rows=static_table_max_rows,
+                max_cols=static_table_max_cols,
+            ):
+                return "static_table"
     return "aggregated"
 
 
@@ -197,6 +314,10 @@ def collect_db_triage_rows(
     root_node: Any,
     individual_db_child_threshold: int = 0,
     mode_overrides: Optional[Dict[str, str]] = None,
+    *,
+    auto_static_table: bool = False,
+    static_table_max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
+    static_table_max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
 ) -> List[Dict[str, Any]]:
     """ツリー内の全データベースを走査し、トリアージ分析行リストを返す。"""
     rows: List[Dict[str, Any]] = []
@@ -217,29 +338,50 @@ def collect_db_triage_rows(
                 for c in children
                 if not is_empty_database_row(c) and database_row_has_substantive_body(c)
             )
+            norm_id = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
+            emb_cnt = embedded_counts.get(norm_id, 0)
+            has_col_ref = norm_id in referenced_db_ids
+            col_cnt = _count_db_columns(node)
+            has_rich = _database_has_rich_views(node)
+            is_static_cand = is_static_table_candidate(
+                total_rows=stats["total_rows"],
+                col_count=col_cnt,
+                embedded_view_count=emb_cnt,
+                has_column_ref=has_col_ref,
+                has_rich_views=has_rich,
+                max_rows=static_table_max_rows,
+                max_cols=static_table_max_cols,
+            )
             mode = resolve_db_migration_mode(
                 node,
                 individual_db_child_threshold=individual_db_child_threshold,
                 mode_overrides=mode_overrides,
+                auto_static_table=auto_static_table,
+                static_table_max_rows=static_table_max_rows,
+                static_table_max_cols=static_table_max_cols,
+                static_table_candidate_ids=({norm_id} if is_static_cand else set()),
             )
-            norm_id = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
+            rec = _recommend_db_triage(
+                stats["total_rows"],
+                stats["body_rows"],
+                total_body_blocks,
+                has_column_ref=has_col_ref,
+            )
+            if auto_static_table and mode == "static_table":
+                rec = "⚡ 小規模独立DB (static_table自動選択)"
             rows.append({
                 "db_id": norm_id,
                 "db_title": title,
                 "total_rows": stats["total_rows"],
+                "col_count": col_cnt,
                 "body_rows": stats["body_rows"],
                 "body_ratio_pct": round(stats["body_ratio_pct"], 1),
                 "total_body_blocks": total_body_blocks,
-                "embedded_view_count": embedded_counts.get(norm_id, 0),
+                "embedded_view_count": emb_cnt,
                 "migration_mode": mode,
                 "consolidate_target": "",
                 "max_db_create_cells": "",
-                "recommendation": _recommend_db_triage(
-                    stats["total_rows"],
-                    stats["body_rows"],
-                    total_body_blocks,
-                    has_column_ref=(norm_id in referenced_db_ids),
-                ),
+                "recommendation": rec,
             })
         for child in (getattr(node, "children", None) or []):
             _walk(child)
@@ -267,6 +409,7 @@ def export_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> str:
         "db_id",
         "db_title",
         "total_rows",
+        "col_count",
         "body_rows",
         "body_ratio_pct",
         "total_body_blocks",

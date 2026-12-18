@@ -46,8 +46,11 @@ from src.importer import ConfluenceImporter
 from src.verifier import MigrationVerifier
 from src.checkpoint import MigrationCheckpoint, CheckpointWriteError
 from src.db_triage import (
+    DEFAULT_STATIC_TABLE_MAX_COLS,
+    DEFAULT_STATIC_TABLE_MAX_ROWS,
     apply_db_consolidations,
     collect_db_triage_rows,
+    collect_static_table_candidate_ids,
     export_db_triage_csv,
     format_db_triage_table,
     load_db_triage_cell_limits,
@@ -1346,6 +1349,9 @@ _RESUMABLE_CLI_OPTIONS = (
     "individual_db_child_threshold",
     "max_db_create_cells",
     "import_db_triage",
+    "auto_static_table",
+    "static_table_max_rows",
+    "static_table_max_cols",
     "subtree_id",
     "exclude_child_subtrees",
     "only_unmigrated",
@@ -1927,7 +1933,24 @@ def _main_cli():
         "--import-db-triage",
         type=str,
         default=None,
-        help="編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (aggregated / individual / static_table / skip) を上書き適用する",
+        help="編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (aggregated / individual / static_table / csv_only / skip) を上書き適用する",
+    )
+    parser.add_argument(
+        "--auto-static-table",
+        action="store_true",
+        help="小規模かつ他ページ・他DBから参照されていない独立DBを、ネイティブDBを作成せず固定HTMLテーブル(static_table)として自動移行する",
+    )
+    parser.add_argument(
+        "--static-table-max-rows",
+        type=int,
+        default=DEFAULT_STATIC_TABLE_MAX_ROWS,
+        help=f"--auto-static-table 適用時の最大レコード行数上限 (デフォルト: {DEFAULT_STATIC_TABLE_MAX_ROWS})",
+    )
+    parser.add_argument(
+        "--static-table-max-cols",
+        type=int,
+        default=DEFAULT_STATIC_TABLE_MAX_COLS,
+        help=f"--auto-static-table 適用時の最大カラム列数上限 (デフォルト: {DEFAULT_STATIC_TABLE_MAX_COLS})",
     )
     parser.add_argument(
         "--export-title-counts",
@@ -2908,6 +2931,9 @@ def _main_cli():
                 tree,
                 individual_db_child_threshold=args.individual_db_child_threshold,
                 mode_overrides=db_mode_overrides,
+                auto_static_table=bool(getattr(args, "auto_static_table", False)),
+                static_table_max_rows=int(getattr(args, "static_table_max_rows", DEFAULT_STATIC_TABLE_MAX_ROWS) or DEFAULT_STATIC_TABLE_MAX_ROWS),
+                static_table_max_cols=int(getattr(args, "static_table_max_cols", DEFAULT_STATIC_TABLE_MAX_COLS) or DEFAULT_STATIC_TABLE_MAX_COLS),
             )
             print("\n" + format_db_triage_table(triage_rows))
             csv_out = export_db_triage_csv(triage_rows, args.db_triage)
@@ -2936,8 +2962,14 @@ def _main_cli():
     def _run_step3_verification(confluence_client, target_mapping):
         step3_start = datetime.now(resolved_tz)
         print(f"🔍 [Step 3/3] テキストベース移行整合性を自動検証中... (開始: {step3_start.strftime('%H:%M:%S')})")
+        eff_db_overrides = dict(db_mode_overrides) if db_mode_overrides else {}
+        if getattr(args, "auto_static_table", False):
+            st_rows = int(getattr(args, "static_table_max_rows", DEFAULT_STATIC_TABLE_MAX_ROWS) or DEFAULT_STATIC_TABLE_MAX_ROWS)
+            st_cols = int(getattr(args, "static_table_max_cols", DEFAULT_STATIC_TABLE_MAX_COLS) or DEFAULT_STATIC_TABLE_MAX_COLS)
+            for st_nid in collect_static_table_candidate_ids(tree, max_rows=st_rows, max_cols=st_cols):
+                eff_db_overrides.setdefault(st_nid, "static_table")
         verifier_kwargs: Dict[str, Any] = {
-            "db_mode_overrides": db_mode_overrides or None,
+            "db_mode_overrides": eff_db_overrides or None,
             "individual_db_child_threshold": getattr(args, "individual_db_child_threshold", None),
         }
         if db_consolidations:
@@ -3177,6 +3209,15 @@ def _main_cli():
         **({"skip_notion_ids": skip_notion_ids_explicit} if skip_notion_ids_explicit else {}),
         **({"duplicate_title_threshold": dup_threshold_val} if dup_threshold_val != DEFAULT_DUPLICATE_TITLE_THRESHOLD else {}),
         **({"flagged_duplicate_titles": flagged_duplicate_titles} if flagged_duplicate_titles else {}),
+        **(
+            {
+                "auto_static_table": True,
+                "static_table_max_rows": int(getattr(args, "static_table_max_rows", DEFAULT_STATIC_TABLE_MAX_ROWS) or DEFAULT_STATIC_TABLE_MAX_ROWS),
+                "static_table_max_cols": int(getattr(args, "static_table_max_cols", DEFAULT_STATIC_TABLE_MAX_COLS) or DEFAULT_STATIC_TABLE_MAX_COLS),
+            }
+            if getattr(args, "auto_static_table", False)
+            else {}
+        ),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
     )
 

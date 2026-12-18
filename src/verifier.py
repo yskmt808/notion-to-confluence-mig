@@ -899,7 +899,7 @@ class MigrationVerifier:
             )
         if conf_id:
             if node.node_type == "database":
-                if db_override_mode == "csv_only":
+                if db_override_mode in ("csv_only", "static_table"):
                     res = self.verify_page_node(node, conf_id, expected_parent_id)
                 else:
                     wrapper_id = page_id_map.get(f"{node.id}__wrapper")
@@ -958,7 +958,7 @@ class MigrationVerifier:
             )
             aggregated_mode = bool(
                 getattr(node, "_aggregated_mode", False)
-                or (node.node_type == "database" and (db_override_mode in ("aggregated", "csv_only") or agg_detail_id))
+                or (node.node_type == "database" and (db_override_mode in ("aggregated", "csv_only", "static_table") or agg_detail_id))
             )
             for child in node.children:
                 if node.node_type == "database" and is_empty_database_row(child):

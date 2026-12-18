@@ -19,6 +19,7 @@ from src.extractor import (
     classify_external_app_url,
     extract_block_url,
     is_broken_or_placeholder_url,
+    is_empty_database_row,
     is_substanceless_unsupported_block,
     normalize_db_title,
 )
@@ -1655,6 +1656,21 @@ class NotionToConfluenceConverter:
 
                     if db_info:
                         db_url = db_info.get("url")
+                        if db_info.get("node_type") == "page" and not db_info.get("is_consolidated_alias"):
+                            if db_url:
+                                escaped_db_url = html.escape(db_url)
+                                output.append(
+                                    f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
+                                )
+                            else:
+                                disp_name = html.escape(str(db_info.get("title") or source_name or "Database"))
+                                output.append(
+                                    f'<p><ac:link ac:card-appearance="inline">'
+                                    f'<ri:page ri:content-title="{disp_name}" />'
+                                    f'<ac:link-body>{disp_name}</ac:link-body>'
+                                    f'</ac:link></p>'
+                                )
+                            continue
                         if db_info.get("is_consolidated_alias") and db_url:
                             output.append(self.generate_database_view_embed(db_url, db_info.get("consolidated_view_id")))
                             continue
@@ -3034,6 +3050,244 @@ class NotionToConfluenceConverter:
         data_lines.append("</data>")
 
         return "\n".join(field_lines + view_lines + data_lines)
+
+    def generate_database_static_table_html(
+        self,
+        db_node: PageNode,
+        page_link_map: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """
+        Confluence Databases (type: database) を作らずに、通常ページ上の Confluence Storage Format
+        標準 HTML テーブル (<table>) として描画する HTML を生成する (static_table モード用)。
+        """
+        link_map = page_link_map or {}
+        db_props = getattr(db_node, "properties", None) or {}
+        schema = db_props.get("schema") if isinstance(db_props, dict) else {}
+        if not isinstance(schema, dict):
+            schema = {}
+
+        key_col_name = db_props.get("title_column") if isinstance(db_props, dict) else None
+        if not key_col_name and schema:
+            for p_name, p_info in schema.items():
+                if isinstance(p_info, dict) and p_info.get("type") == "title":
+                    key_col_name = p_name
+                    break
+        if not key_col_name and getattr(db_node, "children", None):
+            for child in db_node.children:
+                for p_name, p_val in (getattr(child, "properties", None) or {}).items():
+                    if isinstance(p_val, dict) and p_val.get("type") == "title":
+                        key_col_name = p_name
+                        break
+                if key_col_name:
+                    break
+        key_col_name = str(key_col_name or "タイトル").strip() or "タイトル"
+
+        other_cols: List[Tuple[str, str]] = []  # (raw_name, prop_type)
+        seen_cols: Set[str] = {key_col_name.lower()}
+        if schema:
+            for p_name, p_info in schema.items():
+                if not isinstance(p_info, dict):
+                    continue
+                p_type = str(p_info.get("type") or "rich_text")
+                clean_p = str(p_name or "").strip()
+                if not clean_p or clean_p.lower() in seen_cols or p_type == "title":
+                    continue
+                seen_cols.add(clean_p.lower())
+                other_cols.append((p_name, p_type))
+        elif getattr(db_node, "children", None):
+            for child in db_node.children:
+                for p_name, p_val in (getattr(child, "properties", None) or {}).items():
+                    clean_p = str(p_name or "").strip()
+                    p_type = str(p_val.get("type") or "text") if isinstance(p_val, dict) else "text"
+                    if not clean_p or clean_p == "schema" or clean_p.lower() in seen_cols or p_type == "title":
+                        continue
+                    seen_cols.add(clean_p.lower())
+                    other_cols.append((p_name, p_type))
+
+        views_cfg = db_props.get("views_config") or [] if isinstance(db_props, dict) else []
+        default_vc = None
+        if isinstance(views_cfg, list) and views_cfg:
+            default_vc = next(
+                (v for v in views_cfg if isinstance(v, dict) and (v.get("name") or "").strip() in ("", "Untitled", "Default view")),
+                views_cfg[0] if isinstance(views_cfg[0], dict) else None,
+            )
+        if isinstance(default_vc, dict):
+            cfg_props = (default_vc.get("configuration") or {}).get("properties") or []
+            hidden_names = {
+                str(cp.get("property_name") or "").strip().lower()
+                for cp in cfg_props
+                if isinstance(cp, dict) and cp.get("visible") is False and cp.get("property_name")
+            }
+            ordered_names = [
+                str(cp.get("property_name") or "").strip()
+                for cp in cfg_props
+                if isinstance(cp, dict) and cp.get("property_name")
+            ]
+            if ordered_names:
+                col_by_low = {c[0].strip().lower(): c for c in other_cols}
+                reordered: List[Tuple[str, str]] = []
+                used_low: Set[str] = set()
+                for oname in ordered_names:
+                    clow = oname.lower()
+                    if clow in col_by_low and clow not in used_low:
+                        reordered.append(col_by_low[clow])
+                        used_low.add(clow)
+                for col in other_cols:
+                    if col[0].strip().lower() not in used_low:
+                        reordered.append(col)
+                other_cols = reordered
+            if hidden_names:
+                visible_only = [c for c in other_cols if c[0].strip().lower() not in hidden_names]
+                if visible_only or not other_cols:
+                    other_cols = visible_only
+
+        schema_option_colors: Dict[str, Dict[str, str]] = {}
+        for p_name, p_type in other_cols:
+            p_info = schema.get(p_name) if isinstance(schema, dict) else None
+            if isinstance(p_info, dict):
+                type_meta = p_info.get(p_type) or {}
+                if isinstance(type_meta, dict) and isinstance(type_meta.get("options"), list):
+                    schema_option_colors[p_name] = {
+                        str(opt.get("name") or ""): str(opt.get("color") or "default")
+                        for opt in type_meta["options"]
+                        if isinstance(opt, dict) and opt.get("name")
+                    }
+
+        def _render_status_badge(label: str, color_name: str = "default") -> str:
+            conf_col = NOTION_TO_CONFLUENCE_COLOR_MAP.get(str(color_name or "default").lower(), "Grey")
+            return (
+                f'<ac:structured-macro ac:name="status">'
+                f'<ac:parameter ac:name="colour">{html.escape(conf_col)}</ac:parameter>'
+                f'<ac:parameter ac:name="title">{html.escape(label)}</ac:parameter>'
+                f'</ac:structured-macro>'
+            )
+
+        def _render_prop_cell_html(prop: Any, raw_name: str, p_type: str, row_title: str) -> str:
+            if prop is None:
+                return "<p></p>"
+            eff_type = str(prop.get("type") or p_type) if isinstance(prop, dict) else p_type
+            opt_colors = schema_option_colors.get(raw_name, {})
+
+            if eff_type in ("select", "status") and isinstance(prop, dict):
+                sel_obj = prop.get(eff_type)
+                if isinstance(sel_obj, dict) and sel_obj.get("name"):
+                    lbl = str(sel_obj["name"])
+                    col = str(sel_obj.get("color") or opt_colors.get(lbl) or "default")
+                    return f"<p>{_render_status_badge(lbl, col)}</p>"
+                val_s = str(prop.get("value") or "").strip()
+                if val_s:
+                    return f"<p>{_render_status_badge(val_s, opt_colors.get(val_s, 'default'))}</p>"
+                return "<p></p>"
+
+            if eff_type == "multi_select" and isinstance(prop, dict):
+                items = prop.get("multi_select") or []
+                badges: List[str] = []
+                if isinstance(items, list) and items:
+                    for it in items:
+                        if isinstance(it, dict) and it.get("name"):
+                            lbl = str(it["name"])
+                            col = str(it.get("color") or opt_colors.get(lbl) or "default")
+                            badges.append(_render_status_badge(lbl, col))
+                elif prop.get("value"):
+                    for part in str(prop["value"]).split(","):
+                        lbl = part.strip()
+                        if lbl:
+                            badges.append(_render_status_badge(lbl, opt_colors.get(lbl, "default")))
+                return f"<p>{' '.join(badges)}</p>" if badges else "<p></p>"
+
+            if eff_type == "checkbox":
+                chk_str = self._format_prop_for_csv(prop, raw_name, row_title)
+                if chk_str == "true":
+                    return "<p>✅</p>"
+                if chk_str == "false":
+                    return "<p>☐</p>"
+                return "<p></p>"
+
+            if eff_type == "url":
+                url_str = self._format_prop_for_csv(prop, raw_name, row_title).strip()
+                if url_str.startswith(("http://", "https://")):
+                    esc_u = html.escape(url_str)
+                    return f'<p><a href="{esc_u}">{esc_u}</a></p>'
+                return f"<p>{html.escape(url_str)}</p>"
+
+            if eff_type in ("people", "created_by", "last_edited_by") and isinstance(prop, dict):
+                users = prop.get("users") or ([prop[eff_type]] if isinstance(prop.get(eff_type), dict) and prop[eff_type] else [])
+                names: List[str] = []
+                has_mapper = bool(self.user_mapper and getattr(self.user_mapper, "mappings", None))
+                for u in users:
+                    if not isinstance(u, dict):
+                        continue
+                    u_id = u.get("id")
+                    u_name = u.get("name")
+                    u_email = u.get("person", {}).get("email") if isinstance(u.get("person"), dict) else None
+                    mapped_name = None
+                    if has_mapper:
+                        m = self.user_mapper.resolve_user(user_id=u_id, email=u_email, name=u_name)
+                        if m:
+                            mapped_name = m.confluence_name or m.notion_name
+                    lbl = mapped_name or resolve_fallback_user_label(name=u_name, email=u_email, user_id=u_id)
+                    if lbl:
+                        names.append(lbl)
+                if not names and prop.get("value"):
+                    names.append(str(prop["value"]))
+                return f"<p>{html.escape(', '.join(names))}</p>"
+
+            if eff_type == "relation" and isinstance(prop, dict):
+                rels = prop.get("relations") or prop.get("relation") or []
+                rel_html: List[str] = []
+                for r in rels:
+                    if not isinstance(r, dict):
+                        continue
+                    t_id = r.get("id")
+                    norm_id = t_id.replace("-", "").lower() if t_id else ""
+                    m_entry = None
+                    if self.migration_map:
+                        m_entry = self.migration_map.get(t_id) or self.migration_map.get(norm_id)
+                    if not m_entry and getattr(self, "external_migration_map", None):
+                        m_entry = self.external_migration_map.get(t_id) or self.external_migration_map.get(norm_id)
+                    t_title = (
+                        (m_entry.get("title") if isinstance(m_entry, dict) else None)
+                        or (self.id_to_title_map.get(t_id) or self.id_to_title_map.get(norm_id) if self.id_to_title_map else None)
+                        or r.get("text")
+                        or (t_id[:8] if t_id else "")
+                    )
+                    t_url = m_entry.get("url") if isinstance(m_entry, dict) else None
+                    if t_url and t_title:
+                        rel_html.append(f'<a href="{html.escape(str(t_url))}">{html.escape(str(t_title))}</a>')
+                    elif t_title:
+                        rel_html.append(html.escape(str(t_title)))
+                return f"<p>{', '.join(rel_html)}</p>"
+
+            txt_val = self._format_prop_for_csv(prop, raw_name, row_title, preserve_time=True)
+            lines = html.escape(txt_val).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            return f"<p>{'<br/>'.join(lines)}</p>"
+
+        active_rows = [
+            ch for ch in (getattr(db_node, "children", None) or [])
+            if getattr(ch, "node_type", "") == "database_row" and not is_empty_database_row(ch)
+        ]
+        if not active_rows:
+            return "<p>（レコードなし）</p>"
+
+        header_titles = [key_col_name] + [c[0] for c in other_cols]
+        ths = "".join(f"<th><p><strong>{html.escape(h)}</strong></p></th>" for h in header_titles)
+        trs: List[str] = []
+        for child in active_rows:
+            row_title = (getattr(child, "title", None) or "").strip() or "(無題)"
+            c_link = str(link_map.get(child.id, "")).strip()
+            if c_link.startswith(("http://", "https://")):
+                title_cell = f'<p><a href="{html.escape(c_link)}">{html.escape(row_title)}</a></p>'
+            else:
+                title_cell = f"<p>{html.escape(row_title)}</p>"
+
+            tds = [f"<td>{title_cell}</td>"]
+            c_props = getattr(child, "properties", None) or {}
+            for raw_name, p_type in other_cols:
+                prop = c_props.get(raw_name)
+                tds.append(f"<td>{_render_prop_cell_html(prop, raw_name, p_type, row_title)}</td>")
+            trs.append(f"<tr>{''.join(tds)}</tr>")
+
+        return f"<table><thead><tr>{ths}</tr></thead><tbody>{''.join(trs)}</tbody></table>"
 
     @staticmethod
     def generate_database_view_embed(db_web_url: str, saved_view_id: Optional[str] = None) -> str:

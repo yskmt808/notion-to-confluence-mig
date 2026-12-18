@@ -234,9 +234,10 @@ Notionのブロック構造とConfluence Storage Format（XHTML）の完全対�
   - **本文なしDBの詳細ページスキップ**: 全行に本文・子ページが存在しないDB（0%）は、詳細ページを作成せずキーカラムを `text` 型として移行し、スキップした行は移行対象ページ数（進捗総数・Pass 2・Step 3検証）から除外。他ページからの行リンクは親DB URLへフォールバック。
   - **デフォルト：1ページ集約方式 (`aggregated`)**: 本文あり行が存在するDBは、DBごとに1枚の集約詳細ページ（`<DB名> - 詳細ページ一覧`）を作成し、DBのキーカラムを `text` 型、右隣に **非表示の `hyperlink` 型カラム（`詳細ページ` / `hidden_fields` 設定）** を配置して `#<URLエンコード見出し>` 付きアンカーURLを格納。集約ページ側の各 `<h2>` セクション直下には `📌 DBの該当レコードを直接開く`（`?entryId=...`）のピンポイント戻りリンクを配置し、非連動の静的プロパティ表は出力しない。
   - **閾値以下DBの個別子ページ方式 (`--individual-db-child-threshold <N>`)**: 本文ありレコード数が `N` 件以下のDBのみ、従来の個別子ページ（`pageLink`）＋行ビュー埋め込み方式で移行（デフォルト `0` = 全DBで1ページ集約）。
-  - **DB移行方式トリアージ (`--dry-run --db-triage` / `--import-db-triage`)**:
-    - `--dry-run --db-triage [PATH]` 指定時のみ、全DBの規模（`db_id`, `db_title`, `total_rows`, `body_rows`, `body_ratio_pct`, `total_body_blocks`, `embedded_view_count`［他ページからのビュー埋め込み/参照回数］, `migration_mode`, `recommendation`）を標準出力に一覧表示し、UTF-8-BOM CSV（デフォルト `reports/db_triage.csv`）を出力。
-    - 出力したCSVの `migration_mode` 列を編集して `--import-db-triage <CSV>` で読み込むことで、DB単位に `aggregated`（1ページ集約）/ `individual`（個別子ページ）/ `static_table`（ネイティブDBを作らず通常ページ標準テーブル＋集約詳細ページ1枚）/ `skip`（移行除外）を上書き制御可能。
+  - **DB移行方式トリアージ (`--dry-run --db-triage` / `--import-db-triage` / `--auto-static-table`)**:
+    - `--dry-run --db-triage [PATH]` 指定時のみ、全DBの規模（`db_id`, `db_title`, `total_rows`, `col_count`, `body_rows`, `body_ratio_pct`, `total_body_blocks`, `embedded_view_count`［他ページからのビュー埋め込み/参照回数］, `migration_mode`, `recommendation`）を標準出力に一覧表示し、UTF-8-BOM CSV（デフォルト `reports/db_triage.csv`）を出力。
+    - 出力したCSVの `migration_mode` 列を編集して `--import-db-triage <CSV>` で読み込むことで、DB単位に `aggregated`（1ページ集約）/ `individual`（個別子ページ）/ `static_table`（ネイティブDBを作らず通常ページ標準HTML `<table>`＋必要時の集約詳細ページ）/ `csv_only`（ネイティブDBを作らずCSV添付ページ）/ `skip`（移行除外）/ `consolidate`（重複DB統合）を上書き制御可能。
+    - **`--auto-static-table`（小規模独立DBの自動固定テーブル化）**: `embedded_view_count == 0` かつ他DBからのリレーション参照なし・高度ビュー（board/gallery/timeline/calendar/filter/group_by）なし・`total_rows <= 100`（`--static-table-max-rows`）・`col_count <= 15`（`--static-table-max-cols`）のDBを自動で `static_table` として扱い、DB/View作成APIを呼ばずに通常ページ（本文なしDBは `create_page` 1回のみ）で高速移行可能。
 * **DBレコード子ページ配下のDB・子ページ抽出とDBタイトル正規化**:
   - DB行子ページ配下のサブフォルダに定義されたインラインDB（`.csv`）や子ページも再帰抽出し、`db_csv_map` を伝播して参照解決。
   - Notionエクスポート時のファイル名置換に合わせて、OS禁止文字に加えてピリオド（`.` / `．`）も空白に正規化してDB名を照合（`normalize_db_title`）。
@@ -381,7 +382,10 @@ python migrate.py --zip export.zip --show-all-pages
 | `--checkpoint` | `<path>` | `migration_checkpoint.json` | チェックポイントファイルの保存・読込パス。 |
 | `--dry-run` | なし | `False` | Confluence APIを実行せず、抽出ツリー構造のみを検証・表示。 |
 | `--db-triage` | `[path]` | `None` | `--dry-run` 時に全DBのサイジング・ビュー埋め込み数・移行方式トリアージ一覧を表示し、CSV出力（デフォルト: `reports/db_triage.csv`）。 |
-| `--import-db-triage` | `<path>` | `None` | 編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (`aggregated` / `individual` / `static_table` / `skip`) を上書き適用。 |
+| `--import-db-triage` | `<path>` | `None` | 編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (`aggregated` / `individual` / `static_table` / `csv_only` / `skip` / `consolidate`) を上書き適用。 |
+| `--auto-static-table` | なし | `False` | 小規模（既定100行・15列以下）かつ他ページ・他DB未参照・単純テーブルDBをネイティブDB化せず `static_table`（HTML標準テーブル通常ページ）で自動移行。 |
+| `--static-table-max-rows` | `<int>` | `100` | `--auto-static-table` 適用時の最大レコード行数上限。 |
+| `--static-table-max-cols` | `<int>` | `15` | `--auto-static-table` 適用時の最大カラム列数上限。 |
 | `--export-title-counts` | `<path>` | `None` | `--dry-run` 時にページ・DBのベースタイトル別出現回数JSONを出力（`project.py triage` で自動利用）。 |
 | `--title-rules-file` | `<path>` | `None` | プロジェクト横断で確定した重複タイトルIDサフィックス付与ルールJSON（`title_rules.json`）を読み込み適用。 |
 | `--duplicate-title-threshold` | `<int>` | `5` | 同一タイトルがこの件数以上ある場合にPass 1開始前から `タイトル (8桁NotionID)` を付与する閾値（`0` で無効）。 |

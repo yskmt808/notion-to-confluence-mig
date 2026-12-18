@@ -525,7 +525,7 @@ def recreate_database_for_delta(
     if norm_triage_mode in ("aggregated", "aggregated_page"):
         eff_use_text_title = True
         eff_add_hidden_link_col = True
-    elif norm_triage_mode == "csv_only":
+    elif norm_triage_mode in ("csv_only", "static_table"):
         eff_use_text_title = True
         eff_add_hidden_link_col = False
     elif norm_triage_mode == "individual":
@@ -968,7 +968,7 @@ def sync_db_row_bodies_for_delta(
     db_reg = dict(reg_nodes.get(db_id) or {}) if isinstance(reg_nodes.get(db_id), dict) else {}
     norm_mode = (triage_mode or "").strip().lower()
     is_individual_mode = norm_mode == "individual"
-    is_aggregated_mode = norm_mode not in ("individual", "skip", "csv_only")
+    is_aggregated_mode = norm_mode not in ("individual", "skip", "csv_only", "static_table")
 
     if is_aggregated_mode and not db_reg.get("aggregated_detail_page_id") and hasattr(importer.client, "get_page_by_title"):
         cand_titles: List[str] = []

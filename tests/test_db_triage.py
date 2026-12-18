@@ -12,12 +12,17 @@ from unittest.mock import MagicMock, patch
 import migrate
 from src.db_triage import (
     collect_db_triage_rows,
+    collect_static_table_candidate_ids,
     export_db_triage_csv,
     format_db_triage_table,
     load_db_triage_overrides,
 )
 from src.extractor import PageNode, count_migratable_nodes
 from src.importer import ConfluenceImporter
+try:
+    from tests.storage_xml_helper import assert_valid_storage_xml
+except ImportError:
+    from storage_xml_helper import assert_valid_storage_xml
 
 
 def _row(rid: str, title: str, has_body: bool = False, block_count: int = 1) -> PageNode:
@@ -91,11 +96,11 @@ class TestDbTriage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_db_triage_overrides(bad_csv)
 
-            deprecated_csv = os.path.join(tmpdir, "deprecated_static.csv")
-            with open(deprecated_csv, "w", encoding="utf-8") as f:
+            static_csv = os.path.join(tmpdir, "static_table.csv")
+            with open(static_csv, "w", encoding="utf-8") as f:
                 f.write("db_id,migration_mode\naaaa0000000000000000000000000001,static_table\n")
-            with self.assertRaises(ValueError):
-                load_db_triage_overrides(deprecated_csv)
+            static_loaded = load_db_triage_overrides(static_csv)
+            self.assertEqual(static_loaded["aaaa0000000000000000000000000001"], "static_table")
 
     def test_count_and_importer_mode_overrides_skip_and_aggregated(self):
         db_skip = PageNode(
@@ -792,6 +797,269 @@ class TestDbTriage(unittest.TestCase):
         triage_rows = {r["db_title"]: r for r in collect_db_triage_rows(root)}
         self.assertNotIn("individual推奨", triage_rows["SelfRefDB"]["recommendation"])
         self.assertIn("aggregated推奨", triage_rows["SelfRefDB"]["recommendation"])
+
+    def test_auto_static_table_candidate_selection_filters_size_refs_and_rich_views(self):
+        """小規模・非参照・単純テーブルDBのみが static_table 候補として自動選定されること"""
+        # 1. 小規模・非参照・単純ビュー -> 候補
+        db_small_plain = PageNode(
+            id="aaaa0000-0000-0000-0000-000000000101",
+            title="設定一覧",
+            node_type="database",
+            properties={
+                "schema": {"名前": {"type": "title"}, "種別": {"type": "select"}},
+                "views_config": [{"name": "Default", "type": "table"}],
+            },
+            children=[_row("r-p1", "Row 1"), _row("r-p2", "Row 2")],
+        )
+        # 2. 他ページに埋め込みあり -> 除外
+        db_embedded = PageNode(
+            id="aaaa0000-0000-0000-0000-000000000102",
+            title="埋め込みDB",
+            node_type="database",
+            children=[_row("r-e1", "Row E1")],
+        )
+        # 3. リレーション参照先 -> 除外
+        ref_row_id = "bbbb0000-0000-0000-0000-000000000901"
+        db_rel_target = PageNode(
+            id="aaaa0000-0000-0000-0000-000000000103",
+            title="参照先DB",
+            node_type="database",
+            children=[_row(ref_row_id, "Target Row")],
+        )
+        caller_row = _row("r-c1", "Caller")
+        caller_row.properties["関連"] = {"type": "relation", "relations": [{"id": ref_row_id, "text": "Target Row"}]}
+        # 4. ボードビュー保有 -> 除外 (caller自体は関係列あっても参照されていないがboardあり)
+        db_board = PageNode(
+            id="aaaa0000-0000-0000-0000-000000000104",
+            title="カンバンDB",
+            node_type="database",
+            properties={"views_config": [{"name": "ボード", "type": "board"}]},
+            children=[caller_row],
+        )
+        # 5. 行数上限超過 (max_rows=5 で 6行) -> 除外
+        db_too_many = PageNode(
+            id="aaaa0000-0000-0000-0000-000000000105",
+            title="行数超過DB",
+            node_type="database",
+            children=[_row(f"r-m-{i}", f"M-{i}") for i in range(6)],
+        )
+        root = PageNode(
+            id="root-st",
+            title="Root",
+            node_type="page",
+            blocks=[{"type": "child_database", "is_linked_database": True, "database_id": db_embedded.id}],
+            children=[db_small_plain, db_embedded, db_rel_target, db_board, db_too_many],
+        )
+
+        cand_ids = collect_static_table_candidate_ids(root, max_rows=5, max_cols=15)
+        self.assertEqual(cand_ids, {"aaaa0000000000000000000000000101"})
+
+        rows = {
+            r["db_title"]: r
+            for r in collect_db_triage_rows(root, auto_static_table=True, static_table_max_rows=5, static_table_max_cols=15)
+        }
+        self.assertEqual(rows["設定一覧"]["migration_mode"], "static_table")
+        self.assertIn("static_table自動選択", rows["設定一覧"]["recommendation"])
+        self.assertEqual(rows["埋め込みDB"]["migration_mode"], "aggregated")
+        self.assertEqual(rows["参照先DB"]["migration_mode"], "aggregated")
+        self.assertEqual(rows["カンバンDB"]["migration_mode"], "aggregated")
+        self.assertEqual(rows["行数超過DB"]["migration_mode"], "aggregated")
+
+    def test_static_table_single_shot_bodyless_and_body_rows_with_verifier(self):
+        """
+        static_table モードで:
+        1) 本文なしDBは create_page 1回のみ（create_database / update_page / upload_attachment 0回）で完了し、
+           Storage Format の HTML <table> と status マクロが正しく出力されること
+        2) 本文ありDBは集約詳細ページへのリンク付き HTML <table> が出力され、Verifier が PASS すること
+        """
+        from src.verifier import MigrationVerifier
+
+        db_bodyless = PageNode(
+            id="11111111-1111-1111-1111-111111111111",
+            title="ツール一覧",
+            node_type="database",
+            properties={
+                "schema": {
+                    "ツール名": {"type": "title"},
+                    "状態": {"type": "select", "select": {"options": [{"name": "稼働中", "color": "green"}]}},
+                    "有効": {"type": "checkbox"},
+                    "URL": {"type": "url"},
+                },
+                "_db_description": "社内ツール管理表",
+            },
+            children=[
+                PageNode(
+                    id="row-bl-1",
+                    title="Confluence",
+                    node_type="database_row",
+                    properties={
+                        "状態": {"type": "select", "select": {"name": "稼働中", "color": "green"}, "value": "稼働中"},
+                        "有効": {"type": "checkbox", "checkbox": True, "value": True},
+                        "URL": {"type": "url", "url": "https://example.invalid/wiki", "value": "https://example.invalid/wiki"},
+                    },
+                )
+            ],
+        )
+        db_with_body = PageNode(
+            id="22222222-2222-2222-2222-222222222222",
+            title="小規模議事メモ",
+            node_type="database",
+            properties={"schema": {"件名": {"type": "title"}, "担当": {"type": "rich_text"}}},
+            children=[
+                PageNode(
+                    id="row-wb-1",
+                    title="定例 #1",
+                    node_type="database_row",
+                    properties={"担当": {"type": "rich_text", "value": "担当A"}},
+                    blocks=[{"id": "blk-1", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "詳細本文"}]}}],
+                )
+            ],
+        )
+        root = PageNode(id="root-static", title="Top", node_type="page", children=[db_bodyless, db_with_body])
+
+        created_pages = {}
+        updated_pages = []
+        seq = [0]
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            seq[0] += 1
+            pid = f"conf-p-{seq[0]}"
+            created_pages[pid] = {"id": pid, "title": title, "body": body, "parent_id": parent_id}
+            return {"id": pid, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}, "version": {"number": 1}}
+
+        def fake_update_page(**kwargs):
+            pid = kwargs["page_id"]
+            updated_pages.append(pid)
+            created_pages[pid]["body"] = kwargs["body"]
+            return {"id": pid, "_links": {"webui": f"/spaces/TEST/pages/{pid}"}, "version": {"number": 2}}
+
+        imp = ConfluenceImporter(
+            "https://example.atlassian.net",
+            "u",
+            "t",
+            "TEST",
+            page_workers=1,
+            auto_static_table=True,
+            static_table_max_rows=100,
+            static_table_max_cols=15,
+        )
+        imp.client.get_page_by_title = MagicMock(return_value=None)
+        imp.client.get_database_by_title = MagicMock(return_value=None)
+        imp.client.create_page = MagicMock(side_effect=fake_create_page)
+        imp.client.update_page = MagicMock(side_effect=fake_update_page)
+        imp.client.get_page_by_id = MagicMock(
+            side_effect=lambda pid, expand=None: {
+                "id": pid,
+                "title": created_pages[pid]["title"],
+                "space": {"key": "TEST"},
+                "version": {"number": 1},
+                "body": {"storage": {"value": created_pages[pid]["body"]}},
+                "ancestors": ([{"id": created_pages[pid]["parent_id"]}] if created_pages[pid]["parent_id"] else []),
+            }
+        )
+        imp.client.create_database = MagicMock()
+        imp.client.upload_attachment = MagicMock()
+        imp.client.get_database_views = MagicMock()
+
+        mig_map = imp.import_tree(root, parent_id="space-root", overwrite=False)
+
+        # ネイティブ DB / CSV 添付 / DB ビュー API は一切呼ばれないこと
+        self.assertEqual(imp.client.create_database.call_count, 0)
+        self.assertEqual(imp.client.upload_attachment.call_count, 0)
+        self.assertEqual(imp.client.get_database_views.call_count, 0)
+
+        # 1) 本文なしDB (ツール一覧) は create_page 1回のみで update_page 不要
+        bl_cid = mig_map[db_bodyless.id]["confluence_id"]
+        self.assertNotIn(bl_cid, updated_pages)
+        bl_body = created_pages[bl_cid]["body"]
+        assert_valid_storage_xml(self, bl_body)
+        self.assertIn("<table>", bl_body)
+        self.assertIn("ツール名", bl_body)
+        self.assertIn('ac:name="status"', bl_body)
+        self.assertIn("稼働中", bl_body)
+        self.assertIn("✅", bl_body)
+        self.assertIn("https://example.invalid/wiki", bl_body)
+
+        # 2) 本文ありDB (小規模議事メモ) は詳細アンカーリンク付きの固定テーブル＋集約詳細ページを持つ
+        wb_cid = mig_map[db_with_body.id]["confluence_id"]
+        wb_body = created_pages[wb_cid]["body"]
+        assert_valid_storage_xml(self, wb_body)
+        self.assertIn("<table>", wb_body)
+        self.assertIn("定例 #1", wb_body)
+        self.assertIn("#row-row-wb-1", wb_body)
+        self.assertIn("レコード詳細ページ一覧", wb_body)
+
+        # Verifier で検証しても PASS すること
+        verifier = MigrationVerifier(
+            imp.client,
+            db_mode_overrides={
+                "11111111111111111111111111111111": "static_table",
+                "22222222222222222222222222222222": "static_table",
+            },
+        )
+        page_id_map = {nid: info["confluence_id"] for nid, info in mig_map.items() if info.get("confluence_id")}
+        v_results = verifier.verify_tree(root, page_id_map, "space-root")
+        self.assertFalse(any(r["status"] == "FAIL" for r in v_results), f"Unexpected FAIL: {v_results}")
+
+    def test_linked_view_to_static_table_db_falls_back_to_inline_page_link(self):
+        """static_table (node_type=page) として移行したDBを別ページが linked view 参照しても DB 埋め込みではなくページリンクへフォールバックすること"""
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        conv.migration_map = {
+            "db-st-1": {
+                "confluence_id": "conf-100",
+                "title": "小規模マスタ",
+                "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/conf-100",
+                "node_type": "page",
+            }
+        }
+        node = PageNode(
+            id="p-caller",
+            title="参照元ページ",
+            node_type="page",
+            blocks=[
+                {
+                    "type": "child_database",
+                    "is_linked_database": True,
+                    "database_id": "db-st-1",
+                    "data_sources": [{"id": "db-st-1", "name": "小規模マスタ"}],
+                    "views": [{"name": "Default", "type": "table"}],
+                }
+            ],
+        )
+        html_out = conv.generate_page_content(node)
+        self.assertNotIn("native-embed:database", html_out)
+        self.assertIn("https://example.atlassian.net/wiki/spaces/TEST/pages/conf-100", html_out)
+        assert_valid_storage_xml(self, html_out)
+
+    def test_project_cli_forwards_auto_static_table_flags(self):
+        import project as proj_cli
+        from src.project_manager import add_group, init_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_st", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+            zpath = os.path.join(tmp, "src.zip")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            add_group(proj_dir, "g1", source_type="zip", pre_source_path=zpath)
+
+            ran_cmds = []
+            with patch.object(
+                proj_cli.subprocess,
+                "run",
+                side_effect=lambda cmd, *a, **kw: (ran_cmds.append(list(cmd)), type("P", (), {"returncode": 0})())[1],
+            ):
+                rc1 = proj_cli.main([
+                    "--base-dir", tmp,
+                    "triage", "p_st", "g1",
+                    "--auto-static-table", "--static-table-max-rows", "80", "--static-table-max-cols", "12",
+                ])
+                self.assertEqual(rc1, 0)
+                t_cmd = ran_cmds[-1]
+                self.assertIn("--auto-static-table", t_cmd)
+                self.assertEqual(t_cmd[t_cmd.index("--static-table-max-rows") + 1], "80")
+                self.assertEqual(t_cmd[t_cmd.index("--static-table-max-cols") + 1], "12")
 
 
 if __name__ == "__main__":
