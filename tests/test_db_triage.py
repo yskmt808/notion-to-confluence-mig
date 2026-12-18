@@ -1062,5 +1062,323 @@ class TestDbTriage(unittest.TestCase):
                 self.assertEqual(t_cmd[t_cmd.index("--static-table-max-cols") + 1], "12")
 
 
+class TestBulkTriageSet(unittest.TestCase):
+    @staticmethod
+    def _build_hierarchy_tree():
+        from src.extractor import PageNode
+
+        def _row_node(rid, title, children=None):
+            return PageNode(
+                id=rid,
+                title=title,
+                node_type="database_row",
+                properties={"Status": {"type": "status", "status": {"name": "Open"}}},
+                blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "body"}]}}],
+                children=children or [],
+            )
+
+        def _db_node(did, title, cols=3, rows=2, children=None, prop_ref_id=None):
+            schema = {f"Col{i}": {"type": "rich_text"} for i in range(cols)}
+            if prop_ref_id:
+                schema["Rel"] = {"type": "relation", "relation": {"database_id": prop_ref_id}}
+            row_nodes = children if children is not None else [
+                _row_node(f"{did[:-2]}{i + 10:02x}", f"Row{i}") for i in range(rows)
+            ]
+            return PageNode(
+                id=did,
+                title=title,
+                node_type="database",
+                properties={"_schema": schema},
+                children=row_nodes,
+            )
+
+        db_target = _db_node("10000000000000000000000000000001", "WeeklyCheck", cols=3, rows=2)
+        db_other_tpl = _db_node("10000000000000000000000000000002", "OtherTemplate", cols=3, rows=2)
+        db_big_tpl = _db_node("10000000000000000000000000000003", "WeeklyCheck", cols=3, rows=12)
+        db_ref_tpl = _db_node("10000000000000000000000000000004", "WeeklyCheck", cols=3, rows=1)
+        db_direct_under_cases = _db_node("10000000000000000000000000000005", "WeeklyCheck", cols=3, rows=1)
+        db_active = _db_node("10000000000000000000000000000006", "WeeklyCheck", cols=3, rows=2)
+        db_other_parent = _db_node("10000000000000000000000000000007", "WeeklyCheck", cols=3, rows=2)
+
+        case1_row = _row_node(
+            "20000000000000000000000000000001",
+            "Case1",
+            children=[db_target, db_other_tpl, db_big_tpl, db_ref_tpl],
+        )
+        direct_subpage = PageNode(
+            id="20000000000000000000000000000002",
+            title="DirectPage",
+            node_type="page",
+            children=[db_direct_under_cases],
+        )
+        archive_cases_db = _db_node(
+            "30000000000000000000000000000001",
+            "CasesDB",
+            children=[case1_row, direct_subpage],
+        )
+        other_db_subpage = PageNode(
+            id="20000000000000000000000000000003",
+            title="SubPage",
+            node_type="page",
+            children=[db_other_parent],
+        )
+        archive_other_db = _db_node(
+            "30000000000000000000000000000002",
+            "OtherDB",
+            children=[other_db_subpage],
+        )
+        archive_page = PageNode(
+            id="40000000000000000000000000000001",
+            title="Archive",
+            node_type="page",
+            children=[archive_cases_db, archive_other_db],
+        )
+
+        case2_row = _row_node(
+            "20000000000000000000000000000004",
+            "Case2",
+            children=[db_active],
+        )
+        active_cases_db = _db_node(
+            "30000000000000000000000000000003",
+            "CasesDB",
+            children=[case2_row],
+        )
+        referrer_page = PageNode(
+            id="40000000000000000000000000000003",
+            title="ActiveReferrer",
+            node_type="page",
+            blocks=[{
+                "type": "link_to_page",
+                "link_to_page": {"type": "database_id", "database_id": db_ref_tpl.id},
+            }],
+        )
+        active_page = PageNode(
+            id="40000000000000000000000000000002",
+            title="Active",
+            node_type="page",
+            children=[active_cases_db, referrer_page],
+        )
+        root = PageNode(
+            id="50000000000000000000000000000001",
+            title="WorkspaceRoot",
+            node_type="page",
+            children=[archive_page, active_page],
+        )
+        return root, {
+            "target": db_target.id,
+            "other_tpl": db_other_tpl.id,
+            "big_tpl": db_big_tpl.id,
+            "ref_tpl": db_ref_tpl.id,
+            "direct_under_cases": db_direct_under_cases.id,
+            "active": db_active.id,
+            "other_parent": db_other_parent.id,
+        }
+
+    def test_collect_and_filter_db_location_entries(self):
+        from src.db_triage import collect_db_location_index, filter_db_location_entries
+
+        root, ids = self._build_hierarchy_tree()
+        loc_index = collect_db_location_index(root)
+
+        self.assertIn(ids["target"], loc_index)
+        self.assertEqual(loc_index[ids["target"]]["ancestor_path"], "WorkspaceRoot / Archive / CasesDB / Case1")
+        self.assertTrue(loc_index[ids["target"]]["under_db_row"])
+        self.assertIn("30000000000000000000000000000001", loc_index[ids["target"]]["row_under_db_ids"])
+        self.assertFalse(loc_index[ids["direct_under_cases"]]["under_db_row"])
+        self.assertGreater(loc_index[ids["ref_tpl"]]["embedded_view_count"], 0)
+
+        matched = filter_db_location_entries(
+            loc_index,
+            subtree_queries=["Archive"],
+            parent_db_queries=["CasesDB"],
+            under_db_row=True,
+            title_exact="WeeklyCheck",
+            max_rows=5,
+            exclude_referenced=True,
+        )
+        self.assertEqual([m["db_id"] for m in matched], [ids["target"]])
+
+        # --title-regex and --path-contains also filter accurately
+        matched_re = filter_db_location_entries(
+            loc_index,
+            path_contains=["archive", "case1"],
+            title_regex=r"^Weekly.*$",
+        )
+        self.assertEqual(
+            {m["db_id"] for m in matched_re},
+            {ids["target"], ids["big_tpl"], ids["ref_tpl"]},
+        )
+
+    def test_bulk_update_db_triage_csv_dry_run_and_apply(self):
+        import csv
+        from src.db_triage import (
+            bulk_update_db_triage_csv,
+            collect_db_location_index,
+            filter_db_location_entries,
+        )
+
+        root, ids = self._build_hierarchy_tree()
+        loc_index = collect_db_location_index(root)
+        matched = filter_db_location_entries(
+            loc_index,
+            subtree_queries=["Archive"],
+            parent_db_queries=["CasesDB"],
+            under_db_row=True,
+            title_exact="WeeklyCheck",
+            max_rows=5,
+            exclude_referenced=True,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "db_triage.csv")
+            fieldnames = ["db_id", "db_title", "migration_mode", "max_db_create_cells", "custom_note"]
+            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=fieldnames)
+                w.writeheader()
+                w.writerow({
+                    "db_id": ids["target"],
+                    "db_title": "WeeklyCheck",
+                    "migration_mode": "aggregated",
+                    "max_db_create_cells": "",
+                    "custom_note": "keep-me",
+                })
+                w.writerow({
+                    "db_id": ids["active"],
+                    "db_title": "WeeklyCheck",
+                    "migration_mode": "aggregated",
+                    "max_db_create_cells": "",
+                    "custom_note": "active-untouched",
+                })
+
+            dry_res = bulk_update_db_triage_csv(
+                csv_path,
+                matched,
+                target_mode="static_table",
+                only_current_modes={"aggregated"},
+                max_db_create_cells=120,
+                apply=False,
+            )
+            self.assertTrue(dry_res["dry_run"])
+            self.assertEqual(dry_res["updated_count"], 1)
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                rows_before = {r["db_id"]: r for r in csv.DictReader(f)}
+            self.assertEqual(rows_before[ids["target"]]["migration_mode"], "aggregated")
+
+            apply_res = bulk_update_db_triage_csv(
+                csv_path,
+                matched,
+                target_mode="static_table",
+                only_current_modes={"aggregated"},
+                max_db_create_cells=120,
+                apply=True,
+            )
+            self.assertFalse(apply_res["dry_run"])
+            self.assertEqual(apply_res["updated_count"], 1)
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                self.assertEqual(list(reader.fieldnames or []), fieldnames)
+                rows_after = {r["db_id"]: r for r in reader}
+            self.assertEqual(rows_after[ids["target"]]["migration_mode"], "static_table")
+            self.assertEqual(rows_after[ids["target"]]["max_db_create_cells"], "120")
+            self.assertEqual(rows_after[ids["target"]]["custom_note"], "keep-me")
+            self.assertEqual(rows_after[ids["active"]]["migration_mode"], "aggregated")
+
+            # Respects only_current_modes on subsequent runs
+            skipped_res = bulk_update_db_triage_csv(
+                csv_path,
+                matched,
+                target_mode="csv_only",
+                only_current_modes={"aggregated"},
+                apply=True,
+            )
+            self.assertEqual(skipped_res["updated_count"], 0)
+            self.assertEqual(skipped_res["skipped_current_mode_count"], 1)
+
+    def test_project_cli_triage_set_and_standalone_script(self):
+        import csv
+        import zipfile
+        import project as proj_cli
+        from scripts import triage_set as triage_set_cli
+        from src.project_manager import add_group, init_project
+        from src.step1_cache import default_step1_cache_path, save_step1_cache
+
+        root, ids = self._build_hierarchy_tree()
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project(
+                "p_bulk",
+                base_dir=tmp,
+                test_space_key="TEST",
+                prod_space_key="PROD",
+            )
+            group = add_group(proj_dir, "g1", group_name="Group1")
+            zip_path = os.path.join(proj_dir, group["pre_source_path"], "export.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("WorkspaceRoot/Archive.html", "<html><body>Archive</body></html>")
+            cache_path = default_step1_cache_path([zip_path], enriched=False)
+            self.assertTrue(save_step1_cache(cache_path, [zip_path], root))
+
+            csv_path = os.path.join(proj_dir, group["db_triage_csv"])
+            os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["db_id", "db_title", "migration_mode"])
+                w.writeheader()
+                w.writerow({"db_id": ids["target"], "db_title": "WeeklyCheck", "migration_mode": "aggregated"})
+                w.writerow({"db_id": ids["active"], "db_title": "WeeklyCheck", "migration_mode": "aggregated"})
+
+            # 1) project.py triage-set dry-run -> does not modify CSV
+            rc_dry = proj_cli.main([
+                "--base-dir", tmp,
+                "triage-set", "p_bulk", "g1",
+                "--subtree", "Archive",
+                "--parent-db", "CasesDB",
+                "--under-db-row",
+                "--title-exact", "WeeklyCheck",
+                "--max-rows", "5",
+                "--exclude-referenced",
+                "--mode", "static_table",
+            ])
+            self.assertEqual(rc_dry, 0)
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                rows_dry = {r["db_id"]: r for r in csv.DictReader(f)}
+            self.assertEqual(rows_dry[ids["target"]]["migration_mode"], "aggregated")
+
+            # 2) project.py triage-set --apply -> updates target only
+            rc_apply = proj_cli.main([
+                "--base-dir", tmp,
+                "triage-set", "p_bulk", "g1",
+                "--subtree", "Archive",
+                "--parent-db", "CasesDB",
+                "--under-db-row",
+                "--title-exact", "WeeklyCheck",
+                "--max-rows", "5",
+                "--exclude-referenced",
+                "--mode", "static_table",
+                "--apply",
+            ])
+            self.assertEqual(rc_apply, 0)
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                rows_applied = {r["db_id"]: r for r in csv.DictReader(f)}
+            self.assertEqual(rows_applied[ids["target"]]["migration_mode"], "static_table")
+            self.assertEqual(rows_applied[ids["active"]]["migration_mode"], "aggregated")
+
+            # 3) scripts/triage_set.py standalone smoke test
+            rc_script = triage_set_cli.main([
+                "--zip", zip_path,
+                "--step1-cache", cache_path,
+                "--db-triage", csv_path,
+                "--subtree", "Active",
+                "--parent-db", "CasesDB",
+                "--under-db-row",
+                "--title-exact", "WeeklyCheck",
+                "--mode", "static_table",
+                "--apply",
+            ])
+            self.assertEqual(rc_script, 0)
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                rows_script = {r["db_id"]: r for r in csv.DictReader(f)}
+            self.assertEqual(rows_script[ids["active"]]["migration_mode"], "static_table")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -852,3 +852,89 @@ def ensure_project_title_rules_up_to_date(
     )
     res["refreshed"] = True
     return res
+
+
+def load_group_tree_for_triage(
+    project_dir: str,
+    group_id: str,
+    phase: str = "pre",
+    use_step1_cache: bool = True,
+) -> Any:
+    """
+    グループの Step 1 ツリーをキャッシュ優先で読み込み（未キャッシュ時のみ ZIP 抽出してキャッシュ保存）、
+    subtree_ids 指定があれば該当サブツリーへ切り出して返す。
+    """
+    import glob as _glob
+    from src.extractor import extract_subtrees_container, normalize_subtree_queries
+    from src.html_extractor import MultiZipExtractor, expand_bundle_zips
+    from src.step1_cache import default_step1_cache_path, load_step1_cache, save_step1_cache
+
+    group = get_group(project_dir, group_id)
+    flag, src_path = resolve_group_source(project_dir, group, phase=phase)
+    if flag == "--zip-dir":
+        if not os.path.isdir(src_path):
+            raise FileNotFoundError(f"ZIPディレクトリが見つかりません: {src_path}")
+        raw_zips = sorted(_glob.glob(os.path.join(src_path, "*.zip")))
+    else:
+        if not os.path.isfile(src_path):
+            raise FileNotFoundError(f"ZIPファイルが見つかりません: {src_path}")
+        raw_zips = [src_path]
+    if not raw_zips:
+        raise FileNotFoundError(f"ZIPファイルが見つかりません: {src_path}")
+
+    zip_files = expand_bundle_zips(raw_zips)
+    tree = None
+    cache_path = default_step1_cache_path(zip_files, enriched=False) if use_step1_cache else None
+    if cache_path:
+        tree = load_step1_cache(cache_path, zip_files)
+    if tree is None:
+        tree = MultiZipExtractor(zip_paths=zip_files).extract_tree()
+        if cache_path:
+            save_step1_cache(cache_path, zip_files, tree)
+
+    subtree_queries = normalize_subtree_queries(
+        [s.strip() for s in (group.get("subtree_ids") or "").split(",") if s.strip()]
+    )
+    if subtree_queries:
+        tree, _ = extract_subtrees_container(tree, subtree_queries)
+    return tree
+
+
+def format_bulk_triage_update_report(res: Dict[str, Any], max_preview: int = 40) -> str:
+    """bulk_update_db_triage_csv の結果を人間向けに整形した文字列で返す。"""
+    mode_tag = "DRY-RUN (プレビュー)" if res.get("dry_run") else "APPLIED (更新完了)"
+    lines = [
+        f"🔧 [triage-set] {mode_tag}: {res.get('csv_path')}",
+        f"   対象モード: {res.get('target_mode')} | マッチ={res.get('matched_count', 0)}件 | "
+        f"変更対象={res.get('updated_count', 0)}件 | 既に同モード={res.get('unchanged_count', 0)}件 | "
+        f"現在モード不一致除外={res.get('skipped_current_mode_count', 0)}件",
+    ]
+    if res.get("missing_in_csv_count"):
+        lines.append(
+            f"   ⚠️ ツリー上で一致したが db_triage.csv に未記載のDB: {res['missing_in_csv_count']}件 "
+            f"(先に project.py triage を再実行してください)"
+        )
+    changes = res.get("changes") or []
+    if not changes:
+        lines.append("   変更対象はありません。")
+        return "\n".join(lines)
+
+    lines.append("")
+    for idx, ch in enumerate(changes[:max_preview], 1):
+        warns: List[str] = []
+        if int(ch.get("embedded_view_count") or 0) > 0:
+            warns.append(f"埋め込み参照:{ch['embedded_view_count']}件")
+        if ch.get("has_column_ref"):
+            warns.append("カラム参照あり")
+        warn_str = f" [⚠️ {', '.join(warns)}]" if warns else ""
+        loc = f"{ch['ancestor_path']} / {ch['db_title']}" if ch.get("ancestor_path") else ch["db_title"]
+        lines.append(
+            f"   {idx:>3}. {loc} ({ch['db_id'][:8]}) "
+            f"[{ch['old_mode']} -> {ch['new_mode']}] "
+            f"({ch.get('total_rows', 0)}行/{ch.get('col_count', 0)}列){warn_str}"
+        )
+    if len(changes) > max_preview:
+        lines.append(f"   ... 他 {len(changes) - max_preview} 件")
+    if res.get("dry_run"):
+        lines.append("\n💡 実際に db_triage.csv を書き換えるには --apply を付けて再実行してください。")
+    return "\n".join(lines)

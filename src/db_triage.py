@@ -3,6 +3,7 @@
 import csv
 import os
 import re
+import tempfile
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -683,3 +684,281 @@ def format_db_triage_table(rows: List[Dict[str, Any]]) -> str:
         )
     lines.append("  --------------------------------------------------------------------------------")
     return "\n".join(lines)
+
+
+def collect_db_location_index(root_node: Any) -> Dict[str, Dict[str, Any]]:
+    """
+    ツリー内の全データベースについて、祖先階層パス・祖先ID・親DB・レコード配下有無・
+    行数/列数・他ページ/他DBからの参照情報を収集し、正規化 DB ID -> メタ情報の辞書を返す。
+    """
+    index: Dict[str, Dict[str, Any]] = {}
+    if not root_node:
+        return index
+
+    embedded_counts = _count_embedded_db_views(root_node)
+    referenced_db_ids = _collect_column_referenced_db_ids(root_node)
+
+    def _walk(node: Any, ancestors: List[Tuple[str, str, str]]) -> None:
+        if node is None:
+            return
+        if getattr(node, "_is_virtual_container", False):
+            for c in (getattr(node, "children", None) or []):
+                _walk(c, ancestors)
+            return
+
+        nid = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
+        title = str(getattr(node, "title", "") or "(無題)")
+        ntype = str(getattr(node, "node_type", "") or "page")
+
+        if ntype == "database" and nid:
+            ancestor_titles = [t for _, t, _ in ancestors if t]
+            ancestor_ids = {aid for aid, _, _ in ancestors if aid}
+            ancestor_db_pairs = [(aid, at) for aid, at, ant in ancestors if ant == "database" and aid]
+            row_under_db_ids: Set[str] = set()
+            for idx_a, (aid, _, ant) in enumerate(ancestors):
+                if ant == "database" and aid:
+                    if any(a_sub_type == "database_row" for _, _, a_sub_type in ancestors[idx_a + 1:]):
+                        row_under_db_ids.add(aid)
+
+            stats = analyze_database_child_page_stats(node)
+            col_cnt = _count_db_columns(node)
+            index[nid] = {
+                "db_id": nid,
+                "db_title": title,
+                "ancestor_path": " / ".join(ancestor_titles),
+                "ancestor_titles": ancestor_titles,
+                "ancestor_ids": ancestor_ids,
+                "ancestor_db_ids": [p[0] for p in ancestor_db_pairs],
+                "ancestor_db_titles": [p[1] for p in ancestor_db_pairs],
+                "parent_db_id": ancestor_db_pairs[-1][0] if ancestor_db_pairs else "",
+                "parent_db_title": ancestor_db_pairs[-1][1] if ancestor_db_pairs else "",
+                "parent_node_type": ancestors[-1][2] if ancestors else "",
+                "under_db_row": any(ant == "database_row" for _, _, ant in ancestors),
+                "row_under_db_ids": row_under_db_ids,
+                "depth": len(ancestors),
+                "total_rows": stats["total_rows"],
+                "body_rows": stats["body_rows"],
+                "col_count": col_cnt,
+                "embedded_view_count": embedded_counts.get(nid, 0),
+                "has_column_ref": (nid in referenced_db_ids),
+                "has_rich_views": _database_has_rich_views(node),
+            }
+
+        next_ancestors = ancestors + [(nid, title, ntype)]
+        for c in (getattr(node, "children", None) or []):
+            _walk(c, next_ancestors)
+
+    _walk(root_node, [])
+    return index
+
+
+def filter_db_location_entries(
+    location_index: Dict[str, Dict[str, Any]],
+    *,
+    subtree_queries: Optional[List[str]] = None,
+    path_contains: Optional[List[str]] = None,
+    parent_db_queries: Optional[List[str]] = None,
+    under_db_row: bool = False,
+    title_exact: Optional[str] = None,
+    title_contains: Optional[List[str]] = None,
+    title_regex: Optional[str] = None,
+    max_rows: Optional[int] = None,
+    max_cols: Optional[int] = None,
+    exclude_referenced: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    collect_db_location_index の結果に対し、サブツリー・パス・親DB・レコード配下・
+    タイトルパターン・サイズ・参照有無でフィルタしたエントリ一覧を返す。
+    """
+    sub_qs = [str(q).strip() for q in (subtree_queries or []) if str(q).strip()]
+    path_subs = [str(p).strip().lower() for p in (path_contains or []) if str(p).strip()]
+    pdb_qs = [str(q).strip() for q in (parent_db_queries or []) if str(q).strip()]
+    t_subs = [str(s).strip().lower() for s in (title_contains or []) if str(s).strip()]
+    t_re = re.compile(title_regex) if title_regex else None
+
+    def _matches_query_in_pairs(query: str, ids_pool: Set[str], titles_pool: List[str]) -> bool:
+        norm_q = normalize_notion_id(query)
+        if norm_q and len(norm_q) == 32 and norm_q in ids_pool:
+            return True
+        q_low = query.lower()
+        return any(str(t or "").strip().lower() == q_low for t in titles_pool)
+
+    matched: List[Dict[str, Any]] = []
+    for entry in location_index.values():
+        db_title = str(entry.get("db_title") or "")
+
+        if sub_qs:
+            pool_ids = set(entry.get("ancestor_ids") or set()) | {entry["db_id"]}
+            pool_titles = list(entry.get("ancestor_titles") or []) + [db_title]
+            if not any(_matches_query_in_pairs(q, pool_ids, pool_titles) for q in sub_qs):
+                continue
+
+        if path_subs:
+            full_path_low = f"{entry.get('ancestor_path', '')} / {db_title}".lower()
+            if not all(sub in full_path_low for sub in path_subs):
+                continue
+
+        matched_parent_db_ids: Set[str] = set()
+        if pdb_qs:
+            anc_db_ids = list(entry.get("ancestor_db_ids") or [])
+            anc_db_titles = list(entry.get("ancestor_db_titles") or [])
+            for q in pdb_qs:
+                norm_q = normalize_notion_id(q)
+                q_low = q.lower()
+                for aid, at in zip(anc_db_ids, anc_db_titles):
+                    if (norm_q and len(norm_q) == 32 and aid == norm_q) or at.strip().lower() == q_low:
+                        matched_parent_db_ids.add(aid)
+            if not matched_parent_db_ids:
+                continue
+
+        if under_db_row:
+            if pdb_qs:
+                row_db_ids = set(entry.get("row_under_db_ids") or set())
+                if not (matched_parent_db_ids & row_db_ids):
+                    continue
+            elif not entry.get("under_db_row"):
+                continue
+
+        if title_exact is not None and db_title.strip() != str(title_exact).strip():
+            continue
+        if t_subs and not all(sub in db_title.lower() for sub in t_subs):
+            continue
+        if t_re and not t_re.search(db_title):
+            continue
+
+        if max_rows is not None and int(entry.get("total_rows", 0)) > int(max_rows):
+            continue
+        if max_cols is not None and int(entry.get("col_count", 0)) > int(max_cols):
+            continue
+        if exclude_referenced and (int(entry.get("embedded_view_count", 0)) > 0 or bool(entry.get("has_column_ref"))):
+            continue
+
+        matched.append(entry)
+
+    matched.sort(key=lambda e: (e.get("ancestor_path", ""), e.get("db_title", ""), e.get("db_id", "")))
+    return matched
+
+
+def bulk_update_db_triage_csv(
+    csv_path: str,
+    matched_entries: List[Dict[str, Any]],
+    target_mode: str = "static_table",
+    *,
+    only_current_modes: Optional[Set[str]] = None,
+    consolidate_target: str = "",
+    max_db_create_cells: Optional[int] = None,
+    apply: bool = False,
+) -> Dict[str, Any]:
+    """
+    filter_db_location_entries で特定した DB 群について、db_triage.csv の migration_mode を一括更新する。
+    apply=False の場合は CSV を書き換えず変更予定レポートのみ返す (DRY-RUN)。
+    """
+    eff_mode = str(target_mode or "").strip().lower()
+    if eff_mode == "csv":
+        eff_mode = "csv_only"
+    if eff_mode not in VALID_DB_MODES:
+        raise ValueError(f"不正な migration_mode です: '{target_mode}' (指定可能: {', '.join(VALID_DB_MODES)})")
+    if eff_mode == "consolidate" and not str(consolidate_target or "").strip():
+        raise ValueError("migration_mode='consolidate' を指定する場合は consolidate_target が必須です。")
+
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"DBトリアージCSVが見つかりません: {csv_path}")
+
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    if not fieldnames or "db_id" not in fieldnames or "migration_mode" not in fieldnames:
+        raise ValueError(f"DBトリアージCSVに必須列 (db_id, migration_mode) がありません: {csv_path}")
+
+    if eff_mode == "consolidate" and "consolidate_target" not in fieldnames:
+        fieldnames.append("consolidate_target")
+    if max_db_create_cells is not None and "max_db_create_cells" not in fieldnames:
+        fieldnames.append("max_db_create_cells")
+
+    entry_by_id = {
+        (normalize_notion_id(e.get("db_id") or "") or str(e.get("db_id") or "")): e
+        for e in matched_entries
+        if e.get("db_id")
+    }
+    norm_only_modes = {m.strip().lower() for m in (only_current_modes or set()) if str(m).strip()}
+
+    changes: List[Dict[str, Any]] = []
+    seen_csv_ids: Set[str] = set()
+    skipped_current_mode = 0
+    unchanged_count = 0
+
+    for row in rows:
+        nid = normalize_notion_id(row.get("db_id") or "") or (row.get("db_id") or "").strip()
+        if not nid or nid not in entry_by_id:
+            continue
+        seen_csv_ids.add(nid)
+        entry = entry_by_id[nid]
+        old_mode = str(row.get("migration_mode") or "").strip().lower()
+        if norm_only_modes and old_mode not in norm_only_modes:
+            skipped_current_mode += 1
+            continue
+
+        same_mode = (old_mode == eff_mode)
+        same_target = (eff_mode != "consolidate") or (
+            (row.get("consolidate_target") or "").strip() == str(consolidate_target).strip()
+        )
+        same_cells = (max_db_create_cells is None) or (
+            str(row.get("max_db_create_cells") or "").strip() == str(int(max_db_create_cells))
+        )
+        if same_mode and same_target and same_cells:
+            unchanged_count += 1
+            continue
+
+        changes.append({
+            "db_id": nid,
+            "db_title": entry.get("db_title") or row.get("db_title") or "",
+            "old_mode": old_mode or "(empty)",
+            "new_mode": eff_mode,
+            "ancestor_path": entry.get("ancestor_path") or "",
+            "total_rows": entry.get("total_rows", 0),
+            "col_count": entry.get("col_count", 0),
+            "embedded_view_count": entry.get("embedded_view_count", 0),
+            "has_column_ref": bool(entry.get("has_column_ref")),
+        })
+
+        if apply:
+            row["migration_mode"] = eff_mode
+            if eff_mode == "consolidate":
+                row["consolidate_target"] = str(consolidate_target).strip()
+            if max_db_create_cells is not None:
+                row["max_db_create_cells"] = str(int(max_db_create_cells))
+
+    missing_in_csv = [nid for nid in entry_by_id if nid not in seen_csv_ids]
+
+    if apply and changes:
+        parent_dir = os.path.dirname(os.path.abspath(csv_path))
+        fd, tmp_path = tempfile.mkstemp(prefix=".triage_bulk_", suffix=".tmp", dir=parent_dir or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                for r in rows:
+                    writer.writerow({k: r.get(k, "") for k in fieldnames})
+            os.replace(tmp_path, csv_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            raise
+
+    return {
+        "csv_path": csv_path,
+        "target_mode": eff_mode,
+        "matched_count": len(entry_by_id),
+        "updated_count": len(changes),
+        "unchanged_count": unchanged_count,
+        "skipped_current_mode_count": skipped_current_mode,
+        "missing_in_csv_count": len(missing_in_csv),
+        "missing_in_csv_ids": missing_in_csv,
+        "changes": changes,
+        "dry_run": not apply,
+    }

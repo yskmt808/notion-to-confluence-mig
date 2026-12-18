@@ -53,17 +53,24 @@ from src.project_manager import (
     build_migrate_cli_args,
     ensure_project_title_rules_up_to_date,
     finalize_project_title_rules,
+    format_bulk_triage_update_report,
     format_project_status_table,
     get_env_paths,
     get_group,
     init_project,
     load_groups,
+    load_group_tree_for_triage,
     load_project_config,
     record_test_run_feedback,
     resolve_group_source,
     resolve_project_dir,
     save_run_manifest,
     update_group_fields,
+)
+from src.db_triage import (
+    bulk_update_db_triage_csv,
+    collect_db_location_index,
+    filter_db_location_entries,
 )
 from src.project_rollback import rollback_group
 from src.registry import load_registry_file, save_registry_file
@@ -333,6 +340,49 @@ def cmd_triage(args: argparse.Namespace) -> int:
     print(f"🔎 DBトリアージを実行します: {' '.join(cmd)}")
     proc = subprocess.run(cmd)
     return int(proc.returncode)
+
+
+def cmd_triage_set(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    group = get_group(proj_dir, args.group_id)
+    triage_rel = (group.get("db_triage_csv") or f"triage/{args.group_id}_db_triage.csv").strip()
+    triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(proj_dir, triage_rel))
+    if not os.path.exists(triage_abs):
+        print(f"❌ db_triage.csv が見つかりません: {triage_abs} (先に project.py triage を実行してください)", file=sys.stderr)
+        return 1
+
+    tree = load_group_tree_for_triage(
+        project_dir=proj_dir,
+        group_id=args.group_id,
+        phase=args.phase,
+        use_step1_cache=not bool(getattr(args, "no_step1_cache", False)),
+    )
+    loc_index = collect_db_location_index(tree)
+    matched = filter_db_location_entries(
+        loc_index,
+        subtree_queries=getattr(args, "subtree", None),
+        path_contains=getattr(args, "path_contains", None),
+        parent_db_queries=getattr(args, "parent_db", None),
+        under_db_row=bool(getattr(args, "under_db_row", False)),
+        title_exact=getattr(args, "title_exact", None),
+        title_contains=getattr(args, "title_contains", None),
+        title_regex=getattr(args, "title_regex", None),
+        max_rows=getattr(args, "max_rows", None),
+        max_cols=getattr(args, "max_cols", None),
+        exclude_referenced=bool(getattr(args, "exclude_referenced", False)),
+    )
+    only_modes = {m.strip().lower() for m in (getattr(args, "only_current_mode", None) or []) if str(m).strip()}
+    res = bulk_update_db_triage_csv(
+        csv_path=triage_abs,
+        matched_entries=matched,
+        target_mode=args.mode,
+        only_current_modes=only_modes or None,
+        consolidate_target=getattr(args, "consolidate_target", "") or "",
+        max_db_create_cells=getattr(args, "max_db_create_cells", None),
+        apply=bool(getattr(args, "apply", False)),
+    )
+    print(format_bulk_triage_update_report(res))
+    return 0
 
 
 def cmd_finalize_titles(args: argparse.Namespace) -> int:
@@ -1787,6 +1837,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--phase", choices=["pre", "final"], default="pre")
     _add_enrich_override_args(p_tr)
     p_tr.set_defaults(func=cmd_triage)
+
+    # triage-set
+    p_ts = sub.add_parser(
+        "triage-set",
+        help="階層パス・親DB・DBレコード配下・DB名パターンを条件に db_triage.csv の移行方式を一括設定する",
+    )
+    p_ts.add_argument("project_id", help="プロジェクトID")
+    p_ts.add_argument("group_id", help="グループID")
+    p_ts.add_argument("--phase", choices=["pre", "final"], default="pre", help="ソース参照フェーズ")
+    p_ts.add_argument(
+        "--mode",
+        default="static_table",
+        choices=["static_table", "csv_only", "aggregated", "individual", "skip", "consolidate"],
+        help="一括設定する移行方式 (デフォルト: static_table)",
+    )
+    p_ts.add_argument("--subtree", action="append", default=[], help="配下に絞り込む祖先サブツリー(タイトル完全一致またはNotion ID。複数指定可)")
+    p_ts.add_argument("--path-contains", action="append", default=[], help="祖先パスに含まれるべき文字列(複数指定時はAND一致)")
+    p_ts.add_argument("--parent-db", action="append", default=[], help="祖先DBのタイトルまたはNotion ID(複数指定時はOR一致)")
+    p_ts.add_argument("--under-db-row", action="store_true", help="DBレコード(database_row)配下に配置されたDBのみ対象(--parent-db併用時はそのDBの行配下に限定)")
+    p_ts.add_argument("--title-exact", default=None, help="対象DBタイトルの完全一致指定")
+    p_ts.add_argument("--title-contains", action="append", default=[], help="対象DBタイトルの部分一致文字列(複数指定時はAND一致)")
+    p_ts.add_argument("--title-regex", default=None, help="対象DBタイトルの正規表現パターン")
+    p_ts.add_argument("--max-rows", type=int, default=None, help="レコード行数上限フィルタ")
+    p_ts.add_argument("--max-cols", type=int, default=None, help="カラム列数上限フィルタ")
+    p_ts.add_argument("--exclude-referenced", action="store_true", help="他ページ埋め込みや他DBからのカラム参照があるDBを除外")
+    p_ts.add_argument("--only-current-mode", action="append", default=[], help="現在この方式の行だけ更新する (例: aggregated)")
+    p_ts.add_argument("--consolidate-target", default="", help="--mode consolidate 時の統合先DB ID")
+    p_ts.add_argument("--max-db-create-cells", type=int, default=None, help="max_db_create_cells も同時に上書きする場合の数値")
+    p_ts.add_argument("--no-step1-cache", action="store_true", help="Step 1 キャッシュを使わず ZIP から再解析")
+    p_ts.add_argument("--apply", action="store_true", help="実際に db_triage.csv を書き換える (省略時は DRY-RUN)")
+    p_ts.set_defaults(func=cmd_triage_set)
 
     # finalize-titles
     p_ft = sub.add_parser(

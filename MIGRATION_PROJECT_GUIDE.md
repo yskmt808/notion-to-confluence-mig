@@ -121,6 +121,38 @@ python project.py triage fy2026_mig grp_sales [--enrich-skip-row-query] [--auto-
   - `skip` / `consolidate`: 移行除外または同名 DB 統合
 - `max_db_create_cells`: DB 個別にセル数上限を調整したい場合に数値を指定
 
+#### 4.1.1 配置場所・親DB・タイトル条件による一括変更（`triage-set`）
+
+`db_triage.csv` 単体には「どのサブツリー／親DBのレコード配下にあるか」の階層情報が含まれないため、アーカイブ配下の特定テンプレート由来 DB などを一括で `static_table` 等へ切り替えたい場合は `project.py triage-set`（または単体スクリプト `scripts/triage_set.py`）を使用します。Step 1 キャッシュがあれば ZIP の再展開をスキップして高速に判定できます。
+
+```bash
+# まず --apply なし (DRY-RUN) で対象 DB とパス一覧をプレビュー
+python project.py triage-set fy2026_mig grp_sales \
+  --subtree "アーカイブ" \
+  --parent-db "案件管理DB" \
+  --under-db-row \
+  --title-exact "進捗確認" \
+  --mode static_table
+
+# 意図どおりであれば --apply を付けて db_triage.csv を書き換える
+python project.py triage-set fy2026_mig grp_sales \
+  --subtree "アーカイブ" \
+  --parent-db "案件管理DB" \
+  --under-db-row \
+  --title-exact "進捗確認" \
+  --mode static_table \
+  --apply
+```
+
+主なフィルタ・オプション:
+- `--subtree <タイトルまたはID>`: 指定サブツリー配下の DB に限定（複数指定で OR）
+- `--path-contains <文字列>`: 祖先パスに指定文字列を含む DB に限定（複数指定で AND）
+- `--parent-db <DB名またはID>` / `--under-db-row`: 指定親 DB 配下、さらに `database_row`（DB レコードページ）配下に配置された DB に限定
+- `--title-exact` / `--title-contains` / `--title-regex`: DB タイトル条件で絞り込み
+- `--max-rows` / `--max-cols` / `--exclude-referenced` / `--only-current-mode`: サイズや他ページ参照有無、現在の `migration_mode` による絞り込み
+- 単体 CLI で直接 CSV を更新する場合:
+  `python scripts/triage_set.py --zip-dir ./zips --db-triage reports/db_triage.csv --subtree "アーカイブ" --parent-db "案件管理DB" --under-db-row --title-exact "進捗確認" --mode static_table --apply`
+
 ### 4.2 重複タイトル（無題ページ・無題DB等）の ID サフィックス確定（プロジェクト横断）
 全グループ分の `project.py triage` が出揃ったら（および `db_triage.csv` の `skip` / `consolidate` 編集後）、プロジェクト横断で重複タイトルを確定させます。
 
