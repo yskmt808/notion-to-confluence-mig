@@ -4268,20 +4268,6 @@ class MultiZipExtractor:
                 cur = redirect_map[id(cur)][1]
             return cur
 
-        def _count_tree_ids(nodes_list: List[PageNode]) -> int:
-            seen: Set[str] = set()
-            stack = list(nodes_list)
-            while stack:
-                x = stack.pop()
-                nid_x = normalize_id(x.id)
-                if nid_x:
-                    seen.add(nid_x)
-                if x.children:
-                    stack.extend(x.children)
-            return len(seen)
-
-        logger.warning(f"[MultiZip-Step0] roots={len(roots)}, total_ids={_count_tree_ids(roots)}")
-
         # 1. 各ZIPツリー内の全ノード（特に非ルートの下位ノード）を収集し、同一IDのルートを統合する
         # 外部リンク由来の _zip_deeper_csv_root 側へ実ルートが吸い込まれて削除されないよう、通常ルートを先に処理・索引化する
         ordered_roots = sorted(roots, key=lambda x: 1 if getattr(x, "_zip_deeper_csv_root", False) else 0)
@@ -4319,7 +4305,6 @@ class MultiZipExtractor:
             if nid:
                 root_by_id[nid] = r
 
-        logger.warning(f"[MultiZip-Step1] deduped_roots={len(deduped_roots)}, total_ids={_count_tree_ids(deduped_roots)}")
         if len(deduped_roots) <= 1:
             return deduped_roots
 
@@ -4608,10 +4593,6 @@ class MultiZipExtractor:
             if not getattr(r, "_zip_deeper_csv_root", False):
                 _collect_surviving_dirs(r, is_top=True)
 
-        logger.warning(
-            f"[MultiZip-Step2] deduped_roots={len(deduped_roots)}, total_ids={_count_tree_ids(deduped_roots)}"
-        )
-
         def _find_surviving_ancestor(node_obj: PageNode, src_path: str) -> Optional[PageNode]:
             cur_dir = os.path.dirname(src_path).rstrip("/")
             while cur_dir:
@@ -4654,5 +4635,4 @@ class MultiZipExtractor:
             else:
                 # 外部リンクDBを除外する際も、配下に誤って接続された通常ルート配下ノードがあれば救済する
                 _rescue_target_descendants(r)
-        logger.warning(f"[MultiZip-Step3] final_roots={len(final_roots)}, total_ids={_count_tree_ids(final_roots)}")
         return final_roots
