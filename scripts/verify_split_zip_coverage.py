@@ -275,10 +275,10 @@ def inspect_split_zips(
     target_nodes_by_id: Dict[str, List[PageNode]] = (
         _collect_subtree_nodes(target_root_node) if target_root_node else {}
     )
-    all_extracted_by_id: Dict[str, Tuple[str, PageNode]] = {}
+    all_extracted_by_id: Dict[str, Tuple[PageNode, PageNode]] = {}
     for top in top_roots:
         for nid, nodes in _collect_subtree_nodes(top).items():
-            all_extracted_by_id[nid] = (top.title, nodes[0])
+            all_extracted_by_id[nid] = (top, nodes[0])
 
     # ID単位で突合（_all.csv と通常 .csv の重複をまとめる）
     missing_under_root: List[Dict[str, Any]] = []
@@ -297,13 +297,14 @@ def inspect_split_zips(
             covered_under_root_ids.add(e.norm_id)
             continue
         if e.norm_id in all_extracted_by_id:
-            landed_root_title, landed_node = all_extracted_by_id[e.norm_id]
+            landed_root, landed_node = all_extracted_by_id[e.norm_id]
             if key not in seen_missing_keys:
                 seen_missing_keys.add(key)
                 misplaced_under_root.append(
                     {
                         "entry": asdict(e),
-                        "landed_under_root": landed_root_title,
+                        "landed_under_root": landed_root.title,
+                        "landed_under_root_id": landed_root.id,
                         "landed_node_type": landed_node.node_type,
                     }
                 )
@@ -322,9 +323,15 @@ def inspect_split_zips(
             continue
         seen_outside_keys.add(key)
         if e.norm_id and e.norm_id in all_extracted_by_id:
-            landed_root_title, _ = all_extracted_by_id[e.norm_id]
+            landed_root, landed_node = all_extracted_by_id[e.norm_id]
             outside_extracted_elsewhere.append(
-                {**asdict(e), "landed_under_root": landed_root_title}
+                {
+                    **asdict(e),
+                    "landed_under_root": landed_root.title,
+                    "landed_under_root_id": landed_root.id,
+                    "landed_in_target_root": (landed_root is target_root_node),
+                    "landed_node_type": landed_node.node_type,
+                }
             )
         elif e.kind == "csv":
             outside_csv_unextracted.append(asdict(e))
@@ -360,6 +367,7 @@ def inspect_split_zips(
                     "title": r.title,
                     "node_type": r.node_type,
                     "subtree_unique_ids": len(_collect_subtree_nodes(r)),
+                    "source_html_path": getattr(r, "_source_html_path", None),
                 }
                 for r in top_roots
             ],
@@ -396,12 +404,33 @@ def _print_report(report: Dict[str, Any], max_list: int = 30) -> None:
     ext = report["extracted"]
     print("-" * 72)
     print(f"統合ツリー トップルート数: {len(ext['top_roots'])}")
-    for r in ext["top_roots"]:
+    sorted_tops = sorted(ext["top_roots"], key=lambda r: -r["subtree_unique_ids"])
+    for r in sorted_tops[:max_list]:
         print(
-            f"  - [{r['node_type']}] {r['title']} (id={r['id']}, subtree_ids={r['subtree_unique_ids']})"
+            f"  - [{r['node_type']}] {r['title']} (id={r['id']}, "
+            f"subtree_ids={r['subtree_unique_ids']}, src={r.get('source_html_path')})"
         )
+    if len(sorted_tops) > max_list:
+        print(f"  ... 他 {len(sorted_tops) - max_list} 件")
     print(f"指定ルートをトップとして検出: {'YES' if ext['target_root_found'] else 'NO'}")
     print(f"余剰トップルート数          : {ext['extra_top_root_count']}")
+    # 余剰トップルートのパス接頭辞（第1〜2階層）とサイズ集計
+    extra_only = [
+        r for r in ext["top_roots"]
+        if r.get("title") != next((x.get("title") for x in ext["top_roots"] if x["subtree_unique_ids"] == ext["target_subtree_unique_ids"]), None)
+        or r["subtree_unique_ids"] != ext["target_subtree_unique_ids"]
+    ]
+    if extra_only:
+        prefix_counts: Dict[str, Tuple[int, int]] = {}
+        for r in extra_only:
+            sp = (r.get("source_html_path") or "").replace("\\", "/")
+            segs = [s for s in sp.split("/") if s]
+            pref = "/".join(segs[:2]) if len(segs) >= 2 else (segs[0] if segs else "<no_src>")
+            c_roots, c_ids = prefix_counts.get(pref, (0, 0))
+            prefix_counts[pref] = (c_roots + 1, c_ids + r["subtree_unique_ids"])
+        print("  [余剰トップルート 親フォルダ傾向 Top 10]")
+        for pref, (c_roots, c_ids) in sorted(prefix_counts.items(), key=lambda x: (-x[1][1], -x[1][0]))[:10]:
+            print(f"    {c_roots:4d} ルート / 合計 {c_ids:6d} IDs | prefix={pref}")
 
     cov = report["coverage"]
     print("-" * 72)
@@ -445,8 +474,28 @@ def _print_report(report: Dict[str, Any], max_list: int = 30) -> None:
             f"{item['zip_name']} :: {item['entry_path']} (id={item['norm_id']})"
         )
 
-    print(f"指定ルート外だが統合ツリーに取り込まれた件数: {len(cov['outside_root_extracted'])} 件")
-    for item in cov["outside_root_extracted"][:max_list]:
+    out_ext = cov["outside_root_extracted"]
+    in_target_out = [x for x in out_ext if x.get("landed_in_target_root")]
+    in_extra_out = [x for x in out_ext if not x.get("landed_in_target_root")]
+    print(
+        f"指定ルート外だが統合ツリーに取り込まれた件数: {len(out_ext)} 件 "
+        f"(指定ルート配下へ混入: {len(in_target_out)} 件 / 余剰トップルート側: {len(in_extra_out)} 件)"
+    )
+    if in_target_out:
+        print("  [要確認: 指定ルート配下へ入ったルート外エントリ (先頭表示)]")
+        for item in in_target_out[:max_list]:
+            print(
+                f"    [IN-TARGET <- {item['zip_name']}] {item['entry_path']} "
+                f"(id={item['norm_id']}, type={item.get('landed_node_type')})"
+            )
+    if in_extra_out:
+        by_landed: Dict[Tuple[str, str], int] = defaultdict(int)
+        for item in in_extra_out:
+            by_landed[(item.get("landed_under_root") or "", item.get("landed_under_root_id") or "")] += 1
+        print("  [余剰トップルート側への着地先 Top 10]")
+        for (ltitle, lid), cnt in sorted(by_landed.items(), key=lambda x: -x[1])[:10]:
+            print(f"    {cnt:5d} 件 -> {ltitle} (id={lid})")
+    for item in out_ext[:max_list]:
         print(
             f"  [OUTSIDE-EXTRACTED -> {item['landed_under_root']}] "
             f"{item['zip_name']} :: {item['entry_path']} (id={item['norm_id']})"

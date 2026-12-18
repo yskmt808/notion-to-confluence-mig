@@ -475,6 +475,71 @@ def main() -> int:
                 for dr in _debug_merge_summary.get("dropped") or []:
                     print(f"      [dropped-root] {dr}")
 
+        # 余剰トップルート（指定ルート以外）と指定ルート外取り込み（OUTSIDE-EXTRACTED）の内訳集計
+        extra_roots = [tr for tr in top_roots if tr is not target_root]
+        extra_total_ids = sum(len(_collect_map(tr)) for tr in extra_roots)
+        single_leaf_extras = [tr for tr in extra_roots if len(_collect_map(tr)) == 1]
+        print(
+            f"\n  [余剰トップルート分析] {len(extra_roots)} ルート "
+            f"(合計 {extra_total_ids} IDs, うち単体1ページ={len(single_leaf_extras)} 件)"
+        )
+        prefix_stats: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
+        sized_extras = []
+        for tr in extra_roots:
+            tr_cnt = len(_collect_map(tr))
+            sp = (getattr(tr, "_source_html_path", "") or "").replace("\\", "/")
+            segs = [s for s in sp.split("/") if s]
+            pref = "/".join(segs[:2]) if len(segs) >= 2 else (segs[0] if segs else "<no_src>")
+            prefix_stats[pref][0] += 1
+            prefix_stats[pref][1] += tr_cnt
+            sized_extras.append((tr_cnt, tr, sp))
+        print("    親フォルダ傾向 Top 8:")
+        for pref, (rcnt, icnt) in sorted(prefix_stats.items(), key=lambda x: (-x[1][1], -x[1][0]))[:8]:
+            print(f"      {rcnt:4d} ルート / {icnt:6d} IDs | prefix={pref}")
+        print("    余剰トップルート サイズ降順 Top 10:")
+        for tr_cnt, tr, sp in sorted(sized_extras, key=lambda x: (-x[0], x[1].title))[:10]:
+            print(
+                f"      [{tr_cnt:4d} IDs][{tr.node_type}] {tr.title} "
+                f"(id={normalize_id(tr.id)}, deeper_csv={getattr(tr, '_zip_deeper_csv_root', False)}, src={sp})"
+            )
+
+        under_root_set = set(under_root)
+        outside_entries = [(zn, p) for zn, p in all_entries if (zn, p) not in under_root_set]
+        seen_out_ids: Set[str] = set()
+        out_in_target: List[Tuple[str, str, str]] = []
+        out_in_extra: List[Tuple[str, str, str, Any]] = []
+        for zn, p in outside_entries:
+            uids = UUID_PATTERN.findall(posixpath.basename(p))
+            nid = normalize_id(uids[-1]) if uids else None
+            if not nid or nid in seen_out_ids:
+                continue
+            seen_out_ids.add(nid)
+            if nid in target_map:
+                out_in_target.append((zn, p, nid))
+            elif nid in all_map:
+                out_in_extra.append((zn, p, nid, id_to_top_root.get(nid)))
+
+        print(
+            f"\n  [指定ルート外だが統合に取り込まれたノード (OUTSIDE-EXTRACTED)] "
+            f"合計 {len(out_in_target) + len(out_in_extra)} 件 "
+            f"(指定ルート内へ統合: {len(out_in_target)} 件 / 余剰トップルート側: {len(out_in_extra)} 件)"
+        )
+        if out_in_target:
+            print("    指定ルート内へ統合されたルート外ノード サンプル (最大10件):")
+            for zn, p, nid in out_in_target[:10]:
+                trail = _find_node_trail(target_root, nid) if target_root is not None else None
+                node_obj = target_map.get(nid)
+                print(f"      - {zn} :: {p} (id={nid}, type={getattr(node_obj, 'node_type', None)})")
+                print(f"        着地パス: {trail}")
+        if out_in_extra:
+            by_ex_top: Dict[str, int] = defaultdict(int)
+            for _, _, _, tr_d in out_in_extra:
+                lbl = f"{tr_d.title} (id={normalize_id(tr_d.id)})" if tr_d is not None else "<unknown>"
+                by_ex_top[lbl] += 1
+            print("    余剰トップルート側 着地先 Top 8:")
+            for lbl, cnt in sorted(by_ex_top.items(), key=lambda x: -x[1])[:8]:
+                print(f"      {cnt:5d} 件 -> {lbl}")
+
     return 0
 
 
