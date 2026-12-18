@@ -1907,6 +1907,55 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertIn(("agg-1", "new-db-2"), moves)
         self.assertIn(("other-child-2", "new-db-2"), moves)
 
+    def test_project_cli_triage_and_run_forward_enrich_override_args(self):
+        import zipfile
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_enrich", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+            zip_file = os.path.join(tmp, "exp.zip")
+            with zipfile.ZipFile(zip_file, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            add_group(proj_dir, "g1", source_type="zip", pre_source_path=zip_file)
+
+            ran_cmds = []
+
+            def _fake_subproc(cmd, *args, **kwargs):
+                ran_cmds.append(list(cmd))
+                return type("Proc", (), {"returncode": 0})()
+
+            with patch.object(proj_cli.subprocess, "run", side_effect=_fake_subproc):
+                rc1 = proj_cli.main([
+                    "--base-dir", tmp,
+                    "triage", "p_enrich", "g1",
+                    "--enrich-skip-row-query",
+                    "--enrich-workers", "6",
+                    "--enrich-rate-limit", "4.5",
+                    "--no-step1-cache",
+                ])
+                self.assertEqual(rc1, 0)
+                triage_cmd = ran_cmds[-1]
+                self.assertIn("--db-triage", triage_cmd)
+                self.assertIn("--enrich-skip-row-query", triage_cmd)
+                self.assertIn("--enrich-workers", triage_cmd)
+                self.assertEqual(triage_cmd[triage_cmd.index("--enrich-workers") + 1], "6")
+                self.assertIn("--enrich-rate-limit", triage_cmd)
+                self.assertEqual(triage_cmd[triage_cmd.index("--enrich-rate-limit") + 1], "4.5")
+                self.assertIn("--no-step1-cache", triage_cmd)
+
+                rc2 = proj_cli.main([
+                    "--base-dir", tmp,
+                    "run", "p_enrich", "g1", "--env", "test",
+                    "--enrich-skip-row-query",
+                    "--enrich-workers", "8",
+                ])
+                self.assertEqual(rc2, 0)
+                run_cmd = ran_cmds[-1]
+                self.assertIn("--dry-run", run_cmd)
+                self.assertIn("--enrich-skip-row-query", run_cmd)
+                self.assertIn("--enrich-workers", run_cmd)
+                self.assertEqual(run_cmd[run_cmd.index("--enrich-workers") + 1], "8")
+
 
 if __name__ == "__main__":
     unittest.main()

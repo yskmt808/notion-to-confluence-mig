@@ -297,6 +297,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _collect_migrate_extra_args(args: argparse.Namespace) -> List[str]:
+    """project.py の CLI フラグ・unknown パススルー引数を migrate.py 向け extra_args へまとめる。"""
+    extra_args: List[str] = list(getattr(args, "extra_args", None) or [])
+    if extra_args and extra_args[0] == "--":
+        extra_args = extra_args[1:]
+    if getattr(args, "enrich_skip_row_query", False) and "--enrich-skip-row-query" not in extra_args:
+        extra_args.append("--enrich-skip-row-query")
+    if getattr(args, "enrich_workers", None) is not None and "--enrich-workers" not in extra_args:
+        extra_args.extend(["--enrich-workers", str(args.enrich_workers)])
+    if getattr(args, "enrich_rate_limit", None) is not None and "--enrich-rate-limit" not in extra_args:
+        extra_args.extend(["--enrich-rate-limit", str(args.enrich_rate_limit)])
+    return extra_args
+
+
 def cmd_triage(args: argparse.Namespace) -> int:
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
     cli_args = build_migrate_cli_args(
@@ -305,6 +319,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
         env=args.env,
         phase=args.phase,
         triage_only=True,
+        extra_args=_collect_migrate_extra_args(args),
     )
     cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.py"), *cli_args]
     print(f"🔎 DBトリアージを実行します: {' '.join(cmd)}")
@@ -1339,9 +1354,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     phase = args.phase or ("pre" if args.env == "test" else "pre")
     if phase == "final" and getattr(args, "via_api", False):
         return _run_final_via_api(args, proj_dir, cfg, group, paths)
-    extra_args: List[str] = list(args.extra_args or [])
-    if extra_args and extra_args[0] == "--":
-        extra_args = extra_args[1:]
+    extra_args = _collect_migrate_extra_args(args)
 
     # 実行前レジストリの既存IDを記録（ロールバック用マニフェスト差分計算のため）
     pre_registry_ids: Set[str] = set()
@@ -1687,12 +1700,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("project_id", help="プロジェクトID")
     p_st.set_defaults(func=cmd_status)
 
+    def _add_enrich_override_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--enrich-skip-row-query",
+            action="store_true",
+            help="API補完時、DBごとのレコード全件再取得 (/databases/{id}/query) をスキップして高速化する",
+        )
+        subparser.add_argument(
+            "--enrich-workers",
+            type=int,
+            default=None,
+            help="API補完の並列ワーカー数 (migrate.py --enrich-workers へ転送)",
+        )
+        subparser.add_argument(
+            "--enrich-rate-limit",
+            type=float,
+            default=None,
+            help="API補完の1秒あたり最大リクエスト数 (migrate.py --enrich-rate-limit へ転送)",
+        )
+
     # triage
     p_tr = sub.add_parser("triage", help="グループのDBトリアージCSVを出力")
     p_tr.add_argument("project_id", help="プロジェクトID")
     p_tr.add_argument("group_id", help="グループID")
     p_tr.add_argument("--env", choices=["test", "prod"], default="test")
     p_tr.add_argument("--phase", choices=["pre", "final"], default="pre")
+    _add_enrich_override_args(p_tr)
     p_tr.set_defaults(func=cmd_triage)
 
     # run
@@ -1754,6 +1787,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="既存の自動分割進捗ファイルを破棄して最初から分割計画を作り直す",
     )
+    _add_enrich_override_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
     # rollback
@@ -1772,7 +1806,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args, unknown = parser.parse_known_args(argv)
     if unknown:
-        if getattr(args, "command", None) == "run":
+        if getattr(args, "command", None) in ("run", "triage"):
             args.extra_args = unknown
         else:
             parser.error(f"unrecognized arguments: {' '.join(unknown)}")
