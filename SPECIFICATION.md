@@ -382,10 +382,16 @@ python migrate.py --zip export.zip --show-all-pages
 | `--dry-run` | なし | `False` | Confluence APIを実行せず、抽出ツリー構造のみを検証・表示。 |
 | `--db-triage` | `[path]` | `None` | `--dry-run` 時に全DBのサイジング・ビュー埋め込み数・移行方式トリアージ一覧を表示し、CSV出力（デフォルト: `reports/db_triage.csv`）。 |
 | `--import-db-triage` | `<path>` | `None` | 編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (`aggregated` / `individual` / `static_table` / `skip`) を上書き適用。 |
+| `--export-title-counts` | `<path>` | `None` | `--dry-run` 時にページ・DBのベースタイトル別出現回数JSONを出力（`project.py triage` で自動利用）。 |
+| `--title-rules-file` | `<path>` | `None` | プロジェクト横断で確定した重複タイトルIDサフィックス付与ルールJSON（`title_rules.json`）を読み込み適用。 |
+| `--duplicate-title-threshold` | `<int>` | `5` | 同一タイトルがこの件数以上ある場合にPass 1開始前から `タイトル (8桁NotionID)` を付与する閾値（`0` で無効）。 |
 | `--show-external-warnings` | なし | `False` | `--dry-run` 時に外部参照（ZIP未収録ページリンク）警告のページ別詳細を表示（デフォルトは件数のみ）。 |
 | `--no-verify` | なし | `False` | 移行後のテキストベース自動整合性検証（Step 3）をスキップ。 |
 | `--verify-only` | なし | `False` | 移行処理（Step 2）を実行せず、チェックポイントに基づいてStep 3の整合性検証のみを実行。 |
 | `--enrich-via-api` | なし | `False` | Notion APIを併用してDBプロパティスキーマ・ビュー設定を高精度補完（`--subtree-id` / `--exclude-child-subtrees` 指定時は対象範囲のみ補完）。 |
+| `--enrich-skip-row-query` | なし | `False` | `--enrich-via-api` 併用時に `POST /v1/databases/{id}/query` をスキップし、`/v1/users`・スキーマ・Views 取得と HTML/CSV ユーザー名結合のみで高速補完（Step 1 enriched キャッシュも独立管理）。 |
+| `--enrich-workers` | `<int>` | `4` | `--enrich-via-api` の並列ワーカー数（未指定時は環境変数 `NOTION_MIG_ENRICH_WORKERS` または `4`）。 |
+| `--enrich-rate-limit` | `<float>` | `3.0` | `--enrich-via-api` の1秒あたり最大APIリクエスト数（未指定時は環境変数 `NOTION_MIG_ENRICH_RATE_LIMIT` または `3.0`）。 |
 | `--subtree-id` | `<id_or_title ...>` | `None` | ZIPモードで特定ノード（Notion IDまたは一意なタイトル）をルートとしてサブツリーを抽出・移行（スペース区切り・カンマ区切り・複数回指定に対応）。 |
 | `--exclude-child-subtrees`, `--root-and-leaves` | なし | `False` | ルート本体と直下の末端ページのみを移行し、配下の子サブツリーおよびDBを除外（段階的移行の初回用）。 |
 | `--only-unmigrated`, `--skip-migrated` | なし | `False` | `--registry` 等に記録済みの移行済みノードをスキップし、未移行の残りノード／サブツリーのみを一括移行。 |

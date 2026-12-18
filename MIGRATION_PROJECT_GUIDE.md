@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    P0["Phase 0<br/>プロジェクト作成<br/>グループ登録"] --> P1["Phase 1<br/>DBトリアージ<br/>方針決定"]
+    P0["Phase 0<br/>プロジェクト作成<br/>グループ登録"] --> P1["Phase 1<br/>DBトリアージ<br/>重複タイトル確定"]
     P1 --> P2["Phase 2<br/>テスト移行<br/>パラメータシート充実"]
     P2 --> P3["Phase 3<br/>本番 事前転送<br/>(Notion通常利用可)"]
     P3 --> P4["Phase 4<br/>本番 最終切替<br/>(Notion書込禁止→差分→マーク)"]
@@ -18,7 +18,7 @@ flowchart LR
 | フェーズ | 主なコマンド | Notion 側の状態 | 目的 |
 | :--- | :--- | :--- | :--- |
 | **Phase 0: 準備** | `project.py init` / `add-group` | 通常利用 | プロジェクトフォルダ・`groups.csv`・ZIP配置先を作成 |
-| **Phase 1: トリアージ** | `project.py triage` | 通常利用 | DB規模・移行方式（`database` / `csv_only` 等）を決定 |
+| **Phase 1: トリアージ・タイトル確定** | `project.py triage` / `finalize-titles` | 通常利用 | DB規模・移行方式を決定し、重複タイトル(無題等)のID付与対象をプロジェクト横断で確定 |
 | **Phase 2: テスト移行** | `project.py run ... --env test --apply` | 通常利用 | エラー確認・所要時間計測・HTTP 413 DB特定・パラメータシート確定 |
 | **Phase 3: 本番事前転送** | `project.py run ... --env prod --phase pre --apply` | 通常利用 | 事前に大部分を本番スペースへ転送し、スナップショットを記録 |
 | **Phase 4: 本番最終切替** | `project.py run ... --env prod --phase final --apply` | **一般利用者 書き込み禁止** | 差分のみ転送＋Notion先頭へ移行済みコールアウト付与→Confluence切替 |
@@ -38,13 +38,16 @@ projects/<project_id>/
 │   ├── pre/<group_id>/           # テスト移行・本番事前転送用のエクスポートZIP配置先
 │   └── final/<group_id>/         # 本番最終転送用のエクスポートZIP配置先
 ├── triage/
-│   └── <group_id>_db_triage.csv  # グループ別DBトリアージ（移行方式・セル上限）
+│   ├── <group_id>_db_triage.csv    # グループ別DBトリアージ（移行方式・セル上限）
+│   └── <group_id>_title_counts.json # グループ別ページ/DBタイトル出現集計
 ├── test/
-│   ├── registry.json             # テスト環境共通レジストリ（全グループ共有）
-│   ├── checkpoints/              # グループ別中断再開チェックポイント
-│   └── runs/                     # 実行マニフェスト・課題レポート履歴
+│   ├── registry.json               # テスト環境共通レジストリ（全グループ共有）
+│   ├── title_rules.json            # プロジェクト横断の重複タイトルIDサフィックス確定ルール
+│   ├── checkpoints/                # グループ別中断再開チェックポイント
+│   └── runs/                       # 実行マニフェスト・課題レポート履歴
 └── prod/
-    ├── registry.json             # 本番環境共通レジストリ（全グループ共有・クロスリンク解決）
+    ├── registry.json               # 本番環境共通レジストリ（全グループ共有・クロスリンク解決）
+    ├── title_rules.json            # 本番スペース向け重複タイトルIDサフィックス確定ルール
     ├── checkpoints/
     ├── snapshots/                # 事前転送スナップショット（最終差分比較の基準）
     ├── notion_marked.json        # Notionコールアウト付与台帳（block_id記録・ロールバック用）
@@ -104,14 +107,34 @@ python project.py add-group fy2026_mig grp_dev \
 
 ### 4.1 DBトリアージ CSV の出力と編集
 ```bash
-python project.py triage fy2026_mig grp_sales
+# 規模が大きい場合は --enrich-skip-row-query 併用でAPI補完を高速化可能
+python project.py triage fy2026_mig grp_sales [--enrich-skip-row-query]
 ```
-`projects/fy2026_mig/triage/grp_sales_db_triage.csv` が生成されます。
-表計算ソフト等で開き、必要に応じて以下を調整します：
-- `override_mode`: 大規模DBを CSV 添付＋ダウンロードブロック運用にする場合は `csv_only` 等を指定
+以下が出力されます：
+- `projects/fy2026_mig/triage/grp_sales_db_triage.csv`: DB 移行方式トリアージ表
+- `projects/fy2026_mig/triage/grp_sales_title_counts.json`: 通常ページ・DB・個別レコードのタイトル出現数集計（自動生成）
+
+表計算ソフト等で `db_triage.csv` を開き、必要に応じて以下を調整します：
+- `override_mode`: 大規模DBを CSV 添付＋ダウンロードブロック運用にする場合は `csv_only`、`skip` 等を指定
 - `max_db_create_cells`: DB 個別にセル数上限を調整したい場合に数値を指定
 
-### 4.2 テスト移行の実行と結果の自動記録
+### 4.2 重複タイトル（無題ページ・無題DB等）の ID サフィックス確定（プロジェクト横断）
+全グループ分の `project.py triage` が出揃ったら（および `db_triage.csv` の `skip` / `consolidate` 編集後）、プロジェクト横断で重複タイトルを確定させます。
+
+```bash
+# テスト環境向け（移行先スペース単位で合算し、デフォルト 5 件以上重複したタイトルを対象に確定）
+python project.py finalize-titles fy2026_mig --env test --threshold 5
+
+# 本番事前転送前（本番スペース向けに確定）
+python project.py finalize-titles fy2026_mig --env prod --threshold 5
+```
+
+**動作仕様・メリット：**
+1. **スペース単位での横断合算**: 複数グループ（および `--auto-split` の全バッチ）を跨いで同一スペース内のページ・DB・`individual` DB 行のタイトル出現数を合算し、`skip`/`consolidate` 対象 DB は自動除外します（`_title_counts.json` 未生成グループでも既存 Step 1 キャッシュ `.pkl` があれば自動フォールバック集計）。
+2. **閾値ベースの ID サフィックス事前確定**: 合計件数が閾値（既定 `5` 件）以上のタイトル（例: `無題`、`Untitled`、`定例` 等）は `<env>/title_rules.json` に確定保存され、`project.py run` 実行時に自動最新化・適用されます。
+3. **連番検索と並列競合の解消**: Pass 1 開始前に該当ノードを一括で `タイトル (8桁NotionID)`（`[TEST] ` プレフィックスは先頭に維持、チェックポイント済みノードは変更しない）へ確定するため、Confluence への `(2)`〜 連番検索や並列ワーカー衝突・CQL 遅延による HTTP 400/409 リトライを防ぎます（想定外の衝突時も連番試行は最大 5 回で打ち切り、即 8 桁 ID サフィックスへ切替）。
+
+### 4.3 テスト移行の実行と結果の自動記録
 ```bash
 python project.py run fy2026_mig grp_sales --env test --apply-triage-suggestions --apply
 ```
@@ -307,6 +330,7 @@ python project.py rollback fy2026_mig grp_sales --env prod --phase final --apply
 #### 事前準備（前日まで）
 - [ ] `project.py status <project_id>` でテスト移行エラー 0 件・所要時間を確認済み
 - [ ] `triage/<group_id>_db_triage.csv` の設定が確定済み
+- [ ] 全グループの `triage` 完了後、`project.py finalize-titles <project_id> --env prod` で重複タイトル ID 付与ルール (`prod/title_rules.json`) を確定・確認済み
 - [ ] `project.py run <project_id> <group_id> --env prod --phase pre --apply`（事前転送）完了済み
 - [ ] `prod/snapshots/<group_id>_pre_snapshot.json` の生成を確認済み
 - [ ] 対象ユーザーへ書き込み禁止開始時刻・切替スケジュールを告知済み

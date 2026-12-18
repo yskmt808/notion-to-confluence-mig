@@ -1250,6 +1250,29 @@ class TestMultiZipExtractor(unittest.TestCase):
 
             self.assertEqual(expand_bundle_zips([att_only_bundle]), [att_only_bundle])
 
+    def test_non_utf8_and_utf16_bom_html_decodes_cleanly(self):
+        """UTF-16 LE BOM (0xff 0xfe) や不正バイト列 (0xff) を含む HTML が例外なく抽出できること。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zp = os.path.join(tmpdir, "encoding.zip")
+            root_html = (
+                "<html><head><title>Root Page</title></head>"
+                "<body><div class='page-body'><p>hello</p></div></body></html>"
+            )
+            utf16_html = (
+                "<html><head><title>UTF16 Page</title></head>"
+                "<body><div class='page-body'><p>日本語</p></div></body></html>"
+            ).encode("utf-16")
+            bad_bytes_html = b"\xff<html><head><title>Raw 0xFF</title></head><body><div class='page-body'><p>ok</p></div></body></html>"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("Root Page 11111111111111111111111111111111.html", root_html)
+                zf.writestr("Root Page/UTF16 Page 22222222222222222222222222222222.html", utf16_html)
+                zf.writestr("Root Page/Raw FF 33333333333333333333333333333333.html", bad_bytes_html)
+
+            tree = MultiZipExtractor([zp]).extract_tree()
+            child_titles = {c.title for c in tree.children}
+            self.assertIn("UTF16 Page", child_titles)
+            self.assertIn("Raw 0xFF", child_titles)
+
 
 if __name__ == "__main__":
     unittest.main()

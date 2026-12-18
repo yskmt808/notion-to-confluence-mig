@@ -68,6 +68,13 @@ from src.step1_cache import (
     save_step1_cache,
 )
 from src.user_mapper import UserMappingManager
+from src.title_rules import (
+    DEFAULT_DUPLICATE_TITLE_THRESHOLD,
+    collect_tree_title_counts,
+    extract_flagged_titles_for_space,
+    load_title_rules,
+    save_title_counts,
+)
 from src.logger_util import setup_notice_log_level, setup_uncaught_exception_handler
 from src.timezone_util import get_local_timezone
 
@@ -1342,6 +1349,8 @@ _RESUMABLE_CLI_OPTIONS = (
     "subtree_id",
     "exclude_child_subtrees",
     "only_unmigrated",
+    "duplicate_title_threshold",
+    "title_rules_file",
     "step1_cache",
     "no_step1_cache",
     "refresh_step1_cache",
@@ -1919,6 +1928,24 @@ def _main_cli():
         type=str,
         default=None,
         help="編集済みDBトリアージCSVを読み込み、DB単位の移行方式 (aggregated / individual / static_table / skip) を上書き適用する",
+    )
+    parser.add_argument(
+        "--export-title-counts",
+        type=str,
+        default=None,
+        help="--dry-run 時にページ・DBのタイトル出現回数JSONを出力する（project横断の重複ID付与ルール確定用）",
+    )
+    parser.add_argument(
+        "--title-rules-file",
+        type=str,
+        default=None,
+        help="project横断で確定した重複タイトルIDサフィックス適用ルールJSONのパス",
+    )
+    parser.add_argument(
+        "--duplicate-title-threshold",
+        type=int,
+        default=DEFAULT_DUPLICATE_TITLE_THRESHOLD,
+        help=f"同一タイトルがこの件数以上ある場合に最初から8桁Notion IDサフィックスを付与する閾値 (デフォルト: {DEFAULT_DUPLICATE_TITLE_THRESHOLD}, 0=無効)",
     )
     parser.add_argument(
         "--subtree-id",
@@ -2886,6 +2913,18 @@ def _main_cli():
             csv_out = export_db_triage_csv(triage_rows, args.db_triage)
             print(f"💾 DBトリアージCSVを出力しました: {csv_out}")
             print(f"   編集後に適用する場合: python migrate.py ... --import-db-triage {csv_out}")
+        if getattr(args, "export_title_counts", None):
+            tc_payload = collect_tree_title_counts(
+                tree,
+                title_prefix=title_prefix or "",
+                individual_db_child_threshold=args.individual_db_child_threshold,
+                db_mode_overrides=db_mode_overrides,
+                db_consolidations=db_consolidations,
+                aggregate_row_subpages=bool(getattr(args, "aggregate_row_subpages", False)),
+                row_subpage_max_blocks=int(getattr(args, "row_subpage_max_blocks", 50) or 50),
+            )
+            if save_title_counts(args.export_title_counts, tc_payload):
+                print(f"📊 タイトル出現集計JSONを出力しました: {args.export_title_counts} ({tc_payload.get('total_counted_nodes', 0)} 件)")
         print("💡 DRY RUN モードのため、Confluence への移行はスキップされました。")
         if args.generate_debug_report:
             json_p = os.path.join(args.debug_report_dir, "debug_report.json")
@@ -3088,6 +3127,17 @@ def _main_cli():
     elif not meta_tpl or meta_tpl.lower() in ("none", "false", "off", "0", ""):
         meta_tpl = ""
 
+    flagged_duplicate_titles = set()
+    rules_file_path = getattr(args, "title_rules_file", None)
+    if rules_file_path:
+        loaded_rules = load_title_rules(rules_file_path)
+        flagged_duplicate_titles = extract_flagged_titles_for_space(loaded_rules, space_key=conf_space)
+        if flagged_duplicate_titles:
+            print(f"🏷️ 重複タイトルID付与ルールを読み込みました: {len(flagged_duplicate_titles)} 種類 ({rules_file_path})")
+    dup_threshold_val = int(getattr(args, "duplicate_title_threshold", DEFAULT_DUPLICATE_TITLE_THRESHOLD))
+    if dup_threshold_val < 0:
+        dup_threshold_val = 0
+
     importer = ConfluenceImporter(
         url=conf_url,
         username=conf_user,
@@ -3125,6 +3175,8 @@ def _main_cli():
         **({"fallback_db_view_table": True} if getattr(args, "fallback_db_view_table", False) else {}),
         **({"only_unmigrated": True} if getattr(args, "only_unmigrated", False) else {}),
         **({"skip_notion_ids": skip_notion_ids_explicit} if skip_notion_ids_explicit else {}),
+        **({"duplicate_title_threshold": dup_threshold_val} if dup_threshold_val != DEFAULT_DUPLICATE_TITLE_THRESHOLD else {}),
+        **({"flagged_duplicate_titles": flagged_duplicate_titles} if flagged_duplicate_titles else {}),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
     )
 

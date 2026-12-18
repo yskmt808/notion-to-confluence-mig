@@ -1,0 +1,267 @@
+"""
+プロジェクト横断の重複タイトル事前カウント・閾値ベース ID サフィックス付与
+および ConfluenceImporter の競合解決上限テスト。
+"""
+
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from unittest.mock import MagicMock, patch
+
+from src.checkpoint import MigrationCheckpoint
+from src.extractor import PageNode
+from src.importer import ConfluenceImporter
+from src.project_manager import add_group, build_migrate_cli_args, init_project
+from src.step1_cache import default_step1_cache_path, save_step1_cache
+from src.title_rules import (
+    collect_tree_title_counts,
+    format_id_suffixed_title,
+    load_title_counts,
+    load_title_rules,
+)
+
+
+class TestTitleRulesAndDuplicateResolution(unittest.TestCase):
+    def test_format_id_suffixed_title_preserves_env_prefix_and_caps_255(self):
+        res = format_id_suffixed_title("[TEST] 無題", "a1b2c3d4-1111-2222-3333-444455556666", existing_prefix="[TEST] ")
+        self.assertEqual(res, "[TEST] 無題 (a1b2c3d4)")
+
+        # 二重付与されないこと
+        res2 = format_id_suffixed_title(res, "a1b2c3d4-1111-2222-3333-444455556666", existing_prefix="[TEST] ")
+        self.assertEqual(res2, res)
+
+        # 255文字制限内に収まること
+        long_res = format_id_suffixed_title("[TEST] " + ("X" * 300), "deadbeef000011112222333344445555", existing_prefix="[TEST] ")
+        self.assertTrue(long_res.startswith("[TEST] "))
+        self.assertTrue(long_res.endswith(" (deadbeef)"))
+        self.assertLessEqual(len(long_res), 255)
+
+    def test_collect_tree_title_counts_respects_db_modes_and_empty_rows(self):
+        agg_db = PageNode(
+            id="db-agg",
+            title="[TEST] 集約DB",
+            node_type="database",
+            children=[
+                PageNode(
+                    id="row-agg-1",
+                    title="[TEST] 無題",
+                    node_type="database_row",
+                    children=[PageNode(id="sub-under-row", title="[TEST] 無題", node_type="page")],
+                ),
+                PageNode(id="row-agg-2", title="[TEST] 無題", node_type="database_row"),
+            ],
+        )
+        ind_db = PageNode(
+            id="db-ind",
+            title="[TEST] 個別DB",
+            node_type="database",
+            children=[
+                PageNode(id="row-ind-empty", title="[TEST] 無題", node_type="database_row"),  # skipped empty row
+                PageNode(
+                    id="row-ind-valid",
+                    title="[TEST] 無題",
+                    node_type="database_row",
+                    properties={"メモ": "値あり"},
+                ),
+            ],
+        )
+        skip_db = PageNode(id="db-skip", title="[TEST] スキップDB", node_type="database")
+        root = PageNode(
+            id="root-1",
+            title="[TEST] ルート",
+            node_type="page",
+            children=[
+                agg_db,
+                ind_db,
+                skip_db,
+                PageNode(id="p-1", title="[TEST] 無題", node_type="page"),
+            ],
+        )
+
+        stats = collect_tree_title_counts(
+            root,
+            title_prefix="[TEST] ",
+            db_mode_overrides={"db-ind": "individual", "db-skip": "skip"},
+        )
+        counts = stats["counts"]
+        # sub-under-row + row-ind-valid + p-1 = 3 件 (agg_db行本体や空行は除外)
+        self.assertEqual(counts.get("無題"), 3)
+        self.assertEqual(counts.get("集約DB"), 1)
+        self.assertEqual(counts.get("個別DB"), 1)
+        self.assertNotIn("スキップDB", counts)
+
+    def test_pre_resolve_duplicate_titles_threshold_and_checkpoint_guard(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_path = os.path.join(tmpdir, "cp.json")
+            cp = MigrationCheckpoint(cp_path)
+            cp.record_pass1("p-ckpt", "conf-999", "[TEST] 無題", "https://example.invalid/pages/conf-999", node_type="page")
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net",
+                username="user@example.com",
+                token="tok",
+                space_key="TESTSP",
+                title_prefix="[TEST] ",
+                checkpoint=cp,
+                duplicate_title_threshold=4,
+            )
+            importer.client.get_page_by_title = MagicMock(return_value=None)
+            importer.client.get_database_by_title = MagicMock(return_value=None)
+
+            n1 = PageNode(id="11111111-0000-0000-0000-000000000001", title="[TEST] 無題", node_type="page")
+            n2 = PageNode(id="22222222-0000-0000-0000-000000000002", title="[TEST] 無題", node_type="page")
+            n3 = PageNode(
+                id="33333333-0000-0000-0000-000000000003",
+                title="[TEST] 無題",
+                node_type="database",
+                properties={"_db_description": "desc"},
+            )
+            n4 = PageNode(id="44444444-0000-0000-0000-000000000004", title="[TEST] 無題", node_type="page")
+            n_ckpt = PageNode(id="p-ckpt", title="[TEST] 無題", node_type="page")
+            n_uniq = PageNode(id="55555555-0000-0000-0000-000000000005", title="[TEST] 議事録", node_type="page")
+            root = PageNode(
+                id="00000000-0000-0000-0000-000000000000",
+                title="[TEST] Top",
+                node_type="page",
+                children=[n1, n2, n3, n4, n_ckpt, n_uniq],
+            )
+
+            created_pages = []
+            created_dbs = []
+            importer.client.create_page = MagicMock(
+                side_effect=lambda space_key, title, body, parent_id=None: (
+                    created_pages.append(title),
+                    {"id": f"p_{len(created_pages)}", "_links": {"webui": f"/pages/p_{len(created_pages)}"}},
+                )[1]
+            )
+            importer.client.create_database = MagicMock(
+                side_effect=lambda space_id, title, parent_id, csv_body: (
+                    created_dbs.append(title),
+                    {"id": f"db_{len(created_dbs)}", "_links": {"webui": f"/database/db_{len(created_dbs)}"}},
+                )[1]
+            )
+            importer.client.get_space_id = MagicMock(return_value="sp-1")
+            importer.client.get_database_views = MagicMock(return_value=[])
+            importer.client.get_database_fields = MagicMock(return_value=[])
+            importer.client.update_page = MagicMock(
+                side_effect=lambda **kwargs: {"id": kwargs["page_id"], "_links": {"webui": f"/pages/{kwargs['page_id']}"}}
+            )
+            importer.client.get_page_by_id = MagicMock(
+                side_effect=lambda pid, expand=None: {"id": pid, "version": {"number": 1}}
+            )
+
+            importer.import_tree(root, parent_id="parent-1", overwrite=False)
+
+            self.assertEqual(n1.title, "[TEST] 無題 (11111111)")
+            self.assertEqual(n2.title, "[TEST] 無題 (22222222)")
+            # DB with header meta gets wrapper "[TEST] 無題 (33333333)" and DB "[TEST] 無題 (33333333) (DB)"
+            self.assertIn("[TEST] 無題 (33333333)", created_pages)
+            self.assertIn("[TEST] 無題 (33333333) (DB)", created_dbs)
+            # Checkpointed node MUST keep its original title
+            self.assertEqual(n_ckpt.title, "[TEST] 無題")
+            # Below threshold stays clean
+            self.assertEqual(n_uniq.title, "[TEST] 議事録")
+            self.assertEqual(importer._raw_titles_by_id["11111111-0000-0000-0000-000000000001"], "[TEST] 無題")
+            self.assertEqual(importer.converter.id_to_title_map["11111111-0000-0000-0000-000000000001"], "[TEST] 無題 (11111111)")
+
+    def test_sequential_conflict_limit_switches_to_8hex_after_5_attempts(self):
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net",
+            username="user@example.com",
+            token="tok",
+            space_key="TESTSP",
+            sequential_conflict_limit=5,
+        )
+        seen_queries = []
+
+        def fake_get_page(space_key, title):
+            seen_queries.append(title)
+            if title in ("議事録", "議事録 (2)", "議事録 (3)", "議事録 (4)", "議事録 (5)"):
+                return {"id": "existing-other"}
+            return None
+
+        importer.client.get_page_by_title = MagicMock(side_effect=fake_get_page)
+        importer.client.get_database_by_title = MagicMock(return_value=None)
+
+        assigned, existing = importer._resolve_unique_page_title(
+            base_title="議事録",
+            notion_node_id="abcd1234-0000-0000-0000-000000000000",
+            allow_existing_overwrite=False,
+        )
+        self.assertIsNone(existing)
+        self.assertEqual(assigned, "議事録 (abcd1234)")
+        self.assertNotIn("議事録 (6)", seen_queries)
+
+    def test_project_finalize_titles_aggregates_across_groups_and_uses_step1_fallback(self):
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_tr_rules", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+
+            z1 = os.path.join(tmp, "g1.zip")
+            z2 = os.path.join(tmp, "g2.zip")
+            for zp in (z1, z2):
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr("index.html", "<html></html>")
+
+            add_group(proj_dir, "g1", source_type="zip", pre_source_path=z1)
+            add_group(proj_dir, "g2", source_type="zip", pre_source_path=z2)
+
+            # g1: 3件の「無題」 (単独では閾値5未満), g2: 3件の「無題」 + 5件の「スキップ対象DB」(triageでskip) -> 合計 6 >= 5
+            t1 = PageNode(
+                id="g1-root",
+                title="G1 Root",
+                node_type="page",
+                children=[
+                    PageNode(id="g1-u1", title="無題", node_type="page"),
+                    PageNode(id="g1-u2", title="無題", node_type="page"),
+                    PageNode(id="g1-u3", title="無題", node_type="page"),
+                ],
+            )
+            t2 = PageNode(
+                id="g2-root",
+                title="G2 Root",
+                node_type="page",
+                children=[
+                    PageNode(id="g2-u1", title="無題", node_type="page"),
+                    PageNode(id="g2-u2", title="無題", node_type="page"),
+                    PageNode(id="g2-u3", title="無題", node_type="page"),
+                    PageNode(id="db-skip-1", title="除外DB", node_type="database"),
+                    PageNode(id="db-skip-2", title="除外DB", node_type="database"),
+                ],
+            )
+            # g1 は Step1 キャッシュフォールバック経由で集計、g2 は triage で自動出力された _title_counts.json を模擬
+            save_step1_cache(default_step1_cache_path([z1], enriched=False), [z1], t1)
+            g2_counts = collect_tree_title_counts(t2)
+            with open(os.path.join(proj_dir, "triage", "g2_title_counts.json"), "w", encoding="utf-8") as f:
+                json.dump(g2_counts, f, ensure_ascii=False)
+
+            # g2 の db_triage.csv で db-skip-1, db-skip-2 を skip にした場合、除外後の集計では閾値未満になることも確認
+            triage_csv = os.path.join(proj_dir, "triage", "g2_db_triage.csv")
+            with open(triage_csv, "w", encoding="utf-8-sig", newline="") as f:
+                f.write("database_id,database_title,mode\ndb-skip-1,除外DB,skip\ndb-skip-2,除外DB,skip\n")
+
+            rc = proj_cli.main(["--base-dir", tmp, "finalize-titles", "p_tr_rules", "--env", "test", "--threshold", "5"])
+            self.assertEqual(rc, 0)
+
+            rules_path = os.path.join(proj_dir, "test", "title_rules.json")
+            self.assertTrue(os.path.exists(rules_path))
+            rules = load_title_rules(rules_path)
+            sp_info = rules["spaces"]["TESTSP"]
+            self.assertEqual(sp_info["duplicate_titles"].get("無題"), 6)
+            self.assertNotIn("除外DB", sp_info["duplicate_titles"])
+            # Step1キャッシュフォールバックで g1_title_counts.json も生成されている
+            self.assertIsNotNone(load_title_counts(os.path.join(proj_dir, "triage", "g1_title_counts.json")))
+
+            cli_args = build_migrate_cli_args(proj_dir, "g1", env="test", phase="pre")
+            self.assertIn("--title-rules-file", cli_args)
+            self.assertEqual(cli_args[cli_args.index("--title-rules-file") + 1], rules_path)
+
+            triage_args = build_migrate_cli_args(proj_dir, "g1", env="test", phase="pre", triage_only=True)
+            self.assertIn("--export-title-counts", triage_args)
+
+
+if __name__ == "__main__":
+    unittest.main()

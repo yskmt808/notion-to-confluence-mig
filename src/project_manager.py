@@ -14,9 +14,17 @@ import logging
 import os
 import re
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.extractor import normalize_notion_id
+from src.title_rules import (
+    DEFAULT_DUPLICATE_TITLE_THRESHOLD,
+    aggregate_title_counts_by_space,
+    collect_tree_title_counts,
+    load_title_counts,
+    save_title_counts,
+    save_title_rules,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +332,11 @@ def resolve_group_source(
     return "--zip-dir", abs_path
 
 
+def get_group_title_counts_path(project_dir: str, group_id: str) -> str:
+    """グループのページ・DBタイトル集計JSONファイルのパスを返す。"""
+    return os.path.join(project_dir, "triage", f"{group_id}_title_counts.json")
+
+
 def get_env_paths(project_dir: str, env: str, group_id: str) -> Dict[str, str]:
     """指定環境(test/prod)・グループのレジストリ・チェックポイント・スナップショット・台帳パスを返す。"""
     if env not in ("test", "prod"):
@@ -332,6 +345,7 @@ def get_env_paths(project_dir: str, env: str, group_id: str) -> Dict[str, str]:
     return {
         "env_dir": env_dir,
         "registry": os.path.join(env_dir, "registry.json"),
+        "title_rules": os.path.join(env_dir, "title_rules.json"),
         "checkpoint": os.path.join(env_dir, "checkpoints", f"{group_id}_checkpoint.json"),
         "snapshot": os.path.join(env_dir, "snapshots", f"{group_id}_pre_snapshot.json"),
         "notion_marked": os.path.join(env_dir, "notion_marked.json"),
@@ -408,11 +422,27 @@ def build_migrate_cli_args(
 
     triage_rel = (group.get("db_triage_csv") or f"triage/{group_id}_db_triage.csv").strip()
     triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(project_dir, triage_rel))
+    title_counts_abs = get_group_title_counts_path(project_dir, group_id)
     if triage_only:
-        args.extend(["--dry-run", "--db-triage", triage_abs])
+        args.extend([
+            "--dry-run",
+            "--db-triage", triage_abs,
+            "--export-title-counts", title_counts_abs,
+        ])
     else:
         if os.path.exists(triage_abs):
             args.extend(["--import-db-triage", triage_abs])
+        title_rules_abs = paths.get("title_rules")
+        if title_rules_abs and os.path.exists(title_rules_abs):
+            args.extend(["--title-rules-file", title_rules_abs])
+        dup_th = defaults.get("duplicate_title_threshold")
+        if dup_th is not None:
+            try:
+                dup_th_int = int(dup_th)
+                if dup_th_int != DEFAULT_DUPLICATE_TITLE_THRESHOLD:
+                    args.extend(["--duplicate-title-threshold", str(dup_th_int)])
+            except (TypeError, ValueError):
+                pass
         if dry_run:
             args.append("--dry-run")
 
@@ -636,3 +666,182 @@ def format_project_status_table(project_dir: str) -> str:
                 f"{r['last_test_errors'] or '-'} | {r['last_test_warnings'] or '-'} | {r['last_test_413_dbs'] or '-'} |"
             )
     return "\n".join(lines)
+
+
+def _compute_group_counts_from_step1_cache(
+    project_dir: str,
+    cfg: Dict[str, Any],
+    group: Dict[str, str],
+    env: str,
+    phase: str,
+) -> Optional[Dict[str, Any]]:
+    """_title_counts.json 未作成時に、既存 Step 1 キャッシュ (.pkl) があればフォールバック集計する。"""
+    try:
+        import glob as _glob
+        from src.db_triage import load_db_triage_consolidations, load_db_triage_overrides
+        from src.extractor import extract_subtrees_container, normalize_subtree_queries
+        from src.html_extractor import expand_bundle_zips
+        from src.step1_cache import default_step1_cache_path, load_step1_cache
+
+        flag, src_path = resolve_group_source(project_dir, group, phase=phase)
+        if flag == "--zip-dir":
+            if not os.path.isdir(src_path):
+                return None
+            raw_zips = sorted(_glob.glob(os.path.join(src_path, "*.zip")))
+        else:
+            if not os.path.isfile(src_path):
+                return None
+            raw_zips = [src_path]
+        if not raw_zips:
+            return None
+        zip_files = expand_bundle_zips(raw_zips)
+        cache_path = default_step1_cache_path(zip_files, enriched=False)
+        tree = load_step1_cache(cache_path, zip_files)
+        if tree is None:
+            return None
+
+        subtree_queries = normalize_subtree_queries(
+            [s.strip() for s in (group.get("subtree_ids") or "").split(",") if s.strip()]
+        )
+        if subtree_queries:
+            tree, _ = extract_subtrees_container(tree, subtree_queries)
+
+        defaults = cfg.get("defaults") or {}
+        triage_rel = (group.get("db_triage_csv") or f"triage/{group['group_id']}_db_triage.csv").strip()
+        triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(project_dir, triage_rel))
+        db_overrides = load_db_triage_overrides(triage_abs) if os.path.exists(triage_abs) else {}
+        db_consolidations = load_db_triage_consolidations(triage_abs) if os.path.exists(triage_abs) else {}
+        env_cfg = (cfg.get("environments") or {}).get(env) or {}
+        title_prefix = str(env_cfg.get("title_prefix") or "")
+
+        return collect_tree_title_counts(
+            tree,
+            title_prefix=title_prefix,
+            db_mode_overrides=db_overrides,
+            db_consolidations=db_consolidations,
+            aggregate_row_subpages=_parse_bool(defaults.get("aggregate_row_subpages"), True),
+            row_subpage_max_blocks=int(defaults.get("row_subpage_max_blocks") or 50),
+        )
+    except Exception:
+        return None
+
+
+def finalize_project_title_rules(
+    project_dir: str,
+    env: str = "test",
+    phase: str = "pre",
+    threshold: Optional[int] = None,
+    use_step1_cache_fallback: bool = True,
+) -> Dict[str, Any]:
+    """
+    プロジェクト全グループのタイトル集計結果と db_triage.csv 設定をスペース単位で合算し、
+    重複閾値以上のタイトルに対して短縮 Notion ID サフィックス付与ルールを確定保存する。
+    """
+    from src.db_triage import load_db_triage_consolidations, load_db_triage_overrides
+
+    cfg = load_project_config(project_dir)
+    rows = load_groups(project_dir)
+    env_cfg = (cfg.get("environments") or {}).get(env) or {}
+    defaults = cfg.get("defaults") or {}
+    if threshold is not None:
+        eff_threshold = max(2, int(threshold))
+    else:
+        raw_th = defaults.get("duplicate_title_threshold")
+        eff_threshold = max(2, int(raw_th)) if raw_th is not None else DEFAULT_DUPLICATE_TITLE_THRESHOLD
+
+    space_entries: List[Dict[str, Any]] = []
+    covered_groups: List[str] = []
+    missing_groups: List[str] = []
+
+    for g in rows:
+        gid = g["group_id"]
+        if env == "test":
+            space_key = (g.get("test_confluence_space_key") or env_cfg.get("confluence_space_key") or "").strip()
+        else:
+            space_key = (g.get("confluence_space_key") or env_cfg.get("confluence_space_key") or "").strip()
+
+        counts_path = get_group_title_counts_path(project_dir, gid)
+        tc_data = load_title_counts(counts_path)
+        if tc_data is None and use_step1_cache_fallback:
+            tc_data = _compute_group_counts_from_step1_cache(project_dir, cfg, g, env=env, phase=phase)
+            if tc_data is not None:
+                save_title_counts(counts_path, tc_data)
+
+        if tc_data is None:
+            missing_groups.append(gid)
+            continue
+
+        covered_groups.append(gid)
+        excluded_db_ids: Set[str] = set()
+        triage_rel = (g.get("db_triage_csv") or f"triage/{gid}_db_triage.csv").strip()
+        triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(project_dir, triage_rel))
+        if os.path.exists(triage_abs):
+            try:
+                overrides = load_db_triage_overrides(triage_abs)
+                for nid, mode in overrides.items():
+                    if mode in ("skip", "consolidate"):
+                        excluded_db_ids.add(normalize_notion_id(nid) or nid)
+                consolidations = load_db_triage_consolidations(triage_abs)
+                for src_nid in consolidations.keys():
+                    excluded_db_ids.add(normalize_notion_id(src_nid) or src_nid)
+            except Exception:
+                pass
+
+        space_entries.append({
+            "group_id": gid,
+            "space_key": space_key or "__DEFAULT__",
+            "counts": tc_data.get("counts") or {},
+            "db_titles_by_id": tc_data.get("db_titles_by_id") or {},
+            "excluded_db_ids": excluded_db_ids,
+        })
+
+    rules_payload = aggregate_title_counts_by_space(space_entries, threshold=eff_threshold)
+    rules_payload["covered_groups"] = covered_groups
+    rules_payload["missing_groups"] = missing_groups
+    rules_payload["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    rules_path = os.path.join(project_dir, env, "title_rules.json")
+    save_title_rules(rules_path, rules_payload)
+    return {
+        "rules_path": rules_path,
+        "rules": rules_payload,
+        "covered_groups": covered_groups,
+        "missing_groups": missing_groups,
+    }
+
+
+def ensure_project_title_rules_up_to_date(
+    project_dir: str,
+    env: str = "test",
+    phase: str = "pre",
+) -> Optional[Dict[str, Any]]:
+    """triage 集計ファイルが存在する場合、未作成または更新があれば <env>/title_rules.json を最新化する。"""
+    rows = load_groups(project_dir)
+    if not rows:
+        return None
+    rules_path = os.path.join(project_dir, env, "title_rules.json")
+    rules_mtime = os.path.getmtime(rules_path) if os.path.exists(rules_path) else -1.0
+
+    has_any_counts = False
+    needs_refresh = rules_mtime < 0
+    for g in rows:
+        gid = g["group_id"]
+        cpath = get_group_title_counts_path(project_dir, gid)
+        if os.path.exists(cpath):
+            has_any_counts = True
+            if os.path.getmtime(cpath) > rules_mtime:
+                needs_refresh = True
+        triage_rel = (g.get("db_triage_csv") or f"triage/{gid}_db_triage.csv").strip()
+        triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(project_dir, triage_rel))
+        if os.path.exists(triage_abs) and os.path.getmtime(triage_abs) > rules_mtime:
+            needs_refresh = True
+
+    if not has_any_counts:
+        return None
+    if not needs_refresh:
+        return {"rules_path": rules_path, "refreshed": False}
+    res = finalize_project_title_rules(
+        project_dir, env=env, phase=phase, use_step1_cache_fallback=False
+    )
+    res["refreshed"] = True
+    return res

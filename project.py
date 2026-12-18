@@ -51,6 +51,8 @@ from src.notion_marker import NotionMigrationMarker, estimate_notion_mark_target
 from src.project_manager import (
     add_group,
     build_migrate_cli_args,
+    ensure_project_title_rules_up_to_date,
+    finalize_project_title_rules,
     format_project_status_table,
     get_env_paths,
     get_group,
@@ -325,6 +327,40 @@ def cmd_triage(args: argparse.Namespace) -> int:
     print(f"🔎 DBトリアージを実行します: {' '.join(cmd)}")
     proc = subprocess.run(cmd)
     return int(proc.returncode)
+
+
+def cmd_finalize_titles(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    res = finalize_project_title_rules(
+        project_dir=proj_dir,
+        env=args.env,
+        phase=args.phase,
+        threshold=args.threshold,
+        use_step1_cache_fallback=True,
+    )
+    rules = res["rules"]
+    spaces = rules.get("spaces") or {}
+    covered = res.get("covered_groups") or []
+    missing = res.get("missing_groups") or []
+
+    print(f"🏷️ プロジェクト全体の重複タイトル確定ルールを保存しました: {res['rules_path']}")
+    print(f"   環境: {args.env} | 閾値: {rules.get('threshold')} 件以上 | 集計済みグループ: {len(covered)} 件")
+    if missing:
+        print(f"   ⚠️ 未集計グループ（triage 未実行・Step1キャッシュなし）: {', '.join(missing)}")
+    for sp_key, sp_info in spaces.items():
+        sp_label = "(既定スペース)" if sp_key == "__DEFAULT__" else sp_key
+        print(
+            f"\n   [Space: {sp_label}] グループ={','.join(sp_info.get('group_ids') or [])} | "
+            f"総ノード={sp_info.get('total_nodes', 0)} | ユニークタイトル={sp_info.get('unique_titles', 0)} | "
+            f"ID付与対象={sp_info.get('flagged_titles_count', 0)} 種 ({sp_info.get('flagged_nodes_count', 0)} ノード)"
+        )
+        dups = list((sp_info.get("duplicate_titles") or {}).items())[:20]
+        for t, cnt in dups:
+            print(f"      - {t}: {cnt} 件")
+        if len(sp_info.get("duplicate_titles") or {}) > 20:
+            rem = len(sp_info["duplicate_titles"]) - 20
+            print(f"      ... 他 {rem} 種")
+    return 0
 
 
 def _setup_project_run_logger(log_path: str) -> Tuple[logging.Logger, Callable[[], None]]:
@@ -1354,6 +1390,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     phase = args.phase or ("pre" if args.env == "test" else "pre")
     if phase == "final" and getattr(args, "via_api", False):
         return _run_final_via_api(args, proj_dir, cfg, group, paths)
+    ensure_project_title_rules_up_to_date(proj_dir, env=args.env, phase=phase)
     extra_args = _collect_migrate_extra_args(args)
 
     # 実行前レジストリの既存IDを記録（ロールバック用マニフェスト差分計算のため）
@@ -1727,6 +1764,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--phase", choices=["pre", "final"], default="pre")
     _add_enrich_override_args(p_tr)
     p_tr.set_defaults(func=cmd_triage)
+
+    # finalize-titles
+    p_ft = sub.add_parser(
+        "finalize-titles",
+        help="全グループのtriage集計からスペース横断の重複タイトル(無題含む)を検出しID付与ルールを確定する",
+    )
+    p_ft.add_argument("project_id", help="プロジェクトID")
+    p_ft.add_argument("--env", choices=["test", "prod"], default="test", help="対象環境 (test または prod)")
+    p_ft.add_argument("--phase", choices=["pre", "final"], default="pre", help="ソース参照フェーズ")
+    p_ft.add_argument(
+        "--threshold",
+        type=int,
+        default=None,
+        help="同一スペース内でIDサフィックス付与対象とする合計出現回数閾値 (デフォルト: 5)",
+    )
+    p_ft.set_defaults(func=cmd_finalize_titles)
 
     # run
     p_run = sub.add_parser("run", help="テスト移行・事前転送・最終差分移行を実行（デフォルトはDRY-RUN）")

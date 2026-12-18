@@ -49,6 +49,14 @@ from src.extractor import (
 from src.converter import NotionToConfluenceConverter, make_aggregated_row_anchor_id
 from src.checkpoint import CheckpointWriteError
 from src.db_triage import apply_db_consolidations, resolve_db_migration_mode
+from src.title_rules import (
+    DEFAULT_DUPLICATE_TITLE_THRESHOLD,
+    DEFAULT_SEQUENTIAL_CONFLICT_LIMIT,
+    clean_confluence_title,
+    collect_tree_title_counts,
+    format_id_suffixed_title,
+    normalize_title_key,
+)
 from src.registry import (
     empty_registry,
     load_external_registry_maps,
@@ -2282,6 +2290,9 @@ class ConfluenceImporter:
         max_db_create_cells: Optional[int] = None,
         db_max_cells_overrides: Optional[Dict[str, int]] = None,
         skip_notion_ids: Optional[Set[str]] = None,
+        duplicate_title_threshold: int = DEFAULT_DUPLICATE_TITLE_THRESHOLD,
+        flagged_duplicate_titles: Optional[Set[str]] = None,
+        sequential_conflict_limit: int = DEFAULT_SEQUENTIAL_CONFLICT_LIMIT,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -2294,6 +2305,15 @@ class ConfluenceImporter:
         self.private_mode = private_mode
         self.prune_blocks_on_pass2 = prune_blocks_on_pass2
         self.title_prefix = title_prefix or ""
+        self.duplicate_title_threshold: int = max(0, int(duplicate_title_threshold or 0))
+        self.flagged_duplicate_titles: Set[str] = {
+            normalize_title_key(t, title_prefix=self.title_prefix)
+            for t in (flagged_duplicate_titles or set())
+            if str(t or "").strip()
+        }
+        self.sequential_conflict_limit: int = max(
+            1, int(sequential_conflict_limit or DEFAULT_SEQUENTIAL_CONFLICT_LIMIT)
+        )
         self.individual_db_child_threshold = max(0, int(individual_db_child_threshold or 0))
         self.max_db_create_cells: int = (
             MAX_CONFLUENCE_DB_CREATE_CELLS
@@ -3865,6 +3885,7 @@ class ConfluenceImporter:
                 f"[DB Triage] Consolidated {len(self._resolved_consolidations)} copy database(s) into target DB(s) "
                 f"(newest records & union of deleted records preserved)."
             )
+        self._pre_resolve_duplicate_titles(root_node)
         # 全ノードのNotion ID -> Title マップを構築（リレーションのスマートリンク解決用）
         id_title_map = {}
         def collect_titles(n: PageNode):
@@ -6840,6 +6861,148 @@ class ConfluenceImporter:
                     advance_progress=advance_progress,
                 )
 
+    def _pre_resolve_duplicate_titles(self, root_node: PageNode) -> int:
+        """
+        プロジェクト横断ルールまたはローカル＋レジストリ内の出現数閾値に基づき、
+        重複する無題系・同名ページ/DB へ事前に短縮 Notion ID サフィックスを付与して
+        Confluence 連番検索および並列作成競合を回避する。
+        """
+        flagged_keys: Set[str] = set(self.flagged_duplicate_titles)
+        if self.duplicate_title_threshold > 0:
+            stats = collect_tree_title_counts(
+                root_node,
+                title_prefix=self.title_prefix,
+                individual_db_child_threshold=self.individual_db_child_threshold,
+                db_mode_overrides=self.db_mode_overrides,
+                db_consolidations=self.db_consolidations,
+                aggregate_row_subpages=self.aggregate_row_subpages,
+                row_subpage_max_blocks=self.row_subpage_max_blocks,
+                skip_notion_ids=self.skip_notion_ids,
+            )
+            combined_counts: Dict[str, int] = dict(stats.get("counts") or {})
+            for minfo in (getattr(self, "external_migration_map", None) or {}).values():
+                if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                    continue
+                m_space = str(minfo.get("space_key") or "").strip()
+                if m_space and self.space_key and m_space != self.space_key:
+                    continue
+                m_title = str(minfo.get("title") or "").strip()
+                if not m_title:
+                    continue
+                m_key = normalize_title_key(m_title, title_prefix=self.title_prefix)
+                combined_counts[m_key] = combined_counts.get(m_key, 0) + 1
+
+            for k, cnt in combined_counts.items():
+                if cnt >= self.duplicate_title_threshold:
+                    flagged_keys.add(k)
+
+        if not flagged_keys:
+            return 0
+
+        existing_mig_norm_ids: Set[str] = set()
+        for mid, minfo in list(self.migration_map.items()):
+            existing_mig_norm_ids.add(str(mid))
+            norm_m = normalize_notion_id(minfo.get("notion_id") or mid) if isinstance(minfo, dict) else normalize_notion_id(mid)
+            if norm_m:
+                existing_mig_norm_ids.add(norm_m)
+
+        consolidation_sources: Set[str] = {
+            (normalize_notion_id(k) or str(k))
+            for k in (self.db_consolidations or {}).keys()
+            if k
+        }
+
+        renamed_count = 0
+
+        def _apply_node(n: PageNode) -> None:
+            nonlocal renamed_count
+            if n is None:
+                return
+            if getattr(n, "_is_virtual_container", False):
+                for ch in (getattr(n, "children", None) or []):
+                    _apply_node(ch)
+                return
+
+            nid = str(getattr(n, "id", "") or "")
+            norm_nid = normalize_notion_id(nid) or nid
+            if nid and getattr(n, "title", None) is not None:
+                self._raw_titles_by_id.setdefault(nid, str(n.title))
+
+            ntype = getattr(n, "node_type", "page")
+            children = getattr(n, "children", None) or []
+
+            already_checkpointed = (
+                nid in existing_mig_norm_ids
+                or norm_nid in existing_mig_norm_ids
+                or (self.checkpoint is not None and self.checkpoint.is_shell_created(nid) is True)
+            )
+            skipped = self._is_notion_id_skipped(nid) if hasattr(self, "_is_notion_id_skipped") else False
+
+            if ntype == "database":
+                mode = self._get_db_migration_mode(n)
+                if mode in ("skip", "consolidate") or norm_nid in consolidation_sources:
+                    return
+                if not already_checkpointed and not skipped:
+                    key = normalize_title_key(n.title, title_prefix=self.title_prefix, default="Untitled Database")
+                    if key in flagged_keys:
+                        suffixed = format_id_suffixed_title(
+                            n.title, nid, existing_prefix=self.title_prefix, default="Untitled Database"
+                        )
+                        if suffixed != n.title:
+                            n.title = suffixed
+                            renamed_count += 1
+                if mode == "individual":
+                    for ch in children:
+                        if getattr(ch, "node_type", "") == "database_row" and self.is_empty_database_row(ch):
+                            continue
+                        _apply_node(ch)
+                else:
+                    for ch in children:
+                        if getattr(ch, "node_type", "") == "database_row":
+                            for sub in (getattr(ch, "children", None) or []):
+                                _apply_node(sub)
+                        else:
+                            _apply_node(ch)
+                return
+
+            if ntype == "database_row":
+                if self.is_empty_database_row(n):
+                    return
+                if not already_checkpointed and not skipped:
+                    key = normalize_title_key(n.title, title_prefix=self.title_prefix, default="Untitled")
+                    if key in flagged_keys:
+                        suffixed = format_id_suffixed_title(
+                            n.title, nid, existing_prefix=self.title_prefix, default="Untitled"
+                        )
+                        if suffixed != n.title:
+                            n.title = suffixed
+                            renamed_count += 1
+                for ch in children:
+                    if self.aggregate_row_subpages and is_aggregatable_row_subpage(ch, max_blocks=self.row_subpage_max_blocks):
+                        continue
+                    _apply_node(ch)
+                return
+
+            if not already_checkpointed and not skipped:
+                key = normalize_title_key(n.title, title_prefix=self.title_prefix, default="Untitled")
+                if key in flagged_keys:
+                    suffixed = format_id_suffixed_title(
+                        n.title, nid, existing_prefix=self.title_prefix, default="Untitled"
+                    )
+                    if suffixed != n.title:
+                        n.title = suffixed
+                        renamed_count += 1
+            for ch in children:
+                _apply_node(ch)
+
+        _apply_node(root_node)
+        if renamed_count > 0:
+            logger.info(
+                f"[TitleRules] Pre-applied 8-char Notion ID suffix to {renamed_count} node(s) "
+                f"across {len(flagged_keys)} duplicate title(s) (threshold={self.duplicate_title_threshold})."
+            )
+        return renamed_count
+
     def _resolve_unique_page_title(
         self, base_title: str, notion_node_id: str, allow_existing_overwrite: bool = True, is_database: bool = False
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
@@ -6956,8 +7119,9 @@ class ConfluenceImporter:
 
             if has_conflict:
                 resolved_conflict_title: Optional[str] = None
+                seq_limit = max(1, int(getattr(self, "sequential_conflict_limit", DEFAULT_SEQUENTIAL_CONFLICT_LIMIT)))
                 suffix = 2
-                while suffix <= 50:
+                while suffix <= seq_limit:
                     candidate = f"{cleaned_title} ({suffix})"
                     if len(candidate) > 255:
                         candidate = candidate[:255]
@@ -7802,11 +7966,11 @@ class ConfluenceImporter:
                                 with self._lock:
                                     self._reserved_titles.add(node.title)
                                     self._node_to_title.pop(node.id, None)
-                                if _db_dup_try >= 2:
-                                    # 検索インデックスの遅延等で連番 (2)(3) も連続衝突する場合は短いNotion IDで確実に一意化
-                                    short_nid = re.sub(r"[^0-9a-fA-F]", "", str(node.id or ""))[:6] or uuid.uuid4().hex[:6]
+                                if _db_dup_try >= 1:
+                                    # 検索インデックスの遅延等で再衝突する場合は最初から8桁Notion IDで確実に一意化
+                                    short_nid = re.sub(r"[^0-9a-fA-F]", "", str(node.id or ""))[:8].lower() or uuid.uuid4().hex[:8]
                                     base_trim = (orig_db_title or "Untitled Database")[:235].strip()
-                                    suffix_tag = f" ({short_nid})" if _db_dup_try == 2 else f" ({short_nid}-{_db_dup_try})"
+                                    suffix_tag = f" ({short_nid})" if _db_dup_try == 1 else f" ({short_nid}-{_db_dup_try})"
                                     cand_title = f"{base_trim}{suffix_tag}"
                                     new_db_title, _ = self._resolve_unique_page_title(
                                         base_title=cand_title,

@@ -1230,7 +1230,7 @@ class HtmlZipExtractor:
         force_parse_body: bool = False,
     ) -> Dict[str, Any]:
         """単一HTMLファイルをパースし、再帰構築・DB行統合に必要な属性辞書を返す。"""
-        raw_html = zf.read(html_file).decode("utf-8")
+        raw_html = self._decode_text_bytes(zf.read(html_file))
         soup = BeautifulSoup(raw_html, _BS4_PARSER)
 
         uid_matches = UUID_PATTERN.findall(html_file)
@@ -1520,7 +1520,7 @@ class HtmlZipExtractor:
                 parent_raw = parent_raw_html
             else:
                 try:
-                    parent_raw = zf.read(parent_html_file).decode("utf-8", errors="replace")
+                    parent_raw = self._decode_text_bytes(zf.read(parent_html_file))
                 except Exception:
                     parent_raw = ""
             parent_dir_path = os.path.dirname(parent_html_file.replace("\\", "/"))
@@ -1563,7 +1563,7 @@ class HtmlZipExtractor:
                 other_raws: List[str] = []
                 for sib in competing_siblings:
                     try:
-                        sib_raw = zf.read(sib).decode("utf-8", errors="replace")
+                        sib_raw = self._decode_text_bytes(zf.read(sib))
                         s_u, s_b = _extract_html_link_refs(sib_raw)
                         other_uuids.update(s_u)
                         other_basenames.update(s_b)
@@ -1687,19 +1687,29 @@ class HtmlZipExtractor:
         return db_node
 
     @staticmethod
-    def _decode_csv_bytes(raw_bytes: bytes) -> str:
-        """CSVバイト列をBOM・エンコーディング自動判別でデコードする（UTF-8-SIG / UTF-16 / CP932対応）。"""
+    def _decode_text_bytes(raw_bytes: bytes) -> str:
+        """テキスト(HTML/CSV)バイト列をBOM・エンコーディング自動判別でデコードする（UTF-8-SIG / UTF-16 / CP932対応）。"""
         if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
             try:
                 return raw_bytes.decode("utf-16")
             except UnicodeDecodeError:
+                return raw_bytes.decode("utf-16", errors="replace")
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            try:
+                return raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
                 pass
-        for enc in ("utf-8-sig", "utf-16", "cp932"):
+        for enc in ("utf-8", "cp932"):
             try:
                 return raw_bytes.decode(enc)
             except UnicodeDecodeError:
                 continue
         return raw_bytes.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _decode_csv_bytes(raw_bytes: bytes) -> str:
+        """CSVバイト列をBOM・エンコーディング自動判別でデコードする（UTF-8-SIG / UTF-16 / CP932対応）。"""
+        return HtmlZipExtractor._decode_text_bytes(raw_bytes)
 
     def _attach_database_rows(
         self,
@@ -1812,7 +1822,7 @@ class HtmlZipExtractor:
             if hasattr(self, "_consumed_files"):
                 self._consumed_files.add(target_db_html)
             try:
-                db_soup = BeautifulSoup(zf.read(target_db_html).decode("utf-8"), _BS4_PARSER)
+                db_soup = BeautifulSoup(self._decode_text_bytes(zf.read(target_db_html)), _BS4_PARSER)
                 for cell in db_soup.find_all(class_=lambda c: c and "cell-title" in c):
                     a_el = cell.find("a")
                     if a_el:
