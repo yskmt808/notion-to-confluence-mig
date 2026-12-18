@@ -31,7 +31,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from src.extractor import PageNode
-from src.html_extractor import MultiZipExtractor, UUID_PATTERN, normalize_id
+from src.html_extractor import MultiZipExtractor, UUID_PATTERN, expand_bundle_zips, normalize_id
 
 
 @dataclass
@@ -247,6 +247,7 @@ def inspect_split_zips(
     root_selector: str,
     max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
+    zip_paths = expand_bundle_zips(zip_paths)
     entries, all_dirs = _scan_zips(zip_paths)
     mystery_dirs = _find_directory_only_folders(entries, all_dirs)
     root_id, root_title = _parse_root_selector(root_selector)
@@ -569,6 +570,7 @@ def main() -> int:
 
     if not zip_paths:
         parser.error("--zip または --zip-dir で少なくとも1つのZIPファイルを指定してください。")
+    zip_paths = expand_bundle_zips(zip_paths)
 
     report = inspect_split_zips(zip_paths, args.root, max_workers=args.workers)
     _print_report(report, max_list=args.max_list)

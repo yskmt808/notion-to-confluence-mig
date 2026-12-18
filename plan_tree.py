@@ -17,6 +17,7 @@ from typing import List
 
 from dotenv import load_dotenv
 
+from src.html_extractor import expand_bundle_zips
 from src.tree_planner import (
     ApiTreeScanner,
     analyze_zips_lightweight,
@@ -244,6 +245,7 @@ def main(argv: List[str] = None) -> int:
             if not zip_files:
                 print(f"エラー: ディレクトリ '{args.zip_dir}' にZIPファイルが見つかりません。", file=sys.stderr)
                 return 1
+        zip_files = expand_bundle_zips(zip_files)
         html_cnt, csv_cnt = count_zip_source_files(zip_files)
         unique_db_cnt = count_unique_db_csvs(zip_files)
         file_summary = f"{len(zip_files)}件, HTML:{html_cnt}件 / DB CSV:{unique_db_cnt}件 (全CSV:{csv_cnt}件)"

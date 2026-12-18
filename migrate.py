@@ -40,7 +40,7 @@ from src.extractor import (
     normalize_subtree_queries,
     subtree_contains_database,
 )
-from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
+from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, expand_bundle_zips
 from src.importer import ConfluenceImporter
 from src.verifier import MigrationVerifier
 from src.checkpoint import MigrationCheckpoint, CheckpointWriteError
@@ -1995,6 +1995,7 @@ def _main_cli():
                     raise IsADirectoryError(f"指定されたZIPパスはファイルではありません: {zp}")
                 with zipfile.ZipFile(zp, "r") as zf:
                     zf.namelist()
+            zip_files = expand_bundle_zips(zip_files)
         except Exception as e:
             err_msg = f"指定されたZIPファイルを開けません: {e}"
             logging.error(err_msg, exc_info=args.verbose)

@@ -1159,6 +1159,97 @@ class TestMultiZipExtractor(unittest.TestCase):
             prog2 = by_id2["2b2b2222-2222-2222-2222-222222220002"]
             self.assertEqual([c.id for c in prog2.children], ["ffff2222-ffff-2222-ffff-2222ffff0002"])
 
+    def test_bundle_zip_wrapping_split_zips_is_unpacked_cached_and_integrated(self):
+        """分割エクスポートZIPをまとめた外側ZIPをそのまま渡しても透過展開・キャッシュ・統合抽出できること。"""
+        from src.html_extractor import HtmlZipExtractor, expand_bundle_zips
+        from scripts.verify_split_zip_coverage import inspect_split_zips
+        import plan_tree
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p1 = os.path.join(tmpdir, "ExportBlock-1111-Part-1.zip")
+            p2 = os.path.join(tmpdir, "ExportBlock-1111-Part-2.zip")
+            outer_zip = os.path.join(tmpdir, "notion_bundle_export.zip")
+
+            def _page(title: str, body: str = "") -> str:
+                return (
+                    f"<!DOCTYPE html><html><head><title>{title}</title></head>"
+                    f"<body><header><h1 class='page-title'>{title}</h1></header>{body}</body></html>"
+                )
+
+            with zipfile.ZipFile(p1, "w") as zf:
+                zf.writestr("Root 11111111111111111111111111111111.html", _page("Root"))
+            with zipfile.ZipFile(p2, "w") as zf:
+                zf.writestr(
+                    "Root/ChildPage 22222222222222222222222222222222.html",
+                    _page("ChildPage", "<p>Hello</p>"),
+                )
+
+            with zipfile.ZipFile(outer_zip, "w") as zf:
+                zf.write(p1, arcname="ExportBlock-1111-Part-1.zip")
+                zf.write(p2, arcname="nested/ExportBlock-1111-Part-2.zip")
+                # macOS リソースフォークや .DS_Store が混在してもまとめZIPとして扱えること
+                zf.writestr("__MACOSX/._ExportBlock-1111-Part-1.zip", b"junk")
+                zf.writestr(".DS_Store", b"junk")
+
+            # 元パートファイルを消しても外側ZIPのみで動くことを確認
+            os.remove(p1)
+            os.remove(p2)
+
+            unpacked_1 = expand_bundle_zips([outer_zip])
+            self.assertEqual(len(unpacked_1), 2)
+            self.assertTrue(all(os.path.isfile(p) for p in unpacked_1))
+            mtime_first = os.stat(unpacked_1[0]).st_mtime_ns
+
+            # 2回目はキャッシュ再利用（再書き込みされない）
+            unpacked_2 = expand_bundle_zips([outer_zip])
+            self.assertEqual(unpacked_1, unpacked_2)
+            self.assertEqual(os.stat(unpacked_2[0]).st_mtime_ns, mtime_first)
+
+            # MultiZipExtractor / HtmlZipExtractor どちらに直接渡しても統合抽出できること
+            tree_multi = MultiZipExtractor([outer_zip]).extract_tree()
+            self.assertEqual(tree_multi.title, "Root")
+            self.assertEqual([c.id for c in tree_multi.children], ["22222222-2222-2222-2222-222222222222"])
+
+            tree_single = HtmlZipExtractor(outer_zip).extract_tree()
+            self.assertEqual(tree_single.title, "Root")
+            self.assertEqual([c.id for c in tree_single.children], ["22222222-2222-2222-2222-222222222222"])
+
+            # verify_split_zip_coverage もまとめZIPをそのまま検査できること
+            cov_report = inspect_split_zips([outer_zip], "Root")
+            self.assertTrue(cov_report["extracted"]["target_root_found"])
+            self.assertEqual(cov_report["coverage"]["missing_under_root"], [])
+            self.assertEqual(cov_report["coverage"]["misplaced_under_root"], [])
+
+            # plan_tree --stats-only もまとめZIPで動作すること
+            out_dir = os.path.join(tmpdir, "plan_stats")
+            rc = plan_tree.main(["--zip", outer_zip, "--stats-only", "--output-dir", out_dir])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "zip_stats.md")))
+
+    def test_bundle_zip_does_not_misidentify_attachment_archives_or_regular_exports(self):
+        """添付アーカイブのみが入ったZIPや通常のHTML入りZIPはまとめZIPとして展開されないこと。"""
+        from src.html_extractor import expand_bundle_zips
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) HTMLと添付ZIPが両方入った通常エクスポートZIP
+            regular_zip = os.path.join(tmpdir, "regular.zip")
+            att_inner = os.path.join(tmpdir, "att_inner.zip")
+            with zipfile.ZipFile(att_inner, "w") as zf:
+                zf.writestr("readme.txt", "attachment content")
+            with zipfile.ZipFile(regular_zip, "w") as zf:
+                zf.writestr("Page 11111111111111111111111111111111.html", "<html><title>Page</title></html>")
+                zf.write(att_inner, arcname="Page/attachment.zip")
+
+            self.assertEqual(expand_bundle_zips([regular_zip]), [regular_zip])
+
+            # 2) 中身がすべて .zip だが HTML/CSV を一切含まない純粋な添付アーカイブ集
+            att_only_bundle = os.path.join(tmpdir, "attachments_archive.zip")
+            with zipfile.ZipFile(att_only_bundle, "w") as zf:
+                zf.write(att_inner, arcname="part_a.zip")
+                zf.write(att_inner, arcname="part_b.zip")
+
+            self.assertEqual(expand_bundle_zips([att_only_bundle]), [att_only_bundle])
+
 
 if __name__ == "__main__":
     unittest.main()

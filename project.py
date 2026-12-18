@@ -46,7 +46,7 @@ from src.extractor import (
     mark_unresolved_external_references,
     normalize_notion_id,
 )
-from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
+from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, expand_bundle_zips
 from src.notion_marker import NotionMigrationMarker, estimate_notion_mark_targets, select_nodes_for_notion_mark
 from src.project_manager import (
     add_group,
@@ -120,6 +120,7 @@ def _extract_group_tree(project_dir: str, group_row: Dict[str, str], phase: str)
         zip_files = sorted(glob.glob(os.path.join(src_path, "*.zip")))
         if not zip_files:
             raise FileNotFoundError(f"ディレクトリ内に .zip ファイルが見つかりません: {src_path}")
+    zip_files = expand_bundle_zips(zip_files)
 
     cache_path = default_step1_cache_path(zip_files, enriched=False)
     tree = load_step1_cache(cache_path, zip_files)

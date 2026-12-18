@@ -9,11 +9,14 @@ import posixpath
 import re
 import csv
 import io
+import json
 import uuid
 import base64
 import hashlib
+import shutil
 import time
 import atexit
+import tempfile
 import zipfile
 import logging
 import unicodedata
@@ -21,7 +24,7 @@ import urllib.parse
 from datetime import datetime
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 from bs4 import BeautifulSoup, NavigableString, Tag
 from src.user_mapper import DELETED_USER_LABEL, is_uuid_like_user_label
 
@@ -614,6 +617,188 @@ def _preparse_htmls_multiprocess(
     return preparsed
 
 
+def _natural_sort_key(text: str) -> List[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text or "")]
+
+
+def _list_bundle_inner_zips(zf: zipfile.ZipFile) -> List[str]:
+    """まとめZIP内の内包分割ZIPエントリ一覧を返す（通常エクスポートZIPや添付混在時は即 [] を返す）。"""
+    content_files: List[str] = []
+    for raw_name in zf.namelist():
+        norm_name = raw_name.replace("\\", "/")
+        if not norm_name or norm_name.endswith("/"):
+            continue
+        if norm_name.startswith("__MACOSX/"):
+            continue
+        base = posixpath.basename(norm_name)
+        if not base or base.startswith(".") or base.lower() in ("thumbs.db", "desktop.ini"):
+            continue
+        if not base.lower().endswith(".zip"):
+            return []
+        content_files.append(raw_name)
+    if not content_files:
+        return []
+    return sorted(content_files, key=_natural_sort_key)
+
+
+def _bundle_unpack_cache_dir(abs_zip: str, size: int, mtime_ns: int) -> str:
+    key_src = f"{abs_zip}\n{size}\n{mtime_ns}".encode("utf-8")
+    digest = hashlib.sha1(key_src).hexdigest()[:12]
+    parent_dir = os.path.dirname(abs_zip)
+    if parent_dir and os.path.isdir(parent_dir) and os.access(parent_dir, os.W_OK):
+        return os.path.join(parent_dir, ".nmig_zips", digest)
+    return os.path.join(tempfile.gettempdir(), "notion_mig_zips", digest)
+
+
+def _unpack_single_bundle_zip(zip_path: str) -> Optional[List[str]]:
+    """外側のまとめZIPから内包された分割ZIP群を安全に展開してパス一覧を返す。まとめZIPでなければ None。"""
+    abs_zip = os.path.abspath(zip_path)
+    try:
+        st = os.stat(abs_zip)
+        with zipfile.ZipFile(abs_zip, "r") as zf:
+            inner_zips = _list_bundle_inner_zips(zf)
+    except zipfile.BadZipFile:
+        return None
+    if not inner_zips:
+        return None
+
+    size = int(st.st_size)
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    cache_dir = _bundle_unpack_cache_dir(abs_zip, size, mtime_ns)
+    manifest_path = os.path.join(cache_dir, ".manifest.json")
+
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            if (
+                isinstance(manifest, dict)
+                and manifest.get("size") == size
+                and manifest.get("mtime_ns") == mtime_ns
+            ):
+                if manifest.get("is_bundle") is False:
+                    return None
+                cached_zips = manifest.get("extracted_zips")
+                if (
+                    isinstance(cached_zips, list)
+                    and cached_zips
+                    and all(isinstance(p, str) and os.path.isfile(p) for p in cached_zips)
+                ):
+                    logger.info(
+                        f"♻️ 展開済みまとめZIPキャッシュを利用します: {os.path.basename(abs_zip)} -> {len(cached_zips)} 件"
+                    )
+                    return cached_zips
+        except Exception:
+            pass
+
+    parent_cache_root = os.path.dirname(cache_dir)
+    os.makedirs(parent_cache_root, exist_ok=True)
+    tmp_dir = f"{cache_dir}.tmp_{os.getpid()}"
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    os.makedirs(tmp_dir, exist_ok=True)
+    real_tmp = os.path.realpath(tmp_dir)
+
+    extracted_paths: List[str] = []
+    used_names: Set[str] = set()
+    has_notion_content = False
+    try:
+        logger.info(
+            f"📦 分割まとめZIPを展開中: {os.path.basename(abs_zip)} ({len(inner_zips)} 件の内包ZIP)..."
+        )
+        with zipfile.ZipFile(abs_zip, "r") as zf:
+            for idx, entry in enumerate(inner_zips, start=1):
+                base_name = posixpath.basename(entry.replace("\\", "/")) or f"part_{idx}.zip"
+                # 制御文字やパストラバーサルを無害化
+                base_name = base_name.replace("\x00", "_")
+                if base_name in (".", ".."):
+                    base_name = f"part_{idx}.zip"
+                out_name = base_name if base_name not in used_names else f"{idx:03d}_{base_name}"
+                used_names.add(out_name)
+                out_path = os.path.join(tmp_dir, out_name)
+                real_out = os.path.realpath(out_path)
+                if os.path.commonpath([real_tmp, real_out]) != real_tmp:
+                    raise ValueError(f"Unsafe inner ZIP entry path: {entry}")
+                with zf.open(entry, "r") as src_f, open(out_path, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                logger.info(f"  ... [{idx}/{len(inner_zips)}] 展開完了: {out_name}")
+
+                with zipfile.ZipFile(out_path, "r") as inner_zf:
+                    inner_names = inner_zf.namelist()
+                    if any(n.lower().endswith((".html", ".csv")) for n in inner_names) or _list_bundle_inner_zips(inner_zf):
+                        has_notion_content = True
+                extracted_paths.append(out_path)
+
+        final_paths: List[str] = []
+        if os.path.exists(cache_dir):
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        if not has_notion_content:
+            # 添付ZIPのみをまとめたアーカイブだった場合は展開結果を破棄し、再チェック省略のため記録だけ残す
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            os.makedirs(cache_dir, exist_ok=True)
+            with open(manifest_path, "w", encoding="utf-8") as mf:
+                json.dump(
+                    {
+                        "is_bundle": False,
+                        "source_path": abs_zip,
+                        "size": size,
+                        "mtime_ns": mtime_ns,
+                    },
+                    mf,
+                    ensure_ascii=False,
+                )
+            return None
+
+        for p_tmp in extracted_paths:
+            final_paths.append(os.path.join(cache_dir, os.path.basename(p_tmp)))
+        with open(os.path.join(tmp_dir, ".manifest.json"), "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "is_bundle": True,
+                    "source_path": abs_zip,
+                    "size": size,
+                    "mtime_ns": mtime_ns,
+                    "extracted_zips": final_paths,
+                },
+                mf,
+                ensure_ascii=False,
+                indent=2,
+            )
+        os.replace(tmp_dir, cache_dir)
+        return final_paths
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def expand_bundle_zips(zip_paths: Sequence[str], _depth: int = 0) -> List[str]:
+    """分割エクスポートZIPを内包する外側まとめZIPを透過的に展開し、解析対象ZIPパス一覧を返す。"""
+    if _depth >= 3:
+        return list(zip_paths)
+    expanded: List[str] = []
+    seen_abs: Set[str] = set()
+    for raw_p in zip_paths:
+        if not raw_p or not os.path.isfile(raw_p):
+            ap = os.path.abspath(raw_p) if raw_p else raw_p
+            if ap not in seen_abs:
+                seen_abs.add(ap)
+                expanded.append(raw_p)
+            continue
+        inner_paths = _unpack_single_bundle_zip(raw_p)
+        if inner_paths is None:
+            ap = os.path.abspath(raw_p)
+            if ap not in seen_abs:
+                seen_abs.add(ap)
+                expanded.append(raw_p)
+        else:
+            for sub_p in expand_bundle_zips(inner_paths, _depth=_depth + 1):
+                ap = os.path.abspath(sub_p)
+                if ap not in seen_abs:
+                    seen_abs.add(ap)
+                    expanded.append(sub_p)
+    return expanded
+
+
 class HtmlZipExtractor:
     """NotionのHTMLエクスポートZIPファイルを解析してPageNodeツリーを構築するクラス。"""
 
@@ -715,6 +900,26 @@ class HtmlZipExtractor:
 
     def extract_root_nodes(self, include_deeper_unparented: bool = False) -> List[PageNode]:
         """ZIPファイル全体を解析し、親HTML/DBがZIP内に存在しないルートPageNodeリストを返す。"""
+        if not getattr(self, "_skip_bundle_check", False):
+            expanded_paths = expand_bundle_zips([self.zip_path])
+            if len(expanded_paths) > 1:
+                tree = MultiZipExtractor(expanded_paths, max_workers=self.max_workers).extract_tree()
+                if getattr(tree, "_is_virtual_container", False):
+                    return list(tree.children or [])
+                return [tree]
+            if len(expanded_paths) == 1 and os.path.abspath(expanded_paths[0]) != os.path.abspath(self.zip_path):
+                sub_ext = HtmlZipExtractor(
+                    expanded_paths[0],
+                    global_db_csv_map=self.global_db_csv_map,
+                    mark_unresolved=self.mark_unresolved,
+                    global_db_csv_zip_map=self.global_db_csv_zip_map,
+                    global_attachment_index=self.global_attachment_index,
+                    _preparsed_html_map=self._preparsed_html_map,
+                    max_workers=self.max_workers,
+                    _skip_zip_verify=True,
+                )
+                setattr(sub_ext, "_skip_bundle_check", True)
+                return sub_ext.extract_root_nodes(include_deeper_unparented=include_deeper_unparented)
         self._resolved_attachments_count = 0
         logger.info(f"Opening and scanning Notion HTML export ZIP: {self.zip_path}")
         with zipfile.ZipFile(self.zip_path, "r") as zf:
@@ -3972,7 +4177,7 @@ class MultiZipExtractor:
             with zipfile.ZipFile(p, "r"):
                 pass
             validated_paths.append(p)
-        self.zip_paths = validated_paths
+        self.zip_paths = expand_bundle_zips(validated_paths)
         self.root_title = root_title
         self.max_workers = max_workers
 
@@ -4070,6 +4275,7 @@ class MultiZipExtractor:
                 _preparsed_html_map=submitted_preparsed.pop(z_path, {}),
                 max_workers=self.max_workers,
             )
+            setattr(extractor, "_skip_bundle_check", True)
             return extractor.extract_root_nodes(include_deeper_unparented=True)
 
         block_nodes: List[PageNode] = []

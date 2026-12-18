@@ -12,6 +12,12 @@ import sys
 import zipfile
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from src.html_extractor import expand_bundle_zips
+
 
 def _increase_csv_field_limit() -> None:
     limit = sys.maxsize
@@ -155,13 +161,14 @@ def _collect_from_paths(
                 for fn in sorted(files):
                     full = os.path.join(root, fn)
                     if fn.lower().endswith(".zip"):
-                        z_res, z_skip = _collect_from_zip(
-                            full,
-                            include_all_csv=include_all_csv,
-                            include_attachments=include_attachments,
-                        )
-                        results.extend(z_res)
-                        skipped_attachments += z_skip
+                        for sub_zp in expand_bundle_zips([full]):
+                            z_res, z_skip = _collect_from_zip(
+                                sub_zp,
+                                include_all_csv=include_all_csv,
+                                include_attachments=include_attachments,
+                            )
+                            results.extend(z_res)
+                            skipped_attachments += z_skip
                     elif fn.lower().endswith(".csv"):
                         if not include_all_csv and fn.lower().endswith("_all.csv"):
                             normal_cand = os.path.join(root, re.sub(r"_all\.csv$", ".csv", fn, flags=re.IGNORECASE))
@@ -174,13 +181,14 @@ def _collect_from_paths(
                             results.append(analyze_csv_bytes(fn, f.read(), source=full))
         elif os.path.isfile(p):
             if p.lower().endswith(".zip"):
-                z_res, z_skip = _collect_from_zip(
-                    p,
-                    include_all_csv=include_all_csv,
-                    include_attachments=include_attachments,
-                )
-                results.extend(z_res)
-                skipped_attachments += z_skip
+                for sub_zp in expand_bundle_zips([p]):
+                    z_res, z_skip = _collect_from_zip(
+                        sub_zp,
+                        include_all_csv=include_all_csv,
+                        include_attachments=include_attachments,
+                    )
+                    results.extend(z_res)
+                    skipped_attachments += z_skip
             elif p.lower().endswith(".csv"):
                 with open(p, "rb") as f:
                     results.append(analyze_csv_bytes(os.path.basename(p), f.read(), source=p))

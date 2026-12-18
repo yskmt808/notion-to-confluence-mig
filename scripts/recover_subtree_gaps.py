@@ -25,7 +25,7 @@ from src.extractor import (
     is_empty_database_row,
     normalize_subtree_queries,
 )
-from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
+from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, expand_bundle_zips
 from src.importer import ConfluenceImporter
 from src.registry import RegistryLock, load_registry_file, normalize_notion_id, save_registry_file
 
@@ -239,6 +239,7 @@ def main() -> int:
     if not zip_paths:
         print("❌ --zip または --zip-dir で ZIP を指定してください。")
         return 1
+    zip_paths = expand_bundle_zips(zip_paths)
 
     if len(zip_paths) == 1:
         tree = HtmlZipExtractor(zip_paths[0]).extract_tree()
