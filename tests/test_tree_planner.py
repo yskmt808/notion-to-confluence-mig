@@ -634,6 +634,41 @@ class TestTreePlanner(unittest.TestCase):
         self.assertIn("| 部署B |", sec3)
         self.assertNotIn("資料1", sec3)
 
+    def test_summary_markdown_caps_breakdown_depth_at_5_levels(self):
+        """子ページ数10超が深く続いても、移行単位候補のブレイクダウンは最大5階層 ([L5]) で打ち切られること"""
+        from src.tree_planner import PlanTreeNode
+
+        root = PlanTreeNode(node_id="r", parent_id="", node_type="page", title="WorkspaceRoot")
+        l1 = PlanTreeNode(node_id="n1", parent_id="r", node_type="page", title="Tier1")
+        l2 = PlanTreeNode(node_id="n2", parent_id="n1", node_type="page", title="Tier2")
+        l3 = PlanTreeNode(node_id="n3", parent_id="n2", node_type="page", title="Tier3")
+        l4 = PlanTreeNode(node_id="n4", parent_id="n3", node_type="page", title="Tier4")
+        l5 = PlanTreeNode(node_id="n5", parent_id="n4", node_type="page", title="Tier5")
+        l6 = PlanTreeNode(node_id="n6", parent_id="n5", node_type="page", title="Tier6")
+        l6.children = [
+            PlanTreeNode(node_id=f"leaf-{i}", parent_id="n6", node_type="page", title=f"DeepLeaf{i}")
+            for i in range(1, 13)
+        ]
+        l5.children = [l6]
+        l4.children = [l5]
+        l3.children = [l4]
+        l2.children = [l3]
+        l1.children = [l2]
+        root.children = [l1]
+
+        rows = flatten_plan_trees([root], include_db_rows=False)
+        md = build_summary_markdown([root], rows, source_label="TestDepthCap")
+        sec3 = md.split("## 3. 移行単位候補")[1]
+
+        self.assertIn("| Tier1 |", sec3)
+        self.assertIn("| [L2] └─ Tier2 |", sec3)
+        self.assertIn("|   [L3] └─ Tier3 |", sec3)
+        self.assertIn("|     [L4] └─ Tier4 |", sec3)
+        self.assertIn("|       [L5] └─ Tier5 | 14 | 14 |", sec3)
+        self.assertNotIn("[L6]", sec3)
+        self.assertNotIn("Tier6", sec3)
+        self.assertNotIn("DeepLeaf", sec3)
+
     def test_plan_tree_reports_attachment_top20_and_total_file_size(self):
         """summary.md と zip_stats.md の両方に添付ファイルサイズTOP20と全ファイル容量合計が出力される"""
         import zipfile

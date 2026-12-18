@@ -942,7 +942,7 @@ def build_summary_markdown(
 
     lines.extend([
         "",
-        "## 3. 移行単位候補（第1階層 `level_1` 別・子ページ数10以下まで階層ブレイクダウン）",
+        "## 3. 移行単位候補（第1階層 `level_1` 別・子ページ数10以下または最大5階層までブレイクダウン）",
         "",
         "| level_1 / 内訳階層 | 総ノード数 | ページ | DB | DB行 | 最終更新 |",
         "| :--- | ---: | ---: | ---: | ---: | :--- |",
@@ -978,6 +978,8 @@ def build_summary_markdown(
                     st["latest"] = cst["latest"]
         return st
 
+    max_breakdown_levels = 5
+
     def _append_breakdown_rows(nodes_to_show: List[PlanTreeNode], indent_level: int = 0) -> None:
         scored = []
         leaf_pages: List[Tuple[PlanTreeNode, Dict[str, Any]]] = []
@@ -1002,7 +1004,7 @@ def build_summary_markdown(
                 f"| {prefix}{nd.title} | {st['total']} | {st['pages']} | {st['dbs']} | {st['rows']} | {latest_short} |"
             )
             child_pages_count = st["pages"] - (1 if nd.node_type == "page" else 0)
-            if child_pages_count > 10 and non_row_children:
+            if indent_level + 1 < max_breakdown_levels and child_pages_count > 10 and non_row_children:
                 _append_breakdown_rows(non_row_children, indent_level + 1)
 
         if leaf_pages:
