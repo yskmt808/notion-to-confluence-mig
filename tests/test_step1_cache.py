@@ -313,6 +313,94 @@ class TestStep1Cache(unittest.TestCase):
                 self.assertEqual(calls["enrich"], 2)
                 self.assertEqual(enriched_child_counts[1], ["leaf-001", "db-001"])
 
+    def test_enrich_skip_row_query_cache_isolation_and_cli_config(self):
+        import migrate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "skip_row.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+
+            sub_a = PageNode(id="sub-a", title="Sub A", node_type="page")
+            full_tree = PageNode(id="root-000", title="Root", node_type="page", children=[sub_a])
+            calls = {"extract": 0, "enrich": 0}
+            configured = []
+
+            class _FakeExtractor:
+                def __init__(self, zip_paths):
+                    pass
+
+                def extract_tree(self):
+                    calls["extract"] += 1
+                    return full_tree
+
+            class _FakeConfigEnricher:
+                def __init__(self, token):
+                    self.workspace_users = []
+                    self.skip_row_query = False
+                    self.max_workers = 4
+                    self.rate_limit = 3.0
+                    self.cache_path = None
+                    self.force_refresh_cache = False
+
+                def configure(self, **kwargs):
+                    for k, v in kwargs.items():
+                        if v is not None:
+                            setattr(self, k, v)
+                    configured.append(dict(kwargs))
+
+                def enrich_tree(self, tree, dump_path=None):
+                    calls["enrich"] += 1
+                    return {
+                        "databases_enriched": 0,
+                        "properties_mapped": 0,
+                        "skip_row_query": bool(self.skip_row_query),
+                    }
+
+            ok_resp = type("Resp", (), {"ok": True, "status_code": 200, "text": "{}"})()
+            with patch("migrate.MultiZipExtractor", _FakeExtractor), \
+                 patch("migrate.NotionApiEnricher", _FakeConfigEnricher), \
+                 patch("requests.get", return_value=ok_resp), \
+                 patch.dict("os.environ", {"NOTION_TOKEN": "secret_tok"}):
+                # 1. --enrich-skip-row-query builds skip-row cache and passes workers/rate-limit
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--enrich-skip-row-query",
+                    "--enrich-workers", "6", "--enrich-rate-limit", "5.0",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["extract"], 1)
+                self.assertEqual(calls["enrich"], 1)
+                self.assertTrue(configured[-1]["skip_row_query"])
+                self.assertEqual(configured[-1]["max_workers"], 6)
+                self.assertEqual(configured[-1]["rate_limit"], 5.0)
+                self.assertTrue(str(configured[-1]["cache_path"]).endswith(".sqlite"))
+
+                # 2. Second --enrich-skip-row-query run hits skip-row cache
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--enrich-skip-row-query",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["enrich"], 1)
+
+                # 3. Full run (without --enrich-skip-row-query) MUST NOT reuse skip-row cache
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["enrich"], 2)
+                self.assertFalse(configured[-1]["skip_row_query"])
+
+                # 4. Subsequent --enrich-skip-row-query reuses full-query cache as superset
+                with patch.object(sys, "argv", [
+                    "migrate.py", "--zip", str(zip_path), "--dry-run",
+                    "--enrich-via-api", "--enrich-skip-row-query",
+                ]):
+                    migrate.main()
+                self.assertEqual(calls["enrich"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

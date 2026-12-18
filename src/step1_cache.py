@@ -58,16 +58,19 @@ def default_step1_cache_path(
     enriched: bool = False,
     subtree_scope: Optional[List[str]] = None,
     exclude_child_subtrees: bool = False,
+    skip_row_query: bool = False,
 ) -> str:
     """ZIP ファイル群に対応するデフォルトの Step 1 キャッシュファイルパスを返す。"""
     abs_paths = [os.path.abspath(p) for p in zip_paths]
     key_str = "\n".join(abs_paths)
     digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:12]
     scope_suffix = ""
-    if enriched and (subtree_scope or exclude_child_subtrees):
+    if enriched and (subtree_scope or exclude_child_subtrees or skip_row_query):
         scope_parts = list(subtree_scope or [])
         if exclude_child_subtrees:
             scope_parts.append("__exclude_child_subtrees__")
+        if skip_row_query:
+            scope_parts.append("__skip_row_query__")
         scope_digest = hashlib.sha1("\n".join(scope_parts).encode("utf-8")).hexdigest()[:8]
         scope_suffix = f"_{scope_digest}"
     prefix = "step1_enriched_cache_" if enriched else "step1_cache_"
@@ -84,6 +87,7 @@ def load_step1_cache_payload(
     expected_subtree_scope: Optional[List[str]] = None,
     expected_exclude_child_subtrees: bool = False,
     check_subtree_scope: bool = False,
+    expected_skip_row_query: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """キャッシュが存在し ZIP の指紋と一致する場合にペイロード辞書を返す。"""
     if not cache_path or not os.path.exists(cache_path):
@@ -126,6 +130,16 @@ def load_step1_cache_payload(
                     "Step 1 enriched cache was pruned with --exclude-child-subtrees; re-enriching full subtree."
                 )
                 return None
+            # --enrich-skip-row-query キャッシュは通常の完全補完実行では再利用不可
+            cached_skip_row = bool(
+                payload.get("skip_row_query")
+                or ((payload.get("enrich_summary") or {}).get("skip_row_query") if isinstance(payload.get("enrich_summary"), dict) else False)
+            )
+            if cached_skip_row and not expected_skip_row_query:
+                logger.info(
+                    "Step 1 enriched cache was created with --enrich-skip-row-query; re-enriching with full row query."
+                )
+                return None
         tree_obj = payload.get("tree")
         if tree_obj is not None and getattr(tree_obj, "id", None) == "multi_block_root_page":
             setattr(tree_obj, "_is_virtual_container", True)
@@ -150,6 +164,7 @@ def save_step1_cache(
     workspace_users: Optional[List[Dict[str, Any]]] = None,
     subtree_scope: Optional[List[str]] = None,
     exclude_child_subtrees: bool = False,
+    skip_row_query: bool = False,
 ) -> bool:
     """PageNode ツリー（および任意の API 補完結果）と ZIP 指紋をアトミックにキャッシュファイルへ保存する。"""
     if not cache_path or tree is None:
@@ -168,6 +183,7 @@ def save_step1_cache(
             "workspace_users": workspace_users,
             "subtree_scope": list(subtree_scope) if subtree_scope else None,
             "exclude_child_subtrees": bool(exclude_child_subtrees),
+            "skip_row_query": bool(skip_row_query),
         }
         fd, tmp_path = tempfile.mkstemp(prefix=".step1_cache_", suffix=".tmp", dir=parent or ".")
         try:

@@ -320,6 +320,247 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
         self.assertIn("[0/1] [API-ENRICH] Starting linked database view lookup for 1 child_database block(s)", logs_joined)
         self.assertIn("[1/1] [API-ENRICH] Direct /v1/views/", logs_joined)
 
+    @patch("requests.post")
+    @patch("requests.get")
+    def test_skip_row_query_skips_database_query_and_preserves_schema_views_users(self, mock_get, mock_post):
+        """--enrich-skip-row-query / skip_row_query=True skips POST /query while retaining schema, views, and users."""
+        db_id = "11111111-1111-1111-1111-111111111111"
+
+        def _make_resp(status, payload):
+            r = MagicMock()
+            r.status_code = status
+            r.ok = 200 <= status < 300
+            r.json.return_value = payload
+            r.headers = {}
+            r.text = json.dumps(payload)
+            return r
+
+        def fake_get(url, headers=None, params=None, timeout=15):
+            if url.endswith("/v1/users"):
+                return _make_resp(200, {"results": [{"id": "u-1", "name": "User One"}], "has_more": False})
+            if url.endswith(f"/v1/databases/{db_id}"):
+                return _make_resp(200, {
+                    "properties": {
+                        "担当者": {"id": "prop_owner", "type": "people", "people": {}},
+                        "種別": {"id": "prop_type", "type": "select", "select": {"options": [{"name": "Task"}]}},
+                    }
+                })
+            if f"/v1/views?database_id={db_id}" in url:
+                return _make_resp(200, {"results": [{"id": "v-1", "name": "Table", "type": "table"}]})
+            if url.endswith("/v1/views/v-1"):
+                return _make_resp(200, {"id": "v-1", "name": "Table", "type": "table", "configuration": {}})
+            return _make_resp(404, {})
+
+        mock_get.side_effect = fake_get
+        enricher = NotionApiEnricher(token="fake_token", skip_row_query=True, max_workers=2)
+        db_node = PageNode(
+            id=db_id,
+            title="Work DB",
+            node_type="database",
+            properties={},
+            children=[
+                PageNode(id="r-1", title="Item 1", node_type="database_row", properties={"担当者": "User One"}),
+            ],
+        )
+        root = PageNode(id="root-1", title="Root", node_type="page", children=[db_node])
+        summary = enricher.enrich_tree(root)
+
+        self.assertTrue(summary["skip_row_query"])
+        self.assertEqual(mock_post.call_count, 0)
+        self.assertEqual(summary["databases_enriched"], 1)
+        self.assertEqual(summary["views_enriched"], 1)
+        self.assertEqual(db_node.properties["schema"]["担当者"]["type"], "people")
+        self.assertEqual(db_node.children[0].properties["担当者"]["users"][0]["id"], "u-1")
+
+    @patch("requests.post")
+    @patch("requests.get")
+    def test_empty_200_views_suppresses_second_direct_view_call(self, mock_get, mock_post):
+        """HTTP 200 with empty results from /v1/views?database_id=... suppresses redundant direct /v1/views/{id} call."""
+        db_id = "22222222-2222-2222-2222-222222222222"
+        called_urls = []
+
+        def _make_resp(status, payload):
+            r = MagicMock()
+            r.status_code = status
+            r.ok = 200 <= status < 300
+            r.json.return_value = payload
+            r.headers = {}
+            r.text = "{}"
+            return r
+
+        def fake_get(url, headers=None, params=None, timeout=15):
+            called_urls.append((url, params))
+            if url.endswith("/v1/users"):
+                return _make_resp(200, {"results": [], "has_more": False})
+            if url.endswith(f"/v1/databases/{db_id}"):
+                return _make_resp(200, {"properties": {"Name": {"id": "title", "type": "title", "title": {}}}})
+            if url.endswith("/v1/views"):
+                return _make_resp(200, {"results": []})
+            return _make_resp(404, {})
+
+        mock_get.side_effect = fake_get
+        mock_post.return_value = _make_resp(200, {"results": [], "has_more": False})
+        db_node = PageNode(id=db_id, title="Empty Views DB", node_type="database", properties={})
+        root = PageNode(id="root-2", title="Root", node_type="page", children=[db_node])
+        summary = self.enricher.enrich_tree(root)
+
+        self.assertEqual(summary["views_enriched"], 0)
+        direct_view_calls = [u for u, _ in called_urls if f"/v1/views/{db_id}" in u]
+        self.assertEqual(direct_view_calls, [])
+
+    @patch("requests.post")
+    @patch("requests.get")
+    def test_query_uses_filter_properties_and_falls_back_on_400(self, mock_get, mock_post):
+        """POST /v1/databases/{id}/query sends filter_properties when eligible and falls back cleanly on HTTP 400."""
+        db_id = "33333333-3333-3333-3333-333333333333"
+        post_urls_history = []
+
+        def _make_resp(status, payload):
+            r = MagicMock()
+            r.status_code = status
+            r.ok = 200 <= status < 300
+            r.json.return_value = payload
+            r.headers = {}
+            r.text = json.dumps(payload)
+            return r
+
+        def fake_get(url, headers=None, params=None, timeout=15):
+            if url.endswith("/v1/users"):
+                return _make_resp(200, {"results": [{"id": "u-a", "name": "Alice"}], "has_more": False})
+            if url.endswith(f"/v1/databases/{db_id}"):
+                return _make_resp(200, {
+                    "properties": {
+                        "Owner": {"id": "prop_owner", "type": "people", "people": {}},
+                        "Title": {"id": "title", "type": "title", "title": {}},
+                        "Status": {"id": "prop_status", "type": "select", "select": {"options": []}},
+                    }
+                })
+            if url.endswith("/v1/views"):
+                return _make_resp(200, {"results": []})
+            return _make_resp(404, {})
+
+        def fake_post(url, headers=None, json=None, params=None, timeout=20):
+            post_urls_history.append(url)
+            if "filter_properties=" in url:
+                return _make_resp(400, {"message": "invalid filter_properties"})
+            return _make_resp(200, {
+                "results": [
+                    {
+                        "id": "row-page-1",
+                        "created_by": {"id": "u-a"},
+                        "last_edited_by": {"id": "u-a"},
+                        "properties": {
+                            "Owner": {"type": "people", "people": [{"id": "u-a", "name": "Alice"}]},
+                        },
+                    }
+                ],
+                "has_more": False,
+            })
+
+        mock_get.side_effect = fake_get
+        mock_post.side_effect = fake_post
+        row = PageNode(id="row-page-1", title="Task A", node_type="database_row", properties={"Owner": "Alice"})
+        db_node = PageNode(id=db_id, title="Filter Props DB", node_type="database", properties={}, children=[row])
+        root = PageNode(id="root-3", title="Root", node_type="page", children=[db_node])
+        self.enricher.enrich_tree(root)
+
+        self.assertEqual(len(post_urls_history), 2)
+        self.assertIn("filter_properties=prop_owner", post_urls_history[0])
+        self.assertNotIn("filter_properties", post_urls_history[1])
+        self.assertEqual(row.properties["Owner"]["users"][0]["id"], "u-a")
+        self.assertEqual(row.created_by["id"], "u-a")
+
+    @patch("requests.post")
+    @patch("requests.get")
+    def test_sqlite_cache_persists_and_reuses_across_instances_and_force_refresh(self, mock_get, mock_post):
+        """Intermediate SQLite cache serves subsequent runs with zero HTTP requests unless force_refresh_cache=True."""
+        db_id = "44444444-4444-4444-4444-444444444444"
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        cache_path = os.path.join(tmpdir.name, "enrich_cache.sqlite")
+
+        def _make_resp(status, payload):
+            r = MagicMock()
+            r.status_code = status
+            r.ok = 200 <= status < 300
+            r.json.return_value = payload
+            r.headers = {}
+            r.text = json.dumps(payload)
+            return r
+
+        def fake_get(url, headers=None, params=None, timeout=15):
+            if url.endswith("/v1/users"):
+                return _make_resp(200, {"results": [{"id": "u-1", "name": "Bob"}], "has_more": False})
+            if url.endswith(f"/v1/databases/{db_id}"):
+                return _make_resp(200, {"properties": {"Status": {"id": "st", "type": "select", "select": {"options": []}}}})
+            if f"/v1/views?database_id={db_id}" in url:
+                return _make_resp(200, {"results": [{"id": "v-1", "name": "Board", "type": "board"}]})
+            if url.endswith("/v1/views/v-1"):
+                return _make_resp(200, {"id": "v-1", "name": "Board", "type": "board", "configuration": {}})
+            return _make_resp(404, {})
+
+        mock_get.side_effect = fake_get
+        mock_post.return_value = _make_resp(200, {"results": [], "has_more": False})
+
+        # Run 1: populates SQLite cache
+        e1 = NotionApiEnricher(token="fake_token", cache_path=cache_path, max_workers=2)
+        db1 = PageNode(id=db_id, title="Cached DB", node_type="database", properties={})
+        s1 = e1.enrich_tree(PageNode(id="r1", title="Root", node_type="page", children=[db1]))
+        self.assertEqual(s1["views_enriched"], 1)
+        initial_get_calls = mock_get.call_count
+        self.assertGreater(initial_get_calls, 0)
+
+        # Run 2: fresh enricher reads from SQLite cache -> 0 new HTTP requests
+        mock_get.reset_mock()
+        mock_post.reset_mock()
+        e2 = NotionApiEnricher(token="fake_token", cache_path=cache_path, max_workers=2)
+        db2 = PageNode(id=db_id, title="Cached DB", node_type="database", properties={})
+        s2 = e2.enrich_tree(PageNode(id="r2", title="Root", node_type="page", children=[db2]))
+        self.assertEqual(mock_get.call_count, 0)
+        self.assertEqual(mock_post.call_count, 0)
+        self.assertEqual(s2["properties_mapped"], 1)
+        self.assertEqual(s2["views_enriched"], 1)
+
+        # Run 3: force_refresh_cache=True bypasses SQLite cache and hits API again
+        e3 = NotionApiEnricher(token="fake_token", cache_path=cache_path, force_refresh_cache=True, max_workers=2)
+        db3 = PageNode(id=db_id, title="Cached DB", node_type="database", properties={})
+        e3.enrich_tree(PageNode(id="r3", title="Root", node_type="page", children=[db3]))
+        self.assertGreater(mock_get.call_count, 0)
+
+    def test_rate_limit_429_retry_after_backoff(self):
+        """HTTP 429 on Session triggers Retry-After sleep and succeeds cleanly on subsequent attempt."""
+        r429 = MagicMock()
+        r429.status_code = 429
+        r429.ok = False
+        r429.headers = {"Retry-After": "1.5"}
+        r429.text = "rate_limited"
+
+        r200 = MagicMock()
+        r200.status_code = 200
+        r200.ok = True
+        r200.headers = {}
+        r200.json.return_value = {"results": [], "has_more": False}
+
+        clock = [100.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(sec):
+            clock[0] += float(sec) + 0.001
+
+        enricher = NotionApiEnricher(token="fake_token", rate_limit=0)
+        sess = enricher._get_session()
+        with patch("src.api_enricher.time.monotonic", side_effect=fake_monotonic), \
+             patch("src.api_enricher.time.sleep", side_effect=fake_sleep) as mock_sleep, \
+             patch.object(sess, "request", side_effect=[r429, r200]) as mock_req:
+            resp = enricher._api_request("GET", "https://api.notion.com/v1/users", timeout=15)
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(mock_req.call_count, 2)
+        self.assertGreaterEqual(mock_sleep.call_count, 1)
+        self.assertGreaterEqual(sum(c[0][0] for c in mock_sleep.call_args_list), 1.5)
+
 
 class TestTaskB4WorksheetManager(unittest.TestCase):
     """Task B.4: 人間確認用チェックシート出力＆再読込テスト"""

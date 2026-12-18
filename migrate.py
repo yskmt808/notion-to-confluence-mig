@@ -9,6 +9,7 @@ import re
 import sys
 import json
 import gc
+import hashlib
 import logging
 import logging.handlers
 import argparse
@@ -1320,6 +1321,9 @@ _RESUMABLE_CLI_OPTIONS = (
     "generate_debug_report",
     "debug_report_dir",
     "enrich_via_api",
+    "enrich_skip_row_query",
+    "enrich_workers",
+    "enrich_rate_limit",
     "import_worksheet",
     "external_mapping",
     "timezone",
@@ -1570,6 +1574,56 @@ def validate_api_credentials(
             sys.exit(1)
 
 
+def _resolve_enrich_api_cache_path(
+    token: str,
+    zip_files: Optional[List[str]] = None,
+    explicit_step1_cache: Optional[str] = None,
+    use_cache: bool = True,
+) -> Optional[str]:
+    """--enrich-via-api の中間 SQLite キャッシュファイルパスを返す。"""
+    if not use_cache:
+        return None
+    base_dir = ""
+    if explicit_step1_cache:
+        base_dir = os.path.dirname(os.path.abspath(explicit_step1_cache))
+    elif zip_files:
+        first_dir = os.path.dirname(os.path.abspath(zip_files[0]))
+        if first_dir and os.path.isdir(first_dir) and os.access(first_dir, os.W_OK):
+            base_dir = first_dir
+    if not base_dir:
+        base_dir = "reports"
+    tok_digest = hashlib.sha1((token or "").encode("utf-8")).hexdigest()[:10]
+    return os.path.join(base_dir, f".notion_mig_enrich_api_cache_{tok_digest}.sqlite")
+
+
+def _build_api_enricher(
+    token: str,
+    args: argparse.Namespace,
+    *,
+    zip_files: Optional[List[str]] = None,
+    explicit_step1_cache: Optional[str] = None,
+    use_cache: bool = True,
+    refresh_cache: bool = False,
+) -> NotionApiEnricher:
+    """CLI オプションを反映した NotionApiEnricher インスタンスを構築する。"""
+    enricher = NotionApiEnricher(token=token)
+    api_cache_path = _resolve_enrich_api_cache_path(
+        token,
+        zip_files=zip_files,
+        explicit_step1_cache=explicit_step1_cache,
+        use_cache=use_cache,
+    )
+    if hasattr(enricher, "configure"):
+        enricher.configure(
+            rate_limit=getattr(args, "enrich_rate_limit", None),
+            max_workers=getattr(args, "enrich_workers", None),
+            skip_row_query=bool(getattr(args, "enrich_skip_row_query", False)),
+            cache_path=api_cache_path,
+            force_refresh_cache=bool(refresh_cache),
+        )
+    return enricher
+
+
 def main():
     from src.registry import RegistryLock
 
@@ -1687,6 +1741,23 @@ def _main_cli():
         "--enrich-via-api",
         action="store_true",
         help="Notion APIを併用してDBのプロパティ型スキーマとビュー属性をピンポイントで補完する (Task B.3)",
+    )
+    parser.add_argument(
+        "--enrich-skip-row-query",
+        action="store_true",
+        help="--enrich-via-api 併用時: 各DBのレコード全件再取得 (/databases/{id}/query) をスキップし、HTML/CSVと/v1/usersの結合のみで補完してAPI呼び出しと実行時間を大幅に削減する",
+    )
+    parser.add_argument(
+        "--enrich-workers",
+        type=int,
+        default=None,
+        help="--enrich-via-api の並列ワーカー数 (未指定時は環境変数 NOTION_MIG_ENRICH_WORKERS またはデフォルト 4)",
+    )
+    parser.add_argument(
+        "--enrich-rate-limit",
+        type=float,
+        default=None,
+        help="--enrich-via-api の1秒あたりの最大APIリクエスト数 (未指定時は環境変数 NOTION_MIG_ENRICH_RATE_LIMIT またはデフォルト 3.0)",
     )
     parser.add_argument(
         "--dump-api-enrichment",
@@ -2148,24 +2219,40 @@ def _main_cli():
     api_enriched_done = False
     api_enriched_from_cache = False
     cached_enrich_summary: Optional[Dict[str, Any]] = None
+    use_cache = not getattr(args, "no_step1_cache", False)
+    refresh_cache = bool(getattr(args, "refresh_step1_cache", False))
+    explicit_cache = getattr(args, "step1_cache", None)
     if use_zip:
         print(f"📥 [Step 1/3] Notion HTMLエクスポートZIP（{len(zip_files)}ファイル）から並行解析中... (開始: {step1_start.strftime('%H:%M:%S')})")
         try:
-            use_cache = not getattr(args, "no_step1_cache", False)
-            refresh_cache = bool(getattr(args, "refresh_step1_cache", False))
-            explicit_cache = getattr(args, "step1_cache", None)
             subtree_queries = normalize_subtree_queries(getattr(args, "subtree_id", None))
             subtree_scope = normalize_subtree_scope(subtree_queries)
             exclude_child_subtrees_flag = bool(getattr(args, "exclude_child_subtrees", False))
+            skip_row_query_flag = bool(getattr(args, "enrich_skip_row_query", False))
             raw_cache_path = (explicit_cache or default_step1_cache_path(zip_files, enriched=False)) if use_cache else None
             full_enriched_cache_path = (
-                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=None, exclude_child_subtrees=False))
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=None, exclude_child_subtrees=False, skip_row_query=False))
                 if use_cache
                 else None
             )
+            full_skiprow_enriched_cache_path = (
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=None, exclude_child_subtrees=False, skip_row_query=True))
+                if (use_cache and skip_row_query_flag)
+                else None
+            )
+            unpruned_scoped_full_cache_path = (
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=subtree_scope, exclude_child_subtrees=False, skip_row_query=False))
+                if (use_cache and subtree_scope and exclude_child_subtrees_flag and skip_row_query_flag)
+                else None
+            )
             unpruned_scoped_enriched_cache_path = (
-                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=subtree_scope, exclude_child_subtrees=False))
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=subtree_scope, exclude_child_subtrees=False, skip_row_query=skip_row_query_flag))
                 if (use_cache and subtree_scope and exclude_child_subtrees_flag)
+                else None
+            )
+            scoped_full_cache_path = (
+                (explicit_cache or default_step1_cache_path(zip_files, enriched=True, subtree_scope=subtree_scope, exclude_child_subtrees=exclude_child_subtrees_flag, skip_row_query=False))
+                if (use_cache and skip_row_query_flag and (subtree_scope or exclude_child_subtrees_flag))
                 else None
             )
             enriched_cache_path = (
@@ -2174,6 +2261,7 @@ def _main_cli():
                     enriched=True,
                     subtree_scope=subtree_scope,
                     exclude_child_subtrees=exclude_child_subtrees_flag,
+                    skip_row_query=skip_row_query_flag,
                 ))
                 if use_cache
                 else None
@@ -2254,7 +2342,14 @@ def _main_cli():
             if args.enrich_via_api and not is_rollback_mode:
                 if use_cache and not refresh_cache:
                     cache_candidates = []
-                    for cp in (full_enriched_cache_path, unpruned_scoped_enriched_cache_path, enriched_cache_path):
+                    for cp in (
+                        full_enriched_cache_path,
+                        full_skiprow_enriched_cache_path,
+                        unpruned_scoped_full_cache_path,
+                        unpruned_scoped_enriched_cache_path,
+                        scoped_full_cache_path,
+                        enriched_cache_path,
+                    ):
                         if cp and cp not in cache_candidates:
                             cache_candidates.append(cp)
                     for cand_path in cache_candidates:
@@ -2264,6 +2359,7 @@ def _main_cli():
                             expected_subtree_scope=subtree_scope,
                             expected_exclude_child_subtrees=exclude_child_subtrees_flag,
                             check_subtree_scope=True,
+                            expected_skip_row_query=skip_row_query_flag,
                         )
                         if payload and payload.get("enriched"):
                             tree = payload["tree"]
@@ -2303,8 +2399,16 @@ def _main_cli():
                     if exclude_child_subtrees_flag:
                         _apply_exclude_child_subtrees(tree)
                         already_pruned_child_subtrees = True
-                    print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
-                    enricher = NotionApiEnricher(token=notion_token)
+                    skip_note = " (--enrich-skip-row-query)" if skip_row_query_flag else ""
+                    print(f"⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中{skip_note}...")
+                    enricher = _build_api_enricher(
+                        notion_token,
+                        args,
+                        zip_files=zip_files,
+                        explicit_step1_cache=explicit_cache,
+                        use_cache=use_cache,
+                        refresh_cache=refresh_cache,
+                    )
                     if args.dump_api_enrichment:
                         cached_enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
                     else:
@@ -2322,6 +2426,7 @@ def _main_cli():
                         workspace_users=workspace_users,
                         subtree_scope=subtree_scope,
                         exclude_child_subtrees=exclude_child_subtrees_flag,
+                        skip_row_query=skip_row_query_flag,
                     ):
                         print(f"💾 Step 1 + API補完結果をキャッシュに保存しました: {enriched_cache_path}")
             else:
@@ -2375,8 +2480,16 @@ def _main_cli():
             enrich_summary = cached_enrich_summary or {"databases_enriched": 0, "properties_mapped": 0}
             cache_note = " (キャッシュ利用)" if api_enriched_from_cache else ""
         else:
-            print("⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中...")
-            enricher = NotionApiEnricher(token=notion_token)
+            skip_note = " (--enrich-skip-row-query)" if getattr(args, "enrich_skip_row_query", False) else ""
+            print(f"⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中{skip_note}...")
+            enricher = _build_api_enricher(
+                notion_token,
+                args,
+                zip_files=zip_files if use_zip else None,
+                explicit_step1_cache=explicit_cache,
+                use_cache=use_cache,
+                refresh_cache=refresh_cache,
+            )
             if args.dump_api_enrichment:
                 enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
             else:
@@ -2398,7 +2511,14 @@ def _main_cli():
     elif args.dump_api_enrichment:
         print("ℹ️ --dump-api-enrichment は --enrich-via-api 指定時のみ出力されます。")
     elif use_zip and notion_token and collect_external_synced_pages(tree)[0] > 0:
-        NotionApiEnricher(token=notion_token).enrich_external_synced_blocks(tree)
+        _build_api_enricher(
+            notion_token,
+            args,
+            zip_files=zip_files,
+            explicit_step1_cache=explicit_cache,
+            use_cache=use_cache,
+            refresh_cache=refresh_cache,
+        ).enrich_external_synced_blocks(tree)
 
     # Task B.4: 人間確認済みチェックシートの読込・適用
     if args.import_worksheet:
