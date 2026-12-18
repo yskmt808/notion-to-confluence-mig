@@ -561,6 +561,44 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
         self.assertGreaterEqual(mock_sleep.call_count, 1)
         self.assertGreaterEqual(sum(c[0][0] for c in mock_sleep.call_args_list), 1.5)
 
+    def test_linked_view_parallel_prefetch_emits_progress_logs(self):
+        """並列 prefetch 中にサイレント無応答に見えないよう進捗ログが出力されること"""
+        enricher = NotionApiEnricher(token="fake_token", max_workers=2)
+        db_id = "11111111111111111111111111111111"
+        db_node = PageNode(id=db_id, title="Tasks", node_type="database")
+        root = PageNode(
+            id="00000000000000000000000000000000",
+            title="Root",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "22222222222222222222222222222222",
+                    "type": "child_database",
+                    "database_id": db_id,
+                    "is_linked_database": True,
+                },
+                {
+                    "id": "33333333333333333333333333333333",
+                    "type": "child_database",
+                    "database_id": db_id,
+                    "is_linked_database": True,
+                },
+            ],
+            children=[db_node],
+        )
+        summary = {"views_enriched": 0}
+        with patch.object(
+            enricher,
+            "_fetch_views_for_database_id",
+            return_value=[{"id": "v-1", "name": "MyView", "type": "table", "configuration": {}}],
+        ):
+            with self.assertLogs("src.api_enricher", level="INFO") as cm:
+                enricher._enrich_linked_database_views(root, {db_id: db_node}, summary)
+
+        logs_joined = "\n".join(cm.output)
+        self.assertIn("Starting linked database view lookup for 2 child_database block(s) (unique block(s) to query: 2)", logs_joined)
+        self.assertIn("[prefetch 2/2] [API-ENRICH] Linked view lookup progress: 2/2 unique block(s) fetched", logs_joined)
+
 
 class TestTaskB4WorksheetManager(unittest.TestCase):
     """Task B.4: 人間確認用チェックシート出力＆再読込テスト"""

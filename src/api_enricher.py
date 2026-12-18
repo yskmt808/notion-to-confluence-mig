@@ -858,10 +858,6 @@ class NotionApiEnricher:
 
         _collect_nodes(root_node)
         total_linked = len(linked_candidates)
-        if total_linked > 0:
-            logger.info(
-                f"[0/{total_linked}] [API-ENRICH] Starting linked database view lookup for {total_linked} child_database block(s)..."
-            )
 
         # ユニークな block_id 単位で並列事前取得し、後段の名付け・統合は元の決定論的順序で実施
         prefetch_jobs: Dict[str, Tuple[str, str, str]] = {}
@@ -879,6 +875,12 @@ class NotionApiEnricher:
             if norm_bid and norm_tid and norm_bid != norm_tid and norm_bid not in prefetch_jobs:
                 prefetch_jobs[norm_bid] = (block_id, page_title, f"[{lv_idx}/{total_linked}] ")
 
+        if total_linked > 0:
+            logger.info(
+                f"[0/{total_linked}] [API-ENRICH] Starting linked database view lookup for {total_linked} child_database block(s) "
+                f"(unique block(s) to query: {len(prefetch_jobs)})..."
+            )
+
         if (not self._is_requests_mocked()) and self.max_workers > 1 and len(prefetch_jobs) > 1:
             def _fetch_worker(blk_id: str, ptitle: str, pprefix: str) -> List[Dict[str, Any]]:
                 self._thread_local.progress_prefix = pprefix
@@ -887,13 +889,35 @@ class NotionApiEnricher:
                 finally:
                     self._thread_local.progress_prefix = ""
 
-            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(prefetch_jobs))) as executor:
+            total_prefetch = len(prefetch_jobs)
+            completed_prefetch = 0
+            prefetch_views_total = 0
+            last_progress_log = time.monotonic()
+
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, total_prefetch)) as executor:
                 fut_to_bid = {
                     executor.submit(_fetch_worker, blk_id, ptitle, pprefix): nbid
                     for nbid, (blk_id, ptitle, pprefix) in prefetch_jobs.items()
                 }
                 for fut in as_completed(fut_to_bid):
-                    fetched_block_cache[fut_to_bid[fut]] = fut.result()
+                    nbid = fut_to_bid[fut]
+                    res_views = fut.result()
+                    fetched_block_cache[nbid] = res_views
+                    completed_prefetch += 1
+                    prefetch_views_total += len(res_views or [])
+                    now_t = time.monotonic()
+                    if (
+                        total_prefetch <= 20
+                        or completed_prefetch == total_prefetch
+                        or completed_prefetch % 25 == 0
+                        or (now_t - last_progress_log) >= 5.0
+                    ):
+                        logger.info(
+                            f"[prefetch {completed_prefetch}/{total_prefetch}] [API-ENRICH] "
+                            f"Linked view lookup progress: {completed_prefetch}/{total_prefetch} unique block(s) fetched "
+                            f"({prefetch_views_total} view(s) found)"
+                        )
+                        last_progress_log = now_t
 
         for lv_idx, (b, page_title) in enumerate(linked_candidates, 1):
             progress_prefix = f"[{lv_idx}/{total_linked}] "
