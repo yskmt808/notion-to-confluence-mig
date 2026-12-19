@@ -1139,7 +1139,7 @@ def _run_final_via_api_inner(
 
 
 def _extract_confluence_hosts_from_env() -> List[str]:
-    """環境変数に設定された Confluence URL のホスト名一覧を重複なく返す。"""
+    """環境変数に設定された Confluence / Notion API のホスト名一覧を重複なく返す。"""
     hosts: List[str] = []
     for key in ("CONFLUENCE_URL", "CONFLUENCE_API_URL", "DB_PUT_CONFLUENCE_URL"):
         raw = (os.getenv(key) or "").strip()
@@ -1149,6 +1149,8 @@ def _extract_confluence_hosts_from_env() -> List[str]:
         host = (parsed.hostname or "").strip()
         if host and host not in hosts:
             hosts.append(host)
+    if (os.getenv("NOTION_TOKEN") or "").strip() and "api.notion.com" not in hosts:
+        hosts.append("api.notion.com")
     return hosts
 
 

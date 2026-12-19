@@ -21,6 +21,7 @@ import requests
 
 from src.extractor import PageNode, normalize_notion_id
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, extract_uuids
+from src.network_retry import execute_with_dns_recovery
 from src.step1_cache import (
     default_step1_cache_path,
     load_step1_cache,
@@ -100,10 +101,19 @@ class ApiTreeScanner:
 
     def _request_with_retry(self, method: str, url: str, **kwargs) -> requests.Response:
         for attempt in range(self.max_retries):
-            self.limiter.wait()
-            self.api_calls += 1
+            def _do_req():
+                self.limiter.wait()
+                self.api_calls += 1
+                return requests.request(method, url, headers=self.headers, timeout=30, **kwargs)
+
             try:
-                res = requests.request(method, url, headers=self.headers, timeout=30, **kwargs)
+                res = execute_with_dns_recovery(
+                    _do_req,
+                    action_desc=f"Notion TreeScanner {method} {url}",
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
             except requests.RequestException as e:
                 if attempt >= self.max_retries - 1:
                     raise

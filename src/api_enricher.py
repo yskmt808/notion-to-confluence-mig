@@ -30,6 +30,7 @@ from src.extractor import (
     mark_unresolved_external_references,
     normalize_notion_block,
 )
+from src.network_retry import execute_with_dns_recovery, is_dns_resolution_error
 from src.user_mapper import UserMappingManager
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,15 @@ class NotionApiEnricher:
                 self._sessions.append(sess)
         return sess
 
+    def _reset_thread_session(self) -> None:
+        """DNS/接続異常発生時にスレッドローカル Session のコネクションプールをリセットする。"""
+        sess = getattr(self._thread_local, "session", None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
     @staticmethod
     def _parse_retry_after(res_headers: Any) -> Optional[float]:
         if not res_headers or not hasattr(res_headers, "get"):
@@ -331,15 +341,24 @@ class NotionApiEnricher:
 
         last_exc: Optional[Exception] = None
         for attempt in range(max_retries):
-            if not is_mocked:
-                self._rate_limiter.wait()
-            try:
+            def _do_http():
+                if not is_mocked:
+                    self._rate_limiter.wait()
                 if is_mocked:
                     fn = requests.get if m_upper == "GET" else requests.post
-                    res = fn(url, **kwargs)
-                else:
-                    sess = self._get_session()
-                    res = sess.request(m_upper, url, **kwargs)
+                    return fn(url, **kwargs)
+                sess = self._get_session()
+                return sess.request(m_upper, url, **kwargs)
+
+            try:
+                res = execute_with_dns_recovery(
+                    _do_http,
+                    action_desc=f"Notion API {m_upper} {url}",
+                    on_dns_error=(None if is_mocked else self._reset_thread_session),
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
             except RequestException as exc:
                 last_exc = exc
                 if is_mocked or attempt >= max_retries - 1:

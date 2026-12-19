@@ -383,6 +383,7 @@ class TestAutoSplit(unittest.TestCase):
                     "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
                     "CONFLUENCE_API_URL": "",
                     "DB_PUT_CONFLUENCE_URL": "",
+                    "NOTION_TOKEN": "",
                 },
             ), \
                  patch.object(proj_cli, "_extract_group_tree", return_value=root), \

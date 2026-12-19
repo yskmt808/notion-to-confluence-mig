@@ -1498,26 +1498,37 @@ def validate_api_credentials(
     """移行開始前に Notion / Confluence API キーの有効性を検証し、無効時はエラー終了する。"""
     if notion_token:
         import requests
+        from src.network_retry import execute_with_dns_recovery
         try:
-            res = requests.get(
-                "https://api.notion.com/v1/users/me",
-                headers={
-                    "Authorization": f"Bearer {notion_token}",
-                    "Notion-Version": "2022-06-28",
-                },
-                timeout=15,
-            )
-            if res.status_code in (401, 403):
-                # Personal Access Token / ユーザートークン等でユーザー情報取得が 401/403 の場合は /v1/search でトークン有効性を確認
-                res_search = requests.post(
-                    "https://api.notion.com/v1/search",
+            res = execute_with_dns_recovery(
+                lambda: requests.get(
+                    "https://api.notion.com/v1/users/me",
                     headers={
                         "Authorization": f"Bearer {notion_token}",
                         "Notion-Version": "2022-06-28",
-                        "Content-Type": "application/json",
                     },
-                    json={"page_size": 1},
                     timeout=15,
+                ),
+                action_desc="Notion API token check (/v1/users/me)",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+            )
+            if res.status_code in (401, 403):
+                # Personal Access Token / ユーザートークン等でユーザー情報取得が 401/403 の場合は /v1/search でトークン有効性を確認
+                res_search = execute_with_dns_recovery(
+                    lambda: requests.post(
+                        "https://api.notion.com/v1/search",
+                        headers={
+                            "Authorization": f"Bearer {notion_token}",
+                            "Notion-Version": "2022-06-28",
+                            "Content-Type": "application/json",
+                        },
+                        json={"page_size": 1},
+                        timeout=15,
+                    ),
+                    action_desc="Notion API token check (/v1/search)",
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
                 )
                 if not res_search.ok:
                     print(

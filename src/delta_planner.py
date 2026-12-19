@@ -14,12 +14,14 @@ import logging
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
 from src.extractor import is_empty_database_row, normalize_notion_id
+from src.network_retry import execute_with_dns_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -1315,7 +1317,13 @@ def find_notion_api_updates_since(
             return parent_cache[nid]
         u = _hyphen_uuid(nid)
         for ep in ("pages", "databases", "blocks"):
-            r = requests.get(f"https://api.notion.com/v1/{ep}/{u}", headers=headers, timeout=15)
+            r = execute_with_dns_recovery(
+                lambda: requests.get(f"https://api.notion.com/v1/{ep}/{u}", headers=headers, timeout=15),
+                action_desc=f"Notion delta get({ep}/{u})",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+                logger_obj=logger,
+            )
             if r.ok:
                 pt, pid = _extract_parent_id(r.json() or {})
                 parent_cache[nid] = (pt, pid)
@@ -1348,7 +1356,13 @@ def find_notion_api_updates_since(
         }
         if start_cursor:
             payload["start_cursor"] = start_cursor
-        res = requests.post("https://api.notion.com/v1/search", headers=headers, json=payload, timeout=30)
+        res = execute_with_dns_recovery(
+            lambda: requests.post("https://api.notion.com/v1/search", headers=headers, json=payload, timeout=30),
+            action_desc="Notion delta /v1/search",
+            sleep_fn=time.sleep,
+            monotonic_fn=time.monotonic,
+            logger_obj=logger,
+        )
         result.search_api_calls += 1
         if not res.ok:
             raise RuntimeError(f"Notion /v1/search failed: HTTP {res.status_code} - {res.text[:200]}")
@@ -1445,11 +1459,17 @@ def find_notion_api_updates_since(
             }
             if cursor:
                 q_payload["start_cursor"] = cursor
-            r_q = requests.post(
-                f"https://api.notion.com/v1/databases/{db_uuid}/query",
-                headers=headers,
-                json=q_payload,
-                timeout=30,
+            r_q = execute_with_dns_recovery(
+                lambda: requests.post(
+                    f"https://api.notion.com/v1/databases/{db_uuid}/query",
+                    headers=headers,
+                    json=q_payload,
+                    timeout=30,
+                ),
+                action_desc=f"Notion delta query({db_uuid})",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+                logger_obj=logger,
             )
             result.db_query_api_calls += 1
             if not r_q.ok:
@@ -1502,7 +1522,13 @@ def hydrate_missing_attachments_via_api(
                 bid = _hyphen_uuid(str(b["id"]))
                 btype = str(b.get("type") or "")
                 try:
-                    r_blk = requests.get(f"https://api.notion.com/v1/blocks/{bid}", headers=headers, timeout=20)
+                    r_blk = execute_with_dns_recovery(
+                        lambda: requests.get(f"https://api.notion.com/v1/blocks/{bid}", headers=headers, timeout=20),
+                        action_desc=f"Notion hydrate block({bid})",
+                        sleep_fn=time.sleep,
+                        monotonic_fn=time.monotonic,
+                        logger_obj=logger,
+                    )
                     if not r_blk.ok:
                         stats["failed"] += 1
                         continue
@@ -1517,7 +1543,13 @@ def hydrate_missing_attachments_via_api(
                     if not s3_url:
                         stats["failed"] += 1
                         continue
-                    r_bin = requests.get(s3_url, timeout=60)
+                    r_bin = execute_with_dns_recovery(
+                        lambda: requests.get(s3_url, timeout=60),
+                        action_desc=f"Notion hydrate download({bid})",
+                        sleep_fn=time.sleep,
+                        monotonic_fn=time.monotonic,
+                        logger_obj=logger,
+                    )
                     if not r_bin.ok:
                         stats["failed"] += 1
                         continue

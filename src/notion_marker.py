@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import requests
 
 from src.extractor import is_empty_database_row, normalize_notion_id
+from src.network_retry import execute_with_dns_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -341,9 +342,21 @@ class NotionMigrationMarker:
 
         # 先頭追記（position: {"type": "start"}）を試み、非対応時は標準追記にフォールバック
         payload_start = {"children": [callout_block], "position": {"type": "start"}}
-        res = requests.patch(url, headers=self._headers, json=payload_start, timeout=30)
+        res = execute_with_dns_recovery(
+            lambda: requests.patch(url, headers=self._headers, json=payload_start, timeout=30),
+            action_desc=f"Notion mark_page({page_uuid})",
+            sleep_fn=time.sleep,
+            monotonic_fn=time.monotonic,
+            logger_obj=logger,
+        )
         if res.status_code == 400 and "position" in (res.text or "").lower():
-            res = requests.patch(url, headers=self._headers, json={"children": [callout_block]}, timeout=30)
+            res = execute_with_dns_recovery(
+                lambda: requests.patch(url, headers=self._headers, json={"children": [callout_block]}, timeout=30),
+                action_desc=f"Notion mark_page_fallback({page_uuid})",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+                logger_obj=logger,
+            )
         if not res.ok:
             logger.warning(f"Failed to append migrated callout to Notion page {page_uuid} ({title}): HTTP {res.status_code} - {res.text[:200]}")
             return False, None
@@ -382,7 +395,13 @@ class NotionMigrationMarker:
 
         db_uuid = _format_hyphenated_uuid(nid)
         url = f"https://api.notion.com/v1/databases/{db_uuid}"
-        r_get = requests.get(url, headers=self._headers, timeout=30)
+        r_get = execute_with_dns_recovery(
+            lambda: requests.get(url, headers=self._headers, timeout=30),
+            action_desc=f"Notion mark_database_get({db_uuid})",
+            sleep_fn=time.sleep,
+            monotonic_fn=time.monotonic,
+            logger_obj=logger,
+        )
         if not r_get.ok:
             logger.warning(f"Failed to fetch Notion database {db_uuid} ({title}) for description mark: HTTP {r_get.status_code}")
             return False, None
@@ -393,7 +412,13 @@ class NotionMigrationMarker:
         prefix_rt = self._build_mark_rich_text(confluence_url, trailing_newline=bool(cur_desc))
         # PATCH 送信用に最小限の rich_text 要素へ正規化しつつ元の description も保持
         new_desc = [*prefix_rt, *cur_desc]
-        r_patch = requests.patch(url, headers=self._headers, json={"description": new_desc}, timeout=30)
+        r_patch = execute_with_dns_recovery(
+            lambda: requests.patch(url, headers=self._headers, json={"description": new_desc}, timeout=30),
+            action_desc=f"Notion mark_database_patch({db_uuid})",
+            sleep_fn=time.sleep,
+            monotonic_fn=time.monotonic,
+            logger_obj=logger,
+        )
         if not r_patch.ok:
             logger.warning(f"Failed to update Notion database description {db_uuid} ({title}): HTTP {r_patch.status_code} - {r_patch.text[:200]}")
             return False, None
@@ -487,11 +512,17 @@ class NotionMigrationMarker:
             if info.get("mark_type") == "db_description":
                 db_uuid = str(info.get("page_id") or _format_hyphenated_uuid(nid))
                 prev_desc = info.get("prev_description") if isinstance(info.get("prev_description"), list) else []
-                res = requests.patch(
-                    f"https://api.notion.com/v1/databases/{db_uuid}",
-                    headers=self._headers,
-                    json={"description": prev_desc},
-                    timeout=30,
+                res = execute_with_dns_recovery(
+                    lambda: requests.patch(
+                        f"https://api.notion.com/v1/databases/{db_uuid}",
+                        headers=self._headers,
+                        json={"description": prev_desc},
+                        timeout=30,
+                    ),
+                    action_desc=f"Notion unmark_database({db_uuid})",
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
                 )
                 if res.ok or res.status_code == 404:
                     self._ledger.pop(nid, None)
@@ -501,7 +532,13 @@ class NotionMigrationMarker:
                     summary["failed"] += 1
             else:
                 bid = str(info["callout_block_id"])
-                res = requests.delete(f"https://api.notion.com/v1/blocks/{bid}", headers=self._headers, timeout=30)
+                res = execute_with_dns_recovery(
+                    lambda: requests.delete(f"https://api.notion.com/v1/blocks/{bid}", headers=self._headers, timeout=30),
+                    action_desc=f"Notion unmark_block({bid})",
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
                 if res.ok or res.status_code == 404:
                     self._ledger.pop(nid, None)
                     summary["deleted"] += 1

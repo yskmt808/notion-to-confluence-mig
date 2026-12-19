@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from dataclasses import dataclass, field
 from notion_client import Client
 
+from src.network_retry import execute_with_dns_recovery
+
 logger = logging.getLogger(__name__)
 
 AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE = 15
@@ -451,10 +453,16 @@ def normalize_notion_block(block: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _retry_notion_call(fn, max_retries: int = 4, base_delay: float = 1.0):
-    """Notion API呼び出しの一時的接続断やレートリミットを指数バックオフで再試行する。"""
+    """Notion API呼び出しの一時的接続断やレートリミットを指数バックオフ（DNSエラー時は回復待ち継続）で再試行する。"""
     for attempt in range(max_retries):
         try:
-            return fn()
+            return execute_with_dns_recovery(
+                fn,
+                action_desc="Notion SDK API",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+                logger_obj=logger,
+            )
         except Exception as e:
             err_str = str(e).lower()
             if "linked database" in err_str:
@@ -1249,16 +1257,34 @@ class NotionExtractor:
                 "Notion-Version": "2025-09-03",
                 "Content-Type": "application/json",
             }
-            db_meta_res = requests.get(f"https://api.notion.com/v1/databases/{db_id}", headers=headers_v2, timeout=15)
+            db_meta_res = execute_with_dns_recovery(
+                lambda: requests.get(f"https://api.notion.com/v1/databases/{db_id}", headers=headers_v2, timeout=15),
+                action_desc=f"Notion database meta({db_id})",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+                logger_obj=logger,
+            )
             if db_meta_res.ok:
                 db_meta = db_meta_res.json()
                 data_sources = db_meta.get("data_sources", [])
                 views_info = []
-                v_res = requests.get(f"https://api.notion.com/v1/views?database_id={db_id}", headers=headers_v2, timeout=15)
+                v_res = execute_with_dns_recovery(
+                    lambda: requests.get(f"https://api.notion.com/v1/views?database_id={db_id}", headers=headers_v2, timeout=15),
+                    action_desc=f"Notion views list({db_id})",
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
                 if v_res.ok:
                     for v in v_res.json().get("results", []):
                         vid = v["id"]
-                        v_detail = requests.get(f"https://api.notion.com/v1/views/{vid}", headers=headers_v2, timeout=15)
+                        v_detail = execute_with_dns_recovery(
+                            lambda: requests.get(f"https://api.notion.com/v1/views/{vid}", headers=headers_v2, timeout=15),
+                            action_desc=f"Notion view detail({vid})",
+                            sleep_fn=time.sleep,
+                            monotonic_fn=time.monotonic,
+                            logger_obj=logger,
+                        )
                         if v_detail.ok:
                             vd = v_detail.json()
                             views_info.append({

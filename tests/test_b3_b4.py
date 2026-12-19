@@ -676,6 +676,79 @@ class TestTaskB4WorksheetManager(unittest.TestCase):
         self.assertEqual(stats["databases_updated"], 1)
 
 
+class TestNotionApiDnsRecovery(unittest.TestCase):
+    def test_api_enricher_waits_for_dns_recovery_beyond_max_retries(self):
+        import requests as req_lib
+
+        r200 = MagicMock(status_code=200, ok=True, headers={})
+        r200.json.return_value = {"results": [], "has_more": False}
+        dns_err = req_lib.exceptions.ConnectionError("[Errno 11001] getaddrinfo failed")
+
+        enricher = NotionApiEnricher(token="fake_token", rate_limit=0)
+        sess = enricher._get_session()
+        with patch("src.api_enricher.time.sleep") as mock_sleep, \
+             patch.object(sess, "request", side_effect=[dns_err] * 6 + [r200]) as mock_req:
+            resp = enricher._api_request("GET", "https://api.notion.com/v1/users", max_retries=2)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(mock_req.call_count, 7)
+        self.assertEqual(mock_sleep.call_count, 6)
+
+    def test_notion_marker_and_inpage_repairer_and_tree_scanner_and_extractor_wait_for_dns(self):
+        import requests as req_lib
+        from src.notion_marker import NotionMigrationMarker
+        from src.inpage_link_repairer import InPageLinkRepairer
+        from src.tree_planner import ApiTreeScanner
+        from src.extractor import _retry_notion_call
+        from src.delta_planner import find_notion_api_updates_since
+
+        dns_err = req_lib.exceptions.ConnectionError("[Errno 11001] getaddrinfo failed")
+        r_ok = MagicMock(status_code=200, ok=True, headers={}, text="")
+        r_ok.json.return_value = {"results": [{"id": "blk-1"}], "has_more": False}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = NotionMigrationMarker("tok", os.path.join(tmp, "marked.json"), rate_limit_delay=0)
+            with patch("src.notion_marker.requests.patch", side_effect=[dns_err] * 3 + [r_ok]), \
+                 patch("src.notion_marker.time.sleep"):
+                ok, bid = marker.mark_page("11111111111111111111111111111111", "https://example.invalid/p/1")
+            self.assertTrue(ok)
+            self.assertEqual(bid, "blk-1")
+
+        repairer = InPageLinkRepairer(MagicMock(), "tok")
+        with patch("src.inpage_link_repairer.requests.get", side_effect=[dns_err] * 3 + [r_ok]), \
+             patch("src.inpage_link_repairer.time.sleep"):
+            blk = repairer.fetch_notion_block("11111111111111111111111111111111")
+        self.assertIsNotNone(blk)
+
+        scanner = ApiTreeScanner("tok", rate_limit=0, max_retries=2)
+        with patch("src.tree_planner.requests.request", side_effect=[dns_err] * 5 + [r_ok]), \
+             patch("src.tree_planner.time.sleep"):
+            res = scanner._request_with_retry("POST", "https://api.notion.com/v1/search", json={})
+        self.assertEqual(res.status_code, 200)
+
+        calls = {"n": 0}
+
+        def sdk_fn():
+            calls["n"] += 1
+            if calls["n"] <= 5:
+                raise req_lib.exceptions.ConnectionError("NameResolutionError: getaddrinfo failed")
+            return {"id": "p-1"}
+
+        with patch("src.extractor.time.sleep"):
+            out = _retry_notion_call(sdk_fn, max_retries=2)
+        self.assertEqual(out, {"id": "p-1"})
+        self.assertEqual(calls["n"], 6)
+
+        with patch("src.delta_planner.requests.post", side_effect=[dns_err] * 3 + [r_ok]), \
+             patch("src.delta_planner.time.sleep"):
+            delta_res = find_notion_api_updates_since(
+                notion_token="tok",
+                since_iso="2026-12-01T00:00:00+00:00",
+                prev_snapshot={"nodes": {}},
+                root_ids={"11111111111111111111111111111111"},
+            )
+        self.assertEqual(delta_res.search_api_calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 

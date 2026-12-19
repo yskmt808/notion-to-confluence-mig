@@ -2,12 +2,14 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from src.extractor import PageNode
 from src.importer import ConfluenceClient
+from src.network_retry import execute_with_dns_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +46,23 @@ class InPageLinkRepairer:
         )
         url = f"https://api.notion.com/v1/blocks/{formatted_id}"
         try:
-            resp = requests.get(url, headers=self.headers, timeout=15)
+            resp = execute_with_dns_recovery(
+                lambda: requests.get(url, headers=self.headers, timeout=15),
+                action_desc=f"Notion block get({formatted_id})",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+                logger_obj=logger,
+            )
             if resp.status_code == 200:
                 return resp.json()
             elif resp.status_code == 404:
-                resp2 = requests.get(f"https://api.notion.com/v1/blocks/{norm_id}", headers=self.headers, timeout=15)
+                resp2 = execute_with_dns_recovery(
+                    lambda: requests.get(f"https://api.notion.com/v1/blocks/{norm_id}", headers=self.headers, timeout=15),
+                    action_desc=f"Notion block get({norm_id})",
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
                 if resp2.status_code == 200:
                     return resp2.json()
             logger.warning(f"Notion API ブロック取得失敗 ({formatted_id}): HTTP {resp.status_code} - {resp.text[:100]}")
@@ -69,7 +83,13 @@ class InPageLinkRepairer:
         )
         url = f"https://api.notion.com/v1/blocks/{formatted_id}/children"
         try:
-            resp = requests.get(url, headers=self.headers, timeout=15)
+            resp = execute_with_dns_recovery(
+                lambda: requests.get(url, headers=self.headers, timeout=15),
+                action_desc=f"Notion block children({formatted_id})",
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+                logger_obj=logger,
+            )
             if resp.status_code == 200:
                 return resp.json().get("results", [])
             return []
