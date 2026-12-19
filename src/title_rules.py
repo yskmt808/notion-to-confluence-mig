@@ -25,6 +25,51 @@ DEFAULT_SEQUENTIAL_CONFLICT_LIMIT = 5
 TITLE_RULES_VERSION = 1
 
 _ID_SUFFIX_RE = re.compile(r"\(([0-9a-fA-F]{6,12})(?:-\d+)?\)$")
+UNTITLED_TITLE_KEYS = frozenset({
+    "無題",
+    "untitled",
+    "untitled page",
+    "untitled database",
+})
+_NODE_TYPE_RANK = {
+    "database": 0,
+    "page": 1,
+    "database_row": 2,
+}
+
+
+def is_untitled_title_key(title_key: Optional[str]) -> bool:
+    """無題・Untitled 系の特別重複タイトル（代表へ素のタイトルを残さない対象）かを返す。"""
+    norm = str(title_key or "").strip().lower()
+    return norm in UNTITLED_TITLE_KEYS
+
+
+def _compute_descendant_counts(root_node: Any) -> Dict[int, int]:
+    """各ノード配下の非仮想子孫ノード数を O(N) の反復走査で算出する。"""
+    counts: Dict[int, int] = {}
+    if root_node is None:
+        return counts
+    stack: List[tuple] = [(root_node, False)]
+    while stack:
+        cur, visited = stack.pop()
+        if cur is None:
+            continue
+        if visited:
+            total = 0
+            for ch in (getattr(cur, "children", None) or []):
+                if ch is None:
+                    continue
+                if getattr(ch, "_is_virtual_container", False):
+                    total += counts.get(id(ch), 0)
+                else:
+                    total += 1 + counts.get(id(ch), 0)
+            counts[id(cur)] = total
+        else:
+            stack.append((cur, True))
+            for ch in (getattr(cur, "children", None) or []):
+                if ch is not None:
+                    stack.append((ch, False))
+    return counts
 
 
 def clean_confluence_title(title: Optional[str], default: str = "Untitled") -> str:
@@ -122,11 +167,13 @@ def collect_tree_title_counts(
 ) -> Dict[str, Any]:
     """
     移行対象ツリー内で Confluence 上の独立タイトルを消費するノードを集計し、
-    ベースタイトル別の出現回数と DB ID→タイトルマップを返す。
+    ベースタイトル別の出現回数・DB ID→タイトルマップ・上位候補（depth/種別/子孫数）を返す。
     """
     counts: Dict[str, int] = {}
     db_titles_by_id: Dict[str, str] = {}
+    title_candidates: Dict[str, List[Dict[str, Any]]] = {}
     total_counted = 0
+    desc_counts = _compute_descendant_counts(root_node)
 
     skip_set: Set[str] = set()
     for sid in (skip_notion_ids or set()):
@@ -149,13 +196,44 @@ def collect_tree_title_counts(
         norm = normalize_notion_id(nid)
         return (nid in skip_set) or (bool(norm) and norm in skip_set)
 
-    def _record_node_title(node: Any) -> str:
+    def _cand_sort_key(c: Dict[str, Any]) -> tuple:
+        return (
+            int(c.get("depth", 999999)),
+            _NODE_TYPE_RANK.get(str(c.get("node_type") or "page"), 9),
+            -int(c.get("descendant_count", 0)),
+            str(c.get("notion_id") or ""),
+        )
+
+    def _record_node_title(node: Any, depth: int, ancestor_titles: List[str]) -> str:
         nonlocal total_counted
-        is_db = getattr(node, "node_type", "") == "database"
+        ntype = str(getattr(node, "node_type", "page") or "page")
+        is_db = ntype == "database"
         default_t = "Untitled Database" if is_db else "Untitled"
         key = normalize_title_key(getattr(node, "title", None), title_prefix=title_prefix, default=default_t)
         counts[key] = counts.get(key, 0) + 1
         total_counted += 1
+
+        raw_nid = str(getattr(node, "id", "") or "").strip()
+        norm_nid = normalize_notion_id(raw_nid) or raw_nid
+        if norm_nid and not is_untitled_title_key(key):
+            cand = {
+                "notion_id": norm_nid,
+                "title": key,
+                "depth": int(depth),
+                "node_type": ntype,
+                "descendant_count": int(desc_counts.get(id(node), 0)),
+                "path": " / ".join([*ancestor_titles, key]),
+            }
+            bucket = title_candidates.setdefault(key, [])
+            bucket.append(cand)
+            bucket.sort(key=_cand_sort_key)
+            # 非DB (page/database_row) 候補は db_triage 除外対象にならないため、最良の非DB候補まで残して打ち切る
+            trimmed: List[Dict[str, Any]] = []
+            for item in bucket:
+                trimmed.append(item)
+                if item.get("node_type") != "database" or len(trimmed) >= 6:
+                    break
+            title_candidates[key] = trimmed
         return key
 
     def _is_empty_row_node(row_node: Any) -> bool:
@@ -175,12 +253,12 @@ def collect_tree_title_counts(
                 return False
         return True
 
-    def _walk(node: Any) -> None:
+    def _walk(node: Any, depth: int, ancestor_titles: List[str]) -> None:
         if node is None:
             return
         if getattr(node, "_is_virtual_container", False):
             for ch in (getattr(node, "children", None) or []):
-                _walk(ch)
+                _walk(ch, depth, ancestor_titles)
             return
 
         nid = str(getattr(node, "id", "") or "")
@@ -199,46 +277,52 @@ def collect_tree_title_counts(
             )
             if mode in ("skip", "consolidate") or norm_nid in consolidation_sources:
                 return
-            db_key = _record_node_title(node)
+            db_key = _record_node_title(node, depth, ancestor_titles)
             if norm_nid:
                 db_titles_by_id[norm_nid] = db_key
+            next_anc = [*ancestor_titles, db_key]
 
             if mode == "individual":
                 for ch in children:
                     if getattr(ch, "node_type", "") == "database_row" and _is_empty_row_node(ch):
                         continue
-                    _walk(ch)
+                    _walk(ch, depth + 1, next_anc)
             else:
                 # aggregated / csv_only の各行自体は単独ページを作成しないため、配下の子サブツリーのみ辿る
                 for ch in children:
                     if getattr(ch, "node_type", "") == "database_row":
+                        row_t = normalize_title_key(getattr(ch, "title", None), title_prefix=title_prefix, default="Untitled")
+                        row_anc = [*next_anc, row_t]
                         for sub in (getattr(ch, "children", None) or []):
-                            _walk(sub)
+                            _walk(sub, depth + 2, row_anc)
                     else:
-                        _walk(ch)
+                        _walk(ch, depth + 1, next_anc)
             return
 
         if ntype == "database_row":
             if _is_empty_row_node(node):
                 return
-            _record_node_title(node)
+            row_key = _record_node_title(node, depth, ancestor_titles)
+            next_anc = [*ancestor_titles, row_key]
             for ch in children:
                 if aggregate_row_subpages and is_aggregatable_row_subpage(ch, max_blocks=row_subpage_max_blocks):
                     continue
-                _walk(ch)
+                _walk(ch, depth + 1, next_anc)
             return
 
-        _record_node_title(node)
+        page_key = _record_node_title(node, depth, ancestor_titles)
+        next_anc = [*ancestor_titles, page_key]
         for ch in children:
-            _walk(ch)
+            _walk(ch, depth + 1, next_anc)
 
-    _walk(root_node)
+    _walk(root_node, 0, [])
     return {
         "version": TITLE_RULES_VERSION,
         "title_prefix": title_prefix,
         "total_counted_nodes": total_counted,
         "counts": counts,
         "db_titles_by_id": db_titles_by_id,
+        "title_candidates": title_candidates,
     }
 
 
@@ -269,8 +353,9 @@ def aggregate_title_counts_by_space(
     merged_by_space: Dict[str, Dict[str, int]] = {}
     groups_by_space: Dict[str, List[str]] = {}
     total_nodes_by_space: Dict[str, int] = {}
+    candidates_by_space: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 
-    for entry in space_entries:
+    for group_order, entry in enumerate(space_entries):
         if not isinstance(entry, dict):
             continue
         space_key = str(entry.get("space_key") or "__DEFAULT__").strip() or "__DEFAULT__"
@@ -309,6 +394,29 @@ def aggregate_title_counts_by_space(
             space_total += adj
         total_nodes_by_space[space_key] = space_total
 
+        raw_cands = entry.get("title_candidates") or {}
+        if isinstance(raw_cands, dict):
+            sp_cands = candidates_by_space.setdefault(space_key, {})
+            for t_key, c_list in raw_cands.items():
+                if not isinstance(c_list, list) or is_untitled_title_key(t_key):
+                    continue
+                for c in c_list:
+                    if not isinstance(c, dict):
+                        continue
+                    nid = normalize_notion_id(c.get("notion_id") or "") or str(c.get("notion_id") or "").strip()
+                    if not nid or nid in excluded_db_ids:
+                        continue
+                    sp_cands.setdefault(str(t_key), []).append({
+                        "notion_id": nid,
+                        "title": str(c.get("title") or t_key),
+                        "depth": int(c.get("depth", 999999)),
+                        "node_type": str(c.get("node_type") or "page"),
+                        "descendant_count": int(c.get("descendant_count", 0)),
+                        "group_id": gid,
+                        "group_order": group_order,
+                        "path": str(c.get("path") or t_key),
+                    })
+
     spaces_payload: Dict[str, Any] = {}
     for space_key, scounts in sorted(merged_by_space.items()):
         flagged = {
@@ -316,13 +424,43 @@ def aggregate_title_counts_by_space(
             for t, c in sorted(scounts.items(), key=lambda kv: (-kv[1], kv[0]))
             if c >= eff_threshold
         }
+        keep_unsuffixed: Dict[str, Dict[str, Any]] = {}
+        sp_cands = candidates_by_space.get(space_key, {})
+        for t_key in flagged.keys():
+            if is_untitled_title_key(t_key):
+                continue
+            cands = sp_cands.get(t_key) or []
+            if not cands:
+                continue
+            best = min(
+                cands,
+                key=lambda c: (
+                    int(c.get("depth", 999999)),
+                    _NODE_TYPE_RANK.get(str(c.get("node_type") or "page"), 9),
+                    -int(c.get("descendant_count", 0)),
+                    int(c.get("group_order", 999999)),
+                    str(c.get("notion_id") or ""),
+                ),
+            )
+            keep_unsuffixed[t_key] = {
+                "notion_id": best["notion_id"],
+                "title": t_key,
+                "depth": best["depth"],
+                "node_type": best["node_type"],
+                "descendant_count": best["descendant_count"],
+                "group_id": best.get("group_id", ""),
+                "path": best.get("path") or t_key,
+            }
+
         spaces_payload[space_key] = {
             "group_ids": groups_by_space.get(space_key, []),
             "total_nodes": total_nodes_by_space.get(space_key, 0),
             "unique_titles": len(scounts),
             "flagged_titles_count": len(flagged),
             "flagged_nodes_count": sum(flagged.values()),
+            "keep_unsuffixed_count": len(keep_unsuffixed),
             "duplicate_titles": flagged,
+            "keep_unsuffixed": keep_unsuffixed,
         }
 
     return {
@@ -381,3 +519,58 @@ def extract_flagged_titles_for_space(
         flagged.update(str(k) for k in direct_dups if k)
 
     return flagged
+
+
+def extract_keep_unsuffixed_ids_for_space(
+    rules_payload: Optional[Dict[str, Any]],
+    space_key: Optional[str] = None,
+) -> Set[str]:
+    """確定ルール JSON から、サフィックス無しタイトルを維持する最上位代表ノードの ID 集合を取り出す。"""
+    if not isinstance(rules_payload, dict):
+        return set()
+    keep_ids: Set[str] = set()
+
+    def _add_raw_id(raw_id: Any) -> None:
+        s = str(raw_id or "").strip()
+        if not s:
+            return
+        keep_ids.add(s)
+        norm = normalize_notion_id(s)
+        if norm:
+            keep_ids.add(norm)
+
+    def _collect_block(container: Any) -> None:
+        if not isinstance(container, dict):
+            return
+        ku = container.get("keep_unsuffixed")
+        if isinstance(ku, dict):
+            for val in ku.values():
+                if isinstance(val, dict):
+                    _add_raw_id(val.get("notion_id") or val.get("id"))
+                elif isinstance(val, str):
+                    _add_raw_id(val)
+        elif isinstance(ku, list):
+            for item in ku:
+                if isinstance(item, dict):
+                    _add_raw_id(item.get("notion_id") or item.get("id"))
+                else:
+                    _add_raw_id(item)
+        ku_list = container.get("keep_unsuffixed_ids")
+        if isinstance(ku_list, list):
+            for item in ku_list:
+                _add_raw_id(item)
+
+    spaces = rules_payload.get("spaces")
+    if isinstance(spaces, dict):
+        target_keys = []
+        if space_key and space_key in spaces:
+            target_keys = [space_key]
+        elif not space_key:
+            target_keys = list(spaces.keys())
+        elif "__DEFAULT__" in spaces:
+            target_keys = ["__DEFAULT__"]
+        for sk in target_keys:
+            _collect_block(spaces.get(sk))
+
+    _collect_block(rules_payload)
+    return keep_ids

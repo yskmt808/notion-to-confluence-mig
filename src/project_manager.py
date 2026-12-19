@@ -769,9 +769,10 @@ def finalize_project_title_rules(
 
         counts_path = get_group_title_counts_path(project_dir, gid)
         tc_data = load_title_counts(counts_path)
-        if tc_data is None and use_step1_cache_fallback:
-            tc_data = _compute_group_counts_from_step1_cache(project_dir, cfg, g, env=env, phase=phase)
-            if tc_data is not None:
+        if (tc_data is None or "title_candidates" not in tc_data) and use_step1_cache_fallback:
+            recomputed = _compute_group_counts_from_step1_cache(project_dir, cfg, g, env=env, phase=phase)
+            if recomputed is not None:
+                tc_data = recomputed
                 save_title_counts(counts_path, tc_data)
 
         if tc_data is None:
@@ -799,6 +800,7 @@ def finalize_project_title_rules(
             "space_key": space_key or "__DEFAULT__",
             "counts": tc_data.get("counts") or {},
             "db_titles_by_id": tc_data.get("db_titles_by_id") or {},
+            "title_candidates": tc_data.get("title_candidates") or {},
             "excluded_db_ids": excluded_db_ids,
         })
 

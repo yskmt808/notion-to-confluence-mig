@@ -75,6 +75,7 @@ from src.title_rules import (
     DEFAULT_DUPLICATE_TITLE_THRESHOLD,
     collect_tree_title_counts,
     extract_flagged_titles_for_space,
+    extract_keep_unsuffixed_ids_for_space,
     load_title_rules,
     save_title_counts,
 )
@@ -3160,12 +3161,17 @@ def _main_cli():
         meta_tpl = ""
 
     flagged_duplicate_titles = set()
+    keep_unsuffixed_ids = set()
     rules_file_path = getattr(args, "title_rules_file", None)
     if rules_file_path:
         loaded_rules = load_title_rules(rules_file_path)
         flagged_duplicate_titles = extract_flagged_titles_for_space(loaded_rules, space_key=conf_space)
+        keep_unsuffixed_ids = extract_keep_unsuffixed_ids_for_space(loaded_rules, space_key=conf_space)
         if flagged_duplicate_titles:
-            print(f"🏷️ 重複タイトルID付与ルールを読み込みました: {len(flagged_duplicate_titles)} 種類 ({rules_file_path})")
+            print(
+                f"🏷️ 重複タイトルID付与ルールを読み込みました: {len(flagged_duplicate_titles)} 種類 "
+                f"(最上位サフィックス無し保持: {len(keep_unsuffixed_ids)} 件 / {rules_file_path})"
+            )
     dup_threshold_val = int(getattr(args, "duplicate_title_threshold", DEFAULT_DUPLICATE_TITLE_THRESHOLD))
     if dup_threshold_val < 0:
         dup_threshold_val = 0
@@ -3209,6 +3215,7 @@ def _main_cli():
         **({"skip_notion_ids": skip_notion_ids_explicit} if skip_notion_ids_explicit else {}),
         **({"duplicate_title_threshold": dup_threshold_val} if dup_threshold_val != DEFAULT_DUPLICATE_TITLE_THRESHOLD else {}),
         **({"flagged_duplicate_titles": flagged_duplicate_titles} if flagged_duplicate_titles else {}),
+        **({"keep_unsuffixed_ids": keep_unsuffixed_ids} if keep_unsuffixed_ids else {}),
         **(
             {
                 "auto_static_table": True,

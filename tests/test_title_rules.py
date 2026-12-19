@@ -262,6 +262,137 @@ class TestTitleRulesAndDuplicateResolution(unittest.TestCase):
             triage_args = build_migrate_cli_args(proj_dir, "g1", env="test", phase="pre", triage_only=True)
             self.assertIn("--export-title-counts", triage_args)
 
+    def test_keep_unsuffixed_selects_shallowest_across_groups_and_skips_untitled(self):
+        import project as proj_cli
+        from src.title_rules import extract_keep_unsuffixed_ids_for_space
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_tr_top", base_dir=tmp, test_space_key="TESTSP")
+            z1 = os.path.join(tmp, "g1.zip")
+            z2 = os.path.join(tmp, "g2.zip")
+            for zp in (z1, z2):
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr("index.html", "<html></html>")
+            add_group(proj_dir, "g1", source_type="zip", pre_source_path=z1)
+            add_group(proj_dir, "g2", source_type="zip", pre_source_path=z2)
+
+            # g1: depth=2 に 議事録 x3 + 無題 x3
+            g1_deep_notes = [
+                PageNode(id=f"aaaa000{i}000000000000000000000000", title="議事録", node_type="page")
+                for i in range(1, 4)
+            ]
+            t1 = PageNode(
+                id="00000000000000000000000000000001",
+                title="G1 Root",
+                node_type="page",
+                children=[
+                    PageNode(
+                        id="00000000000000000000000000000002",
+                        title="SubFolder",
+                        node_type="page",
+                        children=g1_deep_notes,
+                    ),
+                    PageNode(id="11110000000000000000000000000001", title="無題", node_type="page"),
+                    PageNode(id="11110000000000000000000000000002", title="無題", node_type="page"),
+                    PageNode(id="11110000000000000000000000000003", title="無題", node_type="page"),
+                ],
+            )
+
+            # g2: depth=1 に 議事録 (1つは子なしpage, 1つは子2件付きpage, 1つはDBだがskip除外) + 無題 x2
+            winner_id = "bbbb0000000000000000000000000002"
+            skipped_db_id = "bbbb0000000000000000000000000099"
+            t2 = PageNode(
+                id="00000000000000000000000000000010",
+                title="G2 Root",
+                node_type="page",
+                children=[
+                    PageNode(id="bbbb0000000000000000000000000001", title="議事録", node_type="page"),
+                    PageNode(
+                        id=winner_id,
+                        title="議事録",
+                        node_type="page",
+                        children=[
+                            PageNode(id="c1", title="Child1", node_type="page"),
+                            PageNode(id="c2", title="Child2", node_type="page"),
+                        ],
+                    ),
+                    PageNode(id=skipped_db_id, title="議事録", node_type="database"),
+                    PageNode(id="11110000000000000000000000000004", title="無題", node_type="page"),
+                    PageNode(id="11110000000000000000000000000005", title="無題", node_type="page"),
+                ],
+            )
+
+            save_step1_cache(default_step1_cache_path([z1], enriched=False), [z1], t1)
+            save_step1_cache(default_step1_cache_path([z2], enriched=False), [z2], t2)
+
+            # g1 の _title_counts.json は古い形式 (title_candidates なし) でも Step1 キャッシュから自動補完されること
+            legacy_g1_counts = collect_tree_title_counts(t1)
+            legacy_g1_counts.pop("title_candidates", None)
+            with open(os.path.join(proj_dir, "triage", "g1_title_counts.json"), "w", encoding="utf-8") as f:
+                json.dump(legacy_g1_counts, f, ensure_ascii=False)
+
+            # skipped_db_id は triage で skip にする -> 次点の winner_id (depth=1, 子孫2件) が勝つこと
+            triage_csv = os.path.join(proj_dir, "triage", "g2_db_triage.csv")
+            with open(triage_csv, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(f"db_id,db_title,migration_mode\n{skipped_db_id},議事録,skip\n")
+
+            rc = proj_cli.main(["--base-dir", tmp, "finalize-titles", "p_tr_top", "--env", "test", "--threshold", "5"])
+            self.assertEqual(rc, 0)
+
+            rules_path = os.path.join(proj_dir, "test", "title_rules.json")
+            rules = load_title_rules(rules_path)
+            sp_info = rules["spaces"]["TESTSP"]
+            self.assertIn("議事録", sp_info["duplicate_titles"])
+            self.assertIn("無題", sp_info["duplicate_titles"])
+            # 無題は keep_unsuffixed に含まれず全件サフィックス付与
+            self.assertNotIn("無題", sp_info["keep_unsuffixed"])
+            # 議事録は depth=1 かつ子孫数最大の winner_id が代表に選ばれること
+            self.assertEqual(sp_info["keep_unsuffixed"]["議事録"]["notion_id"], winner_id)
+            self.assertEqual(sp_info["keep_unsuffixed"]["議事録"]["depth"], 1)
+            self.assertEqual(sp_info["keep_unsuffixed"]["議事録"]["group_id"], "g2")
+
+            # 手動書き換えで g1 の特定ページを代表へ差し替えてもそのまま適用されること
+            manual_id = "aaaa0001000000000000000000000000"
+            sp_info["keep_unsuffixed"]["議事録"]["notion_id"] = manual_id
+            with open(rules_path, "w", encoding="utf-8") as f:
+                json.dump(rules, f, ensure_ascii=False, indent=2)
+
+            keep_ids = extract_keep_unsuffixed_ids_for_space(load_title_rules(rules_path), space_key="TESTSP")
+            self.assertIn(manual_id, keep_ids)
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net",
+                username="u",
+                token="t",
+                space_key="TESTSP",
+                flagged_duplicate_titles={"議事録", "無題"},
+                keep_unsuffixed_ids=keep_ids,
+                duplicate_title_threshold=0,
+            )
+            imp._pre_resolve_duplicate_titles(t1)
+            self.assertEqual(g1_deep_notes[0].title, "議事録")
+            self.assertEqual(g1_deep_notes[1].title, "議事録 (aaaa0002)")
+            self.assertEqual(g1_deep_notes[2].title, "議事録 (aaaa0003)")
+
+    def test_pre_resolve_local_threshold_keeps_shallowest_non_untitled_page(self):
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net",
+            username="u",
+            token="t",
+            space_key="TESTSP",
+            duplicate_title_threshold=3,
+        )
+        top_page = PageNode(id="11111111000000000000000000000001", title="定例", node_type="page")
+        sub_a = PageNode(id="22222222000000000000000000000002", title="定例", node_type="page")
+        sub_b = PageNode(id="33333333000000000000000000000003", title="定例", node_type="page")
+        folder = PageNode(id="00000000000000000000000000000002", title="Team", node_type="page", children=[sub_a, sub_b])
+        root = PageNode(id="00000000000000000000000000000001", title="Root", node_type="page", children=[top_page, folder])
+
+        imp._pre_resolve_duplicate_titles(root)
+        self.assertEqual(top_page.title, "定例")
+        self.assertEqual(sub_a.title, "定例 (22222222)")
+        self.assertEqual(sub_b.title, "定例 (33333333)")
+
 
 if __name__ == "__main__":
     unittest.main()

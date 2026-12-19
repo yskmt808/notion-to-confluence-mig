@@ -185,6 +185,7 @@ from src.title_rules import (
     clean_confluence_title,
     collect_tree_title_counts,
     format_id_suffixed_title,
+    is_untitled_title_key,
     normalize_title_key,
 )
 from src.registry import (
@@ -2487,6 +2488,7 @@ class ConfluenceImporter:
         skip_notion_ids: Optional[Set[str]] = None,
         duplicate_title_threshold: int = DEFAULT_DUPLICATE_TITLE_THRESHOLD,
         flagged_duplicate_titles: Optional[Set[str]] = None,
+        keep_unsuffixed_ids: Optional[Set[str]] = None,
         sequential_conflict_limit: int = DEFAULT_SEQUENTIAL_CONFLICT_LIMIT,
         auto_static_table: bool = False,
         static_table_max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
@@ -2509,6 +2511,14 @@ class ConfluenceImporter:
             for t in (flagged_duplicate_titles or set())
             if str(t or "").strip()
         }
+        self.keep_unsuffixed_ids: Set[str] = set()
+        for kid in (keep_unsuffixed_ids or set()):
+            s = str(kid or "").strip()
+            if s:
+                self.keep_unsuffixed_ids.add(s)
+                nk = normalize_notion_id(s)
+                if nk:
+                    self.keep_unsuffixed_ids.add(nk)
         self.sequential_conflict_limit: int = max(
             1, int(sequential_conflict_limit or DEFAULT_SEQUENTIAL_CONFLICT_LIMIT)
         )
@@ -7143,6 +7153,7 @@ class ConfluenceImporter:
         Confluence 連番検索および並列作成競合を回避する。
         """
         flagged_keys: Set[str] = set(self.flagged_duplicate_titles)
+        keep_unsuffixed_set: Set[str] = set(self.keep_unsuffixed_ids)
         if self.duplicate_title_threshold > 0:
             stats = collect_tree_title_counts(
                 root_node,
@@ -7155,6 +7166,7 @@ class ConfluenceImporter:
                 skip_notion_ids=self.skip_notion_ids,
             )
             combined_counts: Dict[str, int] = dict(stats.get("counts") or {})
+            ext_title_keys_present: Set[str] = set()
             for minfo in (getattr(self, "external_migration_map", None) or {}).values():
                 if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
                     continue
@@ -7166,10 +7178,21 @@ class ConfluenceImporter:
                     continue
                 m_key = normalize_title_key(m_title, title_prefix=self.title_prefix)
                 combined_counts[m_key] = combined_counts.get(m_key, 0) + 1
+                ext_title_keys_present.add(m_key)
 
+            local_candidates = stats.get("title_candidates") or {}
             for k, cnt in combined_counts.items():
                 if cnt >= self.duplicate_title_threshold:
+                    already_rule_flagged = k in self.flagged_duplicate_titles
                     flagged_keys.add(k)
+                    if not already_rule_flagged and not is_untitled_title_key(k) and k not in ext_title_keys_present:
+                        cands = local_candidates.get(k) or []
+                        if cands and cands[0].get("notion_id"):
+                            win_id = str(cands[0]["notion_id"])
+                            keep_unsuffixed_set.add(win_id)
+                            norm_w = normalize_notion_id(win_id)
+                            if norm_w:
+                                keep_unsuffixed_set.add(norm_w)
 
         if not flagged_keys:
             return 0
@@ -7217,7 +7240,7 @@ class ConfluenceImporter:
                 mode = self._get_db_migration_mode(n)
                 if mode in ("skip", "consolidate") or norm_nid in consolidation_sources:
                     return
-                if not already_checkpointed and not skipped:
+                if not already_checkpointed and not skipped and nid not in keep_unsuffixed_set and norm_nid not in keep_unsuffixed_set:
                     key = normalize_title_key(n.title, title_prefix=self.title_prefix, default="Untitled Database")
                     if key in flagged_keys:
                         suffixed = format_id_suffixed_title(
@@ -7243,7 +7266,7 @@ class ConfluenceImporter:
             if ntype == "database_row":
                 if self.is_empty_database_row(n):
                     return
-                if not already_checkpointed and not skipped:
+                if not already_checkpointed and not skipped and nid not in keep_unsuffixed_set and norm_nid not in keep_unsuffixed_set:
                     key = normalize_title_key(n.title, title_prefix=self.title_prefix, default="Untitled")
                     if key in flagged_keys:
                         suffixed = format_id_suffixed_title(
@@ -7258,7 +7281,7 @@ class ConfluenceImporter:
                     _apply_node(ch)
                 return
 
-            if not already_checkpointed and not skipped:
+            if not already_checkpointed and not skipped and nid not in keep_unsuffixed_set and norm_nid not in keep_unsuffixed_set:
                 key = normalize_title_key(n.title, title_prefix=self.title_prefix, default="Untitled")
                 if key in flagged_keys:
                     suffixed = format_id_suffixed_title(

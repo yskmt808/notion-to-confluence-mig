@@ -410,7 +410,8 @@ def cmd_finalize_titles(args: argparse.Namespace) -> int:
         print(
             f"\n   [Space: {sp_label}] グループ={','.join(sp_info.get('group_ids') or [])} | "
             f"総ノード={sp_info.get('total_nodes', 0)} | ユニークタイトル={sp_info.get('unique_titles', 0)} | "
-            f"ID付与対象={sp_info.get('flagged_titles_count', 0)} 種 ({sp_info.get('flagged_nodes_count', 0)} ノード)"
+            f"ID付与対象={sp_info.get('flagged_titles_count', 0)} 種 ({sp_info.get('flagged_nodes_count', 0)} ノード) | "
+            f"最上位サフィックス無し保持={sp_info.get('keep_unsuffixed_count', 0)} 種"
         )
         dups = list((sp_info.get("duplicate_titles") or {}).items())[:20]
         for t, cnt in dups:
@@ -418,6 +419,18 @@ def cmd_finalize_titles(args: argparse.Namespace) -> int:
         if len(sp_info.get("duplicate_titles") or {}) > 20:
             rem = len(sp_info["duplicate_titles"]) - 20
             print(f"      ... 他 {rem} 種")
+        keep_map = sp_info.get("keep_unsuffixed") or {}
+        if keep_map:
+            print("      [サフィックス無し代表ページ (最上位優先)]")
+            for t, info in list(keep_map.items())[:20]:
+                d = info.get("depth", "?")
+                nt = info.get("node_type", "page")
+                gid_s = info.get("group_id") or "-"
+                pth = info.get("path") or t
+                nid_s = (info.get("notion_id") or "")[:8]
+                print(f"      * {t}: [group={gid_s}, depth={d}, type={nt}, id={nid_s}] {pth}")
+            if len(keep_map) > 20:
+                print(f"      ... 他 {len(keep_map) - 20} 件 (詳細は {res['rules_path']} の keep_unsuffixed を参照・編集可能)")
     return 0
 
 
