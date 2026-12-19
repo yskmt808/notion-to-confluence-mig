@@ -42,6 +42,9 @@ class MigrationDashboard:
         page_workers: int = 8,
         space_key: str = "",
         title_prefix: str = "",
+        job_index: Optional[int] = None,
+        job_total: Optional[int] = None,
+        root_tree_name: str = "",
     ):
         self.is_tty = sys.stdout.isatty() if hasattr(sys.stdout, "isatty") else False
         if enabled is None:
@@ -53,6 +56,9 @@ class MigrationDashboard:
         self.page_workers = page_workers
         self.space_key = space_key
         self.title_prefix = title_prefix
+        self.job_index = job_index
+        self.job_total = job_total
+        self.root_tree_name = str(root_tree_name or "").strip()
 
         self._lock = threading.RLock()
         self.start_time = 0.0
@@ -117,6 +123,22 @@ class MigrationDashboard:
                 self._thread_to_slot[tid] = slot
             return self._thread_to_slot[tid]
 
+    def _format_job_tag(self) -> str:
+        """ジョブ番号/全数の短い表示ラベルを返す（未設定時は空文字）。"""
+        if self.job_index is not None and self.job_total is not None:
+            return f"Job {self.job_index}/{self.job_total}"
+        if self.job_index is not None:
+            return f"Job {self.job_index}"
+        return ""
+
+    def _format_title_context(self) -> str:
+        """パネルタイトル用の Space / Job コンテキスト文字列を返す。"""
+        parts = [f"Space: {self.space_key or 'Default'}"]
+        job_tag = self._format_job_tag()
+        if job_tag:
+            parts.append(job_tag)
+        return " | ".join(parts)
+
     def start(self, total_nodes: int):
         """ダッシュボードを開始する。"""
         with self._lock:
@@ -126,7 +148,14 @@ class MigrationDashboard:
             self.main_task = "Pass 1 開始準備中..."
 
             if not self.enabled:
-                print(f"📊 移行タスク開始: 合計 {total_nodes} ノード (ワーカースレッド数: {self.page_workers})")
+                meta_parts = []
+                job_tag = self._format_job_tag()
+                if job_tag:
+                    meta_parts.append(job_tag)
+                if self.root_tree_name:
+                    meta_parts.append(f"ルート: {self.root_tree_name}")
+                meta_suffix = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
+                print(f"📊 移行タスク開始{meta_suffix}: 合計 {total_nodes} ノード (ワーカースレッド数: {self.page_workers})")
                 return
 
             self.progress = Progress(
@@ -156,6 +185,18 @@ class MigrationDashboard:
         """Richダッシュボードのレイアウトを構築する。"""
         with self._lock:
             grid = Table.grid(expand=True)
+            job_tag = self._format_job_tag()
+            if self.root_tree_name:
+                short_root = (
+                    self.root_tree_name
+                    if len(self.root_tree_name) <= 70
+                    else self.root_tree_name[:67] + "..."
+                )
+                header_parts = []
+                if job_tag:
+                    header_parts.append(f"[bold cyan]{escape(job_tag)}[/bold cyan]")
+                header_parts.append(f"[bold]ルートツリー:[/bold] {escape(short_root)}")
+                grid.add_row(" | ".join(header_parts))
             if self.progress:
                 grid.add_row(self.progress)
 
@@ -233,7 +274,7 @@ class MigrationDashboard:
 
             return Panel(
                 grid,
-                title=f"🚀 Notion to Confluence 移行ダッシュボード [Space: {self.space_key or 'Default'}]",
+                title=f"🚀 Notion to Confluence 移行ダッシュボード [{escape(self._format_title_context())}]",
                 border_style="blue",
                 padding=(1, 1),
             )
@@ -378,8 +419,12 @@ class MigrationDashboard:
                 pass
 
         speed = total_pass1 / elapsed
+        job_tag = self._format_job_tag()
         print("\n" + "=" * 50)
         print("🏁 Notion to Confluence 移行処理完了 (Summary)")
+        if job_tag or self.root_tree_name:
+            summary_meta = " | ".join(p for p in (job_tag, self.root_tree_name) if p)
+            print(f"  • ジョブ / ルート         : {summary_meta}")
         print(f"  • Pass 1 (ページ・DB作成) : {self.pass1_completed} 作成 / {self.pass1_skipped} スキップ (計 {total_pass1} 件)")
         print(f"  • Pass 2 (リンク・ビュー) : {self.pass2_completed} 更新 / {self.pass2_skipped} スキップ (計 {total_pass2} 件)")
         print(f"  • 所要時間                : {elapsed:.2f} 秒 (平均 {speed:.1f} 件/秒)")

@@ -128,7 +128,14 @@ class TestProjectManager(unittest.TestCase):
             add_group(pdir, "g_zip", source_type="zip", pre_source_path="sources/pre/g.zip", subtree_ids="bbbb")
             open(os.path.join(pdir, "triage", "g_dir_db_triage.csv"), "w").close()
 
-            used_flags = {"--debug-report-dir", "--skip-notion-ids-file", "--hydrate-missing-attachments-via-api"}
+            used_flags = {
+                "--debug-report-dir",
+                "--skip-notion-ids-file",
+                "--hydrate-missing-attachments-via-api",
+                "--job-index",
+                "--job-total",
+                "--job-root-name",
+            }
             for gid in ("g_dir", "g_zip"):
                 for kwargs in (dict(env="test", phase="pre", triage_only=True), dict(env="prod", phase="final", dry_run=True)):
                     for token in build_migrate_cli_args(pdir, gid, **kwargs):

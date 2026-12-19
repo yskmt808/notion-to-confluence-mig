@@ -78,7 +78,10 @@ from src.project_rollback import rollback_group
 from src.registry import load_registry_file, save_registry_file
 from src.auto_split import (
     count_subtree_nodes,
+    extract_root_tree_name,
     find_cross_batch_consolidations,
+    format_batch_root_label,
+    format_split_status_report,
     get_batch_checkpoint_path,
     get_split_progress_path,
     load_split_progress,
@@ -86,6 +89,7 @@ from src.auto_split import (
     reorder_split_parent_siblings,
     resolve_batch_parent_confluence_id,
     save_split_progress,
+    summarize_split_progress,
 )
 from src.step1_cache import default_step1_cache_path, load_step1_cache, save_step1_cache
 
@@ -305,6 +309,48 @@ def cmd_add_group(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
     print(format_project_status_table(proj_dir))
+    return 0
+
+
+def cmd_split_status(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    runs_dir = os.path.join(proj_dir, args.env, "runs")
+    target_group = (getattr(args, "group_id", None) or "").strip()
+
+    progress_paths: List[str] = []
+    if target_group:
+        p = get_split_progress_path(runs_dir, args.env, target_group, args.phase)
+        if os.path.exists(p):
+            progress_paths.append(p)
+    else:
+        pattern = os.path.join(runs_dir, f"auto_split_progress_{args.env}_*_{args.phase}.json")
+        progress_paths = sorted(glob.glob(pattern))
+
+    if not progress_paths:
+        scope = f"{args.env}/{target_group}/{args.phase}" if target_group else f"{args.env}/*/{args.phase}"
+        print(f"ℹ️ auto-split 進捗ファイルが見つかりません ({scope}): {runs_dir}")
+        return 1
+
+    summaries: List[Dict[str, Any]] = []
+    for p in progress_paths:
+        data = load_split_progress(p)
+        if not data:
+            continue
+        gid = str(data.get("group_id") or target_group)
+        base_cp = get_env_paths(proj_dir, args.env, gid)["checkpoint"] if gid else None
+        summaries.append(summarize_split_progress(data, base_checkpoint_path=base_cp, progress_path=p))
+
+    if not summaries:
+        print(f"⚠️ 有効な auto-split 進捗ファイルを読み込めませんでした: {', '.join(progress_paths)}")
+        return 1
+
+    if getattr(args, "json", False):
+        payload: Any = summaries[0] if target_group else summaries
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    show_all = bool(getattr(args, "all", False))
+    print("\n\n".join(format_split_status_report(s, show_all=show_all) for s in summaries))
     return 0
 
 
@@ -1277,6 +1323,7 @@ def _run_auto_split(
     cross_consolidations: List[Dict[str, Any]] = []
     if not has_incomplete:
         full_tree = _extract_group_tree(proj_dir, group, phase=phase)
+        root_tree_name = extract_root_tree_name(full_tree)
         total_pages = count_subtree_nodes(
             full_tree,
             db_mode_overrides=db_mode_overrides or None,
@@ -1300,6 +1347,7 @@ def _run_auto_split(
             "env": args.env,
             "group_id": args.group_id,
             "phase": phase,
+            "root_tree_name": root_tree_name,
             "min_pages": min_pages,
             "max_pages": max_pages,
             "total_pages": total_pages,
@@ -1315,6 +1363,7 @@ def _run_auto_split(
             pre_registry_ids = set(progress["pre_registry_ids"])
         cross_consolidations = list(progress.get("cross_batch_consolidations") or [])
 
+    root_tree_name = str(progress.get("root_tree_name") or "").strip()
     batches = progress["batches"]
     total_batches = len(batches)
     print(
@@ -1389,7 +1438,15 @@ def _run_auto_split(
                     os.remove(stale_fatal)
                 except Exception:
                     pass
-            extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
+            batch_root_label = format_batch_root_label(b.get("titles") or [], root_tree_name=root_tree_name)
+            extra_with_report = [
+                *extra_args,
+                "--debug-report-dir", report_dir,
+                "--job-index", str(b["index"]),
+                "--job-total", str(total_batches),
+            ]
+            if batch_root_label:
+                extra_with_report.extend(["--job-root-name", batch_root_label])
             if b.get("status") in ("running", "failed") and os.path.exists(batch_cp_path):
                 if "--resume" not in extra_with_report:
                     extra_with_report.append("--resume")
@@ -1934,6 +1991,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="プロジェクト全グループのステータスとテスト実績を表示")
     p_st.add_argument("project_id", help="プロジェクトID")
     p_st.set_defaults(func=cmd_status)
+
+    # split-status
+    p_ss = sub.add_parser(
+        "split-status",
+        help="auto-split のバッチ進捗・実行中ジョブ状態（チェックポイント含む）を確認する",
+    )
+    p_ss.add_argument("project_id", help="プロジェクトID")
+    p_ss.add_argument("group_id", nargs="?", default=None, help="グループID（省略時は該当環境・フェーズの全グループ）")
+    p_ss.add_argument("--env", choices=["test", "prod"], default="test", help="対象環境 (test または prod)")
+    p_ss.add_argument("--phase", choices=["pre", "final"], default="pre", help="対象フェーズ (pre または final)")
+    p_ss.add_argument("--all", action="store_true", help="全バッチ一覧を省略せず表示")
+    p_ss.add_argument("--json", action="store_true", help="JSON形式で出力")
+    p_ss.set_defaults(func=cmd_split_status)
 
     def _add_enrich_override_args(subparser: argparse.ArgumentParser) -> None:
         subparser.add_argument(

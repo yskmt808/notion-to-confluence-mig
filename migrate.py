@@ -1339,6 +1339,9 @@ _RESUMABLE_CLI_OPTIONS = (
     "external_mapping",
     "timezone",
     "no_dashboard",
+    "job_index",
+    "job_total",
+    "job_root_name",
     "user_mapping",
     "metadata_template",
     "show_all_pages",
@@ -1875,6 +1878,24 @@ def _main_cli():
         "--no-dashboard",
         action="store_true",
         help="Richインタラクティブ進捗ダッシュボードを無効化し、プレーンテキストログで出力する (Task B.10)",
+    )
+    parser.add_argument(
+        "--job-index",
+        type=int,
+        default=None,
+        help="自動分割実行時の現在ジョブ番号 (1始まり。ダッシュボード表示用)",
+    )
+    parser.add_argument(
+        "--job-total",
+        type=int,
+        default=None,
+        help="自動分割実行時の総ジョブ数 (ダッシュボード表示用)",
+    )
+    parser.add_argument(
+        "--job-root-name",
+        type=str,
+        default="",
+        help="ダッシュボードに表示する対象ルートツリー名 (未指定時は抽出ツリー名を使用)",
     )
     parser.add_argument(
         "--user-mapping",
@@ -3165,11 +3186,27 @@ def _main_cli():
     # Step 2: Confluenceへインポート
     step2_start = datetime.now(resolved_tz)
     print(f"📤 [Step 2/3] Confluenceへ階層ツリーを移行中... (開始: {step2_start.strftime('%H:%M:%S')})")
+    eff_root_tree_name = (getattr(args, "job_root_name", "") or "").strip()
+    if not eff_root_tree_name and tree is not None:
+        if getattr(tree, "_is_virtual_container", False):
+            child_titles = [
+                str(getattr(c, "title", "") or getattr(c, "id", "")).strip()
+                for c in (getattr(tree, "children", None) or [])
+                if str(getattr(c, "title", "") or getattr(c, "id", "")).strip()
+            ]
+            eff_root_tree_name = ", ".join(child_titles[:3])
+            if len(child_titles) > 3:
+                eff_root_tree_name += f" 他{len(child_titles) - 3}件"
+        else:
+            eff_root_tree_name = str(getattr(tree, "title", "") or "").strip()
     dashboard = MigrationDashboard(
         enabled=not args.no_dashboard,
         page_workers=args.page_workers,
         space_key=conf_space or "",
         title_prefix=title_prefix or "",
+        job_index=getattr(args, "job_index", None),
+        job_total=getattr(args, "job_total", None),
+        root_tree_name=eff_root_tree_name,
     )
     meta_tpl = args.metadata_template
     if meta_tpl == "default":

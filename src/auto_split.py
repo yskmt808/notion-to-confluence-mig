@@ -431,3 +431,253 @@ def reorder_split_parent_siblings(
                     break
 
     return stats
+
+
+def _format_duration_sec(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem_sec = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m{rem_sec:02d}s"
+    hours, rem_min = divmod(mins, 60)
+    return f"{hours}h{rem_min:02d}m"
+
+
+def extract_root_tree_name(root_node: Optional[PageNode], max_titles: int = 3) -> str:
+    """PageNode ルートから表示用のルートツリー名を取り出す。"""
+    if root_node is None:
+        return ""
+    if getattr(root_node, "_is_virtual_container", False):
+        titles = [
+            str(getattr(c, "title", "") or getattr(c, "id", "")).strip()
+            for c in (getattr(root_node, "children", None) or [])
+            if str(getattr(c, "title", "") or getattr(c, "id", "")).strip()
+        ]
+        if not titles:
+            return ""
+        label = ", ".join(titles[:max_titles])
+        if len(titles) > max_titles:
+            label += f" 他{len(titles) - max_titles}件"
+        return label
+    return str(getattr(root_node, "title", "") or getattr(root_node, "id", "")).strip()
+
+
+def format_batch_root_label(
+    titles: Optional[List[str]],
+    root_tree_name: str = "",
+    max_titles: int = 3,
+) -> str:
+    """バッチのルートツリー表示名（全体ルート名 + バッチ代表タイトル）を整形する。"""
+    cleaned = [str(t or "").strip() for t in (titles or []) if str(t or "").strip()]
+    batch_label = ", ".join(cleaned[:max_titles])
+    if len(cleaned) > max_titles:
+        batch_label += f" 他{len(cleaned) - max_titles}件"
+    root = str(root_tree_name or "").strip()
+    if root and batch_label:
+        if batch_label == root or batch_label.startswith(f"{root} ("):
+            return batch_label
+        return f"{root} / {batch_label}"
+    return root or batch_label
+
+
+def read_batch_checkpoint_summary(checkpoint_path: str) -> Optional[Dict[str, Any]]:
+    """バッチ固有チェックポイントJSONから進捗サマリーを安全に読み取る。"""
+    if not checkpoint_path or not os.path.exists(checkpoint_path):
+        return None
+    try:
+        with open(checkpoint_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        stats = data.get("stats") if isinstance(data.get("stats"), dict) else None
+        if stats is not None:
+            total_recorded = int(stats.get("total_recorded_nodes") or 0)
+            pass1_completed = int(stats.get("pass1_completed") or 0)
+            pass2_completed = int(stats.get("pass2_completed") or 0)
+            shell_created = int(stats.get("shell_created") or 0)
+        else:
+            nodes = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
+            total_recorded = len(nodes)
+            pass1_completed = sum(1 for n in nodes.values() if isinstance(n, dict) and n.get("pass1_done"))
+            pass2_completed = sum(1 for n in nodes.values() if isinstance(n, dict) and n.get("pass2_done"))
+            shell_created = sum(
+                1 for n in nodes.values()
+                if isinstance(n, dict) and n.get("shell_created") and not n.get("pass1_done")
+            )
+        return {
+            "path": checkpoint_path,
+            "status": str(data.get("status") or ""),
+            "last_updated_at": str(data.get("last_updated_at") or ""),
+            "total_recorded_nodes": total_recorded,
+            "pass1_completed": pass1_completed,
+            "pass2_completed": pass2_completed,
+            "shell_created": shell_created,
+        }
+    except Exception:
+        return None
+
+
+def summarize_split_progress(
+    progress_data: Dict[str, Any],
+    base_checkpoint_path: Optional[str] = None,
+    progress_path: str = "",
+) -> Dict[str, Any]:
+    """auto_split_progress JSON と実行中/失敗バッチのチェックポイントを集計して状態辞書を返す。"""
+    batches = list(progress_data.get("batches") or [])
+    phase = str(progress_data.get("phase") or "pre")
+    counts = {"completed": 0, "running": 0, "failed": 0, "pending": 0}
+    completed_est_pages = 0
+    total_migrated = 0
+    total_elapsed = 0.0
+    total_errors = 0
+    total_est_from_batches = 0
+    enriched_batches: List[Dict[str, Any]] = []
+
+    for b in batches:
+        status = str(b.get("status") or "pending")
+        if status not in counts:
+            counts[status] = 0
+        counts[status] += 1
+
+        est = int(b.get("estimated_pages") or 0)
+        total_est_from_batches += est
+        if status == "completed":
+            completed_est_pages += est
+        total_migrated += int(b.get("migrated_count") or 0)
+        total_elapsed += float(b.get("elapsed_sec") or 0.0)
+        total_errors += int(b.get("errors_count") or 0)
+
+        item = dict(b)
+        item["checkpoint"] = None
+        if base_checkpoint_path and status in ("running", "failed") and b.get("index") is not None:
+            cp_path = get_batch_checkpoint_path(base_checkpoint_path, phase, int(b["index"]))
+            item["checkpoint"] = read_batch_checkpoint_summary(cp_path)
+        enriched_batches.append(item)
+
+    total_batches = len(batches)
+    total_pages = int(progress_data.get("total_pages") or total_est_from_batches)
+    if total_batches > 0 and counts["completed"] == total_batches:
+        overall_status = "completed"
+    elif counts["failed"] > 0:
+        overall_status = "failed"
+    elif counts["running"] > 0:
+        overall_status = "running"
+    else:
+        overall_status = "pending"
+
+    root_tree_name = str(progress_data.get("root_tree_name") or "").strip()
+    if not root_tree_name and batches:
+        first_titles = batches[0].get("titles") or []
+        if first_titles:
+            root_tree_name = str(first_titles[0]).replace(" (本体+葉ページ)", "").strip()
+
+    return {
+        "env": str(progress_data.get("env") or ""),
+        "group_id": str(progress_data.get("group_id") or ""),
+        "phase": phase,
+        "overall_status": overall_status,
+        "root_tree_name": root_tree_name,
+        "progress_path": progress_path,
+        "created_at": str(progress_data.get("created_at") or ""),
+        "min_pages": int(progress_data.get("min_pages") or 0),
+        "max_pages": int(progress_data.get("max_pages") or 0),
+        "total_batches": total_batches,
+        "total_pages": total_pages,
+        "counts": counts,
+        "completed_estimated_pages": completed_est_pages,
+        "total_migrated_count": total_migrated,
+        "total_elapsed_sec": round(total_elapsed, 2),
+        "total_errors": total_errors,
+        "batches": enriched_batches,
+    }
+
+
+def format_split_status_report(summary: Dict[str, Any], *, show_all: bool = False) -> str:
+    """summarize_split_progress の結果を人間が読みやすいテキスト表へ整形する。"""
+    counts = summary.get("counts") or {}
+    total_batches = int(summary.get("total_batches") or 0)
+    total_pages = int(summary.get("total_pages") or 0)
+    comp_est = int(summary.get("completed_estimated_pages") or 0)
+    pct = (comp_est / total_pages * 100.0) if total_pages > 0 else (100.0 if total_batches > 0 and counts.get("completed", 0) == total_batches else 0.0)
+
+    status_icon = {
+        "completed": "✅ completed",
+        "running": "⏳ running",
+        "failed": "❌ failed",
+        "pending": "🕒 pending",
+    }.get(summary.get("overall_status", ""), summary.get("overall_status", "unknown"))
+
+    lines = [
+        f"🧩 auto-split ジョブ状態 [{summary.get('env')}/{summary.get('group_id')}/{summary.get('phase')}]: {status_icon}",
+    ]
+    if summary.get("root_tree_name"):
+        lines.append(f"   ルートツリー : {summary['root_tree_name']}")
+    if summary.get("progress_path"):
+        lines.append(f"   進捗ファイル : {summary['progress_path']}")
+    lines.append(
+        f"   バッチ進捗   : 完了 {counts.get('completed', 0)}/{total_batches} "
+        f"(実行中 {counts.get('running', 0)}, 失敗 {counts.get('failed', 0)}, 未着手 {counts.get('pending', 0)})"
+    )
+    lines.append(
+        f"   ページ進捗   : 完了推定 {comp_est}/{total_pages} ({pct:.1f}%) | "
+        f"実績移行 {summary.get('total_migrated_count', 0)} 件 | "
+        f"経過 {_format_duration_sec(float(summary.get('total_elapsed_sec') or 0.0))} | "
+        f"エラー {summary.get('total_errors', 0)} 件"
+    )
+
+    batches = list(summary.get("batches") or [])
+    active_batches = [b for b in batches if b.get("status") in ("running", "failed")]
+    if active_batches:
+        lines.append("   --- 実行中 / 失敗バッチ ---")
+        for b in active_batches:
+            b_title = ", ".join(b.get("titles") or [])
+            if len(b_title) > 70:
+                b_title = b_title[:67] + "..."
+            lines.append(
+                f"   • Job {b.get('index')}/{total_batches} [{b.get('status')}] "
+                f"推定 {b.get('estimated_pages', 0)}件 | {b_title}"
+            )
+            cp = b.get("checkpoint")
+            if isinstance(cp, dict):
+                upd = f" | 更新: {cp['last_updated_at']}" if cp.get("last_updated_at") else ""
+                lines.append(
+                    f"     CP({cp.get('status') or 'UNKNOWN'}): "
+                    f"Pass1={cp.get('pass1_completed', 0)} / Pass2={cp.get('pass2_completed', 0)} / "
+                    f"記録={cp.get('total_recorded_nodes', 0)}{upd}"
+                )
+
+    if batches:
+        lines.append("   --- バッチ一覧 ---")
+        visible_indices: Set[int] = set()
+        if show_all or total_batches <= 15:
+            visible_indices = {i for i in range(total_batches)}
+        else:
+            for i, b in enumerate(batches):
+                if b.get("status") in ("running", "failed"):
+                    for j in range(max(0, i - 1), min(total_batches, i + 2)):
+                        visible_indices.add(j)
+            visible_indices.add(0)
+            visible_indices.add(total_batches - 1)
+
+        prev_i = -1
+        for i, b in enumerate(batches):
+            if i not in visible_indices:
+                continue
+            if prev_i >= 0 and i - prev_i > 1:
+                lines.append(f"   ... ({i - prev_i - 1} バッチ省略。全件表示は --all)")
+            prev_i = i
+            st = str(b.get("status") or "pending")
+            b_title = ", ".join(b.get("titles") or [])
+            if len(b_title) > 55:
+                b_title = b_title[:52] + "..."
+            dur = _format_duration_sec(float(b.get("elapsed_sec") or 0.0)) if b.get("elapsed_sec") else "-"
+            mig = f"{b.get('migrated_count', 0)}" if st == "completed" else "-"
+            cp = b.get("checkpoint")
+            cp_tag = f" [P1:{cp.get('pass1_completed', 0)} P2:{cp.get('pass2_completed', 0)}]" if isinstance(cp, dict) else ""
+            lines.append(
+                f"   Job {b.get('index', i + 1):>3}/{total_batches:<3} [{st:<9}] "
+                f"推定:{b.get('estimated_pages', 0):>5} 移行:{mig:>5} 時間:{dur:>7}{cp_tag} | {b_title}"
+            )
+
+    return "\n".join(lines)

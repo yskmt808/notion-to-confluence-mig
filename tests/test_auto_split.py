@@ -6,7 +6,10 @@ from unittest.mock import MagicMock, patch
 
 from src.auto_split import (
     count_subtree_nodes,
+    extract_root_tree_name,
     find_cross_batch_consolidations,
+    format_batch_root_label,
+    format_split_status_report,
     get_batch_checkpoint_path,
     get_split_progress_path,
     load_split_progress,
@@ -14,6 +17,7 @@ from src.auto_split import (
     reorder_split_parent_siblings,
     resolve_batch_parent_confluence_id,
     save_split_progress,
+    summarize_split_progress,
 )
 from src.extractor import PageNode
 from src.project_manager import add_group, build_migrate_cli_args, init_project
@@ -261,6 +265,14 @@ class TestAutoSplit(unittest.TestCase):
                 self.assertTrue(cp2.endswith("_pre_batch002.json"))
                 self.assertNotIn("--resume", recorded_cmds[1])
 
+                # Batch 1 / Batch 2 にジョブ番号/全数とルートツリー名が渡されていること
+                self.assertEqual(recorded_cmds[0][recorded_cmds[0].index("--job-index") + 1], "1")
+                self.assertEqual(recorded_cmds[0][recorded_cmds[0].index("--job-total") + 1], "3")
+                self.assertIn("Root", recorded_cmds[0][recorded_cmds[0].index("--job-root-name") + 1])
+                self.assertEqual(recorded_cmds[1][recorded_cmds[1].index("--job-index") + 1], "2")
+                self.assertEqual(recorded_cmds[1][recorded_cmds[1].index("--job-total") + 1], "3")
+                self.assertIn("Root / ", recorded_cmds[1][recorded_cmds[1].index("--job-root-name") + 1])
+
                 # Batch 2 には親ページ conf-root-1 が引き継がれていること
                 p2 = recorded_cmds[1][recorded_cmds[1].index("--confluence-parent-id") + 1]
                 self.assertEqual(p2, "conf-root-1")
@@ -405,6 +417,171 @@ class TestAutoSplit(unittest.TestCase):
             self.assertIn("--resume", recorded_cmds[1])
             self.assertGreaterEqual(mock_gai.call_count, 2)
             self.assertGreaterEqual(mock_sleep.call_count, 1)
+
+    def test_format_batch_root_label_and_extract_root_tree_name(self):
+        v_root = PageNode(
+            id="virtual",
+            title="virtual",
+            node_type="page",
+            children=[
+                PageNode(id="c1", title="Tree A", node_type="page"),
+                PageNode(id="c2", title="Tree B", node_type="page"),
+                PageNode(id="c3", title="Tree C", node_type="page"),
+                PageNode(id="c4", title="Tree D", node_type="page"),
+            ],
+        )
+        v_root._is_virtual_container = True
+        self.assertEqual(extract_root_tree_name(v_root), "Tree A, Tree B, Tree C 他1件")
+        self.assertEqual(
+            format_batch_root_label(["Root A (本体+葉ページ)"], root_tree_name="Root A"),
+            "Root A (本体+葉ページ)",
+        )
+        self.assertEqual(
+            format_batch_root_label(["Sub 1", "Sub 2", "Sub 3", "Sub 4"], root_tree_name="Root A"),
+            "Root A / Sub 1, Sub 2, Sub 3 他1件",
+        )
+
+    def test_split_status_cli_and_checkpoint_summary(self):
+        import contextlib
+        import io
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = init_project(os.path.join(tmpdir, "p_st"), "p_st", test_space_key="TESTSP")
+            add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path="/tmp/zips")
+            add_group(proj, group_id="G2", group_name="Group 2", source_type="zip_dir", pre_source_path="/tmp/zips")
+            runs_dir = os.path.join(proj, "test", "runs")
+            base_cp_g1 = os.path.join(proj, "test", "checkpoints", "G1_checkpoint.json")
+
+            # 進捗ファイル未作成時は returncode 1
+            buf_missing = io.StringIO()
+            with contextlib.redirect_stdout(buf_missing):
+                rc_missing = proj_cli.main([
+                    "--base-dir", tmpdir, "split-status", "p_st", "G1", "--env", "test",
+                ])
+            self.assertEqual(rc_missing, 1)
+
+            # G1: 20バッチ (1完了, 2実行中+CPあり, 3..20未着手)
+            batches_g1 = []
+            for i in range(1, 21):
+                st = "completed" if i == 1 else ("running" if i == 2 else "pending")
+                batches_g1.append({
+                    "index": i,
+                    "subtree_ids": [f"s-{i}"],
+                    "titles": [f"Subtree {i}"],
+                    "estimated_pages": 100,
+                    "status": st,
+                    "elapsed_sec": 45.0 if i == 1 else 0.0,
+                    "migrated_count": 98 if i == 1 else 0,
+                    "errors_count": 0,
+                })
+            p_g1 = get_split_progress_path(runs_dir, "test", "G1", "pre")
+            save_split_progress(p_g1, {
+                "version": 1,
+                "env": "test",
+                "group_id": "G1",
+                "phase": "pre",
+                "root_tree_name": "Root G1",
+                "total_pages": 2000,
+                "batches": batches_g1,
+            })
+
+            cp2 = get_batch_checkpoint_path(base_cp_g1, "pre", 2)
+            os.makedirs(os.path.dirname(cp2), exist_ok=True)
+            with open(cp2, "w", encoding="utf-8") as f:
+                json.dump({
+                    "status": "IN_PROGRESS",
+                    "last_updated_at": "2026-12-19T18:00:00+09:00",
+                    "stats": {
+                        "total_recorded_nodes": 55,
+                        "pass1_completed": 40,
+                        "pass2_completed": 10,
+                        "shell_created": 5,
+                    },
+                }, f)
+
+            # G2: 全完了 (stats なしチェックポイントフォールバックも summarize で別途検証)
+            p_g2 = get_split_progress_path(runs_dir, "test", "G2", "pre")
+            save_split_progress(p_g2, {
+                "version": 1,
+                "env": "test",
+                "group_id": "G2",
+                "phase": "pre",
+                "root_tree_name": "Root G2",
+                "total_pages": 500,
+                "batches": [{
+                    "index": 1,
+                    "subtree_ids": ["g2-1"],
+                    "titles": ["Root G2"],
+                    "estimated_pages": 500,
+                    "status": "completed",
+                    "elapsed_sec": 120.0,
+                    "migrated_count": 500,
+                    "errors_count": 0,
+                }],
+            })
+
+            # 単一グループ指定（省略表示）
+            buf_g1 = io.StringIO()
+            with contextlib.redirect_stdout(buf_g1):
+                rc_g1 = proj_cli.main([
+                    "--base-dir", tmpdir, "split-status", "p_st", "G1", "--env", "test",
+                ])
+            self.assertEqual(rc_g1, 0)
+            out_g1 = buf_g1.getvalue()
+            self.assertIn("Root G1", out_g1)
+            self.assertIn("完了 1/20", out_g1)
+            self.assertIn("実行中 1", out_g1)
+            self.assertIn("Pass1=40 / Pass2=10 / 記録=55", out_g1)
+            self.assertIn("バッチ省略", out_g1)
+
+            # --all 指定時は全バッチ表示
+            buf_all = io.StringIO()
+            with contextlib.redirect_stdout(buf_all):
+                rc_all = proj_cli.main([
+                    "--base-dir", tmpdir, "split-status", "p_st", "G1", "--env", "test", "--all",
+                ])
+            self.assertEqual(rc_all, 0)
+            self.assertIn("Subtree 15", buf_all.getvalue())
+            self.assertNotIn("バッチ省略", buf_all.getvalue())
+
+            # グループ省略 + --json で全グループ返却
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rc_json = proj_cli.main([
+                    "--base-dir", tmpdir, "split-status", "p_st", "--env", "test", "--json",
+                ])
+            self.assertEqual(rc_json, 0)
+            parsed = json.loads(buf_json.getvalue())
+            self.assertEqual([x["group_id"] for x in parsed], ["G1", "G2"])
+            self.assertEqual(parsed[0]["batches"][1]["checkpoint"]["pass1_completed"], 40)
+            self.assertEqual(parsed[1]["overall_status"], "completed")
+
+            # stats キーが無い古いチェックポイントのフォールバック集計
+            cp_legacy = get_batch_checkpoint_path(base_cp_g1, "pre", 3)
+            with open(cp_legacy, "w", encoding="utf-8") as f:
+                json.dump({
+                    "status": "INTERRUPTED",
+                    "nodes": {
+                        "n1": {"pass1_done": True, "pass2_done": True},
+                        "n2": {"pass1_done": True, "pass2_done": False},
+                        "n3": {"shell_created": True, "pass1_done": False},
+                    },
+                }, f)
+            s_legacy = summarize_split_progress(
+                {
+                    "env": "test",
+                    "group_id": "G1",
+                    "phase": "pre",
+                    "batches": [{"index": 3, "status": "failed", "estimated_pages": 10, "titles": ["Legacy"]}],
+                },
+                base_checkpoint_path=base_cp_g1,
+            )
+            self.assertEqual(s_legacy["overall_status"], "failed")
+            self.assertEqual(s_legacy["batches"][0]["checkpoint"]["pass1_completed"], 2)
+            self.assertEqual(s_legacy["batches"][0]["checkpoint"]["pass2_completed"], 1)
+            self.assertEqual(s_legacy["batches"][0]["checkpoint"]["shell_created"], 1)
+            self.assertIn("❌ failed", format_split_status_report(s_legacy))
 
 
 if __name__ == "__main__":

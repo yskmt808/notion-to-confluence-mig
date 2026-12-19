@@ -234,6 +234,48 @@ class TestMigrationDashboard(unittest.TestCase):
         d.finish()
         self.assertEqual(errors, [])
 
+    def test_dashboard_displays_job_progress_and_root_tree_name_rich_and_plain(self):
+        """auto-split 実行時のジョブ番号/全数とルートツリー名が Rich / 非TTY 両方に表示されること"""
+        import contextlib
+        import io
+        from rich.console import Console
+
+        d_rich = MigrationDashboard(
+            enabled=True,
+            page_workers=4,
+            space_key="TEST",
+            job_index=2,
+            job_total=15,
+            root_tree_name="[Sample] Root Tree / Sub A",
+        )
+        d_rich.start(total_nodes=120)
+        renderable = d_rich._build_renderable()
+        c = Console(record=True, width=120)
+        c.print(renderable)
+        rich_text = c.export_text()
+
+        self.assertIn("Space: TEST | Job 2/15", rich_text)
+        self.assertIn("[Sample] Root Tree / Sub A", rich_text)
+        self.assertIn("ルートツリー:", rich_text)
+        d_rich.finish()
+
+        d_plain = MigrationDashboard(
+            enabled=False,
+            page_workers=2,
+            space_key="TEST",
+            job_index=3,
+            job_total=10,
+            root_tree_name="Root Tree / Sub B",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            d_plain.start(total_nodes=50)
+            d_plain.finish()
+        plain_text = buf.getvalue()
+        self.assertIn("Job 3/10", plain_text)
+        self.assertIn("ルート: Root Tree / Sub B", plain_text)
+        self.assertIn("ジョブ / ルート", plain_text)
+
 
 if __name__ == "__main__":
     unittest.main()
