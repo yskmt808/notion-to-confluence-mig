@@ -1068,6 +1068,42 @@ class TestDnsRecoveryWait(ClientTestCase):
         with self.assertRaises(MigrationCancelledException):
             self.client.create_page("SP", "Title", "<p>b</p>")
 
+    def test_importer_resolve_space_id_retries_and_caches(self):
+        import requests as req_lib
+        from src.cancellation import CancellationManager, MigrationCancelledException
+        from src.importer import ConfluenceImporter
+
+        imp = ConfluenceImporter("https://example.atlassian.net", "u", "t", "SP")
+        # 一時失敗 (None / ReadTimeout / 503等) を 5 回繰り返しても回復待ちを継続し、成功後はキャッシュされること
+        imp.client.get_space_id = MagicMock(
+            side_effect=[
+                None,
+                req_lib.exceptions.ReadTimeout("timeout"),
+                None,
+                req_lib.exceptions.ConnectionError("reset"),
+                None,
+                "space-42",
+            ]
+        )
+        self.assertEqual(imp._resolve_space_id_with_recovery(), "space-42")
+        self.assertEqual(imp.client.get_space_id.call_count, 6)
+        self.assertEqual(self.sleep.call_count, 5)
+        # 2回目はキャッシュから即返却
+        self.assertEqual(imp._resolve_space_id_with_recovery(), "space-42")
+        self.assertEqual(imp.client.get_space_id.call_count, 6)
+
+        # cancel_manager による中断が可能であること
+        cm = CancellationManager()
+        imp2 = ConfluenceImporter("https://example.atlassian.net", "u", "t", "SP", cancel_manager=cm)
+        imp2.client.get_space_id = MagicMock(return_value=None)
+
+        def _cancel_on_sleep(*_args, **_kwargs):
+            cm._cancel_requested = True
+
+        self.sleep.side_effect = _cancel_on_sleep
+        with self.assertRaises(MigrationCancelledException):
+            imp2._resolve_space_id_with_recovery()
+
 
 if __name__ == "__main__":
     unittest.main()

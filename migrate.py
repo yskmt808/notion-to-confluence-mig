@@ -1554,7 +1554,14 @@ def validate_api_credentials(
         try:
             client = ConfluenceClient(conf_url, conf_user, conf_token)
             user_info = client.get_current_user()
-            if not user_info:
+            if user_info:
+                if conf_space and not allow_v2_only and not client.get_space_id(conf_space):
+                    print(
+                        f"❌ エラー: Confluence スペース '{conf_space}' の Space ID を取得できませんでした "
+                        "(スペースキーまたは閲覧権限を確認してください)。"
+                    )
+                    sys.exit(1)
+            else:
                 # スコープ付きAPIトークンで read:user:confluence が未付与の場合、スペースまたはコンテンツ参照で検証する
                 verified = False
                 if conf_space and client.get_space_id(conf_space):

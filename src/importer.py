@@ -1450,7 +1450,11 @@ class ConfluenceClient:
         res = self._http_request("get", url, action=f"get_space_id({space_key})", auth=self.auth, timeout=30)
         if res.status_code == 200:
             s_id = res.json().get("id")
-            return str(s_id) if s_id is not None else None
+            if s_id is not None:
+                return str(s_id)
+            logger.warning(f"Confluence space response missing 'id' for space key '{space_key}'.")
+            return None
+        logger.warning(f"Failed to resolve Confluence Space ID for '{space_key}': HTTP {res.status_code}")
         return None
 
     def create_database(
@@ -2567,11 +2571,61 @@ class ConfluenceImporter:
                 except Exception as e:
                     logger.debug(f"Could not load remote resolution cache from checkpoint: {e}")
 
+        self._cached_space_id: Optional[str] = None
         if external_mapping:
             self._preload_external_mapping(external_mapping)
 
         if self.registry_path or self.link_registry_paths:
             self._preload_registries(self.registry_path, self.link_registry_paths)
+
+    def _resolve_space_id_with_recovery(self) -> str:
+        """ジョブ実行中に Confluence Space ID をキャッシュ付きで取得し、一時失敗時は回復待ちを継続する。"""
+        with self._lock:
+            if self._cached_space_id:
+                return self._cached_space_id
+
+        raw_cap = (os.environ.get("NOTION_MIG_SPACE_ID_MAX_WAIT_SEC") or "").strip()
+        try:
+            max_wait_sec = max(0.0, float(raw_cap)) if raw_cap else 0.0
+        except ValueError:
+            max_wait_sec = 0.0
+
+        attempt = 0
+        total_waited = 0.0
+        started_at = time.monotonic()
+
+        while True:
+            if self.cancel_manager is not None:
+                self.cancel_manager.check_cancelled()
+            err_detail = ""
+            try:
+                space_id = self.client.get_space_id(self.space_key)
+                if space_id:
+                    sid_str = str(space_id)
+                    with self._lock:
+                        self._cached_space_id = sid_str
+                    if attempt > 0:
+                        logger.info(
+                            f"[SPACE-ID-RECOVERED] Resolved Confluence Space ID for '{self.space_key}': "
+                            f"{sid_str} (待機回数={attempt}回, 累計待機={total_waited:.0f}s)"
+                        )
+                    return sid_str
+            except Exception as exc:
+                if not isinstance(exc, _REQUEST_EXCEPTION_BASE) and not is_dns_resolution_error(exc):
+                    raise
+                err_detail = f": {exc}"
+
+            wait_s = min(30.0, 5.0 * (2 ** min(attempt, 3)))
+            elapsed = max(total_waited, time.monotonic() - started_at)
+            if max_wait_sec > 0.0 and elapsed >= max_wait_sec:
+                raise RuntimeError(f"Could not resolve Confluence Space ID for space key '{self.space_key}'.")
+            logger.warning(
+                f"[SPACE-ID-WAIT] Could not resolve Confluence Space ID for space key '{self.space_key}'; "
+                f"retrying in {wait_s:.0f}s (待機回数={attempt + 1}, 累計={elapsed:.0f}s){err_detail}"
+            )
+            _sleep_cancelable(wait_s, cancel_manager=self.cancel_manager, sleep_fn=time.sleep)
+            total_waited += wait_s
+            attempt += 1
 
     def _web_base_url(self) -> str:
         """ブラウザ表示・リンク生成用の Confluence ベース URL を返す。"""
@@ -5017,7 +5071,7 @@ class ConfluenceImporter:
         if not csv_body or cur_rows <= 1:
             return confluence_page_id, []
 
-        space_id = self.client.get_space_id(self.space_key)
+        space_id = self._resolve_space_id_with_recovery()
         if not space_id:
             return confluence_page_id, []
 
@@ -8140,9 +8194,7 @@ class ConfluenceImporter:
                 created_data_rows = max(0, total_data_rows - remaining_data_rows)
 
                 # 3. Confluence Database を新規作成
-                space_id = self.client.get_space_id(self.space_key)
-                if not space_id:
-                    raise RuntimeError(f"Could not resolve Confluence Space ID for space key '{self.space_key}'.")
+                space_id = self._resolve_space_id_with_recovery()
                 if overflow_plain_csv:
                     logger.warning(
                         f"Database [{node.title}] has {total_data_rows} rows (split at {created_data_rows} rows; "

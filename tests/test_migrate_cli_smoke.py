@@ -1043,6 +1043,21 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
                 allow_v2_only=True,
             )
 
+        # ユーザー取得は成功しても Space ID が取得できない場合は開始時に安全停止 (SystemExit(1)) すること
+        mock_client.get_current_user.return_value = {"accountId": "acc-1"}
+        mock_client.get_space_id.return_value = None
+        with (
+            patch("src.importer.ConfluenceClient", return_value=mock_client),
+            self.assertRaises(SystemExit) as cm_sp,
+        ):
+            migrate.validate_api_credentials(
+                conf_url="https://api.atlassian.com/ex/confluence/cloud-1/wiki",
+                conf_user="u",
+                conf_token="tok",
+                conf_space="MISSING_SP",
+            )
+        self.assertEqual(cm_sp.exception.code, 1)
+
     def test_repair_inpage_links_only_with_subtree_id(self):
         """--repair-inpage-links-only が --subtree-id と組み合わせて Step 2 をスキップし、候補再検出と修復のみ実行すること。"""
         import zipfile
