@@ -343,6 +343,68 @@ class TestAutoSplit(unittest.TestCase):
         self.assertEqual(client.move_page_position.call_args_list[1].args, ("303", "after", "200"))
         self.assertEqual(client.move_page_position.call_args_list[2].args, ("404", "after", "303"))
 
+    def test_project_run_auto_split_waits_for_dns_recovery_and_retries_batch(self):
+        import socket
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = init_project(os.path.join(tmpdir, "p_dns"), "p_dns", test_space_key="TESTSP")
+            add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path="/tmp/zips")
+            root = _make_page_tree("R", 5)
+
+            base_cp = os.path.join(proj, "test", "checkpoints", "G1_checkpoint.json")
+            batch1_cp = get_batch_checkpoint_path(base_cp, "pre", 1)
+            recorded_cmds = []
+
+            def fake_subproc(cmd, *args, **kwargs):
+                recorded_cmds.append(list(cmd))
+                res = MagicMock()
+                if len(recorded_cmds) == 1:
+                    rdir = cmd[cmd.index("--debug-report-dir") + 1]
+                    with open(os.path.join(rdir, "fatal_error.json"), "w", encoding="utf-8") as ff:
+                        json.dump({"error": "NameResolutionError: [Errno 11001] getaddrinfo failed", "is_dns_error": True}, ff)
+                    os.makedirs(os.path.dirname(batch1_cp), exist_ok=True)
+                    with open(batch1_cp, "w", encoding="utf-8") as cpf:
+                        json.dump({"status": "INTERRUPTED", "nodes": {}}, cpf)
+                    res.returncode = 1
+                else:
+                    res.returncode = 0
+                return res
+
+            # 1回目は名前解決失敗、2回目(待機後)で回復する動きを模擬
+            dns_side_effects = [
+                socket.gaierror(11001, "getaddrinfo failed"),
+                [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.2.3.4", 443))],
+            ]
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                    "CONFLUENCE_API_URL": "",
+                    "DB_PUT_CONFLUENCE_URL": "",
+                },
+            ), \
+                 patch.object(proj_cli, "_extract_group_tree", return_value=root), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=fake_subproc), \
+                 patch.object(proj_cli.socket, "getaddrinfo", side_effect=dns_side_effects) as mock_gai, \
+                 patch.object(proj_cli.time, "sleep") as mock_sleep, \
+                 patch.object(proj_cli, "_load_migration_result_mapping", return_value=({}, 1.0)), \
+                 patch.object(proj_cli, "_collect_warnings_and_errors_from_report_dir", return_value=(0, [])), \
+                 patch.object(proj_cli, "save_snapshot"), \
+                 patch.object(proj_cli, "build_tree_snapshot", return_value={"nodes": {}}):
+                rc = proj_cli.main([
+                    "--base-dir", tmpdir, "run", "p_dns", "G1", "--env", "test",
+                    "--auto-split", "--apply",
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(recorded_cmds), 2)
+            self.assertNotIn("--resume", recorded_cmds[0])
+            self.assertIn("--resume", recorded_cmds[1])
+            self.assertGreaterEqual(mock_gai.call_count, 2)
+            self.assertGreaterEqual(mock_sleep.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

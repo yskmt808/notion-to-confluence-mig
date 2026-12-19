@@ -1002,6 +1002,73 @@ class TestDatabaseRowLimitSchemaOnlyAndCsvAttachment(unittest.TestCase):
         self.assertTrue(upd_kwargs["body"].endswith("<p>existing</p>"))
 
 
+class TestDnsRecoveryWait(ClientTestCase):
+    def test_is_dns_resolution_error_detection(self):
+        import socket
+        import requests as req_lib
+        from src.importer import is_dns_resolution_error
+
+        self.assertTrue(is_dns_resolution_error(socket.gaierror(11001, "getaddrinfo failed")))
+        self.assertTrue(
+            is_dns_resolution_error(
+                req_lib.exceptions.ConnectionError(
+                    "HTTPSConnectionPool(host='example.atlassian.net', port=443): "
+                    "Max retries exceeded (Caused by NameResolutionError: [Errno 11001] getaddrinfo failed)"
+                )
+            )
+        )
+        self.assertTrue(is_dns_resolution_error(req_lib.exceptions.ConnectionError("Temporary failure in name resolution")))
+        self.assertFalse(is_dns_resolution_error(req_lib.exceptions.SSLError("bad ssl")))
+        self.assertFalse(is_dns_resolution_error(req_lib.exceptions.ReadTimeout("read timed out")))
+        self.assertFalse(is_dns_resolution_error(req_lib.exceptions.ConnectionError("Connection refused")))
+
+    def test_create_page_and_create_database_wait_until_dns_recovers_beyond_normal_retries(self):
+        import requests as req_lib
+
+        dns_err = req_lib.exceptions.ConnectionError("Caused by NameResolutionError: [Errno 11001] getaddrinfo failed")
+        # 6回連続で DNS 失敗 (通常のリトライ上限4回を超える) 後、7回目で回復して成功すること
+        self.req.post.side_effect = [dns_err] * 6 + [R(200, {"id": "p-ok"})]
+        out = self.client.create_page("SP", "Hello", "<p>body</p>", parent_id="parent-1")
+        self.assertEqual(out, {"id": "p-ok"})
+        self.assertEqual(self.req.post.call_count, 7)
+        self.assertEqual(self.sleep.call_count, 6)
+
+        # create_database も通常リトライ無しのメソッドだが DNS 回復待ち後に成功すること
+        self.req.post.reset_mock()
+        self.sleep.reset_mock()
+        self.req.post.side_effect = [dns_err] * 5 + [R(201, {"id": "db-ok"})]
+        out_db = self.client.create_database("sp-1", "DB", None, "<fields></fields>")
+        self.assertEqual(out_db, {"id": "db-ok"})
+        self.assertEqual(self.req.post.call_count, 6)
+        self.assertEqual(self.sleep.call_count, 5)
+
+    def test_request_db_v2_with_retry_waits_for_dns_recovery(self):
+        import requests as req_lib
+        from src.importer import _request_db_v2_with_retry
+
+        dns_err = req_lib.exceptions.ConnectionError("[Errno 11001] getaddrinfo failed")
+        self.req.get.side_effect = [dns_err] * 5 + [R(200, {"version": {"number": 1}})]
+        res = _request_db_v2_with_retry("GET", f"{BASE}/api/v2/databases/d1", auth=("u", "t"), max_retries=2)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.req.get.call_count, 6)
+
+    def test_dns_wait_aborts_cleanly_when_cancelled(self):
+        import requests as req_lib
+        from src.cancellation import CancellationManager, MigrationCancelledException
+
+        cm = CancellationManager()
+        self.client._cancel_manager = cm
+        dns_err = req_lib.exceptions.ConnectionError("[Errno 11001] getaddrinfo failed")
+
+        def _cancel_after_first_sleep(*_args, **_kwargs):
+            cm._cancel_requested = True
+
+        self.req.post.side_effect = dns_err
+        self.sleep.side_effect = _cancel_after_first_sleep
+        with self.assertRaises(MigrationCancelledException):
+            self.client.create_page("SP", "Title", "<p>b</p>")
+
+
 if __name__ == "__main__":
     unittest.main()
 

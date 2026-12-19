@@ -18,9 +18,11 @@ import logging
 import logging.handlers
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
@@ -1123,6 +1125,100 @@ def _run_final_via_api_inner(
     return 0 if errors_count == 0 else 1
 
 
+def _extract_confluence_hosts_from_env() -> List[str]:
+    """環境変数に設定された Confluence URL のホスト名一覧を重複なく返す。"""
+    hosts: List[str] = []
+    for key in ("CONFLUENCE_URL", "CONFLUENCE_API_URL", "DB_PUT_CONFLUENCE_URL"):
+        raw = (os.getenv(key) or "").strip()
+        if not raw:
+            continue
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+        host = (parsed.hostname or "").strip()
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _any_host_dns_failing(hosts: List[str]) -> Optional[Tuple[str, Exception]]:
+    for host in hosts:
+        try:
+            socket.getaddrinfo(host, None)
+        except (socket.gaierror, OSError) as exc:
+            return host, exc
+    return None
+
+
+def _batch_failed_due_to_dns(report_dir: str, hosts: List[str]) -> Tuple[bool, str]:
+    """バッチ失敗の原因が DNS 名前解決エラー（または現在 DNS 障害中）か判定する。"""
+    dns_markers = (
+        "getaddrinfo",
+        "nameresolutionerror",
+        "gaierror",
+        "temporary failure in name resolution",
+        "failed to resolve",
+        "nodename nor servname provided",
+        "name or service not known",
+    )
+    fatal_json = os.path.join(report_dir, "fatal_error.json")
+    if os.path.isfile(fatal_json):
+        try:
+            with open(fatal_json, "r", encoding="utf-8") as f:
+                fdata = json.load(f) or {}
+            err_s = str(fdata.get("error") or "")
+            if fdata.get("is_dns_error") or any(m in err_s.lower() for m in dns_markers):
+                return True, err_s or "fatal_error.json (DNS error)"
+        except Exception:
+            pass
+
+    for fname in ("debug_report.json",):
+        fpath = os.path.join(report_dir, fname)
+        if os.path.isfile(fpath):
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read(262144).lower()
+                if any(m in txt for m in dns_markers):
+                    return True, fname
+            except Exception:
+                pass
+    for md_path in glob.glob(os.path.join(report_dir, "migration_issues_*.md")):
+        try:
+            with open(md_path, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read(262144).lower()
+            if any(m in txt for m in dns_markers):
+                return True, os.path.basename(md_path)
+        except Exception:
+            pass
+
+    failing = _any_host_dns_failing(hosts)
+    if failing is not None:
+        host, exc = failing
+        return True, f"socket.getaddrinfo({host}) failed: {exc}"
+    return False, ""
+
+
+def _wait_for_dns_recovery(hosts: List[str], reason: str, batch_label: str) -> None:
+    """Confluence ホストの DNS 名前解決が回復するまで待機を継続する（Ctrl+C で中断可）。"""
+    attempt = 0
+    total_waited = 0.0
+    while True:
+        wait_s = min(30.0, 5.0 * (2 ** min(attempt, 3)))
+        print(
+            f"⏳ [DNS-WAIT] {batch_label}: DNS名前解決エラーを検知したため状況回復待ちを継続します "
+            f"({wait_s:.0f}秒後に再確認 / 累計={total_waited:.0f}s) | 理由: {reason}"
+        )
+        time.sleep(wait_s)
+        total_waited += wait_s
+        attempt += 1
+        if not hosts:
+            print(f"✅ [DNS-RECOVERED] {batch_label}: 待機完了につきバッチを再試行します (累計={total_waited:.0f}s)")
+            return
+        failing = _any_host_dns_failing(hosts)
+        if failing is None:
+            print(f"✅ [DNS-RECOVERED] {batch_label}: DNS名前解決が回復したためバッチを再試行します (累計={total_waited:.0f}s)")
+            return
+        reason = f"socket.getaddrinfo({failing[0]}) failed: {failing[1]}"
+
+
 def _run_auto_split(
     args: argparse.Namespace,
     proj_dir: str,
@@ -1264,55 +1360,86 @@ def _run_auto_split(
                 return 1
 
         run_ts = time.strftime("%Y%m%d_%H%M%S")
-        report_dir = os.path.join(
-            paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_batch{b['index']:03d}_reports"
-        )
-        os.makedirs(report_dir, exist_ok=True)
         batch_cp_path = get_batch_checkpoint_path(paths["checkpoint"], phase, int(b["index"]))
-        extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
-        if b.get("status") in ("running", "failed") and os.path.exists(batch_cp_path):
-            if "--resume" not in extra_with_report:
-                extra_with_report.append("--resume")
+        confluence_hosts = _extract_confluence_hosts_from_env()
 
-        cli_args = build_migrate_cli_args(
-            project_dir=proj_dir,
-            group_id=args.group_id,
-            env=args.env,
-            phase=phase,
-            dry_run=False,
-            extra_args=extra_with_report,
-            override_subtree_ids=list(b["subtree_ids"]),
-            override_exclude_child_subtrees=bool(b.get("exclude_child_subtrees")),
-            override_parent_id=override_parent_id,
-            override_checkpoint_path=batch_cp_path,
-        )
-
-        b["status"] = "running"
-        b["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        save_split_progress(progress_path, progress)
-
-        cmd = [sys.executable, migrate_script, *cli_args]
-        print(
-            f"\n🚀 Batch {b['index']}/{total_batches} を実行します "
-            f"(推定 {b.get('estimated_pages', 0)}件): {' '.join(cmd)}"
-        )
-        t0 = time.time()
-        try:
-            proc = subprocess.run(cmd)
-        except KeyboardInterrupt:
-            wall_elapsed = time.time() - t0
-            b["status"] = "running"
-            b["elapsed_sec"] = round(wall_elapsed, 2)
-            save_split_progress(progress_path, progress)
-            print(
-                f"\n🛑 Ctrl+C により Batch {b['index']}/{total_batches} で中断しました。\n"
-                f"   進捗は保存済みです: {progress_path}\n"
-                f"   同じコマンド (--auto-split --apply) を再実行すると Batch {b['index']} から再開できます。"
+        while True:
+            report_dir = os.path.join(
+                paths["runs_dir"], f"{time.strftime('%Y%m%d_%H%M%S')}_{args.group_id}_{phase}_batch{b['index']:03d}_reports"
             )
-            return 130
-        wall_elapsed = time.time() - t0
+            os.makedirs(report_dir, exist_ok=True)
+            stale_fatal = os.path.join(report_dir, "fatal_error.json")
+            if os.path.exists(stale_fatal):
+                try:
+                    os.remove(stale_fatal)
+                except Exception:
+                    pass
+            extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
+            if b.get("status") in ("running", "failed") and os.path.exists(batch_cp_path):
+                if "--resume" not in extra_with_report:
+                    extra_with_report.append("--resume")
 
-        if proc.returncode != 0:
+            cli_args = build_migrate_cli_args(
+                project_dir=proj_dir,
+                group_id=args.group_id,
+                env=args.env,
+                phase=phase,
+                dry_run=False,
+                extra_args=extra_with_report,
+                override_subtree_ids=list(b["subtree_ids"]),
+                override_exclude_child_subtrees=bool(b.get("exclude_child_subtrees")),
+                override_parent_id=override_parent_id,
+                override_checkpoint_path=batch_cp_path,
+            )
+
+            b["status"] = "running"
+            b["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            save_split_progress(progress_path, progress)
+
+            cmd = [sys.executable, migrate_script, *cli_args]
+            print(
+                f"\n🚀 Batch {b['index']}/{total_batches} を実行します "
+                f"(推定 {b.get('estimated_pages', 0)}件): {' '.join(cmd)}"
+            )
+            t0 = time.time()
+            try:
+                proc = subprocess.run(cmd)
+            except KeyboardInterrupt:
+                wall_elapsed = time.time() - t0
+                b["status"] = "running"
+                b["elapsed_sec"] = round(wall_elapsed, 2)
+                save_split_progress(progress_path, progress)
+                print(
+                    f"\n🛑 Ctrl+C により Batch {b['index']}/{total_batches} で中断しました。\n"
+                    f"   進捗は保存済みです: {progress_path}\n"
+                    f"   同じコマンド (--auto-split --apply) を再実行すると Batch {b['index']} から再開できます。"
+                )
+                return 130
+            wall_elapsed = time.time() - t0
+
+            if proc.returncode == 0:
+                break
+
+            is_dns_fail, dns_reason = _batch_failed_due_to_dns(report_dir, confluence_hosts)
+            if is_dns_fail:
+                b["status"] = "running"
+                b["elapsed_sec"] = round(wall_elapsed, 2)
+                save_split_progress(progress_path, progress)
+                try:
+                    _wait_for_dns_recovery(
+                        confluence_hosts,
+                        reason=dns_reason,
+                        batch_label=f"Batch {b['index']}/{total_batches}",
+                    )
+                except KeyboardInterrupt:
+                    print(
+                        f"\n🛑 Ctrl+C により Batch {b['index']}/{total_batches} の DNS 回復待ちを中断しました。\n"
+                        f"   進捗は保存済みです: {progress_path}\n"
+                        f"   同じコマンド (--auto-split --apply) を再実行すると Batch {b['index']} から再開できます。"
+                    )
+                    return 130
+                continue
+
             b["status"] = "failed"
             b["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             b["elapsed_sec"] = round(wall_elapsed, 2)

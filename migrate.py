@@ -42,7 +42,7 @@ from src.extractor import (
     subtree_contains_database,
 )
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, expand_bundle_zips
-from src.importer import ConfluenceImporter
+from src.importer import ConfluenceImporter, is_dns_resolution_error
 from src.verifier import MigrationVerifier
 from src.checkpoint import MigrationCheckpoint, CheckpointWriteError
 from src.db_triage import (
@@ -1123,7 +1123,7 @@ def run_recover_db(
     conf_api_url: Optional[str] = None,
 ) -> int:
     """指定した単一DBのみをリカバリ（既存DB削除→チェックポイントの子ページ再利用→再作成→後処理）する。"""
-    from src.importer import ConfluenceImporter
+    from src.importer import ConfluenceImporter, is_dns_resolution_error
     from src.verifier import MigrationVerifier
 
     matches = find_target_database_nodes(tree, target_query, title_prefix=title_prefix)
@@ -3244,6 +3244,18 @@ def _main_cli():
             logging.error(f"Migration aborted due to fatal error: {cancel_manager.halt_reason}")
             _safe_mark_interrupted()
             telemetry.record_error(Exception(cancel_manager.halt_reason or "Error halt"), context="Step 2 Import Tree")
+            if getattr(args, "debug_report_dir", None):
+                try:
+                    os.makedirs(args.debug_report_dir, exist_ok=True)
+                    halt_msg = str(cancel_manager.halt_reason or "Error halt")
+                    with open(os.path.join(args.debug_report_dir, "fatal_error.json"), "w", encoding="utf-8") as ff:
+                        json.dump(
+                            {"error": halt_msg, "is_dns_error": ("getaddrinfo" in halt_msg.lower() or "nameresolutionerror" in halt_msg.lower() or "gaierror" in halt_msg.lower())},
+                            ff,
+                            ensure_ascii=False,
+                        )
+                except Exception:
+                    pass
             if args.generate_debug_report:
                 json_p = os.path.join(args.debug_report_dir, "debug_report.json")
                 md_p = os.path.join(args.debug_report_dir, "debug_report.md")
@@ -3276,6 +3288,17 @@ def _main_cli():
         logging.error(f"Confluence移行エラー: {e}", exc_info=args.verbose)
         _safe_mark_interrupted()
         telemetry.record_error(e, context="Step 2 Import Tree")
+        if getattr(args, "debug_report_dir", None):
+            try:
+                os.makedirs(args.debug_report_dir, exist_ok=True)
+                with open(os.path.join(args.debug_report_dir, "fatal_error.json"), "w", encoding="utf-8") as ff:
+                    json.dump(
+                        {"error": str(e), "is_dns_error": is_dns_resolution_error(e)},
+                        ff,
+                        ensure_ascii=False,
+                    )
+            except Exception:
+                pass
         if args.generate_debug_report:
             json_p = os.path.join(args.debug_report_dir, "debug_report.json")
             md_p = os.path.join(args.debug_report_dir, "debug_report.md")

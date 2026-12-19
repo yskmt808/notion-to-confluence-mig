@@ -14,6 +14,7 @@ import os
 import queue
 import random
 import re
+import socket
 import time
 import unicodedata
 import urllib.parse
@@ -32,6 +33,129 @@ _TRANSIENT_HTTP_ERRORS = (
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
 )
+_TIMEOUT_CONNECT_ERRORS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+)
+_CONNECT_TIMEOUT_ERRORS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.ConnectTimeout,
+)
+_REQUEST_EXCEPTION_BASE = requests.exceptions.RequestException
+_DNS_ERROR_MARKERS = (
+    "getaddrinfo",
+    "nameresolutionerror",
+    "gaierror",
+    "temporary failure in name resolution",
+    "failed to resolve",
+    "nodename nor servname provided",
+    "name or service not known",
+)
+
+
+def is_dns_resolution_error(exc: Optional[BaseException]) -> bool:
+    """例外および原因チェーンに DNS 名前解決失敗（getaddrinfo failed 等）が含まれるか判定する。"""
+    if exc is None:
+        return False
+    stack: List[Any] = [exc]
+    seen: Set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, socket.gaierror):
+            return True
+        name_low = type(cur).__name__.lower()
+        msg_low = str(cur).lower()
+        if any(m in name_low or m in msg_low for m in _DNS_ERROR_MARKERS):
+            return True
+        if isinstance(cur, BaseException):
+            stack.append(getattr(cur, "__cause__", None))
+            stack.append(getattr(cur, "__context__", None))
+            for arg in getattr(cur, "args", ()) or ():
+                if isinstance(arg, (BaseException, str)):
+                    stack.append(arg)
+        elif isinstance(cur, str):
+            if any(m in cur.lower() for m in _DNS_ERROR_MARKERS):
+                return True
+    return False
+
+
+def _sleep_cancelable(seconds: float, cancel_manager: Optional[Any] = None) -> None:
+    """中断フラグ（cancel_manager）を1秒刻みで確認しながら待機する。"""
+    rem = max(0.0, float(seconds))
+    if cancel_manager is None:
+        if rem > 0:
+            time.sleep(rem)
+        return
+    while rem > 0:
+        cancel_manager.check_cancelled()
+        step = min(1.0, rem)
+        time.sleep(step)
+        rem -= step
+    cancel_manager.check_cancelled()
+
+
+def _execute_with_dns_recovery(
+    req_fn: Any,
+    *,
+    action_desc: str = "",
+    cancel_manager: Optional[Any] = None,
+    on_dns_error: Optional[Any] = None,
+    max_wait_sec: Optional[float] = None,
+) -> Any:
+    """
+    HTTP 呼び出しで DNS 名前解決エラー（getaddrinfo failed 等）が発生した場合、
+    通常リトライ回数を消費せず回復まで待機を継続してから再実行する。
+    """
+    if max_wait_sec is None:
+        raw_cap = (os.environ.get("NOTION_MIG_DNS_MAX_WAIT_SEC") or "").strip()
+        try:
+            eff_max_wait = max(0.0, float(raw_cap)) if raw_cap else 0.0
+        except ValueError:
+            eff_max_wait = 0.0
+    else:
+        eff_max_wait = max(0.0, float(max_wait_sec))
+
+    dns_attempt = 0
+    total_waited = 0.0
+    started_at = time.monotonic()
+    desc = action_desc or "Confluence API"
+
+    while True:
+        if cancel_manager is not None:
+            cancel_manager.check_cancelled()
+        try:
+            res = req_fn()
+            if dns_attempt > 0:
+                logger.info(
+                    f"[DNS-RECOVERED] {desc}: DNS名前解決が回復したため処理を再開しました "
+                    f"(待機回数={dns_attempt}回, 累計待機={total_waited:.0f}s)"
+                )
+            return res
+        except Exception as exc:
+            if not is_dns_resolution_error(exc):
+                raise
+            if on_dns_error is not None:
+                try:
+                    on_dns_error()
+                except Exception:
+                    pass
+            wait_s = min(30.0, 5.0 * (2 ** min(dns_attempt, 3)))
+            elapsed = max(total_waited, time.monotonic() - started_at)
+            if eff_max_wait > 0.0 and elapsed >= eff_max_wait:
+                logger.error(
+                    f"[DNS-TIMEOUT] {desc}: DNS名前解決エラーの待機上限 ({eff_max_wait:.0f}s) に達しました: {exc}"
+                )
+                raise
+            logger.warning(
+                f"[DNS-WAIT] {desc}: DNS名前解決エラーのため状況回復待ちを継続します "
+                f"({wait_s:.0f}秒後に再試行, 待機回数={dns_attempt + 1}, 累計={elapsed:.0f}s): {exc}"
+            )
+            _sleep_cancelable(wait_s, cancel_manager=cancel_manager)
+            total_waited += wait_s
+            dns_attempt += 1
 from src.extractor import (
     AGGREGATED_DETAIL_MAX_ROWS_PER_PAGE,
     PageNode,
@@ -340,11 +464,13 @@ def _request_db_v2_with_retry(
     timeout: int = 30,
     max_retries: int = 4,
     http_client: Any = None,
+    cancel_manager: Optional[Any] = None,
+    on_dns_error: Optional[Any] = None,
     **kwargs,
 ) -> requests.Response:
     """
     Databases v2 GET/PUT 用リトライヘルパー。
-    Timeout / ConnectionError および 429 / 5xx 発生時に指数バックオフで再試行する。
+    DNS名前解決エラーは回復待ちを継続し、Timeout / ConnectionError および 429 / 5xx は指数バックオフで再試行する。
     """
     m = method.upper()
     client = http_client if http_client is not None else requests
@@ -352,7 +478,12 @@ def _request_db_v2_with_retry(
     last_exc: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
-            res = fn(url, auth=auth, timeout=timeout, **kwargs)
+            res = _execute_with_dns_recovery(
+                lambda: fn(url, auth=auth, timeout=timeout, **kwargs),
+                action_desc=f"Databases v2 {m} {url}",
+                cancel_manager=cancel_manager,
+                on_dns_error=on_dns_error,
+            )
             if res.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
                 wait = min(8.0, 1.0 * (2 ** attempt))
                 logger.warning(
@@ -361,7 +492,7 @@ def _request_db_v2_with_retry(
                 time.sleep(wait)
                 continue
             return res
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+        except _TIMEOUT_CONNECT_ERRORS as e:
             last_exc = e
             if attempt < max_retries - 1:
                 wait = min(8.0, 1.0 * (2 ** attempt))
@@ -387,6 +518,7 @@ class ConfluenceClient:
         web_url: Optional[str] = None,
         db_put_base_url: Optional[str] = None,
         db_put_auth: Optional[Tuple[str, str]] = None,
+        cancel_manager: Optional[Any] = None,
     ):
         self.base_url = base_url.strip().rstrip("/")
         if not self.base_url.endswith("/wiki"):
@@ -416,6 +548,27 @@ class ConfluenceClient:
         self._thread_local = threading.local()
         self._page_attachments_cache: Dict[str, Dict[str, str]] = {}
         self._cache_lock = threading.Lock()
+        self._cancel_manager = cancel_manager
+
+    def _reset_thread_session(self) -> None:
+        """DNS/接続異常発生時にスレッドローカル Session のコネクションプールをリセットする。"""
+        sess = getattr(self._thread_local, "session", None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+            self._thread_local.session = None
+
+    def _http_request(self, method: str, url: str, *, action: str = "", **kwargs):
+        """self._http() 経由の HTTP 呼び出しを DNS 回復待ち付きで実行する。"""
+        m_low = method.lower()
+        return _execute_with_dns_recovery(
+            lambda: getattr(self._http(), m_low)(url, **kwargs),
+            action_desc=action or f"{method.upper()} {url}",
+            cancel_manager=getattr(self, "_cancel_manager", None),
+            on_dns_error=self._reset_thread_session,
+        )
 
     def _http(self):
         """スレッドローカルな requests.Session を返し、TLS/TCPコネクションを再利用する（モック時は requests を返す）。"""
@@ -518,10 +671,9 @@ class ConfluenceClient:
 
     def _get_with_transient_retry(self, url: str, params: Dict[str, Any], timeout: int = 30, max_attempts: int = 3):
         """一時的な SSL/接続エラー時に短いバックオフで再試行する GET ヘルパー。"""
-        http = self._http()
         for attempt in range(max_attempts):
             try:
-                return http.get(url, params=params, auth=self.auth, timeout=timeout)
+                return self._http_request("get", url, action=f"GET {url}", params=params, auth=self.auth, timeout=timeout)
             except _TRANSIENT_HTTP_ERRORS as e:
                 if attempt < max_attempts - 1:
                     wait_s = 0.5 * (2 ** attempt)
@@ -628,7 +780,9 @@ class ConfluenceClient:
         v2_url = f"{self.base_url}/api/v2/pages/{page_id}"
         v2_params = {"body-format": "storage"} if "body.storage" in (expand or "") else {}
         try:
-            v2_res = self._http().get(v2_url, params=v2_params, auth=self.auth, timeout=30)
+            v2_res = self._http_request(
+                "get", v2_url, action=f"get_page_v2({page_id})", params=v2_params, auth=self.auth, timeout=30
+            )
             if v2_res.status_code == 200:
                 v2_data = v2_res.json() or {}
                 parent_id = v2_data.get("parentId")
@@ -660,10 +814,11 @@ class ConfluenceClient:
         params = {"expand": expand}
         retryable_statuses = (429, 500, 502, 503, 504)
         max_attempts = 4
-        http = self._http()
         for attempt in range(max_attempts):
             try:
-                res = http.get(url, params=params, auth=self.auth, timeout=30)
+                res = self._http_request(
+                    "get", url, action=f"get_page_by_id({page_id})", params=params, auth=self.auth, timeout=30
+                )
                 if res.status_code == 200:
                     return res.json()
                 if res.status_code in retryable_statuses and attempt < max_attempts - 1:
@@ -703,10 +858,9 @@ class ConfluenceClient:
         url_v1 = f"{self.base_url}/rest/api/content/{database_id}"
         retryable_statuses = (429, 500, 502, 503, 504)
         max_attempts = 4
-        http = self._http()
         for attempt in range(max_attempts):
             try:
-                res = http.get(url, auth=self.auth, timeout=30)
+                res = self._http_request("get", url, action=f"get_database_by_id({database_id})", auth=self.auth, timeout=30)
                 if res.status_code == 200:
                     return res.json()
                 if res.status_code in retryable_statuses and attempt < max_attempts - 1:
@@ -716,7 +870,7 @@ class ConfluenceClient:
                     self._set_last_lookup_error(True)
                     return None
                 # v1 content API でもフォールバック確認
-                res_v1 = http.get(url_v1, auth=self.auth, timeout=30)
+                res_v1 = self._http_request("get", url_v1, action=f"get_database_by_id_v1({database_id})", auth=self.auth, timeout=30)
                 if res_v1.status_code == 200:
                     return res_v1.json()
                 if res_v1.status_code in retryable_statuses and attempt < max_attempts - 1:
@@ -740,16 +894,19 @@ class ConfluenceClient:
         all_results: List[Dict[str, Any]] = []
         v2_first = True
         v2_visited: Set[str] = set()
-        http = self._http()
         try:
             for _ in range(50):
                 if not v2_att_url or v2_att_url in v2_visited:
                     break
                 v2_visited.add(v2_att_url)
                 v2_res = (
-                    http.get(v2_att_url, params={"limit": 100}, auth=self.auth, timeout=30)
+                    self._http_request(
+                        "get", v2_att_url, action=f"get_attachments_v2({page_id})", params={"limit": 100}, auth=self.auth, timeout=30
+                    )
                     if v2_first
-                    else http.get(v2_att_url, auth=self.auth, timeout=30)
+                    else self._http_request(
+                        "get", v2_att_url, action=f"get_attachments_v2({page_id})", auth=self.auth, timeout=30
+                    )
                 )
                 v2_first = False
                 if v2_res.status_code != 200:
@@ -776,17 +933,20 @@ class ConfluenceClient:
         next_url: Optional[str] = base_att_url
         visited_urls: Set[str] = set()
         is_first = True
-        http = self._http()
         try:
             for _ in range(50):
                 if not next_url or next_url in visited_urls:
                     break
                 visited_urls.add(next_url)
                 if is_first:
-                    res = http.get(next_url, params={"limit": 100}, auth=self.auth, timeout=30)
+                    res = self._http_request(
+                        "get", next_url, action=f"get_attachments({page_id})", params={"limit": 100}, auth=self.auth, timeout=30
+                    )
                     is_first = False
                 else:
-                    res = http.get(next_url, auth=self.auth, timeout=30)
+                    res = self._http_request(
+                        "get", next_url, action=f"get_attachments({page_id})", auth=self.auth, timeout=30
+                    )
                 if res.status_code in (401, 403) and not all_results and next_url == base_att_url:
                     # スコープ付きトークン等で v1 が 401/403 の場合、以降は v2 を優先し /api/v2/pages/{id}/attachments へ切り替え
                     self._prefer_v2_content_read = True
@@ -811,7 +971,7 @@ class ConfluenceClient:
         """ページをターゲットページに対して相対配置（before / after / append）で並び替える。"""
         url = f"{self.base_url}/rest/api/content/{page_id}/move/{position}/{target_id}"
         try:
-            res = self._http().put(url, auth=self.auth, timeout=15)
+            res = self._http_request("put", url, action=f"move_page({page_id})", auth=self.auth, timeout=15)
             return res.ok
         except Exception as e:
             logger.warning(f"Failed to move page {page_id} {position} {target_id}: {e}")
@@ -844,8 +1004,10 @@ class ConfluenceClient:
         max_retries = 4
         for attempt in range(max_retries):
             try:
-                res = self._http().post(url, json=payload, auth=self.auth, headers=self.headers, timeout=30)
-            except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout) as e:
+                res = self._http_request(
+                    "post", url, action=f"create_page([{title}])", json=payload, auth=self.auth, headers=self.headers, timeout=30
+                )
+            except _CONNECT_TIMEOUT_ERRORS as e:
                 if attempt < max_retries - 1:
                     backoff = (2 ** attempt) + random.uniform(0.3, 1.0)
                     logger.warning(
@@ -885,7 +1047,9 @@ class ConfluenceClient:
                 }
             },
         }
-        res = self._http().post(url, json=payload, auth=self.auth, headers=self.headers, timeout=30)
+        res = self._http_request(
+            "post", url, action=f"create_comment({page_id})", json=payload, auth=self.auth, headers=self.headers, timeout=30
+        )
         if res.status_code not in (200, 201):
             logger.warning(f"Failed to add comment to page {page_id}: {res.status_code} - {res.text}")
             return {}
@@ -933,8 +1097,10 @@ class ConfluenceClient:
                     logger.warning(f"Could not fetch latest page version for [{title}] ({page_id}): {ve}")
 
             try:
-                res = self._http().put(url, json=payload, auth=self.auth, headers=self.headers, timeout=put_timeout)
-            except requests.exceptions.RequestException as req_err:
+                res = self._http_request(
+                    "put", url, action=f"update_page([{title}] {page_id})", json=payload, auth=self.auth, headers=self.headers, timeout=put_timeout
+                )
+            except _REQUEST_EXCEPTION_BASE as req_err:
                 if attempt < max_retries - 1:
                     backoff = min(15.0, (2 ** attempt) + random.uniform(1.0, 2.5))
                     logger.warning(
@@ -970,7 +1136,6 @@ class ConfluenceClient:
         url = f"{self.base_url}/rest/api/content/{page_id}/child/attachment"
         headers = {"X-Atlassian-Token": "nocheck"}
         files = {"file": (filename, file_bytes, mime_type)}
-        http = self._http()
         pid = str(page_id)
 
         # ページ単位キャッシュがあれば事前 GET を省略して高速化する
@@ -986,7 +1151,9 @@ class ConfluenceClient:
                     if att.get("title") == filename and att.get("id"):
                         return str(att["id"])
                 return None
-            get_res = http.get(url, params={"filename": filename}, auth=self.auth, timeout=30)
+            get_res = self._http_request(
+                "get", url, action=f"lookup_attachment({page_id}/{filename})", params={"filename": filename}, auth=self.auth, timeout=30
+            )
             if get_res.status_code == 200:
                 results = get_res.json().get("results", [])
                 if results:
@@ -1008,7 +1175,9 @@ class ConfluenceClient:
             if att_id:
                 # 既存添付ファイルを更新アップロード
                 update_url = f"{url}/{att_id}/data"
-                res = http.post(update_url, auth=self.auth, headers=headers, files=files, timeout=60)
+                res = self._http_request(
+                    "post", update_url, action=f"update_attachment({page_id}/{filename})", auth=self.auth, headers=headers, files=files, timeout=60
+                )
                 if res.status_code == 200:
                     return res.json()
         except Exception as e:
@@ -1017,7 +1186,9 @@ class ConfluenceClient:
         att_err_key = f"{page_id}:{filename}"
         if hasattr(self, "_last_attachment_error"):
             self._last_attachment_error.pop(att_err_key, None)
-        res = http.post(url, auth=self.auth, headers=headers, files=files, timeout=60)
+        res = self._http_request(
+            "post", url, action=f"upload_attachment({page_id}/{filename})", auth=self.auth, headers=headers, files=files, timeout=60
+        )
         # キャッシュ未登録で POST が 400（同名添付既存）になった場合は 1 回だけ GET → /data 更新へフォールバック
         if res.status_code == 400 and cached_map is not None and att_id is None:
             try:
@@ -1026,7 +1197,9 @@ class ConfluenceClient:
                     with self._cache_lock:
                         cached_map[filename] = fb_att_id
                     update_url = f"{url}/{fb_att_id}/data"
-                    fb_res = http.post(update_url, auth=self.auth, headers=headers, files=files, timeout=60)
+                    fb_res = self._http_request(
+                        "post", update_url, action=f"upload_attachment_fallback({page_id}/{filename})", auth=self.auth, headers=headers, files=files, timeout=60
+                    )
                     if fb_res.status_code == 200:
                         return fb_res.json()
             except Exception as e:
@@ -1060,20 +1233,23 @@ class ConfluenceClient:
         for attempt in range(max_retries):
             try:
                 existing = self._get_page_property_v2(page_id, prop_key)
-                http = self._http()
                 if existing and existing.get("id"):
                     prop_id = existing["id"]
                     version = ((existing.get("version") or {}).get("number") or 1) + 1
-                    res = http.put(
+                    res = self._http_request(
+                        "put",
                         f"{base_v2_url}/{prop_id}",
+                        action=f"upsert_property_v2({page_id}/{prop_key})",
                         json={"key": prop_key, "value": prop_value, "version": {"number": version, "message": ""}},
                         auth=self.auth,
                         headers=self.headers,
                         timeout=15,
                     )
                 else:
-                    res = http.post(
+                    res = self._http_request(
+                        "post",
                         base_v2_url,
+                        action=f"create_property_v2({page_id}/{prop_key})",
                         json={"key": prop_key, "value": prop_value},
                         auth=self.auth,
                         headers=self.headers,
@@ -1105,10 +1281,9 @@ class ConfluenceClient:
             return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
         retryable_statuses = (409, 429, 502, 503, 504)
         url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
-        http = self._http()
         for attempt in range(max_retries):
             try:
-                get_res = http.get(url, auth=self.auth, timeout=15)
+                get_res = self._http_request("get", url, action=f"get_property({page_id}/{prop_key})", auth=self.auth, timeout=15)
                 if get_res.status_code in (401, 403):
                     self._prefer_v2_content_read = True
                     return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
@@ -1118,8 +1293,10 @@ class ConfluenceClient:
                 if get_res.status_code == 200:
                     prop_data = get_res.json()
                     version = prop_data.get("version", {}).get("number", 1) + 1
-                    res = http.put(
+                    res = self._http_request(
+                        "put",
                         url,
+                        action=f"update_property({page_id}/{prop_key})",
                         json={"key": prop_key, "value": prop_value, "version": {"number": version}},
                         auth=self.auth,
                         headers=self.headers,
@@ -1127,8 +1304,10 @@ class ConfluenceClient:
                     )
                 else:
                     post_url = f"{self.base_url}/rest/api/content/{page_id}/property"
-                    res = http.post(
+                    res = self._http_request(
+                        "post",
                         post_url,
+                        action=f"create_property({page_id}/{prop_key})",
                         json={"key": prop_key, "value": prop_value},
                         auth=self.auth,
                         headers=self.headers,
@@ -1186,7 +1365,9 @@ class ConfluenceClient:
     def _get_page_property_v2(self, page_id: str, prop_key: str) -> Optional[Dict[str, Any]]:
         v2_url = f"{self.base_url}/api/v2/pages/{page_id}/properties"
         try:
-            res_v2 = self._http().get(v2_url, params={"key": prop_key}, auth=self.auth, timeout=15)
+            res_v2 = self._http_request(
+                "get", v2_url, action=f"get_property_v2({page_id}/{prop_key})", params={"key": prop_key}, auth=self.auth, timeout=15
+            )
             if res_v2.status_code == 200:
                 for item in (res_v2.json() or {}).get("results", []):
                     if isinstance(item, dict) and item.get("key") == prop_key:
@@ -1201,7 +1382,7 @@ class ConfluenceClient:
             return self._get_page_property_v2(page_id, prop_key)
         url = f"{self.base_url}/rest/api/content/{page_id}/property/{prop_key}"
         try:
-            res = self._http().get(url, auth=self.auth, timeout=15)
+            res = self._http_request("get", url, action=f"get_property({page_id}/{prop_key})", auth=self.auth, timeout=15)
             if res.status_code == 200:
                 return res.json()
             if res.status_code in (401, 403):
@@ -1214,14 +1395,15 @@ class ConfluenceClient:
     def delete_page(self, page_id: str) -> bool:
         """Confluenceページを削除する。"""
         url = f"{self.base_url}/rest/api/content/{page_id}"
-        http = self._http()
-        res = http.delete(url, auth=self.auth, timeout=30)
+        res = self._http_request("delete", url, action=f"delete_page({page_id})", auth=self.auth, timeout=30)
         self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/rest/api/content/{page_id}"
-            res2 = http.delete(fallback_url, auth=self._db_put_auth, timeout=30)
+            res2 = self._http_request(
+                "delete", fallback_url, action=f"delete_page_fallback({page_id})", auth=self._db_put_auth, timeout=30
+            )
             self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):
                 return True
@@ -1354,7 +1536,7 @@ class ConfluenceClient:
     def get_space_id(self, space_key: str) -> Optional[str]:
         """スペースキーからSpace IDを取得する。"""
         url = f"{self.base_url}/rest/api/space/{space_key}"
-        res = self._http().get(url, auth=self.auth, timeout=30)
+        res = self._http_request("get", url, action=f"get_space_id({space_key})", auth=self.auth, timeout=30)
         if res.status_code == 200:
             s_id = res.json().get("id")
             return str(s_id) if s_id is not None else None
@@ -1382,7 +1564,7 @@ class ConfluenceClient:
         if parent_id:
             payload["parentId"] = str(parent_id)
 
-        res = self._http().post(url, json=payload, auth=self.auth, timeout=60)
+        res = self._http_request("post", url, action=f"create_database([{title}])", json=payload, auth=self.auth, timeout=60)
         if res.status_code in (200, 201):
             return res.json()
 
@@ -1435,14 +1617,15 @@ class ConfluenceClient:
     def delete_database(self, database_id: str) -> bool:
         """Confluence Databases を削除する（スコープ付きトークンで401/403時はClassic認証へフォールバック）。"""
         url = f"{self.base_url}/api/v2/databases/{database_id}"
-        http = self._http()
-        res = http.delete(url, auth=self.auth, timeout=30)
+        res = self._http_request("delete", url, action=f"delete_database({database_id})", auth=self.auth, timeout=30)
         self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
-            res2 = http.delete(fallback_url, auth=self._db_put_auth, timeout=30)
+            res2 = self._http_request(
+                "delete", fallback_url, action=f"delete_database_fallback({database_id})", auth=self._db_put_auth, timeout=30
+            )
             self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):
                 return True
@@ -1530,13 +1713,16 @@ class ConfluenceClient:
                 all_results: List[Dict[str, Any]] = []
                 next_url: Optional[str] = base_entries_url
                 is_first = True
-                http = self._http()
                 while next_url:
                     if is_first:
-                        res = http.get(next_url, params={"limit": 100}, auth=self.auth, timeout=15)
+                        res = self._http_request(
+                            "get", next_url, action=f"get_database_entries({database_id})", params={"limit": 100}, auth=self.auth, timeout=15
+                        )
                         is_first = False
                     else:
-                        res = http.get(next_url, auth=self.auth, timeout=15)
+                        res = self._http_request(
+                            "get", next_url, action=f"get_database_entries({database_id})", auth=self.auth, timeout=15
+                        )
                     if not res.ok:
                         break
                     data = res.json()
@@ -1574,12 +1760,13 @@ class ConfluenceClient:
                 last_status: Optional[int] = None
                 last_body: str = ""
                 last_headers: Dict[str, Any] = {}
-                http = self._http()
                 for _ in range(50):
                     if not next_url or next_url in visited_urls:
                         break
                     visited_urls.add(next_url)
-                    res = http.get(next_url, auth=self.auth, timeout=15)
+                    res = self._http_request(
+                        "get", next_url, action=f"get_database_views({database_id})", auth=self.auth, timeout=15
+                    )
                     last_status = res.status_code
                     last_headers = getattr(res, "headers", None) or {}
                     if not res.ok:
@@ -1652,7 +1839,7 @@ class ConfluenceClient:
         """Confluence Databases のフィールド定義一覧 (/api/v2/databases/{id}/fields) を取得する。"""
         url = f"{self.base_url}/api/v2/databases/{database_id}/fields"
         try:
-            res = self._http().get(url, auth=self.auth, timeout=15)
+            res = self._http_request("get", url, action=f"get_database_fields({database_id})", auth=self.auth, timeout=15)
             if res.ok:
                 results = res.json().get("results", [])
                 return results if isinstance(results, list) else []
@@ -1675,6 +1862,8 @@ class ConfluenceClient:
             timeout=timeout,
             max_retries=max_retries,
             http_client=self._http(),
+            cancel_manager=getattr(self, "_cancel_manager", None),
+            on_dns_error=self._reset_thread_session,
             **kwargs,
         )
 
@@ -1895,7 +2084,7 @@ class ConfluenceClient:
         url = f"{self.base_url}/rest/api/content/{page_id}/label"
         payload = [{"prefix": "global", "name": re.sub(r'[^a-zA-Z0-9_\-]', '', lbl.lower().replace(' ', '-'))} for lbl in labels]
         try:
-            res = self._http().post(url, json=payload, auth=self.auth, headers=self.headers, timeout=15)
+            res = self._http_request("post", url, action=f"add_labels({page_id})", json=payload, auth=self.auth, headers=self.headers, timeout=15)
             if res.status_code == 200:
                 logger.debug(f"Added labels {labels} to page {page_id}")
             else:
@@ -1907,7 +2096,7 @@ class ConfluenceClient:
         """CQLクエリでConfluenceユーザーを検索する (Task B.11)。"""
         url = f"{self.base_url}/rest/api/search/user"
         try:
-            res = self._http().get(url, params={"cql": cql}, auth=self.auth, timeout=15)
+            res = self._http_request("get", url, action="search_users", params={"cql": cql}, auth=self.auth, timeout=15)
             if res.ok:
                 return res.json().get("results", [])
         except Exception as e:
@@ -1936,7 +2125,7 @@ class ConfluenceClient:
         url = f"{self.base_url}/rest/api/content/search"
         page_ids: List[str] = []
         try:
-            res = self._http().get(url, params={"cql": cql, "limit": limit}, auth=self.auth, timeout=20)
+            res = self._http_request("get", url, action="search_pages_containing_text", params={"cql": cql, "limit": limit}, auth=self.auth, timeout=20)
             if res.ok:
                 for item in res.json().get("results", []) or []:
                     pid = str(item.get("id") or "").strip()
@@ -1955,7 +2144,7 @@ class ConfluenceClient:
         start = 0
         try:
             while True:
-                res = self._http().get(url, params={"limit": limit, "start": start}, auth=self.auth, timeout=20)
+                res = self._http_request("get", url, action=f"get_direct_child_pages({parent_id})", params={"limit": limit, "start": start}, auth=self.auth, timeout=20)
                 if not res.ok:
                     break
                 data = res.json() or {}
@@ -1975,7 +2164,7 @@ class ConfluenceClient:
         """現在のAPI認証ユーザー情報を取得する。"""
         url = f"{self.base_url}/rest/api/user/current"
         try:
-            res = self._http().get(url, auth=self.auth, timeout=15)
+            res = self._http_request("get", url, action="get_current_user", auth=self.auth, timeout=15)
             if res.ok:
                 return res.json()
             logger.warning(f"Failed to get current user: {res.status_code} - {res.text}")
@@ -2011,7 +2200,7 @@ class ConfluenceClient:
             },
         ]
         try:
-            res = self._http().put(url, json=payload, auth=self.auth, headers=self.headers, timeout=15)
+            res = self._http_request("put", url, action=f"set_page_private({page_id})", json=payload, auth=self.auth, headers=self.headers, timeout=15)
             if res.ok:
                 logger.info(f"Successfully set private restriction (read/update) for page {page_id} to user {account_id}")
                 return True
@@ -2393,6 +2582,7 @@ class ConfluenceImporter:
             web_url=url,
             db_put_base_url=db_put_url,
             db_put_auth=db_put_auth,
+            cancel_manager=cancel_manager,
         )
         if self.private_mode:
             current_user = self.client.get_current_user()
