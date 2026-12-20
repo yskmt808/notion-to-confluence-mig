@@ -194,6 +194,49 @@ class TestTitleRulesAndDuplicateResolution(unittest.TestCase):
         self.assertEqual(assigned, "議事録 (abcd1234)")
         self.assertNotIn("議事録 (6)", seen_queries)
 
+    def test_resolve_unique_title_avoids_double_suffix_and_uuid_fallback_works(self):
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net",
+            username="user@example.com",
+            token="tok",
+            space_key="TESTSP",
+            sequential_conflict_limit=5,
+        )
+        # 既に (abcd1234) が付いていて、連番 (2)..(5) も埋まっている場合 -> 二重付与せず (abcd1234-2)
+        occupied = {
+            "DB名 (abcd1234)",
+            "DB名 (abcd1234) (2)",
+            "DB名 (abcd1234) (3)",
+            "DB名 (abcd1234) (4)",
+            "DB名 (abcd1234) (5)",
+        }
+        importer.client.get_page_by_title = MagicMock(return_value=None)
+        importer.client.get_database_by_title = MagicMock(
+            side_effect=lambda space_key, title: {"id": "existing-db"} if title in occupied else None
+        )
+
+        assigned, existing = importer._resolve_unique_page_title(
+            base_title="DB名 (abcd1234)",
+            notion_node_id="abcd1234-0000-0000-0000-000000000000",
+            allow_existing_overwrite=False,
+            is_database=True,
+        )
+        self.assertIsNone(existing)
+        self.assertEqual(assigned, "DB名 (abcd1234-2)")
+
+        # (abcd1234) 〜 (abcd1234-19) がすべて埋まっている場合でも NameError(uuid未定義) にならずランダム8桁へフォールバックすること
+        for i in range(2, 20):
+            occupied.add(f"DB名 (abcd1234-{i})")
+        assigned2, existing2 = importer._resolve_unique_page_title(
+            base_title="DB名 (abcd1234)",
+            notion_node_id="abcd1234-0000-0000-0000-000000000001",
+            allow_existing_overwrite=False,
+            is_database=True,
+        )
+        self.assertIsNone(existing2)
+        self.assertRegex(assigned2, r"^DB名 \([0-9a-f]{8}\)$")
+        self.assertNotIn("(abcd1234) (", assigned2)
+
     def test_project_finalize_titles_aggregates_across_groups_and_uses_step1_fallback(self):
         import project as proj_cli
 

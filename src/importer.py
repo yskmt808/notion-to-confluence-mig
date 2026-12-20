@@ -17,6 +17,7 @@ import re
 import time
 import unicodedata
 import urllib.parse
+import uuid
 import concurrent.futures
 import threading
 import datetime
@@ -7417,9 +7418,16 @@ class ConfluenceImporter:
                     suffix += 1
 
                 if resolved_conflict_title is None:
-                    # 連番 (2)..(50) がすべて埋まっている場合は Notion ID 短縮サフィックスで確実に一意化
-                    short_nid = re.sub(r"[^0-9a-fA-F]", "", str(notion_node_id or ""))[:8] or uuid.uuid4().hex[:8]
-                    base_trim = cleaned_title[:235].strip()
+                    # 連番 (2)..(seq_limit) がすべて埋まっている場合は Notion ID 短縮サフィックスで確実に一意化
+                    short_nid = re.sub(r"[^0-9a-fA-F]", "", str(notion_node_id or ""))[:8].lower() or uuid.uuid4().hex[:8]
+                    # 既に末尾に同一短縮IDサフィックスが付与されている場合は二重付与を避ける
+                    dedup_base = re.sub(
+                        rf"\s+\({re.escape(short_nid)}(?:-\d+)?\)$",
+                        "",
+                        cleaned_title,
+                        flags=re.IGNORECASE,
+                    ).strip() or cleaned_title
+                    base_trim = dedup_base[:235].strip()
                     for extra_idx in range(1, 20):
                         tag = f"({short_nid})" if extra_idx == 1 else f"({short_nid}-{extra_idx})"
                         candidate = f"{base_trim} {tag}"[:255]
@@ -8230,7 +8238,14 @@ class ConfluenceImporter:
                                 if _db_dup_try >= 1:
                                     # 検索インデックスの遅延等で再衝突する場合は最初から8桁Notion IDで確実に一意化
                                     short_nid = re.sub(r"[^0-9a-fA-F]", "", str(node.id or ""))[:8].lower() or uuid.uuid4().hex[:8]
-                                    base_trim = (orig_db_title or "Untitled Database")[:235].strip()
+                                    raw_db_base = orig_db_title or "Untitled Database"
+                                    dedup_db_base = re.sub(
+                                        rf"\s+\({re.escape(short_nid)}(?:-\d+)?\)$",
+                                        "",
+                                        raw_db_base,
+                                        flags=re.IGNORECASE,
+                                    ).strip() or raw_db_base
+                                    base_trim = dedup_db_base[:235].strip()
                                     suffix_tag = f" ({short_nid})" if _db_dup_try == 1 else f" ({short_nid}-{_db_dup_try})"
                                     cand_title = f"{base_trim}{suffix_tag}"
                                     new_db_title, _ = self._resolve_unique_page_title(
