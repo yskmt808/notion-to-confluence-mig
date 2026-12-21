@@ -1963,6 +1963,227 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 self.assertIn("--enrich-workers", run_cmd)
                 self.assertEqual(run_cmd[run_cmd.index("--enrich-workers") + 1], "8")
 
+    def test_project_cli_redo_subtree_dry_run_and_apply(self):
+        import glob
+        import json
+        import zipfile
+        import project as proj_cli
+        from src.extractor import PageNode
+        from src.delta_planner import load_snapshot
+        from src.project_manager import get_env_paths, list_group_manifests
+        from src.registry import load_registry_file, save_registry_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project(
+                "p_redo",
+                base_dir=tmp,
+                test_space_key="TESTSP",
+                prod_space_key="PRODSP",
+                prod_parent_id="9000",
+            )
+            zip_file = os.path.join(tmp, "exp.zip")
+            with zipfile.ZipFile(zip_file, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            add_group(proj_dir, "g1", source_type="zip", pre_source_path=zip_file)
+
+            top_id = _mk_uuid("1")
+            sub_id = _mk_uuid("a")
+            db_id = _mk_uuid("b")
+            row_id = _mk_uuid("c")
+            other_id = _mk_uuid("2")
+
+            row_node = PageNode(id=row_id, title="Row 1", node_type="database_row")
+            db_node = PageNode(id=db_id, title="Sub DB", node_type="database", children=[row_node])
+            sub_node = PageNode(id=sub_id, title="Subtree A", node_type="page", children=[db_node])
+            other_node = PageNode(id=other_id, title="Other Page", node_type="page")
+            top_node = PageNode(id=top_id, title="Top Page", node_type="page", children=[sub_node, other_node])
+
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            os.makedirs(os.path.dirname(paths["checkpoint"]), exist_ok=True)
+            save_registry_file(
+                paths["registry"],
+                {
+                    "nodes": {
+                        top_id: {"notion_id": top_id, "title": "Top Page", "confluence_id": "1001", "space_key": "PRODSP", "node_type": "page"},
+                        other_id: {"notion_id": other_id, "title": "Other Page", "confluence_id": "1002", "space_key": "PRODSP", "node_type": "page"},
+                        sub_id: {"notion_id": sub_id, "title": "Subtree A", "confluence_id": "2001", "space_key": "PRODSP", "node_type": "page"},
+                        db_id: {"notion_id": db_id, "title": "Sub DB", "confluence_id": "3001", "space_key": "PRODSP", "node_type": "database"},
+                    },
+                    "unresolved_references": [],
+                    "resolved_references": [],
+                },
+            )
+            batch_cp = os.path.join(os.path.dirname(paths["checkpoint"]), "g1_checkpoint_pre_batch001.json")
+            with open(batch_cp, "w", encoding="utf-8") as cf:
+                json.dump(
+                    {
+                        "space_key": "PRODSP",
+                        "nodes": {
+                            top_id: {"notion_id": top_id, "confluence_id": "1001", "title": "Top Page", "node_type": "page", "pass1_done": True},
+                            sub_id: {"notion_id": sub_id, "confluence_id": "2001", "title": "Subtree A", "node_type": "page", "pass1_done": True},
+                        },
+                    },
+                    cf,
+                )
+
+            ran_cmds = []
+
+            def _fake_subproc_dry(cmd, *args, **kwargs):
+                ran_cmds.append(list(cmd))
+                return type("Proc", (), {"returncode": 0})()
+
+            # 1) DRY-RUN: Confluence 削除も registry/snapshot 変更もせず migrate.py --dry-run を呼ぶ
+            with patch.object(proj_cli, "_extract_group_tree", return_value=top_node), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=_fake_subproc_dry):
+                rc_dry = proj_cli.main([
+                    "--base-dir", tmp,
+                    "redo-subtree", "p_redo", "g1",
+                    "--env", "prod",
+                    "--subtree-id", "Subtree A",
+                    "--enrich-skip-row-query",
+                ])
+                self.assertEqual(rc_dry, 0)
+
+            dry_cmd = ran_cmds[-1]
+            self.assertIn("--dry-run", dry_cmd)
+            self.assertIn("--subtree-id", dry_cmd)
+            self.assertEqual(dry_cmd[dry_cmd.index("--subtree-id") + 1], sub_id)
+            self.assertIn("--confluence-parent-id", dry_cmd)
+            self.assertEqual(dry_cmd[dry_cmd.index("--confluence-parent-id") + 1], "1001")
+            self.assertIn("--enrich-skip-row-query", dry_cmd)
+            cp_arg = dry_cmd[dry_cmd.index("--checkpoint") + 1]
+            self.assertIn("g1_retry_", cp_arg)
+            self.assertFalse(os.path.exists(paths["snapshot"]))
+            reg_after_dry = load_registry_file(paths["registry"])
+            self.assertIn(sub_id, reg_after_dry["nodes"])
+
+            # 2) APPLY: nonscope client で削除 -> registry バックアップ/除去 -> batch CP掃除 -> migrate.py 実行 -> snapshot 同期 & manifest 保存
+            mock_del_client = MagicMock()
+            mock_del_client.delete_page.return_value = True
+            mock_del_client.delete_database.return_value = True
+
+            def _fake_subproc_apply(cmd, *args, **kwargs):
+                ran_cmds.append(list(cmd))
+                # migrate.py 実行によって新 Confluence ID が registry に書き込まれる挙動を模擬
+                cur_reg = load_registry_file(paths["registry"], default_space_key="PRODSP")
+                self.assertNotIn(sub_id, cur_reg["nodes"])
+                self.assertNotIn(db_id, cur_reg["nodes"])
+                self.assertIn(top_id, cur_reg["nodes"])
+                cur_reg["nodes"][sub_id] = {
+                    "notion_id": sub_id, "title": "Subtree A", "confluence_id": "2999", "space_key": "PRODSP", "node_type": "page"
+                }
+                cur_reg["nodes"][db_id] = {
+                    "notion_id": db_id, "title": "Sub DB", "confluence_id": "3999", "space_key": "PRODSP", "node_type": "database"
+                }
+                save_registry_file(paths["registry"], cur_reg)
+                return type("Proc", (), {"returncode": 0})()
+
+            with patch.object(proj_cli, "_extract_group_tree", return_value=top_node), \
+                 patch.dict("os.environ", {
+                     "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                     "CONFLUENCE_USERNAME": "nonscope@example.com",
+                     "CONFLUENCE_API_TOKEN": "nonscope-tok",
+                     "CONFLUENCE_SCOPED_API_TOKEN": "scoped-tok-must-not-be-used-for-delete",
+                 }), \
+                 patch("src.importer.ConfluenceClient", return_value=mock_del_client) as mock_client_cls, \
+                 patch.object(proj_cli, "_load_migration_result_mapping", return_value=({}, 1.2)), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=_fake_subproc_apply):
+                rc_apply = proj_cli.main([
+                    "--base-dir", tmp,
+                    "redo-subtree", "p_redo", "g1",
+                    "--env", "prod",
+                    "--subtree-id", "Subtree A",
+                    "--apply",
+                ])
+                self.assertEqual(rc_apply, 0)
+
+            mock_client_cls.assert_called_once_with(
+                "https://example.atlassian.net/wiki",
+                "nonscope@example.com",
+                "nonscope-tok",
+                web_url="https://example.atlassian.net/wiki",
+            )
+            mock_del_client.delete_database.assert_called_once_with("3001")
+            mock_del_client.delete_page.assert_called_once_with("2001")
+
+            # registry.json のバックアップが作成されていること
+            baks = glob.glob(f"{paths['registry']}.bak_*")
+            self.assertEqual(len(baks), 1)
+            # batch checkpoint からも旧 sub_id が除去されていること
+            with open(batch_cp, "r", encoding="utf-8") as cf:
+                cp_after = json.load(cf)
+            self.assertNotIn(sub_id, cp_after["nodes"])
+            self.assertIn(top_id, cp_after["nodes"])
+
+            # migrate.py に --dry-run が付かず、親ID=1001 で呼ばれること
+            apply_cmd = ran_cmds[-1]
+            self.assertNotIn("--dry-run", apply_cmd)
+            self.assertEqual(apply_cmd[apply_cmd.index("--confluence-parent-id") + 1], "1001")
+
+            # pre_snapshot.json にグループ全体の既存ノード + 再移行ノード(新ID)が同期されていること
+            snap = load_snapshot(paths["snapshot"])
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap["nodes"][top_id]["confluence_id"], "1001")
+            self.assertEqual(snap["nodes"][other_id]["confluence_id"], "1002")
+            self.assertEqual(snap["nodes"][sub_id]["confluence_id"], "2999")
+            self.assertEqual(snap["nodes"][db_id]["confluence_id"], "3999")
+
+            # run_manifest が保存されていること
+            manifests = list_group_manifests(proj_dir, "prod", "g1", phase="pre")
+            self.assertEqual(len(manifests), 1)
+            created_cids = {c["confluence_id"] for c in manifests[0]["created_nodes"]}
+            self.assertEqual(created_cids, {"2999", "3999"})
+
+    def test_project_cli_redo_subtree_top_root_skip_rollback_and_no_snapshot_sync(self):
+        import glob
+        import zipfile
+        import project as proj_cli
+        from src.extractor import PageNode
+        from src.project_manager import get_env_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project(
+                "p_redo2",
+                base_dir=tmp,
+                test_space_key="TESTSP",
+                prod_space_key="PRODSP",
+                prod_parent_id="9000",
+            )
+            zip_file = os.path.join(tmp, "exp.zip")
+            with zipfile.ZipFile(zip_file, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+            add_group(proj_dir, "g1", source_type="zip", pre_source_path=zip_file)
+
+            top_id = _mk_uuid("1")
+            top_node = PageNode(id=top_id, title="Top Page", node_type="page")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            ran_cmds = []
+
+            def _fake_subproc(cmd, *args, **kwargs):
+                ran_cmds.append(list(cmd))
+                return type("Proc", (), {"returncode": 0})()
+
+            with patch.object(proj_cli, "_extract_group_tree", return_value=top_node), \
+                 patch.object(proj_cli, "_load_migration_result_mapping", return_value=({}, 0.5)), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=_fake_subproc):
+                rc = proj_cli.main([
+                    "--base-dir", tmp,
+                    "redo-subtree", "p_redo2", "g1",
+                    "--env", "prod",
+                    "--subtree-id", top_id,
+                    "--skip-rollback",
+                    "--no-snapshot-sync",
+                    "--apply",
+                ])
+                self.assertEqual(rc, 0)
+
+            cmd = ran_cmds[-1]
+            # グループトップルートの場合はグループの confluence_parent_id (9000) が維持される
+            self.assertIn("--confluence-parent-id", cmd)
+            self.assertEqual(cmd[cmd.index("--confluence-parent-id") + 1], "9000")
+            self.assertEqual(glob.glob(f"{paths['registry']}.bak_*"), [])
+            self.assertFalse(os.path.exists(paths["snapshot"]))
+
 
 if __name__ == "__main__":
     unittest.main()

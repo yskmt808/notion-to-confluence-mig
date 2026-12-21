@@ -325,13 +325,14 @@ def rollback_subtree_migration(
     parent_node: Optional[Any] = None,
     dry_run: bool = False,
     checkpoint_path: Optional[str] = None,
+    extra_checkpoint_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     指定サブツリーの移行を取り消す:
     1) delete_client (nonscope トークン) で Confluence 上の対象ページ/DBを削除
     2) 残存ページ上の解決済みリンク/DBビューを未展開マーカー付きプレースホルダーへ戻す
     3) registry.json から削除ノードを除き、resolved_references を unresolved_references へ戻す
-       （中断等で registry 未反映の Pass 1 完了ノードがある場合は checkpoint_path からも補完する）
+       （中断等で registry 未反映の Pass 1 完了ノードがある場合は checkpoint_path / extra_checkpoint_paths からも補完・除去する）
     """
     reg_lock = RegistryLock(registry_path) if (not dry_run and registry_path) else None
     if reg_lock is not None:
@@ -345,10 +346,45 @@ def rollback_subtree_migration(
             parent_node=parent_node,
             dry_run=dry_run,
             checkpoint_path=checkpoint_path,
+            extra_checkpoint_paths=extra_checkpoint_paths,
         )
     finally:
         if reg_lock is not None:
             reg_lock.release()
+
+
+def _collect_unique_checkpoint_paths(
+    checkpoint_path: Optional[str],
+    extra_checkpoint_paths: Optional[List[str]] = None,
+) -> List[str]:
+    paths: List[str] = []
+    seen_abs: Set[str] = set()
+    for raw_p in [checkpoint_path, *(extra_checkpoint_paths or [])]:
+        p = str(raw_p or "").strip()
+        if not p:
+            continue
+        ap = os.path.abspath(p)
+        if ap in seen_abs:
+            continue
+        seen_abs.add(ap)
+        paths.append(p)
+    return paths
+
+
+def _write_checkpoint_atomic(cp_path: str, cp_data: Dict[str, Any]) -> None:
+    cp_dir = os.path.dirname(os.path.abspath(cp_path)) or "."
+    fd, tmp_cp = tempfile.mkstemp(prefix=".cp_rb_", suffix=".tmp", dir=cp_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as cf:
+            json.dump(cp_data, cf, ensure_ascii=False, indent=2)
+        os.replace(tmp_cp, cp_path)
+    except Exception:
+        if os.path.exists(tmp_cp):
+            try:
+                os.remove(tmp_cp)
+            except Exception:
+                pass
+        raise
 
 
 def _rollback_subtree_impl(
@@ -359,21 +395,24 @@ def _rollback_subtree_impl(
     parent_node: Optional[Any] = None,
     dry_run: bool = False,
     checkpoint_path: Optional[str] = None,
+    extra_checkpoint_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     reg_data = load_registry_file(registry_path, default_space_key=space_key)
     reg_nodes = reg_data.get("nodes", {})
     lookup_nodes = dict(reg_nodes)
 
-    cp_data: Optional[Dict[str, Any]] = None
-    if checkpoint_path and os.path.exists(checkpoint_path):
+    loaded_checkpoints: List[Tuple[str, Dict[str, Any]]] = []
+    for cp_path in _collect_unique_checkpoint_paths(checkpoint_path, extra_checkpoint_paths):
+        if not os.path.exists(cp_path):
+            continue
         try:
-            with open(checkpoint_path, "r", encoding="utf-8") as cf:
+            with open(cp_path, "r", encoding="utf-8") as cf:
                 loaded_cp = json.load(cf)
             if isinstance(loaded_cp, dict) and isinstance(loaded_cp.get("nodes"), dict):
-                cp_data = loaded_cp
-                cp_space = str(cp_data.get("space_key") or space_key or "")
+                loaded_checkpoints.append((cp_path, loaded_cp))
+                cp_space = str(loaded_cp.get("space_key") or space_key or "")
                 cp_added = 0
-                for nid, item in cp_data["nodes"].items():
+                for nid, item in loaded_cp["nodes"].items():
                     if not isinstance(item, dict) or not item.get("confluence_id"):
                         continue
                     if not (item.get("pass1_done") or item.get("shell_created")):
@@ -391,9 +430,9 @@ def _rollback_subtree_impl(
                         }
                         cp_added += 1
                 if cp_added:
-                    logger.info(f"[Rollback] Loaded {cp_added} Pass 1 / shell_created node(s) from checkpoint [{checkpoint_path}]")
+                    logger.info(f"[Rollback] Loaded {cp_added} Pass 1 / shell_created node(s) from checkpoint [{cp_path}]")
         except Exception as e:
-            logger.warning(f"[Rollback] Failed to read checkpoint [{checkpoint_path}]: {e}")
+            logger.warning(f"[Rollback] Failed to read checkpoint [{cp_path}]: {e}")
 
     rollback_nids, delete_targets = _collect_rollback_targets(target_node, lookup_nodes)
     deleted_conf_ids = {t["confluence_id"] for t in delete_targets}
@@ -421,6 +460,12 @@ def _rollback_subtree_impl(
                 if ok:
                     deleted_count += 1
                     logger.info(f"[Rollback] Deleted {'database' if t['is_database'] else 'page'} [{t['title']}] (ID: {cid})")
+                elif getattr(delete_client, "last_delete_status", None) == 404:
+                    deleted_count += 1
+                    logger.info(
+                        f"[Rollback] Skip already-deleted/archived {'database' if t['is_database'] else 'page'} "
+                        f"[{t['title']}] (ID: {cid})"
+                    )
                 else:
                     failed_deletes.append({"confluence_id": cid, "title": t["title"], "reason": "API returned False"})
             except Exception as e:
@@ -465,10 +510,11 @@ def _rollback_subtree_impl(
         dry_run=dry_run,
     )
     reverted_count = ref_res["reverted_references"]
+    cleaned_checkpoints: List[str] = []
     if not dry_run:
         save_registry_file(registry_path, reg_data)
 
-        if cp_data is not None and checkpoint_path:
+        for cp_path, cp_data in loaded_checkpoints:
             orig_cp_nodes = cp_data.get("nodes") or {}
             cleaned_cp_nodes = {
                 k: v
@@ -486,21 +532,14 @@ def _rollback_subtree_impl(
                         for n in cleaned_cp_nodes.values()
                         if isinstance(n, dict) and n.get("shell_created") and not n.get("pass1_done")
                     )
-                    cp_data["stats"]["pass1_completed"] = sum(1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass1_done"))
-                    cp_data["stats"]["pass2_completed"] = sum(1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass2_done"))
-                cp_dir = os.path.dirname(os.path.abspath(checkpoint_path)) or "."
-                fd, tmp_cp = tempfile.mkstemp(prefix=".cp_rb_", suffix=".tmp", dir=cp_dir)
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as cf:
-                        json.dump(cp_data, cf, ensure_ascii=False, indent=2)
-                    os.replace(tmp_cp, checkpoint_path)
-                except Exception:
-                    if os.path.exists(tmp_cp):
-                        try:
-                            os.remove(tmp_cp)
-                        except Exception:
-                            pass
-                    raise
+                    cp_data["stats"]["pass1_completed"] = sum(
+                        1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass1_done")
+                    )
+                    cp_data["stats"]["pass2_completed"] = sum(
+                        1 for n in cleaned_cp_nodes.values() if isinstance(n, dict) and n.get("pass2_done")
+                    )
+                _write_checkpoint_atomic(cp_path, cp_data)
+                cleaned_checkpoints.append(cp_path)
 
     return {
         "delete_targets": delete_targets,
@@ -508,4 +547,5 @@ def _rollback_subtree_impl(
         "failed_deletes": failed_deletes,
         "revert_pages_count": ref_res["revert_pages_count"],
         "reverted_refs_count": reverted_count,
+        "cleaned_checkpoints": cleaned_checkpoints,
     }

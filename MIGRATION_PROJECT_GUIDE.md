@@ -23,6 +23,7 @@ flowchart LR
 | **Phase 3: 本番事前転送** | `project.py run ... --env prod --phase pre --apply` | 通常利用 | 事前に大部分を本番スペースへ転送し、スナップショットを記録 |
 | **Phase 4: 本番最終切替** | `project.py run ... --env prod --phase final --apply` | **一般利用者 書き込み禁止** | 差分のみ転送＋Notion先頭へ移行済みコールアウト付与→Confluence切替 |
 | **演習/切戻し** | `project.py rollback ... [--apply]` | 演習終了後に禁止解除 | テスト・本番演習の作成物／コールアウト／レジストリを安全に取り消し |
+| **部分再移行 (`phase=pre` 微調整)** | `project.py redo-subtree ... [--apply]` | 通常利用 | 完了済みグループ内の一部サブツリーだけを削除→再移行→スナップショット同期 |
 
 ---
 
@@ -355,6 +356,25 @@ python project.py rollback fy2026_mig grp_sales --env prod --phase final --apply
 - Notion API でコールアウトを追記→削除すると、Notion 側の `last_edited_time` は更新されます。
 - ただし本ツールの差分判定（`compute_tree_delta`）は `last_edited_time` ではなく **コンテンツ内容の SHA-256 ハッシュ（`content_hash`）** で比較しているため、ロールバックでコールアウトが削除された後の再エクスポートであれば、誤って「変更あり」と判定されることはありません。
 - **注意**: コールアウトが残った状態（ロールバック前）でエクスポートを取得するとコールアウト自体が HTML に含まれてしまうため、**再エクスポートは必ず `rollback --apply` 完了後に取得** してください。
+
+### 7.4 一部サブツリーのみのやり直し (`redo-subtree`: `phase=pre` の微調整)
+`--env prod --phase pre`（または `--env test`）の完了後に、設定やトリアージを見直した**一部サブツリーだけ**を安全にやり直す手順です。
+グループ全体のやり直しと異なり、以下を一括で実行します：
+1. `prod/registry.json` を `.bak_<timestamp>` として自動バックアップ
+2. 対象サブツリー配下の Confluence ページ/DB を子→親順で削除し、他ページ上の参照を未展開ブロックへ差し戻し＋`registry.json` と全チェックポイント（`--auto-split` バッチ含む）から該当ノードを除去
+3. `migrate.py --subtree-id ...` を対象サブツリーのみに対して再実行（ZIP 上の親ページを `registry.json` から自動引き当て、専用リトライチェックポイントを使用）
+4. `pre_snapshot.json` をインプロセスで同期（`--no-snapshot-sync` で省略可）＋実行マニフェスト保存
+
+```bash
+# 1. まず DRY-RUN で削除対象・配置親・migrate.py 引数を確認（デフォルト DRY-RUN）
+python project.py redo-subtree <project_id> <group_id> --env prod --subtree-id <SUBTREE_ID_OR_TITLE>
+
+# 2. 問題なければ --apply を付けて実行（複数サブツリー指定も可）
+python project.py redo-subtree <project_id> <group_id> --env prod --subtree-id <SUBTREE_ID_OR_TITLE> --apply
+
+# ※ Confluence 側を手動削除済み等で削除工程を飛ばす場合
+python project.py redo-subtree <project_id> <group_id> --env prod --subtree-id <SUBTREE_ID_OR_TITLE> --skip-rollback --apply
+```
 
 ---
 

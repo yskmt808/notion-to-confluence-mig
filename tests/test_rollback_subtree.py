@@ -406,6 +406,94 @@ class TestRollbackSubtree(unittest.TestCase):
             self.assertEqual(cp_after["nodes"], {})
             self.assertEqual(cp_after["stats"]["shell_created"], 0)
 
+    def test_rollback_subtree_cleans_extra_checkpoint_paths(self):
+        """extra_checkpoint_paths 指定時、分割バッチ用チェックポイントからも削除ノードのみ除去されること"""
+        import json
+        from src.rollback import rollback_subtree_migration
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = Path(tmpdir) / "registry.json"
+            cp_main = Path(tmpdir) / "grp_checkpoint.json"
+            cp_batch = Path(tmpdir) / "grp_checkpoint_pre_batch001.json"
+            top_node = self._build_tree_and_registry(str(reg_path))
+            sub_node = top_node.children[0]
+
+            # reg から Sub DB を消しておき、cp_batch からの補完削除・掃除を検証する
+            reg_data = load_registry_file(str(reg_path), default_space_key="TEST")
+            reg_data["nodes"].pop("bbbb1111222233334444555566667777", None)
+            save_registry_file(str(reg_path), reg_data)
+
+            cp_main.write_text(
+                json.dumps({
+                    "space_key": "TEST",
+                    "nodes": {
+                        "00001111-2222-3333-4444-555566667777": {
+                            "notion_id": "00001111-2222-3333-4444-555566667777",
+                            "confluence_id": "1001",
+                            "title": "Top Page",
+                            "node_type": "page",
+                            "pass1_done": True,
+                            "pass2_done": True,
+                        },
+                        "aaaa1111-2222-3333-4444-555566667777": {
+                            "notion_id": "aaaa1111-2222-3333-4444-555566667777",
+                            "confluence_id": "2001",
+                            "title": "Subtree A",
+                            "node_type": "page",
+                            "pass1_done": True,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            cp_batch.write_text(
+                json.dumps({
+                    "space_key": "TEST",
+                    "stats": {"total_recorded_nodes": 2, "shell_created": 0, "pass1_completed": 2, "pass2_completed": 1},
+                    "nodes": {
+                        "00001111-2222-3333-4444-555566667777": {
+                            "notion_id": "00001111-2222-3333-4444-555566667777",
+                            "confluence_id": "1001",
+                            "title": "Top Page",
+                            "node_type": "page",
+                            "pass1_done": True,
+                            "pass2_done": True,
+                        },
+                        "bbbb1111-2222-3333-4444-555566667777": {
+                            "notion_id": "bbbb1111-2222-3333-4444-555566667777",
+                            "confluence_id": "cp-db-3001",
+                            "title": "Sub DB",
+                            "node_type": "database",
+                            "pass1_done": True,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            mock_client = MagicMock()
+            mock_client.delete_page.return_value = True
+            mock_client.delete_database.return_value = True
+            mock_client.get_page_by_id.return_value = {"id": "1001", "title": "Top Page", "version": {"number": 1}, "body": {"storage": {"value": ""}}}
+
+            res = rollback_subtree_migration(
+                target_node=sub_node,
+                registry_path=str(reg_path),
+                delete_client=mock_client,
+                space_key="TEST",
+                parent_node=top_node,
+                dry_run=False,
+                checkpoint_path=str(cp_main),
+                extra_checkpoint_paths=[str(cp_batch)],
+            )
+            mock_client.delete_database.assert_any_call("cp-db-3001")
+            self.assertEqual(len(res["cleaned_checkpoints"]), 2)
+            cp_main_after = json.loads(cp_main.read_text(encoding="utf-8"))
+            cp_batch_after = json.loads(cp_batch.read_text(encoding="utf-8"))
+            self.assertEqual(list(cp_main_after["nodes"].keys()), ["00001111-2222-3333-4444-555566667777"])
+            self.assertEqual(list(cp_batch_after["nodes"].keys()), ["00001111-2222-3333-4444-555566667777"])
+            self.assertEqual(cp_batch_after["stats"]["total_recorded_nodes"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

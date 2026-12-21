@@ -18,6 +18,7 @@ import logging
 import logging.handlers
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -45,8 +46,10 @@ from src.extractor import (
     NotionExtractor,
     PageNode,
     extract_subtrees_container,
+    find_subtree_with_parent,
     mark_unresolved_external_references,
     normalize_notion_id,
+    normalize_subtree_queries,
 )
 from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, expand_bundle_zips
 from src.notion_marker import NotionMigrationMarker, estimate_notion_mark_targets, select_nodes_for_notion_mark
@@ -76,6 +79,7 @@ from src.db_triage import (
 )
 from src.project_rollback import rollback_group
 from src.registry import load_registry_file, save_registry_file
+from src.rollback import rollback_subtree_migration
 from src.auto_split import (
     count_subtree_nodes,
     extract_root_tree_name,
@@ -119,6 +123,23 @@ def _build_confluence_client_from_env() -> Any:
         client._db_put_base_url = conf_url.rstrip("/")
         client._db_put_auth = (classic_user, classic_token)
     return client
+
+
+def _build_nonscope_confluence_client_from_env() -> Any:
+    """サブツリー削除等向けに nonscope 認証情報 (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) で ConfluenceClient を構築する。"""
+    from src.importer import ConfluenceClient
+
+    conf_url = os.getenv("CONFLUENCE_URL", "").strip()
+    conf_api_url = os.getenv("CONFLUENCE_API_URL", "").strip()
+    non_scoped_user = os.getenv("CONFLUENCE_USERNAME", "").strip()
+    non_scoped_token = os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+    base_url = conf_url or conf_api_url
+    if not base_url or not non_scoped_user or not non_scoped_token:
+        raise RuntimeError(
+            "サブツリー削除には nonscope トークン (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) と "
+            "CONFLUENCE_URL が .env に必要です。"
+        )
+    return ConfluenceClient(base_url, non_scoped_user, non_scoped_token, web_url=base_url)
 
 
 def _extract_group_tree(project_dir: str, group_row: Dict[str, str], phase: str) -> Any:
@@ -1948,6 +1969,306 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return 0
 
 
+def _collect_group_checkpoint_paths(paths: Dict[str, str], group_id: str) -> List[str]:
+    """グループの通常・auto-split・過去retry用チェックポイントパスをすべて収集する。"""
+    cp_main = paths.get("checkpoint") or ""
+    cp_dir = os.path.dirname(os.path.abspath(cp_main)) if cp_main else ""
+    candidates: List[str] = [cp_main] if cp_main else []
+    if cp_dir and os.path.isdir(cp_dir):
+        candidates.extend(sorted(glob.glob(os.path.join(cp_dir, f"{group_id}_checkpoint*.json"))))
+        candidates.extend(sorted(glob.glob(os.path.join(cp_dir, f"{group_id}_retry_*.json"))))
+    out: List[str] = []
+    seen_abs: Set[str] = set()
+    for p in candidates:
+        if not p:
+            continue
+        ap = os.path.abspath(p)
+        if ap in seen_abs:
+            continue
+        seen_abs.add(ap)
+        out.append(p)
+    return out
+
+
+def _collect_subtree_descendant_ids(node: Any) -> Set[str]:
+    """node 自身を除く全子孫ノードの正規化ID集合を返す。"""
+    out: Set[str] = set()
+
+    def _walk(cur: Any) -> None:
+        for ch in (getattr(cur, "children", None) or []):
+            cid = normalize_notion_id(getattr(ch, "id", "")) or str(getattr(ch, "id", "") or "")
+            if cid:
+                out.add(cid)
+            _walk(ch)
+
+    _walk(node)
+    return out
+
+
+def _resolve_redo_target_specs(
+    group_tree: Any,
+    queries: List[str],
+    reg_nodes: Dict[str, Any],
+    group_parent_id: str,
+) -> List[Dict[str, Any]]:
+    """指定された --subtree-id クエリ群をグループツリーから解決し、親Confluence IDと重複排除済み一覧を返す。"""
+    raw_specs: List[Dict[str, Any]] = []
+    seen_root_ids: Set[str] = set()
+    for q in queries:
+        target_node, parent_node = find_subtree_with_parent(group_tree, q)
+        t_nid = normalize_notion_id(getattr(target_node, "id", "")) or str(getattr(target_node, "id", "") or "")
+        if t_nid in seen_root_ids:
+            continue
+        seen_root_ids.add(t_nid)
+        is_group_top = parent_node is None or bool(getattr(parent_node, "_is_virtual_container", False))
+        parent_warning = ""
+        if is_group_top:
+            resolved_parent_id = (group_parent_id or "").strip()
+            parent_label = f"グループ親設定 ({resolved_parent_id or 'スペースルート'})"
+        else:
+            p_raw = str(getattr(parent_node, "id", "") or "")
+            p_nid = normalize_notion_id(p_raw) or p_raw
+            p_entry = reg_nodes.get(p_nid) or reg_nodes.get(p_raw)
+            if isinstance(p_entry, dict) and str(p_entry.get("confluence_id") or "").strip():
+                resolved_parent_id = str(p_entry["confluence_id"]).strip()
+                parent_label = f"registry一致 [{getattr(parent_node, 'title', '')}] -> {resolved_parent_id}"
+            else:
+                resolved_parent_id = ""
+                parent_label = f"registry未検出 [{getattr(parent_node, 'title', '')}] (タイトル自動解決フォールバック)"
+                parent_warning = (
+                    f"ZIP上の親ノード [{getattr(parent_node, 'title', '')}] (ID: {p_raw}) が "
+                    f"registry.json に見つかりません。migrate.py 側でタイトル検索またはデフォルト親配置になります。"
+                )
+        raw_specs.append({
+            "query": q,
+            "target_node": target_node,
+            "parent_node": parent_node,
+            "target_id": t_nid or str(getattr(target_node, "id", "") or ""),
+            "target_title": str(getattr(target_node, "title", "") or ""),
+            "resolved_parent_id": resolved_parent_id,
+            "parent_label": parent_label,
+            "parent_warning": parent_warning,
+            "descendant_ids": _collect_subtree_descendant_ids(target_node),
+        })
+
+    # 他ターゲット配下に包含されるサブツリー指定は重複ロールバック/再移行を避けるため除外
+    all_strict_descendants: Set[str] = set()
+    for spec in raw_specs:
+        all_strict_descendants.update(spec["descendant_ids"])
+    filtered: List[Dict[str, Any]] = []
+    for spec in raw_specs:
+        if spec["target_id"] in all_strict_descendants:
+            print(
+                f"ℹ️ [{spec['target_title']}] (ID: {spec['target_id']}) は別の指定サブツリー配下に含まれるため個別処理を省略します。"
+            )
+            continue
+        filtered.append(spec)
+    return filtered
+
+
+def cmd_redo_subtree(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    cfg = load_project_config(proj_dir)
+    group = get_group(proj_dir, args.group_id)
+    phase = args.phase or "pre"
+    paths = get_env_paths(proj_dir, args.env, args.group_id)
+    apply_flag = bool(args.apply)
+    skip_rollback = bool(getattr(args, "skip_rollback", False))
+    no_snapshot_sync = bool(getattr(args, "no_snapshot_sync", False))
+    queries = normalize_subtree_queries(getattr(args, "subtree_id", None))
+    if not queries:
+        print("❌ --subtree-id が指定されていません。")
+        return 1
+
+    group_space, group_parent_id, _ = _resolve_env_space_and_parent(cfg, group, args.env)
+    group_tree = _extract_group_tree(proj_dir, group, phase=phase)
+    reg_nodes = (
+        load_registry_file(paths["registry"], default_space_key=group_space).get("nodes") or {}
+        if os.path.exists(paths["registry"])
+        else {}
+    )
+    try:
+        target_specs = _resolve_redo_target_specs(group_tree, queries, reg_nodes, group_parent_id)
+    except ValueError as e:
+        print(f"❌ サブツリー特定エラー: {e}")
+        return 1
+    if not target_specs:
+        print("❌ 実行対象となるサブツリーがありません。")
+        return 1
+
+    delete_client = None
+    if apply_flag and not skip_rollback:
+        try:
+            delete_client = _build_nonscope_confluence_client_from_env()
+        except RuntimeError as e:
+            print(f"❌ {e}")
+            return 1
+
+    mode_label = "APPLY" if apply_flag else "DRY-RUN"
+    print(f"🔁 サブツリー再移行 ({mode_label}) [{args.env}/{phase}] グループ={args.group_id}:")
+    for spec in target_specs:
+        print(f"  - 対象: [{spec['target_title']}] (ID: {spec['target_id']}) / 配置親: {spec['parent_label']}")
+        if spec["parent_warning"]:
+            print(f"    ⚠️ {spec['parent_warning']}")
+
+    run_ts = time.strftime("%Y%m%d_%H%M%S")
+    total_reverted_refs = 0
+    total_revert_pages = 0
+
+    # Step 1: サブツリー単位ロールバック（デフォルト実行、--skip-rollback 時のみ省略）
+    if skip_rollback:
+        print("⏭️ --skip-rollback 指定のため、Confluence削除およびレジストリ除去をスキップします。")
+    else:
+        cp_paths = _collect_group_checkpoint_paths(paths, args.group_id)
+        primary_cp = cp_paths[0] if cp_paths else paths["checkpoint"]
+        extra_cps = cp_paths[1:] if len(cp_paths) > 1 else []
+        if apply_flag and os.path.exists(paths["registry"]):
+            reg_backup_path = f"{paths['registry']}.bak_{run_ts}"
+            shutil.copy2(paths["registry"], reg_backup_path)
+            print(f"💾 レジストリをバックアップしました: {reg_backup_path}")
+
+        for spec in target_specs:
+            rb_res = rollback_subtree_migration(
+                target_node=spec["target_node"],
+                registry_path=paths["registry"],
+                delete_client=delete_client,
+                space_key=group_space,
+                parent_node=spec["parent_node"],
+                dry_run=not apply_flag,
+                checkpoint_path=primary_cp,
+                extra_checkpoint_paths=extra_cps,
+            )
+            rb_mode = "完了" if apply_flag else "予定(DRY-RUN)"
+            print(f"🧹 サブツリー削除 [{spec['target_title']}] ({rb_mode}):")
+            print(f"  • 削除対象ページ/DB : {len(rb_res['delete_targets'])} 件 (実行済: {rb_res['deleted_count']} 件)")
+            for dt in rb_res["delete_targets"][:10]:
+                print(f"     - [{'DB' if dt['is_database'] else 'Page'}] {dt['title']} (ID: {dt['confluence_id']})")
+            if len(rb_res["delete_targets"]) > 10:
+                print(f"     ... 他 {len(rb_res['delete_targets']) - 10} 件")
+            print(
+                f"  • 未展開ブロックへ戻した参照: {rb_res['reverted_refs_count']} 件 "
+                f"(対象残存ページ: {rb_res['revert_pages_count']} 件)"
+            )
+            if rb_res.get("cleaned_checkpoints"):
+                print(f"  • チェックポイント掃除: {len(rb_res['cleaned_checkpoints'])} ファイル更新")
+            total_reverted_refs += int(rb_res.get("reverted_refs_count") or 0)
+            total_revert_pages += int(rb_res.get("revert_pages_count") or 0)
+            if rb_res["failed_deletes"]:
+                print(f"  ❌ 削除失敗 ({len(rb_res['failed_deletes'])} 件) のため再移行を中断します:")
+                for fd in rb_res["failed_deletes"]:
+                    print(f"     - {fd['title']} ({fd['confluence_id']}): {fd['reason']}")
+                return 1
+
+    # ロールバック後のレジストリ既存IDを記録（今回作成分のマニフェスト差分算出用）
+    post_rollback_reg_ids: Set[str] = set()
+    if os.path.exists(paths["registry"]):
+        reg_mid = load_registry_file(paths["registry"], default_space_key=group_space)
+        for k in (reg_mid.get("nodes") or {}).keys():
+            nk = normalize_notion_id(k) or str(k)
+            post_rollback_reg_ids.add(nk)
+
+    # Step 2: タイトルルール更新 + migrate.py --subtree-id で対象サブツリーのみ再移行
+    ensure_project_title_rules_up_to_date(proj_dir, env=args.env, phase=phase)
+    extra_args = _collect_migrate_extra_args(args)
+    os.makedirs(paths["runs_dir"], exist_ok=True)
+    report_dir = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_redo_reports")
+    os.makedirs(report_dir, exist_ok=True)
+    extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
+    if os.getenv("NOTION_TOKEN", "").strip() and "--hydrate-missing-attachments-via-api" not in extra_with_report:
+        extra_with_report.append("--hydrate-missing-attachments-via-api")
+
+    # 同一の配置親ごとにバッチ化して実行（通常は1バッチ）
+    parent_batches: Dict[str, List[Dict[str, Any]]] = {}
+    for spec in target_specs:
+        parent_batches.setdefault(spec["resolved_parent_id"], []).append(spec)
+
+    cp_dir = os.path.dirname(os.path.abspath(paths["checkpoint"])) or os.path.join(paths["env_dir"], "checkpoints")
+    os.makedirs(cp_dir, exist_ok=True)
+    migrate_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.py")
+
+    total_wall_elapsed = 0.0
+    last_mapping: Dict[str, Dict[str, Any]] = {}
+    multi_batch = len(parent_batches) > 1
+    for b_idx, (parent_cid, specs_in_batch) in enumerate(parent_batches.items(), start=1):
+        suffix = f"_b{b_idx}" if multi_batch else ""
+        retry_cp = os.path.join(cp_dir, f"{args.group_id}_retry_{run_ts}{suffix}.json")
+        cli_args = build_migrate_cli_args(
+            project_dir=proj_dir,
+            group_id=args.group_id,
+            env=args.env,
+            phase=phase,
+            dry_run=not apply_flag,
+            extra_args=extra_with_report,
+            override_subtree_ids=[s["target_id"] for s in specs_in_batch],
+            override_parent_id=parent_cid,
+            override_checkpoint_path=retry_cp,
+        )
+        cmd = [sys.executable, migrate_script, *cli_args]
+        batch_lbl = f" (バッチ {b_idx}/{len(parent_batches)})" if multi_batch else ""
+        print(f"🚀 サブツリー再移行を実行します [{args.env}/{phase}]{batch_lbl}: {' '.join(cmd)}")
+        t0 = time.time()
+        proc = subprocess.run(cmd)
+        total_wall_elapsed += time.time() - t0
+        if proc.returncode != 0:
+            print(f"❌ migrate.py が終了コード {proc.returncode} で終了しました。")
+            return int(proc.returncode)
+        if apply_flag:
+            batch_map, _ = _load_migration_result_mapping("migration_result.json")
+            for k, v in (batch_map or {}).items():
+                nk = normalize_notion_id(k) or str(k)
+                if isinstance(v, dict):
+                    last_mapping[nk] = v
+
+    if not apply_flag:
+        print("💡 実際にサブツリーの削除と再移行を実行するには --apply を付けて再実行してください。")
+        return 0
+
+    # Step 3: マニフェスト保存 + pre_snapshot.json インプロセス同期
+    reg_after_nodes: Dict[str, Any] = {}
+    if os.path.exists(paths["registry"]):
+        reg_after_nodes = load_registry_file(paths["registry"], default_space_key=group_space).get("nodes") or {}
+    merged_after = dict(reg_after_nodes)
+    for k, v in last_mapping.items():
+        merged_after[k] = v
+
+    created_nodes = _diff_created_nodes(post_rollback_reg_ids, merged_after)
+    errors_count, warnings_list = _collect_warnings_and_errors_from_report_dir(report_dir)
+    manifest_path = save_run_manifest(
+        project_dir=proj_dir,
+        env=args.env,
+        group_id=args.group_id,
+        phase=phase,
+        created_nodes=created_nodes,
+        elapsed_sec=total_wall_elapsed,
+        errors_count=errors_count,
+        warnings_count=len(warnings_list),
+        warnings_list=warnings_list,
+    )
+    print(f"📝 実行マニフェストを保存しました: {manifest_path} (再作成ノード: {len(created_nodes)}件)")
+
+    if no_snapshot_sync:
+        print("⏭️ --no-snapshot-sync 指定のため、スナップショット更新をスキップしました。")
+    elif phase in ("pre", "final"):
+        try:
+            snap_map = {
+                (normalize_notion_id(k) or str(k)): v
+                for k, v in reg_after_nodes.items()
+                if isinstance(v, dict)
+            }
+            snapshot = build_tree_snapshot(group_tree, migration_map=snap_map, group_id=args.group_id)
+            save_snapshot(paths["snapshot"], snapshot)
+            print(f"📸 スナップショットを同期しました: {paths['snapshot']} ({len(snapshot['nodes'])}ノード)")
+        except Exception as e:
+            print(f"⚠️ スナップショット同期に失敗しました: {e}")
+
+    if total_reverted_refs > 0:
+        print(
+            f"ℹ️ ロールバック時に他ページ上の参照 {total_reverted_refs} 件 ({total_revert_pages} ページ) を未展開ブロックへ差し戻しています。\n"
+            f"   必要に応じて次回の差分移行 (phase final) または `python migrate.py --fix-unresolved-refs --registry {paths['registry']}` 等で再解決してください。"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="project.py",
@@ -2168,6 +2489,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--apply", action="store_true", help="実際に削除・復元を実行する（省略時はDRY-RUN）")
     p_rb.set_defaults(func=cmd_rollback)
 
+    # redo-subtree
+    p_redo = sub.add_parser(
+        "redo-subtree",
+        help="完了済み環境の一部サブツリーだけを安全に削除・再移行し、スナップショットを同期する（デフォルトはDRY-RUN）",
+    )
+    p_redo.add_argument("project_id", help="プロジェクトID")
+    p_redo.add_argument("group_id", help="グループID")
+    p_redo.add_argument("--env", choices=["test", "prod"], required=True, help="対象環境 (test または prod)")
+    p_redo.add_argument(
+        "--subtree-id",
+        action="extend",
+        nargs="+",
+        required=True,
+        help="再移行するサブツリーの Notion ID または一意なタイトル（複数指定・カンマ区切り可）",
+    )
+    p_redo.add_argument("--phase", choices=["pre", "final"], default="pre", help="対象フェーズ (既定: pre)")
+    p_redo.add_argument(
+        "--skip-rollback",
+        action="store_true",
+        help="Confluence側の削除・レジストリ除去をスキップして再移行のみ実行する（既に手動削除済みの場合など）",
+    )
+    p_redo.add_argument(
+        "--no-snapshot-sync",
+        action="store_true",
+        help="再移行後の pre_snapshot.json インプロセス同期をスキップする",
+    )
+    p_redo.add_argument("--apply", action="store_true", help="実際に削除・再移行・スナップショット同期を実行する（省略時はDRY-RUN）")
+    _add_enrich_override_args(p_redo)
+    p_redo.set_defaults(func=cmd_redo_subtree)
+
     return parser
 
 
@@ -2175,7 +2526,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args, unknown = parser.parse_known_args(argv)
     if unknown:
-        if getattr(args, "command", None) in ("run", "triage"):
+        if getattr(args, "command", None) in ("run", "triage", "redo-subtree"):
             args.extra_args = unknown
         else:
             parser.error(f"unrecognized arguments: {' '.join(unknown)}")
