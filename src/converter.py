@@ -151,6 +151,30 @@ class NotionToConfluenceConverter:
         "erdiagram", "gantt", "pie", "gitgraph", "journey", "mindmap", "timeline",
         "quadrantchart", "sankey", "xychart-beta", "block-beta", "architecture-beta"
     )
+    CONFLUENCE_CODE_LANGUAGE_ALIASES = {
+        "visual basic": "vb",
+        "visual-basic": "vb",
+        "visual_basic": "vb",
+        "vb.net": "vb",
+        "vbnet": "vb",
+        "vba": "vb",
+        "vbscript": "vb",
+        "plain text": "text",
+        "plaintext": "text",
+        "c++": "cpp",
+        "shell": "bash",
+        "sh": "bash",
+        "zsh": "bash",
+        "dockerfile": "bash",
+    }
+
+    @classmethod
+    def normalize_code_language(cls, lang: str) -> str:
+        """Notion コードブロック言語名を Confluence Code Macro の言語識別子へ正規化する。"""
+        raw = str(lang or "").strip()
+        if not raw:
+            return "text"
+        return cls.CONFLUENCE_CODE_LANGUAGE_ALIASES.get(raw.lower(), raw)
 
     @classmethod
     def is_mermaid_code(cls, lang: str, code_str: str) -> Tuple[bool, str]:
@@ -1471,27 +1495,34 @@ class NotionToConfluenceConverter:
                 code_data = b.get("code", {})
                 lang = code_data.get("language", "text")
                 raw_code = "".join(t.get("plain_text", "") for t in code_data.get("rich_text", []))
-                is_mermaid, clean_mermaid = self.is_mermaid_code(lang, raw_code)
+                caption_list = code_data.get("caption", [])
+                caption_text = "".join(t.get("plain_text", "") for t in caption_list).strip() if caption_list else ""
+                is_mermaid, _ = self.is_mermaid_code(lang, raw_code)
 
                 if is_mermaid:
                     # Task B.8: 方式② Confluence codeマクロ (language: mermaid) による完全ローカル・外部API不要のネイティブ移行
-                    caption_list = code_data.get("caption", [])
-                    caption_text = "".join(t.get("plain_text", "") for t in caption_list) if caption_list else ""
-                    macro_title = caption_text or "📊 Mermaid ダイアグラム"
+                    macro_title = clean_parameter_text(caption_text or "📊 Mermaid ダイアグラム")
                     safe_cdata = raw_code.replace("]]>", "]]]]><![CDATA[>")
                     output.append(
                         f'<ac:structured-macro ac:name="code">'
                         f'<ac:parameter ac:name="language">mermaid</ac:parameter>'
-                        f'<ac:parameter ac:name="title">{html.escape(macro_title)}</ac:parameter>'
+                        f'<ac:parameter ac:name="title">{macro_title}</ac:parameter>'
                         f'<ac:parameter ac:name="linenumbers">true</ac:parameter>'
                         f'<ac:plain-text-body><![CDATA[{safe_cdata}]]></ac:plain-text-body>'
                         f'</ac:structured-macro>'
                     )
                 else:
+                    conf_lang = self.normalize_code_language(lang)
+                    title_param = (
+                        f'<ac:parameter ac:name="title">{clean_parameter_text(caption_text)}</ac:parameter>'
+                        if caption_text
+                        else ""
+                    )
                     safe_cdata = raw_code.replace("]]>", "]]]]><![CDATA[>")
                     output.append(
                         f'<ac:structured-macro ac:name="code">'
-                        f'<ac:parameter ac:name="language">{html.escape(lang)}</ac:parameter>'
+                        f'<ac:parameter ac:name="language">{html.escape(conf_lang)}</ac:parameter>'
+                        f'{title_param}'
                         f'<ac:parameter ac:name="linenumbers">true</ac:parameter>'
                         f'<ac:plain-text-body><![CDATA[{safe_cdata}]]></ac:plain-text-body>'
                         f'</ac:structured-macro>'

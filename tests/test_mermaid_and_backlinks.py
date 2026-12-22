@@ -160,5 +160,115 @@ class TestIncomingLinksBacklinks(unittest.TestCase):
         self.assertIn('<ri:page ri:content-title="Source Page 2"', html_out)
 
 
+class TestCaptionedCodeBlockAndUuidSafety(unittest.TestCase):
+    def test_html_figure_wrapped_vb_code_with_caption_and_uuid_extracts_and_converts(self):
+        import tempfile
+        import zipfile
+        from pathlib import Path
+        from src.extractor import mark_unresolved_external_references
+        from src.html_extractor import HtmlZipExtractor
+
+        page_id = "11112222333344445555666677778888"
+        code_uuid = "9999aaaabbbbccccddddeeeeffff0000"
+        html_doc = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>VB Code Test</title></head>
+<body>
+<article id="{page_id}" class="page sans">
+  <header><h1 class="page-title">VB Code Test</h1></header>
+  <div class="page-body">
+    <figure id="aaaaaaaa-1111-2222-3333-444455556666" class="block-color-default">
+      <pre class="code" data-notion-code-syntax="visual basic"><code>Dim targetId As String
+targetId = "{code_uuid}"
+' <a href="https://www.notion.so/{code_uuid}">https://www.notion.so/{code_uuid}</a>
+MsgBox targetId</code></pre>
+      <figcaption>VBサンプル &amp; 確認</figcaption>
+    </figure>
+  </div>
+</article>
+</body>
+</html>"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "vb_code.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr(f"VB Code Test {page_id}.html", html_doc)
+
+            extractor = HtmlZipExtractor(str(zip_path))
+            tree = extractor.extract_tree()
+
+        self.assertEqual(len(tree.blocks), 1)
+        blk = tree.blocks[0]
+        self.assertEqual(blk["type"], "code")
+        self.assertEqual(blk["code"]["language"], "visual basic")
+        code_text = "".join(t.get("plain_text", "") for t in blk["code"]["rich_text"])
+        self.assertIn(code_uuid, code_text)
+        self.assertIn("MsgBox targetId", code_text)
+        self.assertEqual("".join(t.get("plain_text", "") for t in blk["code"]["caption"]), "VBサンプル & 確認")
+
+        # コード内の UUID / Notion URL が外部ページ未収録警告として誤検知されないこと
+        mark_unresolved_external_references(tree, extra_known_node_ids={page_id})
+        self.assertEqual(tree.unresolved_external_pages, [])
+
+        conv = NotionToConfluenceConverter(metadata_template="")
+        storage_xml = conv.blocks_to_storage_format(tree.blocks)
+        assert_valid_storage_xml(self, storage_xml)
+        self.assertNotIn("未対応ページ要素", storage_xml)
+        self.assertIn('<ac:parameter ac:name="language">vb</ac:parameter>', storage_xml)
+        self.assertIn('<ac:parameter ac:name="title">VBサンプル &amp; 確認</ac:parameter>', storage_xml)
+        self.assertIn("MsgBox targetId", storage_xml)
+
+    def test_mark_unresolved_ignores_code_rich_text_link_but_keeps_paragraph_scan(self):
+        from src.extractor import mark_unresolved_external_references
+
+        page_id = "11112222333344445555666677778888"
+        ext_in_code = "aaaa0000111122223333444455556666"
+        ext_in_para = "bbbb0000111122223333444455556666"
+        node = PageNode(
+            id=page_id,
+            title="Code Link Scan Test",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "code-1",
+                    "type": "code",
+                    "code": {
+                        "language": "visual basic",
+                        "rich_text": [
+                            {
+                                "type": "text",
+                                "plain_text": f"https://www.notion.so/{ext_in_code}",
+                                "text": {
+                                    "content": f"https://www.notion.so/{ext_in_code}",
+                                    "link": {"url": f"https://www.notion.so/{ext_in_code}"},
+                                },
+                            }
+                        ],
+                    },
+                },
+                {
+                    "id": "para-1",
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "text",
+                                "plain_text": "外部ページ参照",
+                                "text": {
+                                    "content": "外部ページ参照",
+                                    "link": {"url": f"https://www.notion.so/{ext_in_para}"},
+                                },
+                            }
+                        ],
+                    },
+                },
+            ],
+        )
+        mark_unresolved_external_references(node, extra_known_node_ids={page_id})
+        self.assertEqual(len(node.unresolved_external_pages), 1)
+        self.assertEqual(node.unresolved_external_pages[0]["block_id"], "para-1")
+        self.assertIn(ext_in_para, node.unresolved_external_pages[0]["href"])
+
+
 if __name__ == "__main__":
     unittest.main()

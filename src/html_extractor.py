@@ -1508,7 +1508,7 @@ class HtmlZipExtractor:
                     ref_basenames.add(b_name)
                 for u in UUID_PATTERN.findall(href_clean):
                     ref_uuids.add(normalize_id(u))
-            for u in UUID_PATTERN.findall(raw_html or ""):
+            for u in UUID_PATTERN.findall(re.sub(r"<pre\b[^>]*>.*?</pre>", " ", raw_html or "", flags=re.IGNORECASE | re.DOTALL)):
                 ref_uuids.add(normalize_id(u))
             return ref_uuids, ref_basenames
 
@@ -3030,33 +3030,9 @@ class HtmlZipExtractor:
                     "has_children": bool(callout_children),
                 })
 
-            # 9. コードブロック
-            elif tag == "pre" and ("code" in classes or el.find("code")):
-                code_el = el.find("code") or el
-                lang = el.get("data-notion-code-syntax")
-                if not lang:
-                    for c in code_el.get("class", []):
-                        if c.startswith("language-"):
-                            lang = c.replace("language-", "")
-                            break
-                lang = lang or "plain text"
-                code_text = code_el.text
-
-                # Mermaid構文の自動検知 (Task B.8)
-                if lang.lower() in ("plain text", "text", ""):
-                    from src.converter import NotionToConfluenceConverter
-                    is_mermaid, _ = NotionToConfluenceConverter.is_mermaid_code(lang, code_text)
-                    if is_mermaid:
-                        lang = "mermaid"
-
-                blocks.append({
-                    "id": el_id,
-                    "type": "code",
-                    "code": {
-                        "rich_text": [{"type": "text", "text": {"content": code_text}, "plain_text": code_text}],
-                        "language": lang,
-                    },
-                })
+            # 9. コードブロック（素の <pre> またはキャプション付き <figure><pre class="code">...</pre><figcaption>...</figcaption></figure>）
+            elif (code_block := self._extract_code_block_element(el, el_id, classes)) is not None:
+                blocks.append(code_block)
 
             # 10. 数式 (Equation)
             elif (tag == "figure" and "equation" in classes) or el.get("data-notion-equation"):
@@ -3844,6 +3820,94 @@ class HtmlZipExtractor:
         if t_name == "img" and "icon" not in t_classes and "page-header-icon" not in t_classes and "property-icon" not in t_classes:
             return True
         return False
+
+    def _extract_code_block_element(
+        self, el: Tag, el_id: str, classes: List[str]
+    ) -> Optional[Dict[str, Any]]:
+        """素の <pre> またはキャプション付き <figure><pre class="code">...</pre><figcaption>...</figcaption></figure> から
+        type="code" ブロックを抽出する。該当しない要素の場合は None を返す。"""
+        tag = (el.name or "").lower()
+        pre_el: Optional[Tag] = None
+        code_el: Optional[Tag] = None
+        figcaption: Optional[Tag] = None
+
+        if tag == "pre" and ("code" in classes or el.find("code") is not None):
+            pre_el = el
+            code_el = el.find("code") or el
+        elif tag == "figure" and "equation" not in classes and not el.get("data-notion-equation"):
+            cand_pre = el.find("pre")
+            if cand_pre is not None:
+                pre_cls = cand_pre.get("class") or []
+                if isinstance(pre_cls, str):
+                    pre_cls = [pre_cls]
+                if "code" in pre_cls or cand_pre.find("code") is not None or "code" in classes:
+                    pre_el = cand_pre
+                    code_el = cand_pre.find("code") or cand_pre
+            elif "code" in classes:
+                cand_code = el.find("code")
+                if cand_code is not None:
+                    code_el = cand_code
+            if code_el is not None:
+                figcaption = el.find("figcaption")
+
+        if code_el is None:
+            return None
+
+        lang = (
+            code_el.get("data-notion-code-syntax")
+            or (pre_el.get("data-notion-code-syntax") if pre_el is not None else None)
+            or el.get("data-notion-code-syntax")
+        )
+        if not lang:
+            cls_sources = [code_el.get("class") or []]
+            if pre_el is not None and pre_el is not code_el:
+                cls_sources.append(pre_el.get("class") or [])
+            cls_sources.append(classes)
+            for cls_list in cls_sources:
+                if isinstance(cls_list, str):
+                    cls_list = [cls_list]
+                for c in cls_list:
+                    if str(c).startswith("language-"):
+                        lang = str(c)[len("language-"):]
+                        break
+                if lang:
+                    break
+        lang = lang or "plain text"
+
+        if pre_el is not None and code_el is pre_el and code_el.find(["script", "style"]) is not None:
+            import copy
+            code_clone = copy.copy(code_el)
+            for bad in code_clone.find_all(["script", "style"]):
+                bad.decompose()
+            code_text = code_clone.get_text()
+        else:
+            code_text = code_el.get_text()
+
+        # Mermaid構文の自動検知 (Task B.8)
+        if lang.lower() in ("plain text", "text", ""):
+            from src.converter import NotionToConfluenceConverter
+            is_mermaid, _ = NotionToConfluenceConverter.is_mermaid_code(lang, code_text)
+            if is_mermaid:
+                lang = "mermaid"
+
+        code_payload: Dict[str, Any] = {
+            "rich_text": [{"type": "text", "text": {"content": code_text}, "plain_text": code_text}],
+            "language": lang,
+        }
+        if figcaption is not None:
+            caption_rich = [
+                rt for rt in self._parse_inline_rich_text(figcaption, ignore_block_color=True)
+                if rt.get("plain_text")
+            ]
+            if caption_rich:
+                code_payload["caption"] = caption_rich
+
+        resolved_id = el_id or (pre_el.get("id") if pre_el is not None else "") or el_id
+        return {
+            "id": resolved_id,
+            "type": "code",
+            "code": code_payload,
+        }
 
     def _extract_list_item_content(
         self,

@@ -659,9 +659,12 @@ def _extract_rich_text_page_ref(rt: Dict[str, Any]) -> Tuple[str, Optional[str],
 
 
 def _iter_block_rich_text_lists(block: Dict[str, Any]) -> List[List[Dict[str, Any]]]:
-    """ブロック内の rich_text 配列群（table_row の cells 含む）を取得する。"""
+    """ブロック内の rich_text 配列群（table_row の cells 含む）を取得する。
+    code ブロック本体はソースコードリテラルであるため外部ページリンク走査対象から除外する。"""
     lists: List[List[Dict[str, Any]]] = []
     b_type = block.get("type")
+    if b_type == "code":
+        return lists
     if isinstance(b_type, str) and isinstance(block.get(b_type), dict):
         rt = block[b_type].get("rich_text")
         if isinstance(rt, list):
