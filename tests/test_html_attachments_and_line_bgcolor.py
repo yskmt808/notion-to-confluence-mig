@@ -1201,6 +1201,94 @@ class TestHtmlAttachmentsAndLineBgColor(unittest.TestCase):
             self.assertEqual(imgs[2].get("_attachment_filename"), "#encoded#img.png")
             self.assertIsNone(imgs[2].get("_missing_attachment_warning"))
 
+    def test_attached_html_file_in_zip_is_not_misidentified_as_page_single_multi_zip_and_planner(self):
+        """ZIP内に添付ファイルとして含まれる非UUID .html ファイルがページ/子ページとして誤認識されず、添付ファイルとして移行・計画集計されること"""
+        from src.html_extractor import HtmlZipExtractor, MultiZipExtractor
+        from src.tree_planner import (
+            analyze_zips_lightweight,
+            collect_zip_file_size_stats,
+            count_zip_source_files,
+            scan_zips_fast_tree,
+        )
+
+        root_id = "11111111111111111111111111111111"
+        sub_id = "22222222222222222222222222222222"
+        attached_html_bytes = b"<html><body><h1>Manual Report</h1><p>static html attachment</p></body></html>"
+        orphan_attached_bytes = b"<html><body><p>another static attachment</p></body></html>"
+
+        root_html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Root Page</title></head>
+<body><article id="11111111-1111-1111-1111-111111111111" class="page sans">
+<header><h1 class="page-title">Root Page</h1></header>
+<div class="page-body">
+  <figure><div class="source"><a href="Root%20Page/procedure.html">procedure.html</a></div></figure>
+  <figure class="link-to-page"><a href="Root%20Page/Sub%20Page%20{sub_id}.html">Sub Page</a></figure>
+</div>
+</article></body></html>"""
+
+        sub_html = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Sub Page</title></head>
+<body><article id="22222222-2222-2222-2222-222222222222" class="page sans">
+<header><h1 class="page-title">Sub Page</h1></header>
+<div class="page-body"><p>Sub body</p></div>
+</article></body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. 単一ZIP: 添付HTMLは子ページにならず type="file" としてバイト保持されること
+            single_zip = os.path.join(tmpdir, "single.zip")
+            with zipfile.ZipFile(single_zip, "w") as zf:
+                zf.writestr(f"Root Page {root_id}.html", root_html)
+                zf.writestr("Root Page/procedure.html", attached_html_bytes)
+                zf.writestr(f"Root Page/Sub Page {sub_id}.html", sub_html)
+                zf.writestr("Root Page/Sub Page/coverage_report.html", orphan_attached_bytes)
+
+            tree_single = HtmlZipExtractor(single_zip).extract_tree()
+            self.assertEqual([c.title for c in tree_single.children], ["Sub Page"])
+            self.assertEqual(tree_single.children[0].children, [])
+
+            file_blocks = [b for b in tree_single.blocks if b.get("type") == "file"]
+            child_page_blocks = [b for b in tree_single.blocks if b.get("type") == "child_page"]
+            self.assertEqual(len(file_blocks), 1)
+            self.assertEqual(file_blocks[0].get("_attachment_filename"), "procedure.html")
+            self.assertEqual(file_blocks[0].get("_attachment_bytes"), attached_html_bytes)
+            self.assertEqual(len(child_page_blocks), 1)
+            self.assertEqual(child_page_blocks[0]["child_page"]["title"], "Sub Page")
+
+            conv = NotionToConfluenceConverter(metadata_template="")
+            storage_xml = conv.blocks_to_storage_format(tree_single.blocks)
+            self.assertIn('<ri:attachment ri:filename="procedure.html" />', storage_xml)
+
+            # 2. 分割ZIP: 添付HTMLのみのパートがあっても余剰ルートとしてページ化されないこと
+            part1 = os.path.join(tmpdir, "part1.zip")
+            part2 = os.path.join(tmpdir, "part2.zip")
+            with zipfile.ZipFile(part1, "w") as zf:
+                zf.writestr(f"Root Page {root_id}.html", root_html)
+            with zipfile.ZipFile(part2, "w") as zf:
+                zf.writestr("Root Page/procedure.html", attached_html_bytes)
+                zf.writestr(f"Root Page/Sub Page {sub_id}.html", sub_html)
+                zf.writestr("Root Page/Sub Page/coverage_report.html", orphan_attached_bytes)
+
+            tree_multi = MultiZipExtractor([part1, part2]).extract_tree()
+            self.assertEqual(tree_multi.title, "Root Page")
+            self.assertEqual([c.title for c in tree_multi.children], ["Sub Page"])
+            self.assertEqual(tree_multi.children[0].children, [])
+            m_files = [b for b in tree_multi.blocks if b.get("type") == "file"]
+            self.assertEqual(len(m_files), 1)
+            self.assertEqual(m_files[0].get("_attachment_bytes"), attached_html_bytes)
+
+            # 3. tree_planner 系統計も添付HTMLをページではなく添付ファイルとしてカウントすること
+            h_cnt, c_cnt = count_zip_source_files([part1, part2])
+            self.assertEqual((h_cnt, c_cnt), (2, 0))
+            stats = analyze_zips_lightweight([part1, part2])
+            self.assertEqual(stats["total_html"], 2)
+            self.assertEqual(stats["total_other"], 2)
+            size_stats = collect_zip_file_size_stats([part1, part2])
+            self.assertEqual(size_stats["attachment_count"], 2)
+            plan_roots = scan_zips_fast_tree([part1, part2])
+            self.assertEqual(len(plan_roots), 1)
+            self.assertEqual([c.title for c in plan_roots[0].children], ["Sub Page"])
+            self.assertEqual(plan_roots[0].children[0].children, [])
+
 
 if __name__ == "__main__":
     unittest.main()

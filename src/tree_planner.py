@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import requests
 
 from src.extractor import PageNode, normalize_notion_id
-from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, extract_uuids
+from src.html_extractor import HtmlZipExtractor, MultiZipExtractor, extract_uuids, is_notion_page_html_filename
 from src.network_retry import execute_with_dns_recovery
 from src.step1_cache import (
     default_step1_cache_path,
@@ -650,17 +650,21 @@ def _page_node_to_plan_node(pnode: PageNode, parent_id: str = "") -> PlanTreeNod
 
 
 def count_zip_source_files(zip_paths: List[str]) -> Tuple[int, int]:
-    """ZIP内の .html および .csv ファイル総数を事前にカウントして返す。"""
-    html_cnt = 0
-    csv_cnt = 0
+    """ZIP内の Notion ページ HTML および DB CSV ファイル総数を事前にカウントして返す。"""
+    all_names: List[str] = []
     for zp in zip_paths:
         with zipfile.ZipFile(zp, "r") as zf:
-            for name in zf.namelist():
-                lower = name.lower()
-                if lower.endswith(".html"):
-                    html_cnt += 1
-                elif lower.endswith(".csv"):
-                    csv_cnt += 1
+            all_names.extend(zf.namelist())
+    has_uuid_htmls = any(is_notion_page_html_filename(n) for n in all_names)
+    html_cnt = 0
+    csv_cnt = 0
+    for name in all_names:
+        lower = name.lower()
+        if lower.endswith(".html"):
+            if not has_uuid_htmls or is_notion_page_html_filename(name):
+                html_cnt += 1
+        elif lower.endswith(".csv"):
+            csv_cnt += 1
     return html_cnt, csv_cnt
 
 
@@ -1109,6 +1113,16 @@ def collect_zip_file_size_stats(
     attachment_bytes = 0
     attachments: List[Dict[str, Any]] = []
 
+    has_uuid_htmls = False
+    for z_path in zip_paths:
+        with zipfile.ZipFile(z_path, "r") as zf:
+            if any(not info.is_dir() and is_notion_page_html_filename(info.filename) for info in zf.infolist()):
+                has_uuid_htmls = True
+                break
+
+    def _is_page_html_entry(path: str) -> bool:
+        return is_notion_page_html_filename(path) if has_uuid_htmls else path.lower().endswith(".html")
+
     for z_path in zip_paths:
         z_name = os.path.basename(z_path)
         with zipfile.ZipFile(z_path, "r") as zf:
@@ -1117,7 +1131,7 @@ def collect_zip_file_size_stats(
             if ex_ids:
                 for info in infos:
                     fn = info.filename
-                    if fn.lower().endswith(".html") or _is_notion_db_csv_filename(fn):
+                    if _is_page_html_entry(fn) or _is_notion_db_csv_filename(fn):
                         base_no_ext = os.path.splitext(fn)[0]
                         uids = extract_uuids(os.path.basename(base_no_ext))
                         if uids and normalize_notion_id(uids[-1]) in ex_ids:
@@ -1138,8 +1152,7 @@ def collect_zip_file_size_stats(
                 total_files += 1
                 total_uncompressed_bytes += info.file_size
                 total_compressed_bytes += info.compress_size
-                lower = fname.lower()
-                if not lower.endswith(".html") and not _is_notion_db_csv_filename(fname):
+                if not _is_page_html_entry(fname) and not _is_notion_db_csv_filename(fname):
                     attachment_count += 1
                     attachment_bytes += info.file_size
                     attachments.append({
@@ -1201,6 +1214,16 @@ def analyze_zips_lightweight(
     largest_attachments: List[Dict[str, Any]] = []
     attachment_bytes = 0
 
+    has_uuid_htmls = False
+    for zp in zip_paths:
+        with zipfile.ZipFile(zp, "r") as zf:
+            if any(not info.is_dir() and is_notion_page_html_filename(info.filename) for info in zf.infolist()):
+                has_uuid_htmls = True
+                break
+
+    def _is_page_html_entry(path: str) -> bool:
+        return is_notion_page_html_filename(path) if has_uuid_htmls else path.lower().endswith(".html")
+
     for z_idx, zp in enumerate(zip_paths, start=1):
         z_name = os.path.basename(zp)
         if progress_cb:
@@ -1249,7 +1272,7 @@ def analyze_zips_lightweight(
 
                 largest_files.append({"zip_name": z_name, "path": fname, "bytes": info.file_size})
 
-                if lower.endswith(".html"):
+                if _is_page_html_entry(fname):
                     total_html += 1
                     fst["html_count"] += 1
                     html_paths.append(fname)
@@ -1528,8 +1551,9 @@ def scan_zips_fast_tree(
 
     with ExitStack() as stack:
         zfs: List[zipfile.ZipFile] = []
-        all_entries: List[Tuple[str, str, int]] = []  # (norm_fname, raw_fname, zf_idx)
+        all_raw_entries: List[Tuple[str, str, int]] = []  # (norm_fname, raw_fname, zf_idx)
         all_norm_set: Set[str] = set()
+        has_uuid_htmls = False
 
         for idx, zp in enumerate(zip_paths, start=1):
             if progress_cb:
@@ -1543,11 +1567,20 @@ def scan_zips_fast_tree(
                 raw_fn = info.filename
                 if not raw_fn.lower().endswith((".html", ".csv")):
                     continue
+                if is_notion_page_html_filename(raw_fn):
+                    has_uuid_htmls = True
                 norm_fn = _norm_zip_path(raw_fn)
                 if norm_fn in all_norm_set:
                     continue
                 all_norm_set.add(norm_fn)
-                all_entries.append((norm_fn, raw_fn, zf_idx))
+                all_raw_entries.append((norm_fn, raw_fn, zf_idx))
+
+        all_entries = [
+            item
+            for item in all_raw_entries
+            if item[0].lower().endswith(".csv")
+            or (is_notion_page_html_filename(item[0]) if has_uuid_htmls else True)
+        ]
 
         # 階層が浅い順（ディレクトリ深さ昇順）かつCSV/HTMLを安定順で走査
         all_entries.sort(key=lambda item: (item[0].count("/"), 0 if item[0].lower().endswith(".csv") else 1, item[0]))

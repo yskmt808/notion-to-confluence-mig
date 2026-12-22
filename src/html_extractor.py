@@ -363,6 +363,14 @@ class AttachmentBlockDict(dict):
         return super().pop(key, *args)
 
 
+def is_notion_page_html_filename(path: str) -> bool:
+    """Notion エクスポートのページ本体 HTML（ベース名に 32桁/36桁 UUID を含む .html）かを判定し、添付HTMLファイルと区別する。"""
+    if not str(path or "").lower().endswith(".html"):
+        return False
+    bname = urllib.parse.unquote(os.path.basename(str(path).replace("\\", "/")))
+    return bool(UUID_PATTERN.search(bname))
+
+
 def _build_zip_db_csv_map(
     file_list: List[str],
     base_db_csv_map: Optional[Dict[str, str]] = None,
@@ -370,7 +378,9 @@ def _build_zip_db_csv_map(
     """ZIP内のCSV/HTMLエントリ一覧から db_csv_map を構築する。"""
     db_csv_map = dict(base_db_csv_map or {})
     csv_files = [f for f in file_list if f.endswith(".csv")]
-    html_files = [f for f in file_list if f.endswith(".html")]
+    all_html_files = [f for f in file_list if f.lower().endswith(".html")]
+    uuid_html_files = [f for f in all_html_files if is_notion_page_html_filename(f)]
+    html_files = uuid_html_files if uuid_html_files else all_html_files
     sorted_csv_files = sorted(csv_files, key=lambda x: (1 if x.endswith("_all.csv") else 0, x))
     for c in sorted_csv_files:
         base_c = os.path.splitext(c)[0]
@@ -812,6 +822,7 @@ class HtmlZipExtractor:
         _preparsed_html_map: Optional[Dict[str, Dict[str, Any]]] = None,
         max_workers: Optional[int] = None,
         _skip_zip_verify: bool = False,
+        global_has_uuid_page_htmls: bool = False,
     ):
         if max_workers is not None and max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
@@ -819,6 +830,8 @@ class HtmlZipExtractor:
         self.global_db_csv_map = global_db_csv_map or {}
         self.global_db_csv_zip_map = global_db_csv_zip_map or {}
         self.global_attachment_index = global_attachment_index or {}
+        self.global_has_uuid_page_htmls = bool(global_has_uuid_page_htmls)
+        self._has_uuid_page_htmls = bool(global_has_uuid_page_htmls)
         self.mark_unresolved = mark_unresolved
         self._preparsed_html_map = _preparsed_html_map
         self.max_workers = max_workers
@@ -917,6 +930,7 @@ class HtmlZipExtractor:
                     _preparsed_html_map=self._preparsed_html_map,
                     max_workers=self.max_workers,
                     _skip_zip_verify=True,
+                    global_has_uuid_page_htmls=self.global_has_uuid_page_htmls,
                 )
                 setattr(sub_ext, "_skip_bundle_check", True)
                 return sub_ext.extract_root_nodes(include_deeper_unparented=include_deeper_unparented)
@@ -953,7 +967,10 @@ class HtmlZipExtractor:
                     cur = os.path.dirname(cur)
 
             # 1. HTMLファイルとCSVファイルをインデックス化
-            html_files = [f for f in file_list if f.endswith(".html")]
+            all_html_files = [f for f in file_list if f.lower().endswith(".html")]
+            uuid_html_files = [f for f in all_html_files if is_notion_page_html_filename(f)]
+            self._has_uuid_page_htmls = bool(self.global_has_uuid_page_htmls or uuid_html_files)
+            html_files = uuid_html_files if self._has_uuid_page_htmls else all_html_files
             csv_files = [f for f in file_list if f.endswith(".csv")]
 
             # 2. ルートHTMLファイルおよび最浅DB CSVの特定
@@ -1574,7 +1591,10 @@ class HtmlZipExtractor:
                 is_primary_sibling = parent_html_file == min([parent_html_file] + competing_siblings)
                 filtered_children: List[str] = []
                 for f in dir_children:
-                    if not (f.endswith(".html") or f.endswith(".csv")):
+                    is_page_html_cand = f.lower().endswith(".html") and (
+                        is_notion_page_html_filename(f) or not self._has_uuid_page_htmls
+                    )
+                    if not (is_page_html_cand or f.endswith(".csv")):
                         filtered_children.append(f)
                         continue
                     f_base_norm = _ud.normalize("NFC", os.path.basename(urllib.parse.unquote(f)))
@@ -1591,14 +1611,23 @@ class HtmlZipExtractor:
                         filtered_children.append(f)
                 dir_children = filtered_children
 
-        # 親HTML内で添付リンクとして参照されている .csv ファイル名を収集（UUID無し添付CSVをDBと誤認しないため）
+        # 親HTML内で添付リンクとして参照されている .csv / 非UUID .html ファイル名を収集
+        # （添付ファイルをサブページや単独DBと誤認しないため）
         attached_csv_names: Set[str] = set()
+        attached_html_names: Set[str] = set()
         try:
-            for m_href in re.finditer(r'(?:href|src)=["\']([^"\']+\.csv(?:\?[^"\']*)?)["\']', parent_raw, re.IGNORECASE):
-                href_clean = _html.unescape(urllib.parse.unquote(m_href.group(1).split("?", 1)[0].split("#", 1)[0]))
-                b_csv = _ud.normalize("NFC", os.path.basename(href_clean))
-                if b_csv:
-                    attached_csv_names.add(b_csv)
+            for m_href in re.finditer(r'(<a\b[^>]*\bhref=["\']([^"\']+\.(?:csv|html)(?:\?[^"\']*)?)["\'][^>]*>)', parent_raw, re.IGNORECASE):
+                a_open_tag = m_href.group(1)
+                href_raw = m_href.group(2)
+                href_clean = _html.unescape(urllib.parse.unquote(href_raw.split("?", 1)[0].split("#", 1)[0]))
+                b_name = _ud.normalize("NFC", os.path.basename(href_clean))
+                if not b_name:
+                    continue
+                if href_clean.lower().endswith(".csv"):
+                    attached_csv_names.add(b_name)
+                elif href_clean.lower().endswith(".html"):
+                    if "data-notion-page-id" not in a_open_tag.lower() and not UUID_PATTERN.search(b_name):
+                        attached_html_names.add(b_name)
         except Exception:
             pass
 
@@ -1612,7 +1641,12 @@ class HtmlZipExtractor:
                 base_f = os.path.splitext(f)[0]
                 f_uids = UUID_PATTERN.findall(os.path.basename(f))
                 f_norm_id = normalize_id(f_uids[-1]) if f_uids else None
-                if f.endswith(".html"):
+                if f.lower().endswith(".html"):
+                    html_basename = _ud.normalize("NFC", os.path.basename(urllib.parse.unquote(f)))
+                    if not is_notion_page_html_filename(f) and (
+                        self._has_uuid_page_htmls or html_basename in attached_html_names
+                    ):
+                        continue
                     child_node = self._build_page_node(zf, f, db_csv_map, parent_dir=sub_dir)
                     children_nodes.append(child_node)
                     processed_bases.add(base_f)
@@ -3242,14 +3276,29 @@ class HtmlZipExtractor:
                 caption_text = normalize_attachment_display_name(figcaption.get_text().strip()) if figcaption else ""
                 caption_rich = [{"type": "text", "text": {"content": caption_text}}] if caption_text else []
 
-                # 子ページリンク判定
-                # 注: 子ページアイコンとして <img> (例: airplane_purple.svg) が内包されるため、画像ブロック判定より優先して評価する
-                is_subpage_link = "link-to-page" in classes or (
-                    a_tag and (a_tag.get("data-notion-page-id") or (href.endswith(".html") and "image" not in classes))
-                )
-
                 unquoted_href = urllib.parse.unquote(href).strip() if href else ""
                 att_ref_match = ATTACHMENT_REF_PATTERN.match(unquoted_href) if unquoted_href else None
+                has_file_attr = bool(
+                    a_tag and (a_tag.has_attr("data-notion-file") or a_tag.has_attr("data-notion-file-alias"))
+                )
+                is_explicit_file_el = "file" in classes or has_file_attr or bool(att_ref_match)
+                href_no_q = unquoted_href.split("?", 1)[0].split("#", 1)[0]
+                href_basename = os.path.basename(href_no_q.replace("\\", "/"))
+                is_notion_html_target = (
+                    href_no_q.lower().endswith(".html")
+                    and not href_no_q.lower().startswith(("http://", "https://"))
+                    and bool(UUID_PATTERN.search(href_basename))
+                )
+
+                # 子ページリンク判定
+                # 注: 子ページアイコンとして <img> (例: airplane_purple.svg) が内包されるため、画像ブロック判定より優先して評価する
+                # 添付 HTML ファイル（32桁UUID無し、または file 属性付き）は子ページではなく添付ファイルとして扱う
+                is_subpage_link = "link-to-page" in classes or (
+                    a_tag is not None
+                    and not is_explicit_file_el
+                    and (bool(a_tag.get("data-notion-page-id")) or (is_notion_html_target and "image" not in classes))
+                )
+
                 href_path_lower = (
                     att_ref_match.group(2).strip().lower()
                     if att_ref_match
@@ -3263,6 +3312,7 @@ class HtmlZipExtractor:
                     href_path_lower.endswith(
                         (".pdf", ".mp3", ".wav", ".m4a", ".aac", ".mp4", ".mov", ".webm", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".csv", ".txt")
                     )
+                    or (href_path_lower.endswith(".html") and not is_subpage_link)
                     or "pdf" in classes
                     or "file" in classes
                     or "source" in classes
@@ -4270,7 +4320,8 @@ class MultiZipExtractor:
         g_nfc_name_map: Dict[str, Tuple[str, str]] = {}
         g_basename_map: Dict[str, Tuple[str, str]] = {}
         g_nfc_basename_map: Dict[str, List[Tuple[str, str]]] = {}
-        all_html_tasks: List[Tuple[str, str]] = []
+        raw_html_tasks: List[Tuple[str, str]] = []
+        has_any_uuid_html = False
         for z_path in self.zip_paths:
             abs_z_path = os.path.abspath(z_path)
             try:
@@ -4278,7 +4329,7 @@ class MultiZipExtractor:
                     for f in zf.namelist():
                         if not f.endswith("/"):
                             # ページ本体HTML (.html + 32桁UUID) は添付ファイル探索対象外としてインデックスメモリを節約
-                            is_notion_page_html = f.endswith(".html") and bool(UUID_PATTERN.search(os.path.basename(f)))
+                            is_notion_page_html = is_notion_page_html_filename(f)
                             if not is_notion_page_html:
                                 norm_f = f.replace("\\", "/")
                                 nfc_norm_f = unicodedata.normalize("NFC", norm_f)
@@ -4288,8 +4339,10 @@ class MultiZipExtractor:
                                 g_nfc_name_map.setdefault(nfc_norm_f, (abs_z_path, f))
                                 g_basename_map.setdefault(bname, (abs_z_path, f))
                                 g_nfc_basename_map.setdefault(nfc_bname, []).append((abs_z_path, f))
-                        if f.endswith(".html"):
-                            all_html_tasks.append((abs_z_path, f))
+                            else:
+                                has_any_uuid_html = True
+                        if f.lower().endswith(".html"):
+                            raw_html_tasks.append((abs_z_path, f))
                         if f.endswith(".csv"):
                             global_db_csv_zip_map.setdefault(f, abs_z_path)
                             db_id_match = UUID_PATTERN.findall(f)
@@ -4303,6 +4356,11 @@ class MultiZipExtractor:
                 logger.error(f"ZIP事前スキャンエラー ({z_path}): {e}")
                 raise
 
+        all_html_tasks = (
+            [(zp, hf) for zp, hf in raw_html_tasks if is_notion_page_html_filename(hf)]
+            if has_any_uuid_html
+            else raw_html_tasks
+        )
         global_attachment_index = {
             "name_map": g_name_map,
             "nfc_name_map": g_nfc_name_map,
@@ -4348,6 +4406,7 @@ class MultiZipExtractor:
                 global_attachment_index=global_attachment_index,
                 _preparsed_html_map=submitted_preparsed.pop(z_path, {}),
                 max_workers=self.max_workers,
+                global_has_uuid_page_htmls=has_any_uuid_html,
             )
             setattr(extractor, "_skip_bundle_check", True)
             return extractor.extract_root_nodes(include_deeper_unparented=True)
