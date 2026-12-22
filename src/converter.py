@@ -1318,9 +1318,10 @@ class NotionToConfluenceConverter:
                     is_in_page_link = bool(anchor_name or is_self_page)
                     card_attr = "" if is_in_page_link else ' ac:card-appearance="inline"'
                     anchor_attr = f' ac:anchor="{html.escape(anchor_name)}"' if anchor_name else ""
+                    ri_page_xml = "" if (is_self_page and anchor_name) else f'<ri:page ri:content-title="{escaped_title}" />'
                     escaped = (
                         f'<ac:link{card_attr}{anchor_attr}>'
-                        f'<ri:page ri:content-title="{escaped_title}" />'
+                        f'{ri_page_xml}'
                         f'<ac:link-body>{escaped}</ac:link-body>'
                         f'</ac:link>'
                     )

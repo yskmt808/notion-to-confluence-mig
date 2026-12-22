@@ -312,6 +312,59 @@ class TestSyncedBlockInPageLinkUntitledDb(unittest.TestCase):
         self.assertIn('<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">img_block_123</ac:parameter></ac:structured-macro>', storage)
         # リンク側に ac:anchor="img_block_123" が設定されていること
         self.assertIn('ac:anchor="img_block_123"', storage)
+        # 自ページ内アンカーリンクには自ページ名の <ri:page> が含まれないこと（ページ名上書き防止）
+        self.assertNotIn('<ri:page ', storage)
+        self.assertNotIn('ac:card-appearance="inline"', storage)
+
+    def test_same_page_notion_url_anchor_omits_ri_page_and_keeps_custom_text(self):
+        """自ページURL+#アンカーのリンクで <ri:page> と card-appearance が除去され、リンク文字列が上書きされないこと"""
+        page_id = "11112222333344445555666677778888"
+        heading_id = "aaaa1111bbbb2222cccc3333dddd4444"
+        conv = NotionToConfluenceConverter()
+        conv.migration_map = {
+            page_id: {
+                "confluence_id": "conf-1",
+                "title": "[TEST] 自ページタイトル",
+                "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/conf-1",
+                "node_type": "page",
+            }
+        }
+        page_node = PageNode(
+            id=page_id,
+            title="[TEST] 自ページタイトル",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "p_1",
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "text",
+                                "text": {
+                                    "content": "詳細セクションへ",
+                                    "link": {"url": f"https://www.notion.so/Self-{page_id}#{heading_id}"},
+                                },
+                                "plain_text": "詳細セクションへ",
+                            }
+                        ]
+                    },
+                },
+                {
+                    "id": heading_id,
+                    "type": "heading_2",
+                    "heading_2": {
+                        "rich_text": [{"type": "text", "text": {"content": "対象見出し"}, "plain_text": "対象見出し"}]
+                    },
+                },
+            ],
+        )
+        storage = conv.generate_page_content(page_node)
+        assert_valid_storage_xml(self, storage)
+        self.assertIn('ac:anchor="対象見出し"', storage)
+        self.assertIn('<ac:link-body>詳細セクションへ</ac:link-body>', storage)
+        self.assertNotIn('<ri:page ', storage)
+        self.assertNotIn('ac:card-appearance="inline"', storage)
 
 
 if __name__ == "__main__":

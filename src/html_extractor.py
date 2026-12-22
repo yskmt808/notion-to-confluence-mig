@@ -4388,7 +4388,8 @@ class HtmlZipExtractor:
                             new_marks["page_id"] = normalize_id(child["data-notion-page-id"])
                         elif href_val and not ATTACHMENT_REF_PATTERN.match(unquoted_a_href):
                             if is_notion_page_link_target(unquoted_a_href):
-                                h_uids = extract_uuids(href_val)
+                                href_base = href_val.split("#", 1)[0]
+                                h_uids = extract_uuids(href_base) or extract_uuids(href_val)
                                 if h_uids:
                                     new_marks["page_id"] = normalize_id(h_uids[-1])
 

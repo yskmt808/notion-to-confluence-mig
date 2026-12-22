@@ -4627,9 +4627,14 @@ class ConfluenceImporter:
         link_label = html.escape(ref.get("link_label") or target_title)
         anchor_name = ref.get("anchor") or ""
         anchor_attr = f' ac:anchor="{html.escape(anchor_name)}"' if anchor_name else ""
+        src_nid = normalize_notion_id(ref.get("source_notion_id"))
+        tgt_nid = normalize_notion_id(ref.get("target_notion_id"))
+        is_self_anchor = bool(anchor_name and src_nid and tgt_nid and src_nid == tgt_nid)
+        card_attr = "" if (anchor_name or (src_nid and tgt_nid and src_nid == tgt_nid)) else ' ac:card-appearance="inline"'
+        ri_page_xml = "" if is_self_anchor else f'<ri:page ri:content-title="{escaped_title}" />'
         link_xml = (
-            f'<ac:link ac:card-appearance="inline"{anchor_attr}>'
-            f'<ri:page ri:content-title="{escaped_title}" />'
+            f'<ac:link{card_attr}{anchor_attr}>'
+            f'{ri_page_xml}'
             f'<ac:link-body>{link_label}</ac:link-body>'
             f'</ac:link>'
         )
