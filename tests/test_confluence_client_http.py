@@ -303,6 +303,24 @@ class TestUploadAttachment(ClientTestCase):
         self.assertEqual(self.req.post.call_args_list[1].args[0], f"{self.URL}/att-dup/data")
         self.assertEqual(self.client._page_attachments_cache["12"].get("a.png"), "att-dup")
 
+    def test_upload_attachment_retries_on_503_for_create_and_update(self):
+        self.req.get.return_value = R(200, {"results": []})
+        self.req.post.side_effect = [R(503, text="unavailable"), R(503, text="unavailable"), R(200, {"results": [{"id": "att-503"}]})]
+        out = self.client.upload_attachment("12", "a.png", b"BYTES", "image/png")
+        self.assertEqual(out, {"results": [{"id": "att-503"}]})
+        self.assertEqual(self.req.post.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
+
+        self.req.post.reset_mock()
+        self.sleep.reset_mock()
+        self.req.get.return_value = R(200, {"results": [{"id": "att-upd"}]})
+        self.req.post.side_effect = [R(503, text="unavailable"), R(200, {"id": "att-upd", "updated": True})]
+        out_upd = self.client.upload_attachment("12", "b.png", b"BYTES", "image/png")
+        self.assertEqual(out_upd, {"id": "att-upd", "updated": True})
+        self.assertEqual(self.req.post.call_count, 2)
+        self.assertEqual(self.req.post.call_args_list[-1].args[0], f"{self.URL}/att-upd/data")
+        self.assertEqual(self.sleep.call_count, 1)
+
     def test_http_reuses_thread_local_session_when_real_requests_used(self):
         import requests as real_requests
         from src.importer import ConfluenceClient
@@ -416,6 +434,17 @@ class TestDatabaseCreateAndFieldOptions(ClientTestCase):
         self.assertIn("trace_id='trace-xyz'", log_out)
         self.assertIn("data_lines=1", log_out)
         self.assertIn("名前,text,", log_out)
+
+    def test_create_database_retries_on_500_and_succeeds(self):
+        self.req.post.side_effect = [
+            R(500, text="temporary internal error"),
+            R(500, text="temporary internal error"),
+            R(201, {"id": "db-retry-ok"}),
+        ]
+        out = self.client.create_database("sp-1", "Retry DB", "p-1", "csv-body")
+        self.assertEqual(out, {"id": "db-retry-ok"})
+        self.assertEqual(self.req.post.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
 
     def test_update_field_options_noop_when_nothing_to_set(self):
         self.assertTrue(self.client.update_database_field_options("d1", [], []))

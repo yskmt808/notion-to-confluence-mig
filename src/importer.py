@@ -482,6 +482,41 @@ class ConfluenceClient:
             on_dns_error=self._reset_thread_session,
         )
 
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        action: str = "",
+        retryable_statuses: Tuple[int, ...] = (429, 500, 502, 503, 504),
+        max_retries: int = 4,
+        **kwargs,
+    ):
+        """self._http_request() に 429/5xx ステータスおよび一時的通信例外の指数バックオフリトライを付加する。"""
+        attempts = max(1, int(max_retries))
+        for attempt in range(attempts):
+            try:
+                res = self._http_request(method, url, action=action, **kwargs)
+            except _TRANSIENT_HTTP_ERRORS as e:
+                if attempt < attempts - 1:
+                    backoff = min(15.0, (2 ** attempt) + random.uniform(0.5, 1.5))
+                    logger.warning(
+                        f"[{type(e).__name__}] Retrying {action or url} "
+                        f"(attempt {attempt + 1}/{attempts}) after {backoff:.2f}s: {e}"
+                    )
+                    time.sleep(backoff)
+                    continue
+                raise
+            if res.status_code in retryable_statuses and attempt < attempts - 1:
+                backoff = min(15.0, (2 ** attempt) + random.uniform(0.5, 1.5))
+                logger.warning(
+                    f"[HTTP {res.status_code}] Retrying {action or url} "
+                    f"(attempt {attempt + 1}/{attempts}) after {backoff:.2f}s..."
+                )
+                time.sleep(backoff)
+                continue
+            return res
+
     def _http(self):
         """スレッドローカルな requests.Session を返し、TLS/TCPコネクションを再利用する（モック時は requests を返す）。"""
         if (
@@ -1063,8 +1098,15 @@ class ConfluenceClient:
                     if att.get("title") == filename and att.get("id"):
                         return str(att["id"])
                 return None
-            get_res = self._http_request(
-                "get", url, action=f"lookup_attachment({page_id}/{filename})", params={"filename": filename}, auth=self.auth, timeout=30
+            get_res = self._request_with_retry(
+                "get",
+                url,
+                action=f"lookup_attachment({page_id}/{filename})",
+                retryable_statuses=(429, 500, 502, 503, 504),
+                max_retries=3,
+                params={"filename": filename},
+                auth=self.auth,
+                timeout=30,
             )
             if get_res.status_code == 200:
                 results = get_res.json().get("results", [])
@@ -1085,10 +1127,18 @@ class ConfluenceClient:
             else:
                 att_id = _lookup_existing_att_id()
             if att_id:
-                # 既存添付ファイルを更新アップロード
+                # 既存添付ファイルを更新アップロード（500は新規作成フォールバックを維持し、503等はリトライ）
                 update_url = f"{url}/{att_id}/data"
-                res = self._http_request(
-                    "post", update_url, action=f"update_attachment({page_id}/{filename})", auth=self.auth, headers=headers, files=files, timeout=60
+                res = self._request_with_retry(
+                    "post",
+                    update_url,
+                    action=f"update_attachment({page_id}/{filename})",
+                    retryable_statuses=(429, 502, 503, 504),
+                    max_retries=4,
+                    auth=self.auth,
+                    headers=headers,
+                    files=files,
+                    timeout=60,
                 )
                 if res.status_code == 200:
                     return res.json()
@@ -1098,8 +1148,16 @@ class ConfluenceClient:
         att_err_key = f"{page_id}:{filename}"
         if hasattr(self, "_last_attachment_error"):
             self._last_attachment_error.pop(att_err_key, None)
-        res = self._http_request(
-            "post", url, action=f"upload_attachment({page_id}/{filename})", auth=self.auth, headers=headers, files=files, timeout=60
+        res = self._request_with_retry(
+            "post",
+            url,
+            action=f"upload_attachment({page_id}/{filename})",
+            retryable_statuses=(429, 500, 502, 503, 504),
+            max_retries=4,
+            auth=self.auth,
+            headers=headers,
+            files=files,
+            timeout=60,
         )
         # キャッシュ未登録で POST が 400（同名添付既存）になった場合は 1 回だけ GET → /data 更新へフォールバック
         if res.status_code == 400 and cached_map is not None and att_id is None:
@@ -1109,8 +1167,16 @@ class ConfluenceClient:
                     with self._cache_lock:
                         cached_map[filename] = fb_att_id
                     update_url = f"{url}/{fb_att_id}/data"
-                    fb_res = self._http_request(
-                        "post", update_url, action=f"upload_attachment_fallback({page_id}/{filename})", auth=self.auth, headers=headers, files=files, timeout=60
+                    fb_res = self._request_with_retry(
+                        "post",
+                        update_url,
+                        action=f"upload_attachment_fallback({page_id}/{filename})",
+                        retryable_statuses=(429, 500, 502, 503, 504),
+                        max_retries=4,
+                        auth=self.auth,
+                        headers=headers,
+                        files=files,
+                        timeout=60,
                     )
                     if fb_res.status_code == 200:
                         return fb_res.json()
@@ -1480,7 +1546,16 @@ class ConfluenceClient:
         if parent_id:
             payload["parentId"] = str(parent_id)
 
-        res = self._http_request("post", url, action=f"create_database([{title}])", json=payload, auth=self.auth, timeout=60)
+        res = self._request_with_retry(
+            "post",
+            url,
+            action=f"create_database([{title}])",
+            retryable_statuses=(429, 500, 502, 503, 504),
+            max_retries=4,
+            json=payload,
+            auth=self.auth,
+            timeout=60,
+        )
         if res.status_code in (200, 201):
             return res.json()
 
