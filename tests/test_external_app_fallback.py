@@ -309,6 +309,112 @@ class TestHtmlExternalAppAndBrokenUrlFallback(unittest.TestCase):
         self.assertIn('<ac:link><ri:attachment ri:filename="doc_preview_off.pdf" />', storage_xml)
         self.assertIn('<ac:structured-macro ac:name="viewpdf">', storage_xml)
 
+    def test_default_disables_external_download_for_embedded_media_while_keeping_cover_download(self):
+        """デフォルトではカバー画像以外の外部URLへのHTTPダウンロードを行わず、<ri:url>・外部リンクで無警告PASS移行できること。"""
+        body = """
+        <figure id="ext-img"><img src="https://cdn.example.com/diagram.png" /><figcaption>外部図</figcaption></figure>
+        <figure id="ext-pdf" class="pdf"><a href="https://cdn.example.com/manual.pdf">マニュアルPDF</a></figure>
+        <figure id="ext-file" class="file"><a href="https://cdn.example.com/data.zip">データZIP</a></figure>
+        <figure id="ext-vid"><video src="https://cdn.example.com/demo.mp4"></video></figure>
+        <figure id="ext-aud"><audio src="https://cdn.example.com/voice.mp3"></audio></figure>
+        """
+        tree = self._extract_from_html(body)
+        tree.cover = {
+            "type": "external",
+            "external": {"url": "https://www.notion.so/images/page-cover/solid_blue.png"},
+            "position": 50,
+        }
+        # ローカルZIP画像も混在させ、ローカル添付だけは従来どおりアップロードされることを確認
+        local_img = {
+            "id": "loc-img",
+            "type": "image",
+            "image": {"type": "file", "file": {"url": "local.png"}, "caption": []},
+            "_attachment_filename": "local.png",
+            "_attachment_bytes": b"\x89PNG\r\n\x1a\n",
+        }
+        tree.blocks.append(local_img)
+
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls, \
+             patch("src.importer.requests.get") as mock_requests_get:
+            mock_cli = mock_cli_cls.return_value
+            mock_cli.base_url = "https://example.atlassian.net/wiki"
+            mock_cli.upload_attachment.return_value = {
+                "results": [{"id": "att-1", "title": "local.png", "extensions": {"fileId": "fid-cover"}}]
+            }
+            mock_resp = MagicMock(status_code=200, content=b"cover-bytes", headers={"Content-Type": "image/png"})
+            mock_requests_get.return_value = mock_resp
+
+            importer = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", "SPACE")
+            self.assertFalse(importer.allow_external_download)
+
+            # 1) 本文中の埋め込み要素は外部URLにアクセスせず、ローカル添付のみアップロードすること
+            importer._process_attachments(tree.blocks, "conf-page-1")
+            mock_requests_get.assert_not_called()
+            mock_cli.upload_attachment.assert_called_once()
+            self.assertTrue(local_img["_attachment_uploaded"])
+            for ext_blk in tree.blocks[:5]:
+                self.assertFalse(ext_blk["_attachment_uploaded"])
+                self.assertTrue(ext_blk.get("_external_download_skipped"))
+
+            # 2) カバー画像は引き続き外部URLアクセスを許可してダウンロード・設定すること
+            importer._process_cover(tree, "conf-page-1")
+            mock_requests_get.assert_called_once()
+            self.assertEqual(
+                mock_requests_get.call_args.args[0],
+                "https://www.notion.so/images/page-cover/solid_blue.png",
+            )
+            mock_cli.set_page_cover.assert_called_once()
+            self.assertTrue(tree._native_cover_set)
+
+        # Converter が外部画像を <ri:url>、その他を外部リンク、ローカル画像を <ri:attachment> として出力すること
+        converter = NotionToConfluenceConverter()
+        storage_xml = converter.blocks_to_storage_format(tree.blocks)
+        assert_valid_storage_xml(self, storage_xml)
+        self.assertIn('<ri:url ri:value="https://cdn.example.com/diagram.png" />', storage_xml)
+        self.assertIn('<ri:attachment ri:filename="local.png" />', storage_xml)
+        self.assertIn('href="https://cdn.example.com/manual.pdf"', storage_xml)
+        self.assertIn('href="https://cdn.example.com/data.zip"', storage_xml)
+        self.assertIn('href="https://cdn.example.com/demo.mp4"', storage_xml)
+        self.assertIn('href="https://cdn.example.com/voice.mp3"', storage_xml)
+
+        # Verifier が FAIL や偽の添付欠落エラーを出さず PASS 判定すること
+        mock_vclient = MagicMock()
+        mock_vclient.get_page_attachments.return_value = [{"title": "local.png"}]
+        mock_vclient.get_page_by_id.return_value = {
+            "id": "conf-page-1",
+            "title": tree.title,
+            "body": {"storage": {"value": storage_xml}, "view": {"value": storage_xml}},
+        }
+        res = MigrationVerifier(mock_vclient).verify_page_node(tree, "conf-page-1")
+        self.assertEqual(res["status"], "PASS", f"Expected PASS, got issues={res['issues']} warnings={res['warnings']}")
+        self.assertEqual(res["issues"], [])
+
+    def test_explicit_allow_external_download_opt_in_downloads_external_media(self):
+        """allow_external_download=True を明示した場合は外部画像URLをダウンロード・添付アップロードできること。"""
+        blocks = [
+            {
+                "id": "ext-img-optin",
+                "type": "image",
+                "image": {"type": "external", "external": {"url": "https://cdn.example.com/photo.png"}, "caption": []},
+                "_attachment_filename": "photo.png",
+            }
+        ]
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls, \
+             patch("src.importer.requests.get") as mock_requests_get:
+            mock_cli = mock_cli_cls.return_value
+            mock_cli.base_url = "https://example.atlassian.net/wiki"
+            mock_cli.upload_attachment.return_value = {"results": [{"id": "att-2", "title": "photo.png"}]}
+            mock_requests_get.return_value = MagicMock(
+                status_code=200, content=b"png-bytes", headers={"Content-Type": "image/png"}
+            )
+            importer = ConfluenceImporter(
+                "https://example.atlassian.net/wiki", "u", "t", "SPACE", allow_external_download=True
+            )
+            importer._process_attachments(blocks, "conf-page-2")
+            mock_requests_get.assert_called_once()
+            mock_cli.upload_attachment.assert_called_once()
+            self.assertTrue(blocks[0]["_attachment_uploaded"])
+
 
 class TestNotionApiExternalAppFallback(unittest.TestCase):
     """Notion API 抽出 (NotionExtractor) 経由の外部アプリ・破損URLブロック処理テスト。"""

@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 from src.extractor import (
     PageNode,
     analyze_database_child_page_stats,
+    extract_block_url,
     get_node_external_synced_blocks,
     get_node_missing_zip_attachments,
     get_node_unresolved_external_dbs,
@@ -300,7 +301,9 @@ class MigrationVerifier:
                 if view_body and 'data-macro-name="viewpdf"' in view_body:
                     checks_passed.append("PDF viewpdf viewer verified in rendered view body.")
             if external_pdf_blocks:
-                if ('<a ' in storage_body or '📄 ' in storage_body) and ".pdf" in storage_body.lower():
+                if ('<a ' in storage_body or '📄 ' in storage_body) and (
+                    ".pdf" in storage_body.lower() or "pdf文書を開く:" in storage_body.lower()
+                ):
                     checks_passed.append("External/fallback PDF link verified in Confluence body.")
                 else:
                     issues.append("External PDF block detected in Notion, but PDF link/reference not found in Confluence.")
@@ -325,6 +328,20 @@ class MigrationVerifier:
                 else:
                     issues.append("External file block detected in Notion, but link not found in Confluence.")
 
+        external_image_blocks = [
+            b for b in all_blocks
+            if b.get("type") == "image"
+            and b.get("_attachment_uploaded") is False
+            and not b.get("_attachment_missing_in_zip")
+            and not is_unsupported_page_element_block(b)
+            and extract_block_url(b).startswith(("http://", "https://"))
+        ]
+        if external_image_blocks:
+            if "<ac:image" in storage_body and "<ri:url" in storage_body:
+                checks_passed.append("External image URL rendered via <ri:url> without external download.")
+            else:
+                issues.append("External image block detected in Notion, but <ri:url> image tag not found in Confluence.")
+
         real_video_blocks = [
             b for b in all_blocks
             if b.get("type") == "video"
@@ -332,10 +349,18 @@ class MigrationVerifier:
             and not b.get("_attachment_missing_in_zip")
         ]
         if real_video_blocks:
-            if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:structured-macro ac:name="widget"' in storage_body or '<ac:link' in storage_body):
-                checks_passed.append("Video block converted to embedded card / multimedia player.")
-            else:
-                issues.append("Video block detected in Notion, but embed/multimedia not found in Confluence.")
+            attached_video_blocks = [b for b in real_video_blocks if b.get("_attachment_uploaded", True)]
+            external_video_blocks = [b for b in real_video_blocks if not b.get("_attachment_uploaded", True)]
+            if attached_video_blocks:
+                if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:structured-macro ac:name="widget"' in storage_body or '<ac:link' in storage_body):
+                    checks_passed.append("Video block converted to embedded card / multimedia player.")
+                else:
+                    issues.append("Video block detected in Notion, but embed/multimedia not found in Confluence.")
+            if external_video_blocks:
+                if '<a ' in storage_body or 'data-card-appearance="embed"' in storage_body:
+                    checks_passed.append("External video link verified in Confluence body.")
+                else:
+                    issues.append("External video block detected in Notion, but external link not found in Confluence.")
 
         real_audio_blocks = [
             b for b in all_blocks
@@ -344,10 +369,18 @@ class MigrationVerifier:
             and not b.get("_attachment_missing_in_zip")
         ]
         if real_audio_blocks:
-            if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:link' in storage_body):
-                checks_passed.append("Audio block converted to multimedia audio player / link.")
-            else:
-                issues.append("Audio block detected in Notion, but audio player/link not found in Confluence.")
+            attached_audio_blocks = [b for b in real_audio_blocks if b.get("_attachment_uploaded", True)]
+            external_audio_blocks = [b for b in real_audio_blocks if not b.get("_attachment_uploaded", True)]
+            if attached_audio_blocks:
+                if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:link' in storage_body):
+                    checks_passed.append("Audio block converted to multimedia audio player / link.")
+                else:
+                    issues.append("Audio block detected in Notion, but audio player/link not found in Confluence.")
+            if external_audio_blocks:
+                if '<a ' in storage_body or 'data-card-appearance="embed"' in storage_body:
+                    checks_passed.append("External audio link verified in Confluence body.")
+                else:
+                    issues.append("External audio block detected in Notion, but external link not found in Confluence.")
 
         real_bookmark_blocks = [
             b for b in all_blocks

@@ -2048,6 +2048,11 @@ def _main_cli():
         help="添付ファイルなしZIPで不足している画像・添付バイナリを、移行対象ページのみ Notion API から補完取得する",
     )
     parser.add_argument(
+        "--allow-external-download",
+        action="store_true",
+        help="カバー画像以外の外部URL（外部画像・PDF・添付ファイル等）もツール側からダウンロードしてConfluenceへ添付アップロードする（既定: 外部URLへアクセスせずURL参照・外部リンクとして移行）",
+    )
+    parser.add_argument(
         "--step1-cache",
         type=str,
         default=None,
@@ -3281,6 +3286,7 @@ def _main_cli():
             else {}
         ),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
+        **({"allow_external_download": True} if getattr(args, "allow_external_download", False) else {}),
     )
 
     def _safe_mark_interrupted():

@@ -2408,11 +2408,13 @@ class ConfluenceImporter:
         auto_static_table: bool = False,
         static_table_max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
         static_table_max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
+        allow_external_download: bool = False,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
         self.cancel_manager = cancel_manager
         self.telemetry = telemetry
+        self.allow_external_download: bool = bool(allow_external_download)
         self.page_workers = max(1, page_workers)
         self.dashboard = dashboard
         self.user_mapper = user_mapper
@@ -7063,6 +7065,13 @@ class ConfluenceImporter:
                     b["service_name"] = b.get("service_name") or svc_name
                     b["_unsupported_reason"] = "external_app_auth_required"
                     logger.info(f"Skipped downloading external app link ({svc_name}) for page {page_id}: {file_url}")
+                elif not self.allow_external_download:
+                    b["_attachment_uploaded"] = False
+                    b["_external_download_skipped"] = True
+                    logger.info(
+                        f"Skipped downloading external URL for {b_type} on page {page_id} "
+                        f"(external URL download disabled by default): {file_url}"
+                    )
                 else:
                     filename = unicodedata.normalize("NFC", self.converter._get_attachment_filename(b))
                     b["_attachment_filename"] = filename

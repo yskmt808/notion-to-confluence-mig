@@ -2153,6 +2153,21 @@ class NotionToConfluenceConverter:
                             f"<p>{img_anchor}元画像（<code>{html.escape(disp)}</code>）がエクスポートZIP内に含まれていないため取り込めませんでした。</p>{caption_html}",
                         )
                     )
+                elif b.get("_is_unsupported_external_embed"):
+                    note_html = self._render_unsupported_external_embed_note(b)
+                    if note_html:
+                        output.append(note_html)
+                elif not b.get("_attachment_uploaded", True):
+                    if img_url and img_url.startswith(("http://", "https://")) and not is_broken_or_placeholder_url(img_url):
+                        output.append(
+                            f'<p>{img_anchor}<ac:image>'
+                            f'<ri:url ri:value="{html.escape(img_url)}" />'
+                            f'</ac:image></p>{caption_html}'
+                        )
+                    else:
+                        note_html = self._render_unsupported_external_embed_note(b)
+                        if note_html:
+                            output.append(note_html)
                 elif img_url or filename:
                     output.append(
                         f'<p>{img_anchor}<ac:image>'
