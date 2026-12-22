@@ -16,6 +16,28 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 STEP1_CACHE_VERSION = 1
+_PARSER_SOURCE_FILES = ("html_extractor.py", "extractor.py")
+
+
+def compute_parser_fingerprint() -> str:
+    """Step 1 でパース結果ツリーを生成するパーサー群の内容ハッシュを返す。"""
+    src_dir = os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha1()
+    for fname in _PARSER_SOURCE_FILES:
+        fpath = os.path.join(src_dir, fname)
+        h.update(fname.encode("utf-8"))
+        h.update(b"\0")
+        try:
+            with open(fpath, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+        except OSError:
+            h.update(b"missing")
+        h.update(b"\0")
+    return h.hexdigest()[:16]
 
 
 def normalize_subtree_scope(subtree_queries: Optional[List[str]]) -> Optional[List[str]]:
@@ -108,6 +130,9 @@ def load_step1_cache_payload(
         if payload.get("version") != STEP1_CACHE_VERSION:
             logger.info(f"Step 1 cache version mismatch ({payload.get('version')}); re-extracting.")
             return None
+        if payload.get("parser_fingerprint") != compute_parser_fingerprint():
+            logger.info("Step 1 cache invalidated because parser code changed; re-extracting.")
+            return None
         if payload.get("zip_fingerprint") != current_fp:
             logger.info("Step 1 cache invalidated because ZIP files changed; re-extracting.")
             return None
@@ -176,6 +201,7 @@ def save_step1_cache(
             os.makedirs(parent, exist_ok=True)
         payload = {
             "version": STEP1_CACHE_VERSION,
+            "parser_fingerprint": compute_parser_fingerprint(),
             "zip_fingerprint": fp,
             "tree": tree,
             "enriched": bool(enriched),

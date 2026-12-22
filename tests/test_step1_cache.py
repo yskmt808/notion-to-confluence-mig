@@ -401,6 +401,25 @@ class TestStep1Cache(unittest.TestCase):
                     migrate.main()
                 self.assertEqual(calls["enrich"], 2)
 
+    def test_cache_invalidates_when_parser_fingerprint_changes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = os.path.join(tmpdir, "export.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("index.html", "<html><title>Root</title></html>")
+
+            cache_path = default_step1_cache_path([zip_path])
+            tree = PageNode(id="root-1", title="Root", node_type="page")
+
+            with patch("src.step1_cache.compute_parser_fingerprint", return_value="fp_v1"):
+                self.assertTrue(save_step1_cache(cache_path, [zip_path], tree))
+                loaded = load_step1_cache(cache_path, [zip_path])
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded.id, "root-1")
+
+            # Parser fingerprint changed -> cache must invalidate automatically
+            with patch("src.step1_cache.compute_parser_fingerprint", return_value="fp_v2"):
+                self.assertIsNone(load_step1_cache(cache_path, [zip_path]))
+
 
 if __name__ == "__main__":
     unittest.main()
