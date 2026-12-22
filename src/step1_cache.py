@@ -13,6 +13,8 @@ import pickle
 import tempfile
 from typing import Any, Dict, List, Optional
 
+from src.atomic_io import replace_file_with_retry
+
 logger = logging.getLogger(__name__)
 
 STEP1_CACHE_VERSION = 1
@@ -222,7 +224,12 @@ def save_step1_cache(
             finally:
                 if was_gc:
                     gc.enable()
-            os.replace(tmp_path, cache_path)
+            expected_size = os.path.getsize(tmp_path)
+            replace_file_with_retry(
+                tmp_path,
+                cache_path,
+                verify_dst_fn=lambda dst: expected_size > 0 and os.path.getsize(dst) == expected_size,
+            )
             return True
         except Exception:
             if os.path.exists(tmp_path):

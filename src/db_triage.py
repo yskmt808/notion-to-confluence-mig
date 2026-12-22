@@ -7,6 +7,7 @@ import tempfile
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from src.atomic_io import replace_file_with_retry
 from src.extractor import (
     analyze_database_child_page_stats,
     database_row_has_substantive_body,
@@ -941,7 +942,7 @@ def bulk_update_db_triage_csv(
                 writer.writeheader()
                 for r in rows:
                     writer.writerow({k: r.get(k, "") for k in fieldnames})
-            os.replace(tmp_path, csv_path)
+            replace_file_with_retry(tmp_path, csv_path)
         except Exception:
             if os.path.exists(tmp_path):
                 try:

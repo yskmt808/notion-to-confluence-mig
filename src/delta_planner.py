@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
+from src.atomic_io import atomic_write_text
 from src.extractor import is_empty_database_row, normalize_notion_id
 from src.network_retry import execute_with_dns_recovery
 
@@ -180,25 +181,14 @@ def build_tree_snapshot(
 
 def save_snapshot(path: str, snapshot: Dict[str, Any]) -> str:
     """スナップショットJSONをアトミック保存する。"""
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".snapshot_", suffix=".tmp", dir=parent or ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")))
-        os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o600)
-        except Exception:
-            pass
-    except Exception:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
-        raise
+    atomic_write_text(
+        path,
+        json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
+        prefix=".snapshot_",
+        suffix=".tmp",
+        encoding="utf-8",
+        chmod_mode=0o600,
+    )
     return path
 
 

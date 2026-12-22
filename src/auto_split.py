@@ -10,6 +10,7 @@ import os
 import tempfile
 from typing import Any, Dict, List, Optional, Set
 
+from src.atomic_io import atomic_write_text
 from src.extractor import (
     PageNode,
     count_migratable_nodes,
@@ -301,20 +302,14 @@ def load_split_progress(path: str) -> Optional[Dict[str, Any]]:
 
 
 def save_split_progress(path: str, data: Dict[str, Any]) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".auto_split_", suffix=".tmp", dir=parent or ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
+    atomic_write_text(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2),
+        prefix=".auto_split_",
+        suffix=".tmp",
+        encoding="utf-8",
+        chmod_mode=None,
+    )
 
 
 def resolve_batch_parent_confluence_id(

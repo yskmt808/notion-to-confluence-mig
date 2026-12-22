@@ -16,6 +16,7 @@ import re
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from src.atomic_io import atomic_write_text, replace_file_with_retry
 from src.extractor import normalize_notion_id
 from src.title_rules import (
     DEFAULT_DUPLICATE_TITLE_THRESHOLD,
@@ -67,21 +68,14 @@ _413_WARN_RE = re.compile(
 
 
 def _atomic_write_json(path: str, data: Any) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".proj_", suffix=".tmp", dir=parent or ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
-        raise
+    atomic_write_text(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2),
+        prefix=".proj_",
+        suffix=".tmp",
+        encoding="utf-8",
+        chmod_mode=None,
+    )
 
 
 def _parse_bool(val: Any, default: bool = False) -> bool:
@@ -220,7 +214,7 @@ def save_groups(project_dir: str, rows: List[Dict[str, Any]]) -> str:
             writer.writeheader()
             for r in rows:
                 writer.writerow({k: r.get(k, "") for k in GROUPS_CSV_FIELDNAMES})
-        os.replace(tmp_path, groups_path)
+        replace_file_with_retry(tmp_path, groups_path)
     except Exception:
         if os.path.exists(tmp_path):
             try:
@@ -630,7 +624,7 @@ def _apply_413_suggestions_to_triage_csv(
                 writer.writeheader()
                 for r in rows:
                     writer.writerow({k: r.get(k, "") for k in fieldnames})
-            os.replace(tmp_path, triage_csv_path)
+            replace_file_with_retry(tmp_path, triage_csv_path)
         except Exception:
             if os.path.exists(tmp_path):
                 try:

@@ -15,6 +15,8 @@ import os
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from src.atomic_io import atomic_write_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -305,22 +307,14 @@ def save_registry_file(path: str, registry_data: Dict[str, Any]) -> None:
         if was_gc:
             gc.enable()
 
-    fd, tmp_path = tempfile.mkstemp(prefix=".registry_", suffix=".tmp", dir=parent or ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", buffering=1024 * 1024) as f:
-            f.write(serialized)
-        os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o600)
-        except Exception:
-            pass
-    except Exception:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
-        raise
+    atomic_write_text(
+        path,
+        serialized,
+        prefix=".registry_",
+        suffix=".tmp",
+        encoding="utf-8",
+        chmod_mode=0o600,
+    )
 
 
 def merge_nodes_into_registry(
