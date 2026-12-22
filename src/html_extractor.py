@@ -199,6 +199,19 @@ def _parse_date_string(val: str) -> Optional[str]:
             except ValueError:
                 return None
 
+    # 5. MM/DD/YYYY (M/D/YYYY) または MM-DD-YYYY (時刻サフィックス含む; Notion USロケール日付形式)
+    m_us = re.match(
+        r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})" + _TIME_SUFFIX_RE,
+        start_part,
+    )
+    if m_us:
+        mo, d, y = int(m_us.group(1)), int(m_us.group(2)), int(m_us.group(3))
+        try:
+            datetime(y, mo, d)
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+        except ValueError:
+            return None
+
     return None
 
 

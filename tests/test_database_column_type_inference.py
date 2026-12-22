@@ -613,6 +613,68 @@ class TestDatabaseColumnTypeInference(unittest.TestCase):
         self.assertIn("Row 2,1000", csv_out)
         self.assertNotIn("¥", csv_out)
 
+    def test_mm_dd_yyyy_dates_normalized_to_iso_for_csv(self):
+        """MM/DD/YYYY (M/D/YYYY, MM-DD-YYYY) 形式の日付が YYYY-MM-DD へ正規化されてDB CSVに出力されること"""
+        from src.html_extractor import _parse_date_or_datetime, _parse_date_range, _parse_date_string
+
+        self.assertEqual(_parse_date_string("12/22/2026"), "2026-12-22")
+        self.assertEqual(_parse_date_string("1/5/2026"), "2026-01-05")
+        self.assertEqual(_parse_date_string("01-05-2026"), "2026-01-05")
+        self.assertEqual(_parse_date_string("12/22/2026 2:30 PM"), "2026-12-22")
+        self.assertEqual(_parse_date_or_datetime("12/22/2026 2:30 PM"), "2026-12-22T14:30")
+        self.assertEqual(_parse_date_range("01/05/2026 → 01/15/2026"), ("2026-01-05", "2026-01-15"))
+        self.assertIsNone(_parse_date_string("13/45/2026"))
+
+        # HTML property-row-date + CSV の両方が MM/DD/YYYY のケース & HTMLなしCSVのみのケース
+        csv_content = "\ufeff名前,期限\nTask A,12/22/2026\nTask B,1/5/2026\n"
+        db_html = "<html><head><title>US Date DB</title></head><body><h1>US Date DB</h1></body></html>"
+        row_a_html = """<html><head><title>Task A</title></head><body>
+          <header><h1 class="page-title">Task A</h1>
+          <table class="properties"><tbody>
+            <tr class="property-row property-row-date"><th>期限</th><td>12/22/2026</td></tr>
+          </tbody></table></header>
+          <div class="page-body"></div></body></html>"""
+        zip_path = _make_zip({
+            "US Date DB 00000000000000000000000000000002.csv": csv_content,
+            "US Date DB 00000000000000000000000000000002.html": db_html,
+            "US Date DB/Task A bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.html": row_a_html,
+        })
+        try:
+            db_node = HtmlZipExtractor(zip_path).extract_tree()
+            self.assertEqual(db_node.properties["schema"]["期限"]["type"], "date")
+            self.assertEqual(db_node.children[0].properties["期限"]["start"], "2026-12-22")
+            self.assertEqual(db_node.children[1].properties["期限"]["start"], "2026-01-05")
+
+            conv = NotionToConfluenceConverter()
+            csv_out = conv.generate_database_csv(db_node, {}, use_text_title=True)
+            self.assertIn("期限,date,", csv_out)
+            self.assertIn("Task A,2026-12-22", csv_out)
+            self.assertIn("Task B,2026-01-05", csv_out)
+            self.assertNotIn("12/22/2026", csv_out)
+        finally:
+            if os.path.exists(zip_path):
+                os.remove(zip_path)
+
+        # 未パースのまま MM/DD/YYYY が properties に残っている場合も generate_database_csv で正規化されること
+        raw_db_node = PageNode(
+            id="db-us-raw",
+            title="Raw US Date DB",
+            node_type="database",
+            properties={"title_column": "名前", "schema": {"名前": {"type": "title"}, "期限": {"type": "date"}}},
+            children=[
+                PageNode(
+                    id="r1",
+                    title="Row 1",
+                    node_type="database_row",
+                    properties={"名前": {"type": "title", "value": "Row 1"}, "期限": {"type": "date", "start": "03/09/2026", "value": "03/09/2026"}},
+                )
+            ],
+        )
+        raw_csv_out = NotionToConfluenceConverter().generate_database_csv(raw_db_node, {}, use_text_title=True)
+        self.assertIn("期限,date,", raw_csv_out)
+        self.assertIn("Row 1,2026-03-09", raw_csv_out)
+        self.assertNotIn("03/09/2026", raw_csv_out)
+
 
 if __name__ == "__main__":
     unittest.main()
