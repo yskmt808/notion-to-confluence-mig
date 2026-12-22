@@ -3438,7 +3438,9 @@ class HtmlZipExtractor:
                         if page_id_attr:
                             target_id = normalize_id(page_id_attr)
                         else:
-                            m = UUID_PATTERN.findall(href)
+                            m = UUID_PATTERN.findall(unquoted_href) if unquoted_href else []
+                            if not m and href:
+                                m = UUID_PATTERN.findall(href)
                             if m:
                                 target_id = normalize_id(m[-1])
 
@@ -3448,6 +3450,7 @@ class HtmlZipExtractor:
                             "id": target_id or el_id,
                             "type": "child_database",
                             "is_linked_database": False,
+                            "_is_simple_link": True,
                             "database_title": p_title,
                             "child_database": {"title": p_title},
                         })

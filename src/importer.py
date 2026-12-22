@@ -4597,12 +4597,29 @@ class ConfluenceImporter:
             return self.converter.generate_database_view_embed(db_url, target_view_id)
 
         if ref_type == "link_to_page_db":
+            if ref.get("is_simple_link") and hasattr(self, "converter"):
+                simple_html = self.converter._render_database_simple_link(
+                    target_info,
+                    candidate_ids=[ref.get("target_notion_id")] if ref.get("target_notion_id") else None,
+                    label=ref.get("link_label") or ref.get("target_raw_title"),
+                )
+                if simple_html:
+                    return f"<p>{simple_html}</p>"
             db_url = target_info.get("url") or (
                 f"{self._web_base_url()}/spaces/{self.space_key}/database/{target_info['confluence_id']}"
             )
             conf_views = target_info.get("views", {}) or {}
             saved_vid = next(iter(conf_views.values()), None) if conf_views else None
             return self.converter.generate_database_view_embed(db_url, saved_vid)
+
+        if ref_type == "link_to_page" and target_info.get("node_type") == "database" and hasattr(self, "converter"):
+            simple_html = self.converter._render_database_simple_link(
+                target_info,
+                candidate_ids=[ref.get("target_notion_id")] if ref.get("target_notion_id") else None,
+                label=ref.get("link_label") or ref.get("target_raw_title"),
+            )
+            if simple_html:
+                return f"<p>{simple_html}</p>"
 
         # page_link / mention / link_to_page
         target_title = target_info.get("title") or ref.get("link_label") or ref.get("target_raw_title") or "Page"
@@ -8030,6 +8047,7 @@ class ConfluenceImporter:
                 if self.dashboard:
                     self.dashboard.record_pass1_skip(node.title)
 
+                cp_wrapper = self.checkpoint.get_node_info(f"{node.id}__wrapper") if node.node_type == "database" else None
                 with self._lock:
                     self.migration_map[node.id] = {
                         "confluence_id": confluence_page_id,
@@ -8041,6 +8059,14 @@ class ConfluenceImporter:
                         self.migration_map[node.id]["views"] = cached["views"]
                     if "views_info" in cached:
                         self.migration_map[node.id]["views_info"] = cached["views_info"]
+                    if cp_wrapper and cp_wrapper.get("confluence_id"):
+                        self.migration_map[node.id]["wrapper_page_id"] = str(cp_wrapper["confluence_id"])
+                        self.migration_map[f"{node.id}__wrapper"] = {
+                            "confluence_id": str(cp_wrapper["confluence_id"]),
+                            "title": cp_wrapper.get("title") or saved_title,
+                            "url": cp_wrapper.get("url") or "",
+                            "node_type": "page",
+                        }
 
                 if node.node_type == "database":
                     resume_db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"

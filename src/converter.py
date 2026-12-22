@@ -361,6 +361,132 @@ class NotionToConfluenceConverter:
                             return minfo
         return None
 
+    def _lookup_wrapper_page_entry(
+        self,
+        db_info: Optional[Dict[str, Any]],
+        candidate_ids: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """DBエントリに対応するラッパーページ情報（{db_id}__wrapper / wrapper_page_id）を検索する。"""
+        raw_cands: List[str] = []
+        for cid in list(candidate_ids or []):
+            if cid:
+                raw_cands.append(str(cid))
+        if isinstance(db_info, dict):
+            for k in ("notion_id", "consolidated_from_id"):
+                if db_info.get(k):
+                    raw_cands.append(str(db_info[k]))
+
+        wrapper_keys: List[str] = []
+        seen_keys: Set[str] = set()
+        for cid in raw_cands:
+            base = cid[:-9] if cid.endswith("__wrapper") else cid
+            norm = base.replace("-", "").strip().lower()
+            cands = [base, norm]
+            if len(norm) == 32:
+                cands.append(f"{norm[:8]}-{norm[8:12]}-{norm[12:16]}-{norm[16:20]}-{norm[20:]}")
+            for b in cands:
+                wk = f"{b}__wrapper"
+                if b and wk not in seen_keys:
+                    seen_keys.add(wk)
+                    wrapper_keys.append(wk)
+
+        for store_name in ("migration_map", "external_migration_map"):
+            store = getattr(self, store_name, None)
+            if not store:
+                continue
+            for wk in wrapper_keys:
+                w_entry = store.get(wk)
+                if isinstance(w_entry, dict) and (
+                    w_entry.get("title") or w_entry.get("url") or w_entry.get("web_url") or w_entry.get("confluence_id")
+                ):
+                    return w_entry
+
+        wrap_cid = str(db_info.get("wrapper_page_id") or "").strip() if isinstance(db_info, dict) else ""
+        if wrap_cid:
+            for store_name in ("migration_map", "external_migration_map"):
+                store = getattr(self, store_name, None)
+                if not store:
+                    continue
+                for mk, mv in list(store.items()):
+                    if not isinstance(mv, dict):
+                        continue
+                    if str(mv.get("confluence_id") or "").strip() == wrap_cid and (
+                        mv.get("node_type") == "page" or str(mk).endswith("__wrapper")
+                    ):
+                        return mv
+
+            w_url = str(db_info.get("wrapper_url") or "").strip() if isinstance(db_info, dict) else ""
+            if not w_url and isinstance(db_info, dict):
+                raw_db_url = str(db_info.get("web_url") or db_info.get("url") or "").strip()
+                if raw_db_url and "/database/" in raw_db_url:
+                    w_url = re.sub(r"/database/[^/?#]+.*$", f"/pages/{wrap_cid}", raw_db_url)
+                elif self.confluence_base_url:
+                    w_url = f"{self.confluence_base_url.rstrip('/')}/pages/{wrap_cid}"
+            if w_url:
+                return {"confluence_id": wrap_cid, "url": w_url, "node_type": "page"}
+
+        return None
+
+    def _render_database_simple_link(
+        self,
+        db_info: Optional[Dict[str, Any]],
+        candidate_ids: Optional[List[str]] = None,
+        label: Optional[str] = None,
+        link_body_html: Optional[str] = None,
+    ) -> Optional[str]:
+        """DBへの単純リンクをConfluenceインラインリンクHTMLへ変換する（ラッパーページ優先）。"""
+        if not isinstance(db_info, dict):
+            return None
+
+        wrapper_info = self._lookup_wrapper_page_entry(db_info, candidate_ids=candidate_ids)
+        if wrapper_info:
+            w_title = str(wrapper_info.get("title") or "").strip()
+            w_url = str(wrapper_info.get("url") or wrapper_info.get("web_url") or "").strip()
+            if w_title:
+                escaped_wt = html.escape(w_title)
+                body_html = link_body_html if link_body_html is not None else html.escape(label or w_title)
+                return (
+                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ri:page ri:content-title="{escaped_wt}" />'
+                    f'<ac:link-body>{body_html}</ac:link-body>'
+                    f'</ac:link>'
+                )
+            if w_url:
+                escaped_wurl = html.escape(w_url)
+                return f'<a href="{escaped_wurl}" data-card-appearance="inline">{escaped_wurl}</a>'
+
+        node_type = db_info.get("node_type")
+        db_url = str(
+            db_info.get("web_url")
+            or db_info.get("url")
+            or (
+                f"{self.confluence_base_url}/database/{db_info.get('confluence_id')}"
+                if self.confluence_base_url and db_info.get("confluence_id") and node_type == "database"
+                else ""
+            )
+        ).strip()
+
+        if node_type == "page":
+            p_title = str(db_info.get("title") or "").strip()
+            if p_title:
+                escaped_pt = html.escape(p_title)
+                body_html = link_body_html if link_body_html is not None else html.escape(label or p_title)
+                return (
+                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ri:page ri:content-title="{escaped_pt}" />'
+                    f'<ac:link-body>{body_html}</ac:link-body>'
+                    f'</ac:link>'
+                )
+            if db_url:
+                escaped_url = html.escape(db_url)
+                return f'<a href="{escaped_url}" data-card-appearance="inline">{escaped_url}</a>'
+            return None
+
+        if db_url:
+            escaped_db_url = html.escape(db_url)
+            return f'<a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a>'
+        return None
+
     def _make_unresolved_marker_id(self, ref_type: str, target_key: str) -> str:
         """未解決参照の事後自動置換用の一意かつ決定的なマーカーIDを生成する。"""
         with self._state_lock:
@@ -715,8 +841,12 @@ class NotionToConfluenceConverter:
             s_url = str(url)
             target_uuid, target_info, target_title = self._resolve_notion_url_target(s_url)
             if target_info and target_info.get("node_type") == "database":
-                db_url = target_info.get("web_url") or target_info.get("url") or f"{self.confluence_base_url}/database/{target_info.get('confluence_id')}"
-                return f'<a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a>'
+                simple_html = self._render_database_simple_link(
+                    target_info,
+                    candidate_ids=[target_uuid] if target_uuid else None,
+                )
+                if simple_html:
+                    return simple_html
             if not target_info and target_uuid and (skipped_info := self._lookup_skipped_db_row(target_uuid)):
                 return self._render_skipped_db_row_link(skipped_info, label=target_title or skipped_info.get("title"))
             if self._is_aggregated_row_entry(target_info):
@@ -776,10 +906,21 @@ class NotionToConfluenceConverter:
                                 target_info = minfo
                                 break
 
+                if not target_info:
+                    target_info = self._lookup_migration_entry(target_id)
+
                 disp_title = (target_info.get("title") if target_info else None) or target_title or r.get("text")
                 if target_info and target_info.get("node_type") == "database":
-                    db_url = target_info.get("url") or f"{self.confluence_base_url}/database/{target_info.get('confluence_id')}"
-                    links.append(f'<a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a>')
+                    simple_html = self._render_database_simple_link(
+                        target_info,
+                        candidate_ids=[target_id] if target_id else None,
+                        label=disp_title,
+                    )
+                    if simple_html:
+                        links.append(simple_html)
+                    else:
+                        db_url = target_info.get("url") or f"{self.confluence_base_url}/database/{target_info.get('confluence_id')}"
+                        links.append(f'<a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a>')
                 elif self._is_aggregated_row_entry(target_info):
                     links.append(self._render_aggregated_row_link(target_info, label=disp_title))
                 elif (skipped_info := self._lookup_skipped_db_row(target_id)):
@@ -940,13 +1081,13 @@ class NotionToConfluenceConverter:
                     target_db_id = mention_data.get("database", {}).get("id", "")
                     norm_id = target_db_id.replace("-", "").lower()
                     target_title = None
-                    target_info = None
-                    if hasattr(self, "migration_map") and self.migration_map:
-                        target_info = self.migration_map.get(target_db_id) or self.migration_map.get(norm_id)
-                    if target_info and target_info.get("url"):
-                        db_url = target_info.get("url")
-                        escaped_url = html.escape(db_url)
-                        link_html = f'<a href="{escaped_url}" data-card-appearance="inline">{escaped_url}</a>'
+                    target_info = self._lookup_migration_entry(target_db_id)
+                    simple_html = self._render_database_simple_link(
+                        target_info,
+                        candidate_ids=[target_db_id] if target_db_id else None,
+                    )
+                    if simple_html:
+                        link_html = simple_html
                     else:
                         if target_info and target_info.get("title"):
                             target_title = target_info.get("title")
@@ -1093,8 +1234,16 @@ class NotionToConfluenceConverter:
                         target_title = getattr(self, "current_page_title", None)
 
                 if target_info and target_info.get("node_type") == "database":
-                    db_url = target_info.get("web_url") or target_info.get("url") or f"{self.confluence_base_url}/database/{target_info.get('confluence_id')}"
-                    escaped = f'<a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a>'
+                    simple_html = self._render_database_simple_link(
+                        target_info,
+                        candidate_ids=candidate_uuids or ([target_uuid] if target_uuid else None),
+                        link_body_html=escaped,
+                    )
+                    if simple_html:
+                        escaped = simple_html
+                    else:
+                        db_url = target_info.get("web_url") or target_info.get("url") or f"{self.confluence_base_url}/database/{target_info.get('confluence_id')}"
+                        escaped = f'<a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a>'
                 elif not target_info and (skipped_info := self._lookup_skipped_db_row(target_uuid)):
                     raw_label = re.sub(r"<[^>]+>", "", (item.get("plain_text") or (item.get("text") or {}).get("content", ""))).strip()
                     escaped = self._render_skipped_db_row_link(skipped_info, label=raw_label or target_title)
@@ -1671,6 +1820,22 @@ class NotionToConfluenceConverter:
                 elif self._is_aggregated_row_entry(target_info):
                     disp_title = (target_info.get("title") if target_info else None) or child_title
                     output.append(f"<p>{self._render_aggregated_row_link(target_info, label=disp_title)}</p>")
+                elif target_info and target_info.get("node_type") == "database":
+                    simple_html = self._render_database_simple_link(
+                        target_info,
+                        candidate_ids=[target_id] if target_id else None,
+                    )
+                    if simple_html:
+                        output.append(f"<p>{simple_html}</p>")
+                    else:
+                        disp_title = (target_info.get("title") if target_info else None) or child_title
+                        escaped_title = html.escape(disp_title)
+                        output.append(
+                            f'<p><ac:link ac:card-appearance="inline">'
+                            f'<ri:page ri:content-title="{escaped_title}" />'
+                            f'<ac:link-body>{escaped_title}</ac:link-body>'
+                            f'</ac:link></p>'
+                        )
                 else:
                     disp_title = (target_info.get("title") if target_info else None) or child_title
                     escaped_title = html.escape(disp_title)
@@ -1850,8 +2015,9 @@ class NotionToConfluenceConverter:
                     db_url = None
                     is_consolidated_alias = False
                     consolidated_view_id = None
+                    cand_db_ids = [b.get("id")] if b.get("id") else []
                     m_entry = self._lookup_database_entry(
-                        [b.get("id")] if b.get("id") else [],
+                        cand_db_ids,
                         source_name=db_title,
                         allow_page=True,
                     )
@@ -1860,7 +2026,39 @@ class NotionToConfluenceConverter:
                         is_consolidated_alias = bool(m_entry.get("is_consolidated_alias"))
                         consolidated_view_id = m_entry.get("consolidated_view_id")
 
-                    if db_url:
+                    if b.get("_is_simple_link"):
+                        simple_html = self._render_database_simple_link(
+                            m_entry,
+                            candidate_ids=cand_db_ids,
+                        )
+                        if simple_html:
+                            output.append(f"<p>{simple_html}</p>")
+                        elif b.get("_is_unresolved_external_db"):
+                            norm_bid = str(b.get("id") or "").replace("-", "").strip().lower()
+                            note_html = self._render_warning_note_macro(
+                                f"未展開の外部データベース: {db_title}",
+                                "<p>移行対象外（未移行サブツリー）のデータベースのため、後続実行で自動連結されます。</p>",
+                            )
+                            output.append(
+                                self._wrap_unresolved_marker(
+                                    "link_to_page_db",
+                                    note_html,
+                                    {
+                                        "target_notion_id": norm_bid,
+                                        "target_raw_title": db_title,
+                                        "link_label": db_title,
+                                        "is_simple_link": True,
+                                    },
+                                )
+                            )
+                        else:
+                            output.append(
+                                f'<p><ac:link ac:card-appearance="inline">'
+                                f'<ri:page ri:content-title="{escaped_title}" />'
+                                f'<ac:link-body>{escaped_title}</ac:link-body>'
+                                f'</ac:link></p>'
+                            )
+                    elif db_url:
                         if is_consolidated_alias:
                             # 統合元DBの配置箇所は統合先DBの共通ビュー（未設定時はデフォルトビュー）埋め込みへ転換する
                             output.append(self.generate_database_view_embed(db_url, consolidated_view_id))
