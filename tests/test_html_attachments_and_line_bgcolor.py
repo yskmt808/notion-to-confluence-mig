@@ -958,6 +958,55 @@ class TestHtmlAttachmentsAndLineBgColor(unittest.TestCase):
             importer.client.upload_attachment.assert_called_once()
             importer.client.set_page_cover.assert_called_once_with("9002", "uuid-local-5678", position=75)
 
+            # 3. Double-encoded / sanitized PNG cover filename inside page child dir & data URI cover & /images relative cover
+            zip_sanitized = os.path.join(tmpdir, "sanitized_cover.zip")
+            html_sanitized = """<!DOCTYPE html><html><head><title>Sanitized</title></head><body>
+            <article class="page sans"><header>
+              <img class="page-cover-image" src="Sanitized/my%2520banner%3Av1%20final.png" style="object-position:center 40%"/>
+              <h1 class="page-title">Sanitized</h1>
+            </header><div class="page-body"><p>Body</p></div></article></body></html>"""
+            with zipfile.ZipFile(zip_sanitized, "w") as zf:
+                zf.writestr("Sanitized 6137be77284d804189c8d080073331b4.html", html_sanitized)
+                zf.writestr("Sanitized 6137-31b4/my banner_v1 final.png", b"\x89PNG\r\n\x1a\nsanitized")
+            tree_san = HtmlZipExtractor(zip_sanitized).extract_tree()
+            self.assertEqual(tree_san.cover["type"], "file")
+            self.assertEqual(tree_san.cover["_local_bytes"], b"\x89PNG\r\n\x1a\nsanitized")
+            self.assertEqual(tree_san.cover["_filename"], "my banner_v1 final.png")
+
+            # Data URI PNG cover
+            zip_data = os.path.join(tmpdir, "data_cover.zip")
+            import base64 as _b64
+            b64_png = _b64.b64encode(b"\x89PNG\r\n\x1a\ndata-cover").decode("ascii")
+            html_data = f"""<!DOCTYPE html><html><head><title>DataCover</title></head><body>
+            <article class="page sans"><header>
+              <img class="page-cover-image" src="data:image/png;base64,{b64_png}"/>
+              <h1 class="page-title">DataCover</h1>
+            </header><div class="page-body"></div></article></body></html>"""
+            with zipfile.ZipFile(zip_data, "w") as zf:
+                zf.writestr("DataCover 7137be77284d804189c8d080073331b4.html", html_data)
+            tree_data = HtmlZipExtractor(zip_data).extract_tree()
+            self.assertEqual(tree_data.cover["type"], "file")
+            self.assertEqual(tree_data.cover["_local_bytes"], b"\x89PNG\r\n\x1a\ndata-cover")
+
+            # Missing local PNG cover -> does not report unsafe or non-HTTP cover URL
+            zip_miss = os.path.join(tmpdir, "miss_cover.zip")
+            html_miss = """<!DOCTYPE html><html><head><title>Miss</title></head><body>
+            <article class="page sans"><header>
+              <img class="page-cover-image" src="Miss/absent_cover.png"/>
+              <h1 class="page-title">Miss</h1>
+            </header><div class="page-body"></div></article></body></html>"""
+            with zipfile.ZipFile(zip_miss, "w") as zf:
+                zf.writestr("Miss 8137be77284d804189c8d080073331b4.html", html_miss)
+            tree_miss = HtmlZipExtractor(zip_miss).extract_tree()
+            self.assertTrue(tree_miss.cover.get("_missing_in_zip"))
+            importer.client.reset_mock()
+            with self.assertLogs("src.importer", level="WARNING") as cm:
+                importer._process_cover(tree_miss, "9003")
+            self.assertFalse(tree_miss._cover_uploaded)
+            warn_out = "\n".join(cm.output)
+            self.assertIn("cover image not found in ZIP", warn_out)
+            self.assertNotIn("unsafe or non-HTTP", warn_out)
+
     def test_database_row_child_page_inline_database_extracted_and_resolved(self):
         """TCK_00033: DBレコード子ページ内で定義されたインラインDBおよび子ページがrow_node.childrenに取り込まれ参照解決されること。"""
         root_id = "11111111111111111111111111111111"

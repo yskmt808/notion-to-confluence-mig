@@ -1197,6 +1197,7 @@ class HtmlZipExtractor:
         soup: BeautifulSoup,
         zf: Optional[zipfile.ZipFile] = None,
         current_dir: str = "",
+        html_file: str = "",
     ) -> Optional[Dict[str, Any]]:
         """HTMLの <img class="page-cover-image"> からカバー画像情報と垂直表示位置(position)を抽出する。"""
         cover_img = soup.find("img", class_="page-cover-image")
@@ -1222,10 +1223,23 @@ class HtmlZipExtractor:
                 "position": position,
             }
 
+        data_uri_info = self._parse_data_uri(cover_src)
+        if data_uri_info:
+            data_bytes, data_fname, _mime = data_uri_info
+            return {
+                "type": "file",
+                "file": {"url": data_fname},
+                "_local_bytes": data_bytes,
+                "_filename": unicodedata.normalize("NFC", data_fname),
+                "position": position,
+            }
+
         if zf is not None:
             raw_bytes, resolved_path = self._read_zip_attachment_bytes(zf, current_dir, cover_src)
+            if raw_bytes is None and html_file:
+                raw_bytes, resolved_path = self._read_cover_from_page_dirs(zf, html_file, cover_src)
             if raw_bytes is not None:
-                fname = os.path.basename(urllib.parse.unquote(resolved_path or cover_src))
+                fname = os.path.basename(urllib.parse.unquote(resolved_path or cover_src).split("?", 1)[0].split("#", 1)[0])
                 return {
                     "type": "file",
                     "file": {"url": resolved_path or cover_src},
@@ -1234,9 +1248,20 @@ class HtmlZipExtractor:
                     "position": position,
                 }
 
+        if cover_src.startswith("/images/"):
+            return {
+                "type": "external",
+                "external": {"url": f"https://www.notion.so{cover_src}"},
+                "position": position,
+            }
+
+        clean_local = urllib.parse.unquote(cover_src.split("?", 1)[0].split("#", 1)[0]).strip()
+        fname = os.path.basename(clean_local.replace("\\", "/")) or "cover.png"
         return {
-            "type": "external",
-            "external": {"url": cover_src},
+            "type": "file",
+            "file": {"url": cover_src},
+            "_missing_in_zip": True,
+            "_filename": unicodedata.normalize("NFC", fname),
             "position": position,
         }
 
@@ -1263,7 +1288,9 @@ class HtmlZipExtractor:
 
         icon = self._extract_icon_from_soup(soup)
         has_explicit_icon = bool(icon)
-        cover = self._extract_cover_from_soup(soup, zf=zf, current_dir=os.path.dirname(html_file))
+        cover = self._extract_cover_from_soup(
+            soup, zf=zf, current_dir=os.path.dirname(html_file), html_file=html_file
+        )
 
         header_description = ""
         header_el = soup.find("header")
@@ -2675,7 +2702,85 @@ class HtmlZipExtractor:
             candidate_raw_paths = [no_query]
             if stripped_frag and stripped_frag != no_query:
                 candidate_raw_paths.append(stripped_frag)
+            # 二重URLエンコード (%2520 等) や + 空白表記、Notionの特殊文字置換 (_ 等) へのフォールバック候補
+            for extra_cand in (
+                urllib.parse.unquote(no_query),
+                urllib.parse.unquote_plus(str(src).split("?", 1)[0].split("#", 1)[0].strip()),
+            ):
+                if extra_cand and extra_cand not in candidate_raw_paths:
+                    candidate_raw_paths.append(extra_cand)
         return ref_uuid, candidate_raw_paths
+
+    @staticmethod
+    def _normalize_sanitized_attachment_name(name: str) -> str:
+        s = unicodedata.normalize("NFC", str(name or "").strip()).lower()
+        return re.sub(r'[\\/:*?"<>|\s_+]+', "_", s).strip("_")
+
+    def _read_cover_from_page_dirs(
+        self,
+        zf: zipfile.ZipFile,
+        html_file: str,
+        cover_src: str,
+    ) -> Tuple[Optional[bytes], Optional[str]]:
+        """カバー画像パスが通常探索で一致しない場合、当該ページの子フォルダ候補内の画像からサニタイズ一致・プレフィックス一致で探索する。"""
+        raw_once = urllib.parse.unquote(str(cover_src).split("?", 1)[0].split("#", 1)[0]).replace("\\", "/").strip()
+        clean_src = urllib.parse.unquote(raw_once)
+        raw_bname = os.path.basename(clean_src)
+        if not raw_bname:
+            return None, None
+        raw_stem, raw_ext = os.path.splitext(raw_bname)
+        norm_target = self._normalize_sanitized_attachment_name(raw_bname)
+        norm_stem = self._normalize_sanitized_attachment_name(raw_stem)
+        image_exts = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp")
+        dir_cands = [d.rstrip("/") + "/" for d in self._compute_child_dir_candidates(html_file) if d]
+        if not dir_cands:
+            return None, None
+
+        def _match_entry(entry_path: str) -> bool:
+            bname = os.path.basename(entry_path.replace("\\", "/"))
+            if not bname.lower().endswith(image_exts):
+                return False
+            if self._normalize_sanitized_attachment_name(bname) == norm_target:
+                return True
+            e_stem, e_ext = os.path.splitext(bname)
+            if raw_ext and e_ext.lower() != raw_ext.lower():
+                return False
+            norm_e_stem = self._normalize_sanitized_attachment_name(e_stem)
+            if norm_stem and norm_e_stem and (norm_stem.startswith(norm_e_stem) or norm_e_stem.startswith(norm_stem)):
+                if min(len(norm_stem), len(norm_e_stem)) >= 8:
+                    return True
+            return False
+
+        dir_map = getattr(self, "_dir_direct_children", None) or {}
+        for d_cand in dir_cands:
+            for entry in dir_map.get(d_cand, ()):
+                if _match_entry(entry):
+                    try:
+                        return zf.read(entry), entry
+                    except Exception:
+                        pass
+
+        # _dir_direct_children 未構築時や MultiZipExtractor のグローバルインデックスを走査
+        g_idx = getattr(self, "global_attachment_index", None) or {}
+        if g_idx:
+            for norm_f, (azp, orig_f) in (g_idx.get("name_map") or {}).items():
+                if any(norm_f.startswith(dc) for dc in dir_cands) and _match_entry(norm_f):
+                    try:
+                        if azp == getattr(self, "zip_path", None):
+                            return zf.read(orig_f), orig_f
+                        with zipfile.ZipFile(azp, "r") as alt_zf:
+                            return alt_zf.read(orig_f), orig_f
+                    except Exception:
+                        pass
+
+        name_map = getattr(self, "_name_map", None) or {}
+        for norm_f, orig_f in name_map.items():
+            if any(norm_f.startswith(dc) for dc in dir_cands) and _match_entry(norm_f):
+                try:
+                    return zf.read(orig_f), orig_f
+                except Exception:
+                    pass
+        return None, None
 
     @staticmethod
     def _lookup_in_attachment_maps(

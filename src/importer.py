@@ -6548,16 +6548,27 @@ class ConfluenceImporter:
                 )
                 file_id = self._extract_attachment_file_id(upload_res)
                 if file_id:
-                    self.client.set_page_cover(page_id, file_id, position=position)
+                    cover_set_ok = self.client.set_page_cover(page_id, file_id, position=position)
                     node._cover_uploaded = True
-                    node._native_cover_set = True
-                    logger.info(f"Successfully set native cover image from ZIP: {filename} (fileId={file_id}, position={position})")
+                    if cover_set_ok:
+                        node._native_cover_set = True
+                        logger.info(f"Successfully set native cover image from ZIP: {filename} (fileId={file_id}, position={position})")
+                    else:
+                        node._native_cover_set = False
+                        self._record_attachment_warning(page_id, filename, "cover property update failed")
                 else:
                     node._cover_uploaded = False
                     self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "cover upload failed"))
             except Exception as e:
                 node._cover_uploaded = False
                 self._record_attachment_warning(page_id, filename, str(e))
+            return
+
+        if cover_data.get("_missing_in_zip") or (
+            cover_data.get("type") == "file" and (not cover_url or not str(cover_url).lower().startswith(("http://", "https://")))
+        ):
+            self._record_attachment_warning(page_id, filename, f"cover image not found in ZIP ({cover_url or filename})")
+            node._cover_uploaded = False
             return
 
         if not cover_url:
@@ -6585,10 +6596,14 @@ class ConfluenceImporter:
                     self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "cover upload failed"))
                 else:
                     file_id = self._extract_attachment_file_id(upload_res) or cover_url
-                    self.client.set_page_cover(page_id, file_id, position=position)
+                    cover_set_ok = self.client.set_page_cover(page_id, file_id, position=position)
                     node._cover_uploaded = True
-                    node._native_cover_set = True
-                    logger.info(f"Successfully uploaded and set native cover image: {filename} ({len(resp.content)} bytes, fileId={file_id}, position={position})")
+                    if cover_set_ok:
+                        node._native_cover_set = True
+                        logger.info(f"Successfully uploaded and set native cover image: {filename} ({len(resp.content)} bytes, fileId={file_id}, position={position})")
+                    else:
+                        node._native_cover_set = False
+                        self._record_attachment_warning(page_id, filename, "cover property update failed")
             else:
                 node._cover_uploaded = False
                 self._record_attachment_warning(page_id, filename, f"download failed (HTTP {resp.status_code})")
