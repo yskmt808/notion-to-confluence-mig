@@ -1134,6 +1134,79 @@ class TestDnsRecoveryWait(ClientTestCase):
             imp2._resolve_space_id_with_recovery()
 
 
+class TestPass2And429Resilience(ClientTestCase):
+    def test_update_page_429_honors_retry_after_and_skips_redundant_version_get(self):
+        r_429 = R(429, text="rate limited")
+        r_429.headers = {"Retry-After": "12"}
+        r_ok = R(200, {"id": "p-1", "version": {"number": 2}})
+        self.req.put.side_effect = [r_429, r_429, r_ok]
+
+        out = self.client.update_page("p-1", "SP", "Title", "<p>hi</p>", current_version=1)
+        self.assertEqual(out["id"], "p-1")
+        self.assertEqual(self.req.put.call_count, 3)
+        self.req.get.assert_not_called()
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertGreaterEqual(self.sleep.call_args_list[0].args[0], 12.0)
+
+    def test_get_page_by_id_v2_retries_on_429(self):
+        self.client._prefer_v2_content_read = True
+        r_429 = R(429, text="rate limited")
+        r_429.headers = {"Retry-After": "3"}
+        r_ok = R(200, {"id": "p-v2", "title": "V2", "version": {"number": 4}, "parentId": "p-root"})
+        self.req.get.side_effect = [r_429, r_ok]
+
+        out = self.client.get_page_by_id("p-v2", expand="version")
+        self.assertIsNotNone(out)
+        self.assertEqual(out["version"]["number"], 4)
+        self.assertEqual(self.req.get.call_count, 2)
+        self.assertGreaterEqual(self.sleep.call_args_list[0].args[0], 3.0)
+
+    def test_pass2_skips_unchanged_empty_or_simple_page_api_calls_after_pass1(self):
+        import hashlib
+        from src.extractor import PageNode
+        from src.importer import ConfluenceImporter
+
+        imp = ConfluenceImporter("https://example.atlassian.net", "u", "t", "SP")
+        imp.client = MagicMock()
+
+        # Pass 1 で書き込んだ本文と同じページは Pass 2 で GET/PUT/emoji を行わないこと
+        n_same = PageNode(
+            id="n-same",
+            title="Emptyish",
+            node_type="page",
+            icon="📄",
+            blocks=[{"id": "b1", "type": "paragraph", "paragraph": {"rich_text": []}}],
+        )
+        p1_body = imp.converter.generate_page_content(n_same)
+        p1_body_cmp = p1_body if p1_body.strip() else "<p>（本文なし）</p>"
+        imp._pass1_body_hashes[n_same.id] = hashlib.sha1(p1_body_cmp.encode("utf-8")).hexdigest()
+        imp._pass1_emoji_ok.add(n_same.id)
+        imp.migration_map[n_same.id] = {"confluence_id": "c-same", "title": "Emptyish", "node_type": "page"}
+
+        imp._resolve_and_update_single_node(n_same)
+        imp.client.get_page_by_id.assert_not_called()
+        imp.client.update_page.assert_not_called()
+        imp.client.set_page_emoji.assert_not_called()
+
+        # 本文が変わったページ（例: Pass 2で別ページへの相互リンクが解決された等）は更新すること
+        n_changed = PageNode(
+            id="n-changed",
+            title="WithLink",
+            node_type="page",
+            icon="📄",
+            blocks=[{"id": "b2", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "hello", "text": {"content": "hello"}}]}}],
+        )
+        imp._pass1_body_hashes[n_changed.id] = "outdated_sha1"
+        imp._pass1_emoji_ok.add(n_changed.id)
+        imp.migration_map[n_changed.id] = {"confluence_id": "c-chg", "title": "WithLink", "node_type": "page"}
+        imp.client.get_page_by_id.return_value = {"id": "c-chg", "version": {"number": 2}}
+
+        imp._resolve_and_update_single_node(n_changed)
+        imp.client.get_page_by_id.assert_called_once()
+        imp.client.update_page.assert_called_once()
+        imp.client.set_page_emoji.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
 

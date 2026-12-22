@@ -3,6 +3,7 @@ Confluence REST API (v1) を利用してページツリーを再現・作成・�
 """
 
 import contextlib
+import hashlib
 import html
 import io
 import itertools
@@ -461,6 +462,8 @@ class ConfluenceClient:
         self._thread_local = threading.local()
         self._page_attachments_cache: Dict[str, Dict[str, str]] = {}
         self._cache_lock = threading.Lock()
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_until: float = 0.0
         self._cancel_manager = cancel_manager
 
     def _reset_thread_session(self) -> None:
@@ -472,8 +475,55 @@ class ConfluenceClient:
             except Exception:
                 pass
 
+    @staticmethod
+    def _parse_retry_after_seconds(res: Any, default_wait: float, max_wait: float = 60.0) -> float:
+        """レスポンスの Retry-After ヘッダを解釈し、安全な待機秒数へ正規化する。"""
+        wait_sec = float(default_wait)
+        res_headers = getattr(res, "headers", None)
+        raw_ra = res_headers.get("Retry-After") if hasattr(res_headers, "get") else None
+        if isinstance(raw_ra, (int, float, str)):
+            try:
+                wait_sec = max(wait_sec, float(str(raw_ra).strip()))
+            except (TypeError, ValueError):
+                pass
+        return min(float(max_wait), max(0.0, wait_sec))
+
+    def _sleep_with_rate_limit(self, wait_sec: float, is_rate_limit: bool = False) -> None:
+        """待機を実行し、HTTP 429 時は全ワーカー共通のクールダウン時刻を更新する。"""
+        delay = max(0.0, float(wait_sec))
+        target_until = 0.0
+        if is_rate_limit and delay > 0:
+            target_until = time.monotonic() + delay
+            with self._rate_limit_lock:
+                if target_until > self._rate_limit_until:
+                    self._rate_limit_until = target_until
+        if delay <= 0:
+            return
+        t_before = time.monotonic()
+        time.sleep(delay)
+        t_after = time.monotonic()
+        # テスト等で time.sleep がモックされている場合、共有クールダウンが残って後続呼び出しが空回りしないよう解除
+        if is_rate_limit and (t_after - t_before) < (delay * 0.5):
+            with self._rate_limit_lock:
+                if self._rate_limit_until <= target_until + 0.01:
+                    self._rate_limit_until = t_after
+
+    def _wait_for_rate_limit_cooldown(self) -> None:
+        """他スレッドが HTTP 429 を受けた直後の共有クールダウン中であれば待機する。"""
+        with self._rate_limit_lock:
+            rem = self._rate_limit_until - time.monotonic()
+        if rem > 0.01:
+            sleep_for = min(rem, 60.0) + random.uniform(0.05, 0.25)
+            t_before = time.monotonic()
+            time.sleep(sleep_for)
+            t_after = time.monotonic()
+            if (t_after - t_before) < (sleep_for * 0.5):
+                with self._rate_limit_lock:
+                    self._rate_limit_until = t_after
+
     def _http_request(self, method: str, url: str, *, action: str = "", **kwargs):
-        """self._http() 経由の HTTP 呼び出しを DNS 回復待ち付きで実行する。"""
+        """self._http() 経由の HTTP 呼び出しを共有レート制限待機＋DNS 回復待ち付きで実行する。"""
+        self._wait_for_rate_limit_cooldown()
         m_low = method.lower()
         return _execute_with_dns_recovery(
             lambda: getattr(self._http(), m_low)(url, **kwargs),
@@ -504,16 +554,18 @@ class ConfluenceClient:
                         f"[{type(e).__name__}] Retrying {action or url} "
                         f"(attempt {attempt + 1}/{attempts}) after {backoff:.2f}s: {e}"
                     )
-                    time.sleep(backoff)
+                    self._sleep_with_rate_limit(backoff, is_rate_limit=False)
                     continue
                 raise
             if res.status_code in retryable_statuses and attempt < attempts - 1:
-                backoff = min(15.0, (2 ** attempt) + random.uniform(0.5, 1.5))
+                is_429 = (res.status_code == 429)
+                default_wait = min(30.0 if is_429 else 15.0, (2 ** attempt) + random.uniform(0.5, 1.5))
+                backoff = self._parse_retry_after_seconds(res, default_wait) if is_429 else default_wait
                 logger.warning(
                     f"[HTTP {res.status_code}] Retrying {action or url} "
                     f"(attempt {attempt + 1}/{attempts}) after {backoff:.2f}s..."
                 )
-                time.sleep(backoff)
+                self._sleep_with_rate_limit(backoff, is_rate_limit=is_429)
                 continue
             return res
 
@@ -727,8 +779,15 @@ class ConfluenceClient:
         v2_url = f"{self.base_url}/api/v2/pages/{page_id}"
         v2_params = {"body-format": "storage"} if "body.storage" in (expand or "") else {}
         try:
-            v2_res = self._http_request(
-                "get", v2_url, action=f"get_page_v2({page_id})", params=v2_params, auth=self.auth, timeout=30
+            v2_res = self._request_with_retry(
+                "get",
+                v2_url,
+                action=f"get_page_v2({page_id})",
+                retryable_statuses=(429, 500, 502, 503, 504),
+                max_retries=6,
+                params=v2_params,
+                auth=self.auth,
+                timeout=30,
             )
             if v2_res.status_code == 200:
                 v2_data = v2_res.json() or {}
@@ -760,7 +819,7 @@ class ConfluenceClient:
         url = f"{self.base_url}/rest/api/content/{page_id}"
         params = {"expand": expand}
         retryable_statuses = (429, 500, 502, 503, 504)
-        max_attempts = 4
+        max_attempts = 6
         for attempt in range(max_attempts):
             try:
                 res = self._http_request(
@@ -769,16 +828,12 @@ class ConfluenceClient:
                 if res.status_code == 200:
                     return res.json()
                 if res.status_code in retryable_statuses and attempt < max_attempts - 1:
-                    wait_sec = 1.0 * (2 ** attempt)
-                    res_headers = getattr(res, "headers", None)
-                    raw_ra = res_headers.get("Retry-After") if hasattr(res_headers, "get") else None
-                    if raw_ra is not None:
-                        try:
-                            wait_sec = max(wait_sec, min(float(raw_ra), 30.0))
-                        except (TypeError, ValueError):
-                            pass
+                    is_429 = (res.status_code == 429)
+                    wait_sec = 1.0 * (2 ** min(attempt, 4))
+                    if is_429:
+                        wait_sec = self._parse_retry_after_seconds(res, wait_sec)
                     logger.warning(f"Retrying get_page_by_id({page_id}) due to HTTP {res.status_code} (attempt {attempt + 1}/{max_attempts})...")
-                    time.sleep(wait_sec)
+                    self._sleep_with_rate_limit(wait_sec, is_rate_limit=is_429)
                     continue
                 if res.status_code in (401, 403):
                     # スコープ付きAPIトークン等で v1 が 401/403 の場合、以降は v2 を優先し /api/v2/pages/{id} へフォールバック
@@ -790,7 +845,7 @@ class ConfluenceClient:
                 return None
             except Exception as e:
                 if attempt < max_attempts - 1:
-                    time.sleep(1.0 * (2 ** attempt))
+                    self._sleep_with_rate_limit(1.0 * (2 ** min(attempt, 4)), is_rate_limit=False)
                     continue
                 self._set_last_lookup_error(True)
                 logger.warning(f"Exception getting page {page_id}: {e}")
@@ -804,14 +859,16 @@ class ConfluenceClient:
         url = f"{self.base_url}/api/v2/databases/{database_id}"
         url_v1 = f"{self.base_url}/rest/api/content/{database_id}"
         retryable_statuses = (429, 500, 502, 503, 504)
-        max_attempts = 4
+        max_attempts = 6
         for attempt in range(max_attempts):
             try:
                 res = self._http_request("get", url, action=f"get_database_by_id({database_id})", auth=self.auth, timeout=30)
                 if res.status_code == 200:
                     return res.json()
                 if res.status_code in retryable_statuses and attempt < max_attempts - 1:
-                    time.sleep(1.0 * (2 ** attempt))
+                    is_429 = (res.status_code == 429)
+                    wait_sec = self._parse_retry_after_seconds(res, 1.0 * (2 ** min(attempt, 4))) if is_429 else (1.0 * (2 ** min(attempt, 4)))
+                    self._sleep_with_rate_limit(wait_sec, is_rate_limit=is_429)
                     continue
                 if res.status_code in retryable_statuses:
                     self._set_last_lookup_error(True)
@@ -821,14 +878,16 @@ class ConfluenceClient:
                 if res_v1.status_code == 200:
                     return res_v1.json()
                 if res_v1.status_code in retryable_statuses and attempt < max_attempts - 1:
-                    time.sleep(1.0 * (2 ** attempt))
+                    is_429 = (res_v1.status_code == 429)
+                    wait_sec = self._parse_retry_after_seconds(res_v1, 1.0 * (2 ** min(attempt, 4))) if is_429 else (1.0 * (2 ** min(attempt, 4)))
+                    self._sleep_with_rate_limit(wait_sec, is_rate_limit=is_429)
                     continue
                 if res.status_code != 404 and res_v1.status_code != 404:
                     self._set_last_lookup_error(True)
                 return None
             except Exception as e:
                 if attempt < max_attempts - 1:
-                    time.sleep(1.0 * (2 ** attempt))
+                    self._sleep_with_rate_limit(1.0 * (2 ** min(attempt, 4)), is_rate_limit=False)
                     continue
                 self._set_last_lookup_error(True)
                 logger.warning(f"Error checking database {database_id} existence: {e}")
@@ -948,7 +1007,7 @@ class ConfluenceClient:
         if parent_id:
             payload["ancestors"] = [{"id": str(parent_id)}]
 
-        max_retries = 4
+        max_retries = 6
         for attempt in range(max_retries):
             try:
                 res = self._http_request(
@@ -956,25 +1015,27 @@ class ConfluenceClient:
                 )
             except _CONNECT_TIMEOUT_ERRORS as e:
                 if attempt < max_retries - 1:
-                    backoff = (2 ** attempt) + random.uniform(0.3, 1.0)
+                    backoff = (2 ** min(attempt, 4)) + random.uniform(0.3, 1.0)
                     logger.warning(
                         f"[Network/DNS] Retrying create_page for [{title}] under parent {parent_id} "
                         f"(attempt {attempt + 1}/{max_retries}) after {backoff:.2f}s: {e}"
                     )
-                    time.sleep(backoff)
+                    self._sleep_with_rate_limit(backoff, is_rate_limit=False)
                     continue
                 raise
             if res.status_code in (200, 201):
                 return res.json()
             elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
                 # 409 Conflict / 429 / 5xx: ジッター付き指数バックオフで再試行
-                backoff = (2 ** attempt) + random.uniform(0.5, 1.5)
+                is_429 = (res.status_code == 429)
+                default_wait = min(30.0 if is_429 else 15.0, (2 ** min(attempt, 4)) + random.uniform(0.5, 1.5))
+                backoff = self._parse_retry_after_seconds(res, default_wait) if is_429 else default_wait
                 tag = "409 Conflict" if res.status_code == 409 else f"HTTP {res.status_code}"
                 logger.warning(
                     f"[{tag}] Retrying create_page for [{title}] under parent {parent_id} "
                     f"(attempt {attempt + 1}/{max_retries}) after {backoff:.2f}s..."
                 )
-                time.sleep(backoff)
+                self._sleep_with_rate_limit(backoff, is_rate_limit=is_429)
                 continue
             else:
                 err_msg = f"Failed to create page [{title}] under parent {parent_id}: {res.status_code} - {res.text}"
@@ -1032,9 +1093,10 @@ class ConfluenceClient:
 
         attachment_count = (body or "").count("<ri:attachment")
         put_timeout = max(120, min(300, 90 + (len(body or "") // 8192) + (attachment_count // 3)))
-        max_retries = 5
+        max_retries = 7
+        need_version_refresh = False
         for attempt in range(max_retries):
-            if attempt > 0:
+            if need_version_refresh:
                 try:
                     latest = self.get_page_by_id(page_id, expand="version")
                     if latest and "version" in latest:
@@ -1042,6 +1104,7 @@ class ConfluenceClient:
                         payload["version"]["number"] = current_version + 1
                 except Exception as ve:
                     logger.warning(f"Could not fetch latest page version for [{title}] ({page_id}): {ve}")
+                need_version_refresh = False
 
             try:
                 res = self._http_request(
@@ -1049,12 +1112,13 @@ class ConfluenceClient:
                 )
             except _REQUEST_EXCEPTION_BASE as req_err:
                 if attempt < max_retries - 1:
-                    backoff = min(15.0, (2 ** attempt) + random.uniform(1.0, 2.5))
+                    need_version_refresh = True
+                    backoff = min(15.0, (2 ** min(attempt, 4)) + random.uniform(1.0, 2.5))
                     logger.warning(
                         f"[Network/Timeout] Retrying update_page for [{title}] ({page_id}) "
                         f"(attempt {attempt + 1}/{max_retries}, timeout={put_timeout}s) after {backoff:.2f}s: {req_err}"
                     )
-                    time.sleep(backoff)
+                    self._sleep_with_rate_limit(backoff, is_rate_limit=False)
                     continue
                 err_msg = f"Failed to update page [{title}] ({page_id}) due to request error: {req_err}"
                 logger.error(err_msg)
@@ -1063,13 +1127,16 @@ class ConfluenceClient:
             if res.status_code == 200:
                 return res.json()
             elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
-                backoff = min(15.0, (2 ** attempt) + random.uniform(1.0, 2.5))
+                is_429 = (res.status_code == 429)
+                need_version_refresh = (res.status_code == 409)
+                default_wait = min(30.0 if is_429 else 15.0, (2 ** min(attempt, 4)) + random.uniform(1.0, 2.5))
+                backoff = self._parse_retry_after_seconds(res, default_wait) if is_429 else default_wait
                 tag = "409 Conflict" if res.status_code == 409 else str(res.status_code)
                 logger.warning(
                     f"[{tag}] Retrying update_page for [{title}] ({page_id}) "
                     f"(attempt {attempt + 1}/{max_retries}) after {backoff:.2f}s..."
                 )
-                time.sleep(backoff)
+                self._sleep_with_rate_limit(backoff, is_rate_limit=is_429)
                 continue
             else:
                 err_msg = f"Failed to update page [{title}] ({page_id}): {res.status_code} - {res.text}"
@@ -1234,7 +1301,10 @@ class ConfluenceClient:
                         timeout=15,
                     )
                 if res.status_code in retryable_statuses and attempt < max_retries - 1:
-                    time.sleep((0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6))
+                    is_429 = (res.status_code == 429)
+                    default_wait = (0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6)
+                    wait_sec = self._parse_retry_after_seconds(res, default_wait) if is_429 else default_wait
+                    self._sleep_with_rate_limit(wait_sec, is_rate_limit=is_429)
                     continue
                 if res.status_code in (200, 201):
                     return True
@@ -1242,7 +1312,7 @@ class ConfluenceClient:
                 return False
             except Exception as e:
                 if attempt < max_retries - 1:
-                    time.sleep(0.5 * (2 ** attempt))
+                    self._sleep_with_rate_limit(0.5 * (2 ** attempt), is_rate_limit=False)
                 else:
                     logger.warning(f"Exception setting {prop_key} via v2 for {page_id}: {e}")
         return False
@@ -1266,7 +1336,10 @@ class ConfluenceClient:
                     self._prefer_v2_content_read = True
                     return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
                 if get_res.status_code in retryable_statuses and attempt < max_retries - 1:
-                    time.sleep((0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6))
+                    is_429 = (get_res.status_code == 429)
+                    default_wait = (0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6)
+                    wait_sec = self._parse_retry_after_seconds(get_res, default_wait) if is_429 else default_wait
+                    self._sleep_with_rate_limit(wait_sec, is_rate_limit=is_429)
                     continue
                 if get_res.status_code == 200:
                     prop_data = get_res.json()
@@ -1295,7 +1368,10 @@ class ConfluenceClient:
                     self._prefer_v2_content_read = True
                     return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
                 if res.status_code in retryable_statuses and attempt < max_retries - 1:
-                    time.sleep((0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6))
+                    is_429 = (res.status_code == 429)
+                    default_wait = (0.5 * (2 ** attempt)) + random.uniform(0.2, 0.6)
+                    wait_sec = self._parse_retry_after_seconds(res, default_wait) if is_429 else default_wait
+                    self._sleep_with_rate_limit(wait_sec, is_rate_limit=is_429)
                     continue
                 if res.status_code in (200, 201):
                     return True
@@ -1303,26 +1379,29 @@ class ConfluenceClient:
                 return False
             except Exception as e:
                 if attempt < max_retries - 1:
-                    time.sleep(0.5 * (2 ** attempt))
+                    self._sleep_with_rate_limit(0.5 * (2 ** attempt), is_rate_limit=False)
                 else:
                     logger.warning(f"Exception setting {prop_key} for {page_id}: {e}")
         return False
 
-    def set_page_emoji(self, page_id: str, emoji_char: str):
+    def set_page_emoji(self, page_id: str, emoji_char: str) -> bool:
         """Notionの絵文字をConfluenceのページタイトル絵文字プロパティに設定する。"""
         if not emoji_char:
-            return
+            return True
         from src.icon_mapper import resolve_notion_icon_to_emoji, is_unicode_emoji
         resolved = resolve_notion_icon_to_emoji(emoji_char)
         if not resolved or not is_unicode_emoji(resolved):
-            return
+            return True
         cps = [f"{ord(c):x}" for c in resolved if ord(c) != 0xfe0f]
         if not cps:
-            return
+            return True
         emoji_hex = "-".join(cps)
 
+        all_ok = True
         for prop_key in ("emoji-title-published", "emoji-title-draft"):
-            self._upsert_page_property(page_id, prop_key, emoji_hex, max_retries=4)
+            if not self._upsert_page_property(page_id, prop_key, emoji_hex, max_retries=5):
+                all_ok = False
+        return all_ok
 
     def set_page_cover(self, page_id: str, cover_id: str, position: int = 50) -> bool:
         """Confluenceのページヘッダーカバー画像プロパティ（cover-picture-id-published / cover-picture-id-draft）を設定する。"""
@@ -2563,6 +2642,8 @@ class ConfluenceImporter:
         self._converter_lock = threading.Lock()
         self._defer_db_view_provisioning: bool = False
         self._pending_db_view_tasks: List[Dict[str, Any]] = []
+        self._pass1_body_hashes: Dict[str, str] = {}
+        self._pass1_emoji_ok: Set[str] = set()
         self._pass1_scheduler: Optional["_Pass1PriorityScheduler"] = None
         self._subtree_weights: Dict[int, int] = {}
         self._direct_attachments: Dict[int, int] = {}
@@ -4950,6 +5031,8 @@ class ConfluenceImporter:
         if node.node_type in ("page", "database_row") and (node.blocks or node.properties):
             with self._lock:
                 page_info = self.migration_map.get(node.id)
+                pass1_body_sha1 = self._pass1_body_hashes.get(node.id)
+                pass1_emoji_done = node.id in self._pass1_emoji_ok
             if page_info:
                 conf_id = page_info["confluence_id"]
                 try:
@@ -4961,29 +5044,40 @@ class ConfluenceImporter:
                     new_body = self.converter.generate_page_content(
                         node, db_url=db_url, entry_id=entry_id, incoming_links=incoming
                     )
+                    new_body_cmp = new_body if new_body.strip() else "<p>（本文なし）</p>"
                     if self.telemetry:
-                        for m in re.findall(r'<ac:structured-macro ac:name="([^"]+)"', new_body):
+                        for m in re.findall(r'<ac:structured-macro ac:name="([^"]+)"', new_body_cmp):
                             self.telemetry.record_macro(m)
 
-                    latest = self.client.get_page_by_id(conf_id, expand="version")
-                    if latest:
-                        current_ver = latest.get("version", {}).get("number", 1)
-                        title_to_update = page_info.get("title") or node.title
-                        self.client.update_page(
-                            page_id=conf_id,
-                            space_key=self.space_key,
-                            title=title_to_update,
-                            body=new_body,
-                            current_version=current_ver,
-                        )
-                        # アイコンが未設定またはPass 1で失敗していた場合の確実な再設定
-                        if node.icon:
+                    new_body_sha1 = hashlib.sha1(new_body_cmp.encode("utf-8")).hexdigest()
+                    if pass1_body_sha1 is not None and pass1_body_sha1 == new_body_sha1:
+                        if node.icon and not pass1_emoji_done:
                             self.client.set_page_emoji(conf_id, node.icon)
-                        logger.info(f"Pass 2 updated page [{node.title}] (ID: {conf_id}, v{current_ver + 1}) with resolved views & links")
+                        logger.debug(f"Pass 2 skipped unchanged page [{node.title}] (ID: {conf_id})")
                         if self.checkpoint:
                             self.checkpoint.record_pass2(node.id)
                         if self.dashboard:
                             self.dashboard.record_pass2_done(node.title)
+                    else:
+                        latest = self.client.get_page_by_id(conf_id, expand="version")
+                        if latest:
+                            current_ver = latest.get("version", {}).get("number", 1)
+                            title_to_update = page_info.get("title") or node.title
+                            self.client.update_page(
+                                page_id=conf_id,
+                                space_key=self.space_key,
+                                title=title_to_update,
+                                body=new_body_cmp,
+                                current_version=current_ver,
+                            )
+                            # アイコンが未設定またはPass 1で失敗していた場合の確実な再設定
+                            if node.icon and not pass1_emoji_done:
+                                self.client.set_page_emoji(conf_id, node.icon)
+                            logger.info(f"Pass 2 updated page [{node.title}] (ID: {conf_id}, v{current_ver + 1}) with resolved views & links")
+                            if self.checkpoint:
+                                self.checkpoint.record_pass2(node.id)
+                            if self.dashboard:
+                                self.dashboard.record_pass2_done(node.title)
                 except CheckpointWriteError as ce:
                     if self.cancel_manager:
                         self.cancel_manager.trigger_error_halt(f"Checkpoint write error during Pass 2 for [{node.title}]: {ce}")
@@ -6232,8 +6326,13 @@ class ConfluenceImporter:
                     current_version=c_ver,
                     parent_id=confluence_page_id,
                 )
+                emoji_ok = True
                 if child_node.icon:
-                    self.client.set_page_emoji(c_id, child_node.icon)
+                    emoji_ok = bool(self.client.set_page_emoji(c_id, child_node.icon))
+                with self._lock:
+                    self._pass1_body_hashes[child_node.id] = hashlib.sha1(child_body.encode("utf-8")).hexdigest()
+                    if emoji_ok:
+                        self._pass1_emoji_ok.add(child_node.id)
                 logger.info(f"Embedded native database row view into child page [{c_title}] (entry: {entry_id})")
             except Exception as e:
                 logger.warning(f"Could not reparent and embed row view for child page {c_id}: {e}")
@@ -6290,8 +6389,13 @@ class ConfluenceImporter:
                     current_version=c_ver,
                     parent_id=confluence_page_id,
                 )
+                emoji_ok = True
                 if child_node.icon:
-                    self.client.set_page_emoji(c_id, child_node.icon)
+                    emoji_ok = bool(self.client.set_page_emoji(c_id, child_node.icon))
+                with self._lock:
+                    self._pass1_body_hashes[child_node.id] = hashlib.sha1(child_body.encode("utf-8")).hexdigest()
+                    if emoji_ok:
+                        self._pass1_emoji_ok.add(child_node.id)
                 logger.info(f"Reparented pending child page [{c_title}] to parent DB [{confluence_page_id}]")
             except Exception as e:
                 logger.warning(f"Could not reparent pending child page {child_node.title}: {e}")
@@ -8916,8 +9020,9 @@ class ConfluenceImporter:
         confluence_url = f"{self._web_base_url()}{webui}"
 
         # ページ絵文字アイコンの設定
+        emoji_ok = True
         if node.icon:
-            self.client.set_page_emoji(confluence_page_id, node.icon)
+            emoji_ok = bool(self.client.set_page_emoji(confluence_page_id, node.icon))
 
         # データベース行の場合、Page Properties Reportマクロ連動用のラベルを付与
         if node.node_type == "database_row":
@@ -8926,7 +9031,11 @@ class ConfluenceImporter:
                 labels.append(f"db-{parent_id}")
             self.client.add_labels(confluence_page_id, labels)
 
+        body_sha1 = hashlib.sha1(body_xhtml.encode("utf-8")).hexdigest()
         with self._lock:
+            self._pass1_body_hashes[node.id] = body_sha1
+            if emoji_ok:
+                self._pass1_emoji_ok.add(node.id)
             self.migration_map[node.id] = {
                 "confluence_id": confluence_page_id,
                 "title": node.title,
