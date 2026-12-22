@@ -1369,6 +1369,7 @@ _RESUMABLE_CLI_OPTIONS = (
     "registry",
     "link_registry",
     "fallback_db_view_table",
+    "backward_resolve_scope",
     "verbose",
 )
 
@@ -2051,6 +2052,12 @@ def _main_cli():
         "--allow-external-download",
         action="store_true",
         help="カバー画像以外の外部URL（外部画像・PDF・添付ファイル等）もツール側からダウンロードしてConfluenceへ添付アップロードする（既定: 外部URLへアクセスせずURL参照・外部リンクとして移行）",
+    )
+    parser.add_argument(
+        "--backward-resolve-scope",
+        choices=["all", "current_run", "none"],
+        default="all",
+        help="移行末尾の未解決参照バックリンク自動解決の対象範囲 (all=全レジストリ対象[既定], current_run=今回移行ノード宛てのみ, none=スキップ)",
     )
     parser.add_argument(
         "--step1-cache",
@@ -3287,6 +3294,7 @@ def _main_cli():
         ),
         **({"db_put_url": db_put_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token) else {}),
         **({"allow_external_download": True} if getattr(args, "allow_external_download", False) else {}),
+        **({"backward_resolve_scope": args.backward_resolve_scope} if getattr(args, "backward_resolve_scope", "all") != "all" else {}),
     )
 
     def _safe_mark_interrupted():

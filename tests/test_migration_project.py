@@ -2050,6 +2050,8 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(dry_cmd[dry_cmd.index("--subtree-id") + 1], sub_id)
             self.assertIn("--confluence-parent-id", dry_cmd)
             self.assertEqual(dry_cmd[dry_cmd.index("--confluence-parent-id") + 1], "1001")
+            self.assertIn("--backward-resolve-scope", dry_cmd)
+            self.assertEqual(dry_cmd[dry_cmd.index("--backward-resolve-scope") + 1], "current_run")
             self.assertIn("--enrich-skip-row-query", dry_cmd)
             cp_arg = dry_cmd[dry_cmd.index("--checkpoint") + 1]
             self.assertIn("g1_retry_", cp_arg)

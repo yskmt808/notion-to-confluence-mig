@@ -2409,12 +2409,15 @@ class ConfluenceImporter:
         static_table_max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
         static_table_max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
         allow_external_download: bool = False,
+        backward_resolve_scope: str = "all",
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
         self.cancel_manager = cancel_manager
         self.telemetry = telemetry
         self.allow_external_download: bool = bool(allow_external_download)
+        scope_norm = str(backward_resolve_scope or "all").strip().lower()
+        self.backward_resolve_scope: str = scope_norm if scope_norm in ("all", "current_run", "none") else "all"
         self.page_workers = max(1, page_workers)
         self.dashboard = dashboard
         self.user_mapper = user_mapper
@@ -2706,6 +2709,12 @@ class ConfluenceImporter:
         """過去実行で移行済みの外部DBに対し、今回要求されたビュー(Board/Gallery/Group by等)が未作成なら動的に作成する。"""
         if not db_entry or not db_entry.get("confluence_id") or not requested_views:
             return
+        with self._lock:
+            self._ensure_external_db_views_locked(db_entry, requested_views)
+
+    def _ensure_external_db_views_locked(
+        self, db_entry: Dict[str, Any], requested_views: List[Dict[str, Any]]
+    ) -> None:
         db_conf_id = str(db_entry["confluence_id"])
         conf_views = db_entry.setdefault("views", {})
         views_info = db_entry.setdefault("views_info", [])
@@ -4282,14 +4291,63 @@ class ConfluenceImporter:
             out.append(rec)
         return out
 
-    def _match_registry_target(self, ref: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """未解決参照エントリに対し、今回の migration_map および external_migration_map から解決先ノードを検索する。"""
+    @staticmethod
+    def _build_registry_lookup_index(
+        stores: Tuple[Optional[Dict[str, Dict[str, Any]]], ...]
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, str, Dict[str, Any]]]]:
+        """migration_map / external_migration_map 群から O(1) ID辞書とDBタイトル一覧を一度だけ構築する。"""
+        by_norm_id: Dict[str, Dict[str, Any]] = {}
+        db_entries: List[Tuple[str, str, str, Dict[str, Any]]] = []
+        for store in stores:
+            if not store:
+                continue
+            for mid, minfo in store.items():
+                if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                    continue
+                nid = normalize_notion_id(minfo.get("notion_id") or mid)
+                if nid and nid not in by_norm_id:
+                    by_norm_id[nid] = minfo
+                if minfo.get("node_type") == "database":
+                    raw_t = str(minfo.get("raw_title") or "")
+                    title_t = str(minfo.get("title") or "")
+                    norm_raw = normalize_db_title(raw_t) if raw_t else ""
+                    norm_t = normalize_db_title(title_t) if title_t else ""
+                    db_entries.append((norm_raw or norm_t, raw_t, title_t, minfo))
+        return by_norm_id, db_entries
+
+    def _match_registry_target(
+        self,
+        ref: Dict[str, Any],
+        lookup_index: Optional[Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, str, Dict[str, Any]]]]] = None,
+        stores: Optional[Tuple[Optional[Dict[str, Dict[str, Any]]], ...]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """未解決参照エントリに対し、指定ストア群から解決先ノードを高速検索する。"""
         target_nid = normalize_notion_id(ref.get("target_notion_id"))
         target_raw = (ref.get("target_raw_title") or "").strip()
         ref_type = ref.get("ref_type") or ""
         is_db_ref = ref_type in ("db_view", "link_to_page_db")
 
-        for store in (self.migration_map, self.external_migration_map):
+        if lookup_index is not None:
+            by_norm_id, db_entries = lookup_index
+            if target_nid:
+                hit = by_norm_id.get(target_nid)
+                if hit is not None:
+                    return hit
+            if is_db_ref and target_raw:
+                norm_raw = normalize_db_title(target_raw)
+                for _norm_key, raw_t, title_t, minfo in db_entries:
+                    for cand in (raw_t, title_t):
+                        if not cand:
+                            continue
+                        norm_c = normalize_db_title(cand)
+                        if cand == target_raw or (
+                            norm_raw and (norm_c == norm_raw or norm_c.endswith(norm_raw) or norm_raw.endswith(norm_c))
+                        ):
+                            return minfo
+            return None
+
+        target_stores = stores if stores is not None else (self.migration_map, self.external_migration_map)
+        for store in target_stores:
             if not store:
                 continue
             if target_nid:
@@ -4302,7 +4360,7 @@ class ConfluenceImporter:
 
         if is_db_ref and target_raw:
             norm_raw = normalize_db_title(target_raw)
-            for store in (self.migration_map, self.external_migration_map):
+            for store in target_stores:
                 if not store:
                     continue
                 for minfo in store.values():
@@ -4404,38 +4462,82 @@ class ConfluenceImporter:
         )
         return f"<p>{link_xml}</p>" if ref_type == "link_to_page" else link_xml
 
-    def resolve_pending_external_references(self) -> int:
-        """レジストリに蓄積された過去実行の未解決参照を、今回移行済みノード等で事後自動更新（方式A）する。"""
+    def resolve_pending_external_references(self, scope: Optional[str] = None) -> int:
+        """レジストリに蓄積された過去実行の未解決参照を、移行済みノード等で事後自動更新（方式A）する。
+        - scope="all" (既定): migration_map + external_migration_map の全ノードをターゲット候補にする
+        - scope="current_run": 今回移行した migration_map 内のノード宛て参照のみを対象にする（redo-subtree 向け高速化）
+        - scope="none": 事後自動更新をスキップする
+        """
+        eff_scope = str(scope or getattr(self, "backward_resolve_scope", "all") or "all").strip().lower()
+        if eff_scope not in ("all", "current_run", "none"):
+            eff_scope = "all"
+        if eff_scope == "none":
+            logger.info("Skipping backward reference resolution (scope=none).")
+            return 0
+
         pending = list(self._registry_data.get("unresolved_references") or [])
         if not pending:
             return 0
+        if eff_scope == "current_run" and not self.migration_map:
+            logger.info(
+                f"Backward reference resolution skipped: 0 nodes migrated in current run "
+                f"(pending_total={len(pending)}, scope=current_run)."
+            )
+            return 0
+
+        target_stores: Tuple[Optional[Dict[str, Dict[str, Any]]], ...] = (
+            (self.migration_map,) if eff_scope == "current_run" else (self.migration_map, self.external_migration_map)
+        )
+        lookup_index = self._build_registry_lookup_index(target_stores)
 
         matched_by_page: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
         still_unresolved: List[Dict[str, Any]] = []
         for ref in pending:
             src_page_id = str(ref.get("source_confluence_id") or "").strip()
             marker_id = str(ref.get("marker_id") or ref.get("id") or "").strip()
-            target_info = self._match_registry_target(ref)
+            target_info = self._match_registry_target(ref, lookup_index=lookup_index)
             if src_page_id and marker_id and target_info:
                 matched_by_page.setdefault(src_page_id, []).append((ref, target_info))
             else:
                 still_unresolved.append(ref)
 
         if not matched_by_page:
+            logger.info(
+                f"Backward reference resolution: 0/{len(pending)} pending reference(s) matched (scope={eff_scope})."
+            )
             return 0
 
-        resolved_count = 0
+        total_pages = len(matched_by_page)
+        matched_refs_total = sum(len(v) for v in matched_by_page.values())
+        logger.info(
+            f"Backward-resolving {matched_refs_total} pending reference(s) across {total_pages} page(s) "
+            f"(scope={eff_scope}, pending_total={len(pending)})..."
+        )
+        if self.dashboard:
+            self.dashboard.set_main_task(
+                f"Pass 2 後処理: 過去ページの未解決参照を解決中 ({total_pages} ページ / scope={eff_scope})..."
+            )
+
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         resolved_history = list(self._registry_data.get("resolved_references") or [])
 
-        for src_page_id, pairs in matched_by_page.items():
+        def _process_one_page(
+            src_page_id: str, pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]]
+        ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+            if self.cancel_manager:
+                self.cancel_manager.check_cancelled()
+            local_resolved: List[Dict[str, Any]] = []
+            local_unresolved: List[Dict[str, Any]] = []
+            local_stale = 0
             try:
                 page_obj = self.client.get_page_by_id(src_page_id, expand="body.storage,version,title,space")
                 if not page_obj:
-                    for ref, _ in pairs:
-                        still_unresolved.append(ref)
-                    continue
-                body_val = ((page_obj.get("body") or {}).get("storage") or {}).get("value") or ""
+                    return local_resolved, [ref for ref, _ in pairs], local_stale
+
+                body_container = page_obj.get("body")
+                storage_container = body_container.get("storage") if isinstance(body_container, dict) else None
+                has_valid_body = isinstance(storage_container, dict) and isinstance(storage_container.get("value"), str)
+                body_val = storage_container.get("value") if has_valid_body else ""
                 current_version = (page_obj.get("version") or {}).get("number", 1)
                 page_title = page_obj.get("title") or ""
                 space_key = ((page_obj.get("space") or {}).get("key")) or self.space_key
@@ -4444,6 +4546,13 @@ class ConfluenceImporter:
                 page_resolved_refs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
                 for ref, target_info in pairs:
                     marker_id = str(ref.get("marker_id") or ref.get("id") or "").strip()
+                    if f"unresolved-start:{marker_id}" not in updated_body:
+                        if has_valid_body:
+                            # 既に別実行・上書き等でマーカーが消失しているため再試行対象から除去
+                            local_stale += 1
+                        else:
+                            local_unresolved.append(ref)
+                        continue
                     pattern = re.compile(
                         rf'<ac:structured-macro[^>]*ac:name="anchor"[^>]*>\s*'
                         rf'<ac:parameter[^>]*>unresolved-start:{re.escape(marker_id)}</ac:parameter>\s*'
@@ -4454,7 +4563,10 @@ class ConfluenceImporter:
                         re.DOTALL,
                     )
                     if not pattern.search(updated_body):
-                        still_unresolved.append(ref)
+                        if has_valid_body:
+                            local_stale += 1
+                        else:
+                            local_unresolved.append(ref)
                         continue
                     replacement_html = self._render_resolved_reference_html(ref, target_info)
                     updated_body = pattern.sub(lambda _m, r=replacement_html: r, updated_body)
@@ -4473,21 +4585,76 @@ class ConfluenceImporter:
                         res_rec["resolved_at"] = now_iso
                         res_rec["resolved_confluence_id"] = str(target_info.get("confluence_id") or "")
                         res_rec["resolved_url"] = str(target_info.get("url") or "")
-                        resolved_history.append(res_rec)
-                        resolved_count += 1
+                        local_resolved.append(res_rec)
                     logger.info(
                         f"Backward-resolved {len(page_resolved_refs)} reference(s) on past page [{page_title}] (ID: {src_page_id})."
                     )
+                elif has_valid_body and not page_resolved_refs:
+                    # すべてマーカー消失（解決済み・上書き済み）だった場合
+                    pass
                 else:
                     for ref, _ in pairs:
-                        if ref not in still_unresolved:
-                            still_unresolved.append(ref)
+                        if ref not in local_unresolved:
+                            local_unresolved.append(ref)
             except Exception as e:
                 logger.warning(f"Failed to backward-resolve references on page {src_page_id}: {e}")
                 for ref, _ in pairs:
-                    if ref not in still_unresolved:
-                        still_unresolved.append(ref)
+                    if ref not in local_unresolved:
+                        local_unresolved.append(ref)
+            return local_resolved, local_unresolved, local_stale
 
+        resolved_count = 0
+        stale_dropped = 0
+        done_pages = 0
+        last_prog_ts = time.monotonic()
+        workers = min(max(1, int(self.page_workers or 1)), total_pages)
+        items_list = list(matched_by_page.items())
+
+        if workers > 1:
+            results_by_idx: Dict[int, Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                fut_to_idx = {
+                    executor.submit(_process_one_page, pid, pairs): idx
+                    for idx, (pid, pairs) in enumerate(items_list)
+                }
+                for fut in concurrent.futures.as_completed(fut_to_idx):
+                    idx = fut_to_idx[fut]
+                    l_res, l_unres, l_stale = fut.result()
+                    results_by_idx[idx] = (l_res, l_unres, l_stale)
+                    resolved_count += len(l_res)
+                    stale_dropped += l_stale
+                    done_pages += 1
+                    now_ts = time.monotonic()
+                    if done_pages % 25 == 0 or (now_ts - last_prog_ts >= 10.0):
+                        last_prog_ts = now_ts
+                        logger.info(
+                            f"  [BackwardResolve] {done_pages}/{total_pages} page(s) processed "
+                            f"(resolved={resolved_count}, stale_cleaned={stale_dropped})"
+                        )
+            for idx in range(len(items_list)):
+                l_res, l_unres, _ = results_by_idx[idx]
+                resolved_history.extend(l_res)
+                still_unresolved.extend(l_unres)
+        else:
+            for pid, pairs in items_list:
+                l_res, l_unres, l_stale = _process_one_page(pid, pairs)
+                resolved_history.extend(l_res)
+                still_unresolved.extend(l_unres)
+                resolved_count += len(l_res)
+                stale_dropped += l_stale
+                done_pages += 1
+                now_ts = time.monotonic()
+                if done_pages % 25 == 0 or (now_ts - last_prog_ts >= 10.0):
+                    last_prog_ts = now_ts
+                    logger.info(
+                        f"  [BackwardResolve] {done_pages}/{total_pages} page(s) processed "
+                        f"(resolved={resolved_count}, stale_cleaned={stale_dropped})"
+                    )
+
+        logger.info(
+            f"Backward reference resolution completed: resolved={resolved_count}, "
+            f"stale_cleaned={stale_dropped}, remaining={len(still_unresolved)} (scope={eff_scope})."
+        )
         self._registry_data["unresolved_references"] = still_unresolved
         self._registry_data["resolved_references"] = resolved_history
         self._resolved_references_log = resolved_history

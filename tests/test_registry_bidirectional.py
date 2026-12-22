@@ -389,6 +389,137 @@ class TestForwardDynamicViewAndBackwardResolution(unittest.TestCase):
                 self.assertEqual(resolved_title, "Shared DB (2)")
                 self.assertIsNone(existing)
 
+    def test_backward_resolve_scope_current_run_skips_external_and_cleans_stale_markers(self):
+        """backward_resolve_scope='current_run' 指定時、今回migration_map宛てのみ処理し、external宛てを呼ばず、消失済みマーカーを掃除すること。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            cur_target_id = "aaaa1111222233334444555566667777"
+            ext_target_id = "bbbb1111222233334444555566667777"
+            stale_target_id = "cccc1111222233334444555566667777"
+
+            save_registry_file(
+                reg_path,
+                {
+                    "nodes": {
+                        ext_target_id: {
+                            "notion_id": ext_target_id,
+                            "raw_title": "External Already Migrated",
+                            "title": "External Already Migrated",
+                            "confluence_id": "9002",
+                            "space_key": "TEST",
+                            "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/9002",
+                            "node_type": "page",
+                        }
+                    },
+                    "unresolved_references": [
+                        {
+                            "id": "u-cur-1",
+                            "marker_id": "u-cur-1",
+                            "ref_type": "link_to_page",
+                            "source_confluence_id": "conf-101",
+                            "source_notion_id": "11111111111111111111111111111111",
+                            "target_notion_id": cur_target_id,
+                            "target_raw_title": "Cur Target",
+                            "link_label": "Cur Target",
+                        },
+                        {
+                            "id": "u-ext-2",
+                            "marker_id": "u-ext-2",
+                            "ref_type": "link_to_page",
+                            "source_confluence_id": "conf-102",
+                            "source_notion_id": "22222222222222222222222222222222",
+                            "target_notion_id": ext_target_id,
+                            "target_raw_title": "External Already Migrated",
+                            "link_label": "External Already Migrated",
+                        },
+                        {
+                            "id": "u-stale-3",
+                            "marker_id": "u-stale-3",
+                            "ref_type": "link_to_page",
+                            "source_confluence_id": "conf-103",
+                            "source_notion_id": "33333333333333333333333333333333",
+                            "target_notion_id": stale_target_id,
+                            "target_raw_title": "Stale Target",
+                            "link_label": "Stale Target",
+                        },
+                    ],
+                    "resolved_references": [],
+                },
+            )
+
+            with patch("src.importer.ConfluenceClient") as mock_cli_cls:
+                mock_cli = mock_cli_cls.return_value
+                mock_cli.web_url = "https://example.atlassian.net/wiki"
+                pages = {
+                    "conf-101": {
+                        "id": "conf-101",
+                        "title": "Past P1",
+                        "version": {"number": 1},
+                        "space": {"key": "TEST"},
+                        "body": {
+                            "storage": {
+                                "value": (
+                                    '<p><ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:u-cur-1</ac:parameter></ac:structured-macro>'
+                                    '<span>placeholder</span>'
+                                    '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:u-cur-1</ac:parameter></ac:structured-macro></p>'
+                                )
+                            }
+                        },
+                    },
+                    "conf-103": {
+                        "id": "conf-103",
+                        "title": "Past P3 (Already Updated)",
+                        "version": {"number": 2},
+                        "space": {"key": "TEST"},
+                        "body": {"storage": {"value": "<p>No marker left here</p>"}},
+                    },
+                }
+                fetched_ids = []
+
+                def _get_page(pid, **kw):
+                    fetched_ids.append(pid)
+                    return pages.get(pid)
+
+                mock_cli.get_page_by_id.side_effect = _get_page
+                mock_cli.update_page.return_value = {"id": "conf-101"}
+
+                imp = ConfluenceImporter(
+                    url="https://example.atlassian.net/wiki",
+                    username="u@example.com",
+                    token="tok",
+                    space_key="TEST",
+                    page_workers=4,
+                    registry_path=reg_path,
+                    backward_resolve_scope="current_run",
+                )
+                imp.migration_map[cur_target_id] = {
+                    "notion_id": cur_target_id,
+                    "title": "Cur Target",
+                    "confluence_id": "8001",
+                    "space_key": "TEST",
+                    "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/8001",
+                    "node_type": "page",
+                }
+                imp.migration_map[stale_target_id] = {
+                    "notion_id": stale_target_id,
+                    "title": "Stale Target",
+                    "confluence_id": "8003",
+                    "space_key": "TEST",
+                    "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/8003",
+                    "node_type": "page",
+                }
+
+                resolved_cnt = imp.resolve_pending_external_references()
+                self.assertEqual(resolved_cnt, 1)
+                # external_migration_map 宛ての conf-102 には一切 HTTP GET しないこと
+                self.assertNotIn("conf-102", fetched_ids)
+                self.assertEqual(set(fetched_ids), {"conf-101", "conf-103"})
+                mock_cli.update_page.assert_called_once()
+                # u-ext-2 は保持され、u-cur-1 は解決済みへ、u-stale-3 は掃除されること
+                remaining_ids = [r["id"] for r in imp._registry_data["unresolved_references"]]
+                self.assertEqual(remaining_ids, ["u-ext-2"])
+                self.assertEqual([r["id"] for r in imp._registry_data["resolved_references"]], ["u-cur-1"])
+
 
 if __name__ == "__main__":
     unittest.main()

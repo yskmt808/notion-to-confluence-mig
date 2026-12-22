@@ -2176,6 +2176,8 @@ def cmd_redo_subtree(args: argparse.Namespace) -> int:
     extra_with_report = [*extra_args, "--debug-report-dir", report_dir]
     if os.getenv("NOTION_TOKEN", "").strip() and "--hydrate-missing-attachments-via-api" not in extra_with_report:
         extra_with_report.append("--hydrate-missing-attachments-via-api")
+    if not any(a == "--backward-resolve-scope" or a.startswith("--backward-resolve-scope=") for a in extra_with_report):
+        extra_with_report.extend(["--backward-resolve-scope", "current_run"])
 
     # 同一の配置親ごとにバッチ化して実行（通常は1バッチ）
     parent_batches: Dict[str, List[Dict[str, Any]]] = {}
