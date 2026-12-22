@@ -1339,5 +1339,37 @@ class TestHtmlAttachmentsAndLineBgColor(unittest.TestCase):
             self.assertEqual(plan_roots[0].children[0].children, [])
 
 
+    def test_attached_non_uuid_csv_not_misidentified_as_db_in_uuid_zip(self):
+        """UUID付きNotion HTMLエクスポート内で32桁UUIDサフィックスを持たないCSV（例: 参加者レポート）がDB定義と誤認されないこと"""
+        root_id = "11111111111111111111111111111111"
+        sub_id = "22222222222222222222222222222222"
+        csv_name = "Azureネットワークに関するワークショップ（第一回）_-_参加者のレポート_23-3-3.csv"
+
+        root_html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Root</title></head>
+<body><article id="{root_id}" class="page sans"><header><h1 class="page-title">Root</h1></header>
+<div class="page-body">
+  <figure class="link-to-page"><a href="Root/Sub%20{sub_id}.html">Sub</a></figure>
+</div></article></body></html>"""
+        sub_html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Sub</title></head>
+<body><article id="{sub_id}" class="page sans"><header><h1 class="page-title">Sub</h1></header>
+<div class="page-body">
+  <p>レポート参照</p>
+</div></article></body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zpath = os.path.join(tmpdir, "attached_csv.zip")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr(f"Root {root_id}.html", root_html)
+                zf.writestr(f"Root/Sub {sub_id}.html", sub_html)
+                zf.writestr(f"Root/Sub/{csv_name}", "参加者,回答\nAlice,OK\n".encode("utf-8-sig"))
+
+            tree = HtmlZipExtractor(zpath).extract_tree()
+
+        sub_node = next(c for c in tree.children if c.title == "Sub")
+        self.assertEqual([c for c in sub_node.children if c.node_type == "database"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -101,7 +101,7 @@ class TestIconMapperAndSubpageLink(unittest.TestCase):
             self.assertEqual(link_block["child_page"]["title"], "子ページタイトル")
 
     def test_standalone_csv_recognized_as_database_node(self):
-        """HTMLファイルが存在せず単独で配置されたCSVファイルがデータベースとして認識されること"""
+        """HTMLファイルが存在せず単独で配置されたNotion DB CSV（32桁UUID付き）がデータベースとして認識されること"""
         import tempfile
         csv_content = "名前,ステータス,優先度\nタスクA,進行中,高\nタスクB,完了,中\n"
         parent_html = """
@@ -110,7 +110,10 @@ class TestIconMapperAndSubpageLink(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".zip") as tf:
             with zipfile.ZipFile(tf.name, "w") as zf:
                 zf.writestr("プロジェクト 12345678123456781234567812345678.html", parent_html)
-                zf.writestr("プロジェクト/タスク管理.csv", csv_content.encode("utf-8-sig"))
+                zf.writestr(
+                    "プロジェクト/タスク管理 abcdef12abcdef12abcdef12abcdef12.csv",
+                    csv_content.encode("utf-8-sig"),
+                )
 
             extractor = HtmlZipExtractor(tf.name)
             tree = extractor.extract_tree()

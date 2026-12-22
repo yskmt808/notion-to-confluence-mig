@@ -257,6 +257,67 @@ class TestDatabaseViewVerification(unittest.TestCase):
         self.assertEqual(mapping[db_id]["confluence_id"], "fallback-page-99")
         self.assertEqual(mapping[db_id]["node_type"], "page")
 
+    def test_create_database_400_with_title_field_does_not_retry_with_suffixes(self):
+        """HTTP 400 の本文に 'title' が含まれていても（例: Bad Request や文字数超過）、重複タイトル扱いで連番リトライしないこと"""
+        from src.importer import ConfluenceImporter
+
+        for err_msg in (
+            'Failed to create Confluence database [TestDB]: 400 - {"errors":[{"title":"Bad Request","detail":"invalid csv"}]}',
+            'Failed to create Confluence database [TestDB]: 400 - Database title must be less than 60 characters',
+        ):
+            with self.subTest(err_msg=err_msg):
+                db_id = "eeee5555-5555-5555-5555-555555555555"
+                db_node = self._build_db_node(
+                    db_id,
+                    "TestDB",
+                    schema={"名前": {"type": "title"}},
+                    rows_props=[{}],
+                )
+                mock_client = MagicMock()
+                mock_client.auth = ("u", "t")
+                mock_client._db_put_auth = ("u", "t")
+                mock_client._db_put_base_url = "https://example.atlassian.net/wiki"
+                mock_client._database_put_unsupported = False
+                mock_client.get_space_id.return_value = "sp-1"
+                mock_client.get_page_by_title.return_value = None
+                mock_client.get_database_by_title.return_value = None
+                mock_client.create_database.side_effect = RuntimeError(err_msg)
+                mock_client.create_page.return_value = {"id": "fb-1", "_links": {"webui": "/pages/fb-1"}}
+
+                imp = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", space_key="TEST")
+                imp.client = mock_client
+                mapping = imp.import_tree(db_node, overwrite=False)
+
+                mock_client.create_database.assert_called_once()
+                self.assertEqual(mapping[db_id]["node_type"], "page")
+
+        # 明確な重複タイトルエラー (already exists) は従来どおりサフィックスを付けてリトライすること
+        db_id = "ffff6666-6666-6666-6666-666666666666"
+        db_node = self._build_db_node(
+            db_id,
+            "DupDB",
+            schema={"名前": {"type": "title"}},
+            rows_props=[{}],
+        )
+        mock_client = MagicMock()
+        mock_client.auth = ("u", "t")
+        mock_client._db_put_auth = ("u", "t")
+        mock_client._db_put_base_url = "https://example.atlassian.net/wiki"
+        mock_client._database_put_unsupported = False
+        mock_client.get_space_id.return_value = "sp-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.create_database.side_effect = [
+            RuntimeError("Failed to create Confluence database [DupDB]: 400 - A database with this title already exists"),
+            {"id": "db-dup-2", "title": "DupDB (2)", "_links": {"webui": "/database/db-dup-2"}},
+        ]
+        imp = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", space_key="TEST")
+        imp.client = mock_client
+        mapping = imp.import_tree(db_node, overwrite=False)
+        self.assertEqual(mock_client.create_database.call_count, 2)
+        self.assertEqual(mock_client.create_database.call_args_list[1].kwargs["title"], "DupDB (2)")
+        self.assertEqual(mapping[db_id]["confluence_id"], "db-dup-2")
+
 
 if __name__ == "__main__":
     unittest.main()

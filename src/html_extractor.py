@@ -1657,7 +1657,7 @@ class HtmlZipExtractor:
         attached_csv_names: Set[str] = set()
         attached_html_names: Set[str] = set()
         try:
-            for m_href in re.finditer(r'(<a\b[^>]*\bhref=["\']([^"\']+\.(?:csv|html)(?:\?[^"\']*)?)["\'][^>]*>)', parent_raw, re.IGNORECASE):
+            for m_href in re.finditer(r'(<a\b[^>]*\bhref=["\']([^"\']+\.(?:csv|html)(?:[?#][^"\']*)?)["\'][^>]*>)', parent_raw, re.IGNORECASE):
                 a_open_tag = m_href.group(1)
                 href_raw = m_href.group(2)
                 href_clean = _html.unescape(urllib.parse.unquote(href_raw.split("?", 1)[0].split("#", 1)[0]))
@@ -1696,11 +1696,12 @@ class HtmlZipExtractor:
                     if getattr(child_node, "id", None):
                         processed_uuids.add(normalize_id(child_node.id))
                 elif f.endswith(".csv"):
-                    # 親HTMLから添付リンクとして参照されており、かつNotion DB用の32桁UUIDを持たないCSVは添付ファイル扱い
+                    # Notion DB用の32桁UUIDサフィックスを持たないCSVは、
+                    # UUID付きNotion HTMLエクスポート内または親HTMLから添付リンク参照されている場合に添付ファイルとして扱う
                     import unicodedata as _ud
                     csv_basename = _ud.normalize("NFC", os.path.basename(urllib.parse.unquote(f)))
                     has_space_uuid = bool(re.search(r"\s+[0-9a-fA-F]{32}(?:_all)?\.csv$", csv_basename, re.IGNORECASE))
-                    if not has_space_uuid and csv_basename in attached_csv_names:
+                    if not has_space_uuid and (self._has_uuid_page_htmls or csv_basename in attached_csv_names):
                         continue
                     # 対応するHTMLが存在しない単独CSVデータベースの場合
                     already_processed = base_f in processed_bases or (f_norm_id and f_norm_id in processed_uuids)

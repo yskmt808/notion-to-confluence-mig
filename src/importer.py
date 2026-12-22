@@ -8648,11 +8648,34 @@ class ConfluenceImporter:
                             break
                         except Exception as db_err:
                             db_err_l = str(db_err).lower()
-                            is_dup_err = (
+                            has_explicit_dup = (
                                 "already exists" in db_err_l
                                 or "duplicate" in db_err_l
+                                or "unique" in db_err_l
+                            )
+                            is_non_dup_err = (not has_explicit_dup) and any(
+                                kw in db_err_l
+                                for kw in (
+                                    "length",
+                                    "character",
+                                    "too long",
+                                    "longer than",
+                                    "shorter than",
+                                    "less than",
+                                    "at most",
+                                    "maximum",
+                                    "maxlength",
+                                    "exceed",
+                                    "empty",
+                                    "required",
+                                    "invalid",
+                                    "bad request",
+                                )
+                            )
+                            is_dup_err = (not is_non_dup_err) and (
+                                has_explicit_dup
                                 or "conflict" in db_err_l
-                                or ("title" in db_err_l and ("400" in db_err_l or "409" in db_err_l))
+                                or ("409" in db_err_l and "title" in db_err_l)
                             )
                             if is_dup_err and _db_dup_try < 7:
                                 with self._lock:
@@ -8668,9 +8691,9 @@ class ConfluenceImporter:
                                         raw_db_base,
                                         flags=re.IGNORECASE,
                                     ).strip() or raw_db_base
-                                    base_trim = dedup_db_base[:235].strip()
                                     suffix_tag = f" ({short_nid})" if _db_dup_try == 1 else f" ({short_nid}-{_db_dup_try})"
-                                    cand_title = f"{base_trim}{suffix_tag}"
+                                    base_trim = dedup_db_base[: max(1, MAX_CONFLUENCE_DB_TITLE_LEN - len(suffix_tag))].strip()
+                                    cand_title = f"{base_trim}{suffix_tag}"[:MAX_CONFLUENCE_DB_TITLE_LEN]
                                     new_db_title, _ = self._resolve_unique_page_title(
                                         base_title=cand_title,
                                         notion_node_id=node.id,
