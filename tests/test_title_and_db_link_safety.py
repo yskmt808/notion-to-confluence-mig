@@ -210,6 +210,43 @@ class TestTitleAndDbLinkSafety(unittest.TestCase):
         self.assertEqual(res["status"], "PASS")
         self.assertNotIn("Title mismatch", str(res["issues"]))
 
+    def test_database_title_truncated_to_59_chars_with_suffix_and_verifier(self):
+        """DBタイトルは60文字未満（最大59文字）へ切り詰められ、重複時サフィックスも59文字以内に収まり検証もPASSすること"""
+        from src.importer import ConfluenceImporter
+        from src.verifier import MigrationVerifier
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+            page_workers=1,
+        )
+        importer.client = MagicMock()
+        importer.client.get_page_by_title.return_value = None
+        importer.client.get_database_by_title.return_value = None
+
+        long_db_title = "あ" * 70
+        t1, _ = importer._resolve_unique_page_title(long_db_title, "db-1", allow_existing_overwrite=False, is_database=True)
+        self.assertEqual(len(t1), 59)
+        self.assertTrue(t1.endswith("..."))
+        importer._reserved_titles.add(t1)
+
+        # 同名競合時の " (2)" サフィックスも欠落せず合計59文字以内に収まること
+        t2, _ = importer._resolve_unique_page_title(long_db_title, "db-2", allow_existing_overwrite=False, is_database=True)
+        self.assertLessEqual(len(t2), 59)
+        self.assertTrue(t2.endswith(" (2)"))
+
+        # 59文字ちょうどは競合がなければそのまま維持されること
+        exact_59 = "い" * 59
+        t3, _ = importer._resolve_unique_page_title(exact_59, "db-3", allow_existing_overwrite=False, is_database=True)
+        self.assertEqual(t3, exact_59)
+
+        # 検証側でも59文字切り詰め・重複サフィックス付き・(DB)サフィックス付きを一致扱いすること
+        self.assertTrue(MigrationVerifier._is_title_match(long_db_title, t1, is_database=True))
+        self.assertTrue(MigrationVerifier._is_title_match(long_db_title, t2, is_database=True))
+        self.assertTrue(MigrationVerifier._is_title_match(f"{'う' * 60} (DB)", f"{'う' * 51}... (DB)", is_database=True))
+
     def test_html_extractor_cleans_link_suffix_and_bom_from_csv_titles(self):
         """Notion CSVのBOMやリレーション・ファイルリンク接尾辞 ' (フォルダ/名前.html)' がタイトルから安全に除去されることの検証"""
         from src.html_extractor import HtmlZipExtractor

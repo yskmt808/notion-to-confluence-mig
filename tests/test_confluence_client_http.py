@@ -411,8 +411,19 @@ class TestDatabaseCreateAndFieldOptions(ClientTestCase):
         self.client.create_database("sp-1", "T" * 300, None, "csv")
         payload = self.req.post.call_args.kwargs["json"]
         self.assertNotIn("parentId", payload)
-        self.assertEqual(len(payload["title"]), 255)
+        self.assertEqual(len(payload["title"]), 59)
         self.assertTrue(payload["title"].endswith("..."))
+
+        # ちょうど60文字のタイトルも HTTP 400 回避のため59文字へ切り詰めること
+        self.client.create_database("sp-1", "A" * 60, None, "csv")
+        payload_60 = self.req.post.call_args.kwargs["json"]
+        self.assertEqual(len(payload_60["title"]), 59)
+        self.assertTrue(payload_60["title"].endswith("..."))
+
+        # 59文字のタイトルはそのまま維持されること
+        self.client.create_database("sp-1", "B" * 59, None, "csv")
+        payload_59 = self.req.post.call_args.kwargs["json"]
+        self.assertEqual(payload_59["title"], "B" * 59)
 
     def test_create_database_raises_with_status_on_failure(self):
         self.req.post.return_value = R(400, text="invalid csv")

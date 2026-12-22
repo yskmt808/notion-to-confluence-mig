@@ -185,6 +185,17 @@ def split_aggregated_rows_evenly(
 MAX_CONFLUENCE_DB_CREATE_ROWS = 500
 MAX_CONFLUENCE_DB_CREATE_CELLS = 7500
 MAX_CONFLUENCE_DB_CREATE_VIEWS = 10
+# Confluence Cloud Databases のタイトル上限は60文字未満（60文字以上で HTTP 400）
+MAX_CONFLUENCE_DB_TITLE_LEN = 59
+
+
+def _truncate_confluence_title(title: str, max_len: int) -> str:
+    """Confluence タイトルを max_len 文字以内に安全に切り詰める（末尾 '...' 付与）。"""
+    if not title or len(title) <= max_len:
+        return title
+    if max_len <= 3:
+        return title[:max_len]
+    return title[: max_len - 3] + "..."
 
 
 def _split_database_csv_for_row_limit(
@@ -1519,9 +1530,9 @@ class ConfluenceClient:
                 logger.warning(f"Prefixed database lookup failed for [{pref_title[:80]}]: {e}")
 
         if results:
-            expected_trunc = title[:252] + "..." if len(title) > 255 else title
+            expected_trunc = _truncate_confluence_title(title, MAX_CONFLUENCE_DB_TITLE_LEN)
             norm_target = normalize_db_title(title)
-            pref_trunc = (f"{title_prefix}{title}"[:252] + "...") if title_prefix else ""
+            pref_trunc = _truncate_confluence_title(f"{title_prefix}{title}", MAX_CONFLUENCE_DB_TITLE_LEN) if title_prefix else ""
             norm_pref = normalize_db_title(f"{title_prefix}{title}") if title_prefix else ""
 
             # title_prefix 指定時はプレフィックス付き完全一致・正規化一致を最優先
@@ -1611,8 +1622,8 @@ class ConfluenceClient:
         csv_body: str,
     ) -> Dict[str, Any]:
         """Confluence Databases (type: database) を構造化CSVから新規作成する。"""
-        if title and len(title) > 255:
-            title = title[:252] + "..."
+        if title and len(title) > MAX_CONFLUENCE_DB_TITLE_LEN:
+            title = _truncate_confluence_title(title, MAX_CONFLUENCE_DB_TITLE_LEN)
         url = f"{self.base_url}/api/v2/databases"
         payload = {
             "spaceId": str(space_id),
@@ -7675,11 +7686,13 @@ class ConfluenceImporter:
                 )
                 return assigned, existing
 
-            # Confluenceのページ/データベースタイトル最大文字数は255文字。サフィックス付与（例: " (2)"）を考慮し240文字に安全に切り詰め
+            # Confluence のタイトル最大文字数: ページは255文字（サフィックス考慮240文字）、DBは59文字（60文字以上で HTTP 400）
+            max_title_len = MAX_CONFLUENCE_DB_TITLE_LEN if is_database else 255
+            initial_max_len = MAX_CONFLUENCE_DB_TITLE_LEN if is_database else 240
             default_t = "Untitled Database" if is_database else "Untitled"
             cleaned_title = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", (base_title or default_t)).strip()
-            if len(cleaned_title) > 240:
-                cleaned_title = cleaned_title[:237] + "..."
+            if len(cleaned_title) > initial_max_len:
+                cleaned_title = _truncate_confluence_title(cleaned_title, initial_max_len)
 
             def _is_valid_item(item: Any) -> bool:
                 if item is None:
@@ -7777,9 +7790,13 @@ class ConfluenceImporter:
                 seq_limit = max(1, int(getattr(self, "sequential_conflict_limit", DEFAULT_SEQUENTIAL_CONFLICT_LIMIT)))
                 suffix = 2
                 while suffix <= seq_limit:
-                    candidate = f"{cleaned_title} ({suffix})"
-                    if len(candidate) > 255:
-                        candidate = candidate[:255]
+                    tag = f" ({suffix})"
+                    base_for_tag = (
+                        _truncate_confluence_title(cleaned_title, max(1, max_title_len - len(tag)))
+                        if len(cleaned_title) + len(tag) > max_title_len
+                        else cleaned_title
+                    )
+                    candidate = f"{base_for_tag}{tag}"[:max_title_len]
                     if candidate not in self._reserved_titles and not _is_title_claimed_externally(candidate):
                         cand_p, cand_d = _inspect_existing(candidate)
                         cand_same = cand_d if is_database else cand_p
@@ -7819,10 +7836,11 @@ class ConfluenceImporter:
                         cleaned_title,
                         flags=re.IGNORECASE,
                     ).strip() or cleaned_title
-                    base_trim = dedup_base[:235].strip()
+                    base_trim = dedup_base
                     for extra_idx in range(1, 20):
-                        tag = f"({short_nid})" if extra_idx == 1 else f"({short_nid}-{extra_idx})"
-                        candidate = f"{base_trim} {tag}"[:255]
+                        tag = f" ({short_nid})" if extra_idx == 1 else f" ({short_nid}-{extra_idx})"
+                        trimmed_base = base_trim[: max(1, max_title_len - len(tag))].strip()
+                        candidate = f"{trimmed_base}{tag}"[:max_title_len]
                         if candidate not in self._reserved_titles and not _is_title_claimed_externally(candidate):
                             cand_p, cand_d = _inspect_existing(candidate)
                             if cand_p is None and cand_d is None:
@@ -7830,7 +7848,9 @@ class ConfluenceImporter:
                                 existing_item = None
                                 break
                     if resolved_conflict_title is None:
-                        resolved_conflict_title = f"{base_trim} ({uuid.uuid4().hex[:8]})"[:255]
+                        rand_tag = f" ({uuid.uuid4().hex[:8]})"
+                        trimmed_base = base_trim[: max(1, max_title_len - len(rand_tag))].strip()
+                        resolved_conflict_title = f"{trimmed_base}{rand_tag}"[:max_title_len]
                         existing_item = None
 
                 target_title = resolved_conflict_title
@@ -8221,6 +8241,8 @@ class ConfluenceImporter:
                         )
                 db_parent_id = wrapper_page_id
                 db_base_title = f"{wrapper_title} (DB)"
+                if len(db_base_title) > MAX_CONFLUENCE_DB_TITLE_LEN:
+                    db_base_title = f"{_truncate_confluence_title(wrapper_title, MAX_CONFLUENCE_DB_TITLE_LEN - 5)} (DB)"
 
             # 重複タイトル解決（同名DBが存在する場合に安全にユニークタイトルを採番）
             target_title, existing_db = self._resolve_unique_page_title(

@@ -68,18 +68,25 @@ class MigrationVerifier:
 
     @staticmethod
     def _is_title_match(expected_title: str, conf_title: str, is_database: bool = False) -> bool:
-        """240文字切り詰め・無題正規化・重複名称サフィックス ' (N)' を考慮してタイトル一致を判定する。"""
+        """240文字切り詰め（DBは59文字切り詰め）・無題正規化・重複名称サフィックス ' (N)' を考慮してタイトル一致を判定する。"""
         raw_exp = str(expected_title or "")
         cleaned_exp = raw_exp.strip().replace("\n", " ").replace("\r", "")
         actual = str(conf_title or "").strip()
 
+        max_len = 59 if is_database else 240
+        min_prefix = max_len - 3
+
         def _trunc(t: str) -> str:
-            return t[:237] + "..." if len(t) > 240 else t
+            return t[:min_prefix] + "..." if len(t) > max_len else t
 
         exp_variants = {raw_exp, cleaned_exp, _trunc(raw_exp), _trunc(cleaned_exp)}
+        if is_database and cleaned_exp.endswith(" (DB)"):
+            stem = cleaned_exp[:-5]
+            if len(cleaned_exp) > max_len:
+                exp_variants.add(f"{stem[: max_len - 8]}... (DB)")
         if actual in exp_variants:
             return True
-        if len(actual) >= 237 and (raw_exp.startswith(actual.rstrip(".")) or cleaned_exp.startswith(actual.rstrip("."))):
+        if len(actual) >= min_prefix and (raw_exp.startswith(actual.rstrip(".")) or cleaned_exp.startswith(actual.rstrip("."))):
             return True
 
         actual_base = re.sub(r"\s*\(\d+\)$", "", actual).strip()
@@ -87,7 +94,9 @@ class MigrationVerifier:
             ev_base = re.sub(r"\s*\(\d+\)$", "", ev).strip()
             if actual_base == ev_base:
                 return True
-            if len(actual_base) >= 237 and ev_base.startswith(actual_base.rstrip(".")):
+            if len(actual_base) >= min_prefix and ev_base.startswith(actual_base.rstrip(".")):
+                return True
+            if is_database and actual_base.endswith("...") and ev_base.startswith(actual_base.rstrip(".")):
                 return True
 
         untitled_set = (
