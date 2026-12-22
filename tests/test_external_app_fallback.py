@@ -415,6 +415,61 @@ class TestHtmlExternalAppAndBrokenUrlFallback(unittest.TestCase):
             mock_cli.upload_attachment.assert_called_once()
             self.assertTrue(blocks[0]["_attachment_uploaded"])
 
+    def test_external_embed_webpage_urls_render_iframe_macro_without_http_fetch(self):
+        """mackerel.io/embed/... 等の外部埋め込みWebページは添付扱いせず Confluence iframe マクロ＋直リンクで出力し、外部HTTP通信しないこと。"""
+        body = """
+        <figure id="mack-link"><div class="source"><a href="https://mackerel.io/embed/public/embed/abcd1234?period=1d">Mackerel Graph</a></div><figcaption>CPU使用率</figcaption></figure>
+        <figure id="mack-iframe"><iframe src="https://mackerel.io/embed/orgs/myorg/hosts/h1/graph"></iframe></figure>
+        <figure id="ext-zip" class="file"><a href="https://cdn.example.com/archive.zip">archive.zip</a></figure>
+        """
+        tree = self._extract_from_html(body)
+        self.assertEqual(len(tree.blocks), 3)
+        self.assertEqual(tree.blocks[0]["type"], "embed")
+        self.assertTrue(tree.blocks[0].get("_iframe_embed"))
+        self.assertEqual(tree.blocks[1]["type"], "embed")
+        self.assertTrue(tree.blocks[1].get("_iframe_embed"))
+        self.assertEqual(tree.blocks[2]["type"], "file")
+
+        # 既存の type="file" キャッシュ/APIブロックが mackerel.io/embed/... を持つ場合も iframe マクロへフォールバックすること
+        legacy_file_blk = {
+            "id": "mack-file-legacy",
+            "type": "file",
+            "file": {"type": "external", "external": {"url": "https://mackerel.io/embed/legacy/panel"}, "caption": []},
+            "_attachment_filename": "panel",
+            "_attachment_uploaded": False,
+        }
+        tree.blocks.append(legacy_file_blk)
+
+        with patch("src.importer.ConfluenceClient") as mock_cli_cls, \
+             patch("src.importer.requests.get") as mock_requests_get:
+            mock_cli = mock_cli_cls.return_value
+            mock_cli.base_url = "https://example.atlassian.net/wiki"
+            importer = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", "SPACE")
+            importer._process_attachments(tree.blocks, "conf-mack-1")
+            mock_requests_get.assert_not_called()
+            mock_cli.upload_attachment.assert_not_called()
+
+        converter = NotionToConfluenceConverter()
+        storage_xml = converter.blocks_to_storage_format(tree.blocks)
+        assert_valid_storage_xml(self, storage_xml)
+        self.assertEqual(storage_xml.count('<ac:structured-macro ac:name="iframe" ac:schema-version="1">'), 3)
+        self.assertIn('<ri:url ri:value="https://mackerel.io/embed/public/embed/abcd1234?period=1d" />', storage_xml)
+        self.assertIn('<ri:url ri:value="https://mackerel.io/embed/orgs/myorg/hosts/h1/graph" />', storage_xml)
+        self.assertIn('<ri:url ri:value="https://mackerel.io/embed/legacy/panel" />', storage_xml)
+        self.assertIn("CPU使用率", storage_xml)
+        self.assertNotIn("添付ファイルを開く: Mackerel Graph", storage_xml)
+        self.assertIn("添付ファイルを開く: archive.zip", storage_xml)
+
+        mock_vclient = MagicMock()
+        mock_vclient.get_page_attachments.return_value = []
+        mock_vclient.get_page_by_id.return_value = {
+            "id": "conf-mack-1",
+            "title": tree.title,
+            "body": {"storage": {"value": storage_xml}, "view": {"value": storage_xml}},
+        }
+        res = MigrationVerifier(mock_vclient).verify_page_node(tree, "conf-mack-1")
+        self.assertEqual(res["status"], "PASS", f"Expected PASS, got issues={res['issues']} warnings={res['warnings']}")
+
 
 class TestNotionApiExternalAppFallback(unittest.TestCase):
     """Notion API 抽出 (NotionExtractor) 経由の外部アプリ・破損URLブロック処理テスト。"""

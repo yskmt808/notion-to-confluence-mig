@@ -4,6 +4,7 @@ Notion からページ、ブロック階層、データベースおよびレコ�
 
 import logging
 import math
+import posixpath
 import re
 import time
 import unicodedata
@@ -234,6 +235,42 @@ def classify_external_app_url(url: Optional[str]) -> Optional[Tuple[str, str]]:
             if hostname == domain or hostname.endswith("." + domain):
                 return service_name, block_type
     return None
+
+
+_DOWNLOADABLE_EXTERNAL_FILE_EXTENSIONS = frozenset({
+    ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".bz2", ".xz",
+    ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml", ".txt", ".md", ".log",
+    ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf",
+    ".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".apk", ".iso", ".bin",
+    ".sql", ".db", ".sqlite", ".parquet",
+    ".pdf",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff",
+    ".mp3", ".wav", ".m4a", ".aac",
+    ".mp4", ".mov", ".webm",
+})
+
+
+def is_external_embed_webpage_url(url: Optional[str]) -> bool:
+    """外部URLがダウンロード用バイナリ/文書ファイルではなく、ブラウザ側でiframe埋め込み可能なWeb/Embedページかを判定する。"""
+    if not url or not isinstance(url, str):
+        return False
+    s = url.strip()
+    if not s.lower().startswith(("http://", "https://")):
+        return False
+    if is_broken_or_placeholder_url(s):
+        return False
+    if classify_external_app_url(s) is not None:
+        return False
+    try:
+        path = urllib.parse.unquote(urllib.parse.urlparse(s).path or "").lower()
+    except Exception:
+        return False
+    if "/embed/" in path or path.endswith("/embed"):
+        return True
+    _, ext = posixpath.splitext(path.rstrip("/"))
+    if ext in _DOWNLOADABLE_EXTERNAL_FILE_EXTENSIONS:
+        return False
+    return True
 
 
 def extract_block_url(block: Dict[str, Any]) -> str:

@@ -40,6 +40,7 @@ from src.extractor import (
     classify_external_app_url,
     collect_external_synced_blocks_from_blocks,
     is_broken_or_placeholder_url,
+    is_external_embed_webpage_url,
     is_notion_page_link_target,
     mark_unresolved_external_references,
     normalize_db_title,
@@ -3585,18 +3586,39 @@ class HtmlZipExtractor:
                                 _mark_missing_zip_attachment(video_obj, clean_href, display_name or att_filename)
                             blocks.append(video_obj)
                         elif media_tag_present and not resolved_path and not is_attachment_uri:
-                            parsed_host = (urllib.parse.urlparse(clean_href).hostname or "") if is_external else ""
-                            blocks.append(
-                                build_unsupported_external_embed_block(
-                                    block_id=el_id,
-                                    block_type="embed",
-                                    service_name=parsed_host or "外部埋め込み (iframe)",
-                                    url=clean_href if is_external else "",
-                                    raw_label=raw_label,
-                                    reason="unsupported_iframe_embed",
-                                    caption=caption_rich,
+                            if is_external and not is_broken_or_placeholder_url(clean_href) and classify_external_app_url(clean_href) is None:
+                                embed_obj: Dict[str, Any] = {
+                                    "id": el_id,
+                                    "type": "embed",
+                                    "embed": {"url": clean_href, "caption": caption_rich},
+                                    "_iframe_embed": True,
+                                }
+                                if display_name:
+                                    embed_obj["_display_name"] = display_name
+                                blocks.append(embed_obj)
+                            else:
+                                parsed_host = (urllib.parse.urlparse(clean_href).hostname or "") if is_external else ""
+                                blocks.append(
+                                    build_unsupported_external_embed_block(
+                                        block_id=el_id,
+                                        block_type="embed",
+                                        service_name=parsed_host or "外部埋め込み (iframe)",
+                                        url=clean_href if is_external else "",
+                                        raw_label=raw_label,
+                                        reason="unsupported_iframe_embed",
+                                        caption=caption_rich,
+                                    )
                                 )
-                            )
+                        elif is_external and not is_explicit_file_el and is_external_embed_webpage_url(clean_href):
+                            embed_obj = {
+                                "id": el_id,
+                                "type": "embed",
+                                "embed": {"url": clean_href, "caption": caption_rich},
+                                "_iframe_embed": True,
+                            }
+                            if display_name:
+                                embed_obj["_display_name"] = display_name
+                            blocks.append(embed_obj)
                         else:
                             file_obj = AttachmentBlockDict({
                                 "id": el_id,

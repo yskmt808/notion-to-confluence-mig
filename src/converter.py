@@ -20,6 +20,7 @@ from src.extractor import (
     extract_block_url,
     is_broken_or_placeholder_url,
     is_empty_database_row,
+    is_external_embed_webpage_url,
     is_substanceless_unsupported_block,
     normalize_db_title,
 )
@@ -538,6 +539,23 @@ class NotionToConfluenceConverter:
                     clean_name = re.sub(r"[^\w\-_.]", "_", name)[:30]
                     return self._sanitize_attachment_filename(f"{clean_name}_{b_id_short}.{clean_ext}")
         return f"{b_type}_{b_id_short}.{default_ext}"
+
+    @staticmethod
+    def _render_iframe_embed_macro(url: str, label: str = "", caption_html: str = "") -> str:
+        """外部Web/Embedページ（例: mackerel.io/embed/...）をツール側通信なしのiframeマクロ＋直リンクとして描画する。"""
+        escaped_url = html.escape(url)
+        disp = (label or "").strip() or url
+        escaped_label = html.escape(disp)
+        return (
+            f'<ac:structured-macro ac:name="iframe" ac:schema-version="1">'
+            f'<ac:parameter ac:name="src"><ri:url ri:value="{escaped_url}" /></ac:parameter>'
+            f'<ac:parameter ac:name="width">100%</ac:parameter>'
+            f'<ac:parameter ac:name="height">450</ac:parameter>'
+            f'<ac:parameter ac:name="frameborder">show</ac:parameter>'
+            f'<ac:parameter ac:name="scrolling">auto</ac:parameter>'
+            f'</ac:structured-macro>'
+            f'<p>🔗 <a href="{escaped_url}">{escaped_label}</a></p>{caption_html}'
+        )
 
     def _render_warning_note_macro(self, title: str, body_html: str) -> str:
         """移行時の未対応・未展開・ZIP未収録要素を統一された簡潔な Confluence note マクロで描画する。"""
@@ -2053,6 +2071,17 @@ class NotionToConfluenceConverter:
                     note_html = self._render_unsupported_external_embed_note(b)
                     if note_html:
                         output.append(note_html)
+                elif b.get("_iframe_embed") or (
+                    not any(svc in url.lower() for svc in ("figma.com", "maps.google", "codepen.io"))
+                    and is_external_embed_webpage_url(url)
+                ):
+                    output.append(
+                        self._render_iframe_embed_macro(
+                            url,
+                            label=str(b.get("_display_name") or url),
+                            caption_html=caption_html,
+                        )
+                    )
                 else:
                     # Confluenceのスマートリンク Embed カード + 直リンク
                     output.append(
@@ -2272,9 +2301,18 @@ class NotionToConfluenceConverter:
                             f'</ac:link></p>{caption_html}'
                         )
                 elif file_url and file_url.startswith(("http://", "https://")):
-                    output.append(
-                        f'<p>📎 <a href="{html.escape(file_url)}">添付ファイルを開く: {html.escape(display_label)}</a></p>{caption_html}'
-                    )
+                    if is_external_embed_webpage_url(file_url) and not b.get("_attachment_missing_in_zip"):
+                        output.append(
+                            self._render_iframe_embed_macro(
+                                file_url,
+                                label=display_label or file_url,
+                                caption_html=caption_html,
+                            )
+                        )
+                    else:
+                        output.append(
+                            f'<p>📎 <a href="{html.escape(file_url)}">添付ファイルを開く: {html.escape(display_label)}</a></p>{caption_html}'
+                        )
                 else:
                     note_html = self._render_unsupported_external_embed_note(b)
                     if note_html:
