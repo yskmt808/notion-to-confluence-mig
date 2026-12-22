@@ -215,7 +215,8 @@ MsgBox targetId</code></pre>
         assert_valid_storage_xml(self, storage_xml)
         self.assertNotIn("未対応ページ要素", storage_xml)
         self.assertIn('<ac:parameter ac:name="language">vb</ac:parameter>', storage_xml)
-        self.assertIn('<ac:parameter ac:name="title">VBサンプル &amp; 確認</ac:parameter>', storage_xml)
+        self.assertNotIn('<ac:parameter ac:name="title">', storage_xml)
+        self.assertIn('</ac:structured-macro><p><em>VBサンプル &amp; 確認</em></p>', storage_xml)
         self.assertIn("MsgBox targetId", storage_xml)
 
     def test_mark_unresolved_ignores_code_rich_text_link_but_keeps_paragraph_scan(self):

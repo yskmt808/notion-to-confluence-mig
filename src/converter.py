@@ -1531,19 +1531,15 @@ class NotionToConfluenceConverter:
                     )
                 else:
                     conf_lang = self.normalize_code_language(lang)
-                    title_param = (
-                        f'<ac:parameter ac:name="title">{clean_parameter_text(caption_text)}</ac:parameter>'
-                        if caption_text
-                        else ""
-                    )
+                    caption_html_str = self.convert_rich_text(caption_list) if caption_list else ""
+                    caption_html = f"<p><em>{caption_html_str}</em></p>" if caption_html_str else ""
                     safe_cdata = raw_code.replace("]]>", "]]]]><![CDATA[>")
                     output.append(
                         f'<ac:structured-macro ac:name="code">'
                         f'<ac:parameter ac:name="language">{html.escape(conf_lang)}</ac:parameter>'
-                        f'{title_param}'
                         f'<ac:parameter ac:name="linenumbers">true</ac:parameter>'
                         f'<ac:plain-text-body><![CDATA[{safe_cdata}]]></ac:plain-text-body>'
-                        f'</ac:structured-macro>'
+                        f'</ac:structured-macro>{caption_html}'
                     )
 
             elif b_type == "quote":
