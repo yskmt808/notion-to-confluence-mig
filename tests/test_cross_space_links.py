@@ -1007,6 +1007,161 @@ class TestRepairCrossSpaceLinksScript(unittest.TestCase):
                 updated,
             )
 
+    def test_repair_cross_space_aggregated_db_rows_and_anchors(self):
+        row_a = "aaaa1111222233334444555566660001"
+        row_b = "bbbb1111222233334444555566660002"
+        row_direct = "cccc1111222233334444555566660003"
+        row_dup_a = "dddd1111222233334444555566660004"
+        row_dup_c = "eeee1111222233334444555566660005"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "nodes": {
+                        "src_page": {
+                            "notion_id": "src_page",
+                            "title": "Source Page In B",
+                            "confluence_id": "201",
+                            "space_key": "SPACEB",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEB/pages/201",
+                            "node_type": "page",
+                        },
+                        # __details ノード自体が無くても database / database_row のメタデータから解決できること
+                        "db_only_meta": {
+                            "notion_id": "db_only_meta",
+                            "title": "Meta DB",
+                            "confluence_id": "900",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/database/900",
+                            "node_type": "database",
+                            "aggregated_detail_page_title": "Meta DB - 詳細ページ一覧",
+                            "aggregated_detail_page_url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/901",
+                        },
+                        row_a: {
+                            "notion_id": row_a,
+                            "title": "Record A",
+                            "confluence_id": "501",
+                            "space_key": "SPACEA",
+                            "url": f"https://example.atlassian.net/wiki/spaces/SPACEA/pages/501#row-{row_a}",
+                            "node_type": "database_row",
+                            "aggregated_page_title": "Shared Details Page",
+                            "aggregated_anchor": f"row-{row_a}",
+                        },
+                        row_b: {
+                            "notion_id": row_b,
+                            "title": "Record B",
+                            "confluence_id": "502",
+                            "space_key": "SPACEB",
+                            "url": f"https://example.atlassian.net/wiki/spaces/SPACEB/pages/502#row-{row_b}",
+                            "node_type": "database_row",
+                            "aggregated_page_title": "Shared Details Page",
+                            "aggregated_anchor": f"row-{row_b}",
+                        },
+                        row_direct: {
+                            "notion_id": row_direct,
+                            "title": "Direct Agg Record Title",
+                            "confluence_id": "503",
+                            "space_key": "SPACEA",
+                            "url": f"https://example.atlassian.net/wiki/spaces/SPACEA/pages/503#row-{row_direct}",
+                            "node_type": "database_row",
+                            "aggregated_page_title": "Agg DB - 詳細ページ一覧",
+                            "aggregated_anchor": f"row-{row_direct}",
+                        },
+                        row_dup_a: {
+                            "notion_id": row_dup_a,
+                            "title": "Dup Agg Record",
+                            "confluence_id": "504",
+                            "space_key": "SPACEA",
+                            "url": f"https://example.atlassian.net/wiki/spaces/SPACEA/pages/504#row-{row_dup_a}",
+                            "node_type": "database_row",
+                            "aggregated_page_title": "Dup A Details",
+                            "aggregated_anchor": f"row-{row_dup_a}",
+                        },
+                        row_dup_c: {
+                            "notion_id": row_dup_c,
+                            "title": "Dup Agg Record",
+                            "confluence_id": "505",
+                            "space_key": "SPACEC",
+                            "url": f"https://example.atlassian.net/wiki/spaces/SPACEC/pages/505#row-{row_dup_c}",
+                            "node_type": "database_row",
+                            "aggregated_page_title": "Dup C Details",
+                            "aggregated_anchor": f"row-{row_dup_c}",
+                        },
+                    },
+                    "resolved_references": [],
+                },
+            )
+            idx = build_registry_space_index([reg_path])
+            # DB本体の aggregated_detail_page_title が索引に入っていること
+            self.assertIn("Meta DB - 詳細ページ一覧", idx["titles_by_space"]["SPACEA"])
+            # 集約行の aggregated_page_title も索引に入っていること
+            self.assertIn("Agg DB - 詳細ページ一覧", idx["titles_by_space"]["SPACEA"])
+
+            body = (
+                # 1. __details 未登録でも database の aggregated_detail_page_title から SPACEA 付与
+                '<p><ac:link><ri:page ri:content-title="Meta DB - 詳細ページ一覧" />'
+                '<ac:link-body>Meta DB</ac:link-body></ac:link></p>'
+                # 2. 同名 Shared Details Page でも ac:anchor="row-<row_a>" から SPACEA 確定
+                f'<p><ac:link ac:anchor="row-{row_a}"><ri:page ri:content-title="Shared Details Page" />'
+                '<ac:link-body>Record A</ac:link-body></ac:link></p>'
+                # 3. 同名 Shared Details Page でも ac:anchor="row-<row_b>" は自スペースなので変更しない
+                f'<p><ac:link ac:anchor="row-{row_b}"><ri:page ri:content-title="Shared Details Page" />'
+                '<ac:link-body>Record B</ac:link-body></ac:link></p>'
+                # 4. 集約行タイトル直接参照（card-appearance="inline" 付き）を集約ページ＋ac:anchorへ昇格
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Direct Agg Record Title" />'
+                '<ac:link-body>Open Direct</ac:link-body></ac:link></p>'
+                # 5. 複数スペースに存在する集約行タイトル直接参照は曖昧スキップ
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Dup Agg Record" />'
+                '<ac:link-body>Dup</ac:link-body></ac:link></p>'
+                # 6. 完全に未登録のタイトルは unknown_title_samples に記録
+                '<p><ac:link><ri:page ri:content-title="Truly Missing Page" /></ac:link></p>'
+            )
+            client = MagicMock()
+            client.get_page_by_id.return_value = {
+                "id": "201",
+                "title": "Source Page In B",
+                "version": {"number": 4},
+                "space": {"key": "SPACEB"},
+                "body": {"storage": {"value": body}},
+            }
+            summary = run_repair(
+                client=client,
+                index=idx,
+                apply=True,
+                page_ids={"201"},
+                workers=1,
+            )
+            self.assertEqual(summary["repaired_links"], 3)
+            self.assertEqual(summary["anchor_repaired_links"], 1)
+            self.assertEqual(summary["agg_row_promoted_links"], 1)
+            self.assertEqual(summary["ambiguous_multi_target_count"], 1)
+            self.assertEqual(summary["unknown_title_count"], 1)
+            self.assertEqual(summary["unknown_title_samples"][0]["title"], "Truly Missing Page")
+
+            updated = client.update_page.call_args.kwargs["body"]
+            self.assertIn(
+                '<ri:page ri:space-key="SPACEA" ri:content-title="Meta DB - 詳細ページ一覧" />',
+                updated,
+            )
+            self.assertIn(
+                f'<ac:link ac:anchor="row-{row_a}"><ri:page ri:space-key="SPACEA" ri:content-title="Shared Details Page" />',
+                updated,
+            )
+            self.assertIn(
+                f'<ac:link ac:anchor="row-{row_b}"><ri:page ri:content-title="Shared Details Page" />',
+                updated,
+            )
+            self.assertIn(
+                f'<ac:link ac:anchor="row-{row_direct}"><ri:page ri:space-key="SPACEA" ri:content-title="Agg DB - 詳細ページ一覧" />'
+                '<ac:link-body>Open Direct</ac:link-body></ac:link>',
+                updated,
+            )
+            self.assertIn(
+                '<ac:link ac:card-appearance="inline"><ri:page ri:content-title="Dup Agg Record" />',
+                updated,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

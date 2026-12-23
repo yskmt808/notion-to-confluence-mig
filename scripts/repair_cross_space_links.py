@@ -66,6 +66,16 @@ _LINK_BODY_RE = re.compile(
     r"<ac:(?:plain-text-)?link-body\b[^>]*>(.*?)</ac:(?:plain-text-)?link-body>",
     re.IGNORECASE | re.DOTALL,
 )
+_AC_LINK_OPEN_RE = re.compile(r"<ac:link\b(?P<link_attrs>[^>]*)>", re.IGNORECASE)
+_AC_ANCHOR_ATTR_RE = re.compile(
+    r'\bac:anchor\s*=\s*"(?P<dq>[^"]*)"|\bac:anchor\s*=\s*\'(?P<sq>[^\']*)\'',
+    re.IGNORECASE,
+)
+_AC_CARD_APPEARANCE_RE = re.compile(
+    r'\s*\bac:card-appearance\s*=\s*(?:"[^"]*"|\'[^\']*\')',
+    re.IGNORECASE,
+)
+_ROW_ANCHOR_UUID_RE = re.compile(r"^row-([0-9a-f]{32})$", re.IGNORECASE)
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
@@ -83,6 +93,33 @@ def _extract_link_body_text(xml_chunk: str, start_pos: int) -> str:
     raw = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", raw, flags=re.DOTALL)
     plain = _HTML_TAG_STRIP_RE.sub("", raw)
     return html.unescape(plain).strip()
+
+
+def _find_enclosing_ac_link_open(xml_chunk: str, ri_page_start: int) -> Optional[re.Match[str]]:
+    """<ri:page> タグを囲んでいる直近の <ac:link ...> 開始タグを返す。"""
+    lower_prefix = xml_chunk[:ri_page_start].lower()
+    open_idx = lower_prefix.rfind("<ac:link")
+    if open_idx == -1:
+        return None
+    close_idx = lower_prefix.rfind("</ac:link>")
+    if close_idx > open_idx:
+        return None
+    m = _AC_LINK_OPEN_RE.match(xml_chunk, open_idx)
+    if not m or m.end() > ri_page_start:
+        return None
+    return m
+
+
+def _extract_ac_link_anchor(ac_link_match: Optional[re.Match[str]]) -> str:
+    """<ac:link ...> 開始タグの ac:anchor 属性値を返す。"""
+    if not ac_link_match:
+        return ""
+    link_attrs = ac_link_match.group("link_attrs") or ""
+    am = _AC_ANCHOR_ATTR_RE.search(link_attrs)
+    if not am:
+        return ""
+    val = am.group("dq") if am.group("dq") is not None else am.group("sq")
+    return html.unescape(val).strip()
 
 
 def _is_real_page_entry(entry: Dict[str, Any]) -> bool:
@@ -164,13 +201,23 @@ def build_registry_space_index(
     registry_paths: List[str],
     default_space_key: str = "",
 ) -> Dict[str, Any]:
-    """複数レジストリJSONから実ページ一覧・スペース別タイトル集合・タイトル別スペース集合・resolved_references索引を構築する。"""
+    """複数レジストリJSONから実ページ一覧・スペース別タイトル集合・集約詳細ページ/アンカー索引・resolved_references索引を構築する。"""
     titles_by_space: Dict[str, Set[str]] = {}
     spaces_by_title: Dict[str, Set[str]] = {}
     pages_by_conf_id: Dict[str, Dict[str, str]] = {}
     nodes_by_notion_id: Dict[str, Dict[str, Any]] = {}
+    spaces_by_anchor: Dict[str, Set[str]] = {}
+    aggregated_rows_by_title: Dict[str, List[Dict[str, str]]] = {}
+    seen_agg_row_targets: Set[Tuple[str, str, str, str]] = set()
     raw_resolved_refs: List[Dict[str, Any]] = []
     resolved_ref_page_ids: Set[str] = set()
+
+    def _register_title(space_key: str, title: str) -> None:
+        sk = (space_key or "").strip()
+        t = (title or "").strip()
+        if sk and t:
+            titles_by_space.setdefault(sk, set()).add(t)
+            spaces_by_title.setdefault(t, set()).add(sk)
 
     for reg_path in registry_paths:
         if not reg_path or not os.path.exists(reg_path):
@@ -183,10 +230,7 @@ def build_registry_space_index(
             if norm_nid:
                 nodes_by_notion_id[norm_nid] = entry
             nodes_by_notion_id[str(nid)] = entry
-            if not _is_real_page_entry(entry):
-                continue
-            conf_id = str(entry.get("confluence_id") or "").strip()
-            title = str(entry.get("title") or "").strip()
+
             url = str(entry.get("url") or "").strip()
             space_key = (
                 str(entry.get("space_key") or "").strip()
@@ -194,11 +238,43 @@ def build_registry_space_index(
                 or extract_space_key_from_url(entry.get("aggregated_detail_page_url"))
                 or str(default_space_key or "").strip()
             )
+            title = str(entry.get("title") or "").strip()
+            agg_page_title = str(entry.get("aggregated_page_title") or "").strip()
+            agg_detail_title = str(entry.get("aggregated_detail_page_title") or "").strip()
+            agg_anchor = str(entry.get("aggregated_anchor") or "").strip()
+            if not agg_anchor and "#" in url:
+                agg_anchor = url.split("#", 1)[1].strip()
+
+            # 集約詳細ページ自体が __details ノードとして登録されていなくても、
+            # DB本体や集約行メタデータからタイトル・スペースを索引化する
+            if space_key and agg_page_title:
+                _register_title(space_key, agg_page_title)
+            if space_key and agg_detail_title:
+                _register_title(space_key, agg_detail_title)
+            if space_key and agg_anchor:
+                spaces_by_anchor.setdefault(agg_anchor, set()).add(space_key)
+            if space_key and norm_nid and len(norm_nid) == 32:
+                spaces_by_anchor.setdefault(f"row-{norm_nid}", set()).add(space_key)
+
+            # 集約行のタイトル直接参照を解決できるよう索引化
+            if space_key and agg_page_title and title:
+                dedup_key = (title, space_key, agg_page_title, agg_anchor)
+                if dedup_key not in seen_agg_row_targets:
+                    seen_agg_row_targets.add(dedup_key)
+                    aggregated_rows_by_title.setdefault(title, []).append({
+                        "title": title,
+                        "space_key": space_key,
+                        "aggregated_page_title": agg_page_title,
+                        "aggregated_anchor": agg_anchor,
+                    })
+
+            if not _is_real_page_entry(entry):
+                continue
+            conf_id = str(entry.get("confluence_id") or "").strip()
             if not conf_id or not space_key:
                 continue
             if title:
-                titles_by_space.setdefault(space_key, set()).add(title)
-                spaces_by_title.setdefault(title, set()).add(space_key)
+                _register_title(space_key, title)
             if conf_id not in pages_by_conf_id:
                 pages_by_conf_id[conf_id] = {
                     "confluence_id": conf_id,
@@ -238,6 +314,9 @@ def build_registry_space_index(
         "pages_by_conf_id": pages_by_conf_id,
         "resolved_ref_page_ids": resolved_ref_page_ids,
         "resolved_links_by_page": resolved_links_by_page,
+        "spaces_by_anchor": spaces_by_anchor,
+        "aggregated_rows_by_title": aggregated_rows_by_title,
+        "nodes_by_notion_id": nodes_by_notion_id,
     }
 
 
@@ -265,6 +344,38 @@ def _lookup_resolved_ref_space(
     return ""
 
 
+def _lookup_anchor_space(
+    anchor: str,
+    spaces_by_anchor: Optional[Dict[str, Set[str]]],
+    nodes_by_notion_id: Optional[Dict[str, Dict[str, Any]]],
+) -> str:
+    """ac:anchor（row-<32hex> または aggregated_anchor）から単一スペースが一意に確定できる場合のみ返す。"""
+    anc = (anchor or "").strip()
+    if not anc:
+        return ""
+    cands: Set[str] = set()
+    if spaces_by_anchor and anc in spaces_by_anchor:
+        cands.update(s for s in spaces_by_anchor[anc] if s)
+    if not cands and nodes_by_notion_id:
+        m = _ROW_ANCHOR_UUID_RE.match(anc)
+        if m:
+            entry = nodes_by_notion_id.get(m.group(1).lower())
+            if isinstance(entry, dict):
+                sk = str(entry.get("space_key") or "").strip() or extract_space_key_from_url(
+                    entry.get("url") or entry.get("aggregated_detail_page_url")
+                )
+                if sk:
+                    cands.add(sk)
+    if len(cands) == 1:
+        return next(iter(cands))
+    return ""
+
+
+def _build_ri_page_with_space(target_sk: str, attrs: str, close: str) -> str:
+    sep = "" if (not attrs or attrs[0].isspace()) else " "
+    return f'<ri:page ri:space-key="{html.escape(target_sk)}"{sep}{attrs}{close}>'
+
+
 def repair_cross_space_links_in_storage(
     storage_body: str,
     current_space_key: str,
@@ -272,11 +383,17 @@ def repair_cross_space_links_in_storage(
     spaces_by_title: Dict[str, Set[str]],
     target_spaces: Optional[Set[str]] = None,
     resolved_links_for_page: Optional[Dict[str, Any]] = None,
+    spaces_by_anchor: Optional[Dict[str, Set[str]]] = None,
+    aggregated_rows_by_title: Optional[Dict[str, List[Dict[str, str]]]] = None,
+    nodes_by_notion_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Storage Format XML 内の <ri:page> タグを検査し、一意に別スペースと判明したリンクに ri:space-key を付与する。
 
-    タイトルのみで曖昧なリンク（同名ページが複数スペースに存在）でも、resolved_links_for_page に
-    一意な解決履歴がある場合はそのスペースキーで確定する。CDATA セクション (<![CDATA[...]]>) 内は変更しない。
+    - 集約詳細ページへの <ac:link ac:anchor="row-<uuid>"> はアンカーからスペースを直接確定する。
+    - 集約行のタイトルが直接 <ri:page ri:content-title="..."> になっている場合、自スペースに無く
+      別スペースの集約行へ一意に確定できるときは、集約詳細ページ＋ac:anchor へ修復する。
+    - resolved_links_for_page に一意な解決履歴がある場合はそのスペースキーで確定する。
+    - CDATA セクション (<![CDATA[...]]>) 内は変更しない。
     """
     cur_sk = (current_space_key or "").strip()
     local_titles = titles_by_space.get(cur_sk, set())
@@ -284,47 +401,139 @@ def repair_cross_space_links_in_storage(
     repaired: List[Dict[str, str]] = []
     ambiguous_same_and_other: List[Dict[str, Any]] = []
     ambiguous_multi_target: List[Dict[str, Any]] = []
+    unknown_titles: List[str] = []
     already_scoped = 0
     same_space_only = 0
     unknown_title = 0
     filtered_out_target = 0
     resolved_ref_repaired = 0
     resolved_ref_confirmed_same = 0
+    anchor_repaired = 0
+    agg_row_promoted = 0
 
-    def _build_replace_fn(xml_chunk: str):
-        def _replace_tag(match: re.Match[str]) -> str:
-            nonlocal already_scoped, same_space_only, unknown_title, filtered_out_target
-            nonlocal resolved_ref_repaired, resolved_ref_confirmed_same
+    def _empty_stats() -> Dict[str, Any]:
+        return {
+            "changed": False,
+            "repaired": repaired,
+            "ambiguous_same_and_other": ambiguous_same_and_other,
+            "ambiguous_multi_target": ambiguous_multi_target,
+            "unknown_titles": unknown_titles,
+            "already_scoped": already_scoped,
+            "same_space_only": same_space_only,
+            "unknown_title": unknown_title,
+            "filtered_out_target": filtered_out_target,
+            "resolved_ref_repaired": resolved_ref_repaired,
+            "resolved_ref_confirmed_same": resolved_ref_confirmed_same,
+            "anchor_repaired": anchor_repaired,
+            "agg_row_promoted": agg_row_promoted,
+        }
+
+    if not storage_body or "<ri:page" not in storage_body.lower():
+        return storage_body, _empty_stats()
+
+    def _repair_xml_chunk(xml_chunk: str) -> str:
+        nonlocal already_scoped, same_space_only, unknown_title, filtered_out_target
+        nonlocal resolved_ref_repaired, resolved_ref_confirmed_same, anchor_repaired, agg_row_promoted
+
+        edits: List[Tuple[int, int, str]] = []
+        edited_link_opens: Set[int] = set()
+
+        for match in _RI_PAGE_TAG_RE.finditer(xml_chunk):
             attrs = match.group("attrs") or ""
             close = match.group("close") or ""
             if _RI_SPACE_KEY_ATTR_RE.search(attrs):
                 already_scoped += 1
-                return match.group(0)
+                continue
             tm = _RI_CONTENT_TITLE_ATTR_RE.search(attrs)
             if not tm:
-                return match.group(0)
+                continue
             raw_attr_val = tm.group("dq") if tm.group("dq") is not None else tm.group("sq")
             raw_title = html.unescape(raw_attr_val)
-            all_spaces = spaces_by_title.get(raw_title, set())
-            if not all_spaces:
-                unknown_title += 1
-                return match.group(0)
-            other_spaces = sorted(s for s in all_spaces if s and s != cur_sk)
+            ac_open_match = _find_enclosing_ac_link_open(xml_chunk, match.start())
+            anchor = _extract_ac_link_anchor(ac_open_match)
 
-            def _apply_space(target_sk: str, method: str) -> str:
-                nonlocal filtered_out_target, resolved_ref_repaired
+            def _record_space_patch(target_sk: str, method: str) -> None:
+                nonlocal filtered_out_target, resolved_ref_repaired, anchor_repaired
                 if target_spaces and target_sk not in target_spaces:
                     filtered_out_target += 1
-                    return match.group(0)
+                    return
                 if method == "resolved_references":
                     resolved_ref_repaired += 1
+                elif method == "anchor":
+                    anchor_repaired += 1
                 repaired.append({
                     "title": raw_title,
                     "target_space": target_sk,
                     "method": method,
                 })
-                sep = "" if (not attrs or attrs[0].isspace()) else " "
-                return f'<ri:page ri:space-key="{html.escape(target_sk)}"{sep}{attrs}{close}>'
+                edits.append((match.start(), match.end(), _build_ri_page_with_space(target_sk, attrs, close)))
+
+            # 1. ac:anchor="row-<uuid>" 等があれば、アンカーからスペースを直接確定（タイトル未登録・同名競合も解決）
+            if anchor:
+                anchor_sk = _lookup_anchor_space(
+                    anchor,
+                    spaces_by_anchor=spaces_by_anchor,
+                    nodes_by_notion_id=nodes_by_notion_id,
+                )
+                if anchor_sk:
+                    if anchor_sk == cur_sk:
+                        same_space_only += 1
+                        continue
+                    _record_space_patch(anchor_sk, "anchor")
+                    continue
+
+            all_spaces = spaces_by_title.get(raw_title, set())
+            if not all_spaces:
+                # 2. 通常ページとして存在しないタイトルでも、別スペースの集約DB行に一意一致すれば
+                #    集約詳細ページ + ac:anchor へ修復する
+                agg_cands = (aggregated_rows_by_title or {}).get(raw_title) or []
+                other_agg_cands = [c for c in agg_cands if c.get("space_key") and c.get("space_key") != cur_sk]
+                if len(other_agg_cands) == 1 and len(agg_cands) == 1:
+                    cand = other_agg_cands[0]
+                    target_sk = cand["space_key"]
+                    agg_page_title = cand["aggregated_page_title"]
+                    agg_anchor = cand["aggregated_anchor"]
+                    if target_spaces and target_sk not in target_spaces:
+                        filtered_out_target += 1
+                        continue
+                    new_ri_page = (
+                        f'<ri:page ri:space-key="{html.escape(target_sk)}" '
+                        f'ri:content-title="{html.escape(agg_page_title)}" />'
+                    )
+                    edits.append((match.start(), match.end(), new_ri_page))
+                    if (
+                        ac_open_match
+                        and agg_anchor
+                        and not anchor
+                        and ac_open_match.start() not in edited_link_opens
+                    ):
+                        link_attrs = ac_open_match.group("link_attrs") or ""
+                        cleaned_attrs = _AC_CARD_APPEARANCE_RE.sub("", link_attrs)
+                        new_open = f'<ac:link{cleaned_attrs} ac:anchor="{html.escape(agg_anchor)}">'
+                        edits.append((ac_open_match.start(), ac_open_match.end(), new_open))
+                        edited_link_opens.add(ac_open_match.start())
+                    agg_row_promoted += 1
+                    repaired.append({
+                        "title": raw_title,
+                        "target_space": target_sk,
+                        "method": "aggregated_row_title",
+                        "target_page_title": agg_page_title,
+                        "anchor": agg_anchor,
+                    })
+                    continue
+                if len(other_agg_cands) > 1:
+                    ambiguous_multi_target.append({
+                        "title": raw_title,
+                        "current_space": cur_sk,
+                        "candidate_spaces": sorted({c["space_key"] for c in other_agg_cands}),
+                    })
+                    continue
+                unknown_title += 1
+                if len(unknown_titles) < 500:
+                    unknown_titles.append(raw_title)
+                continue
+
+            other_spaces = sorted(s for s in all_spaces if s and s != cur_sk)
 
             if raw_title in local_titles:
                 if other_spaces:
@@ -339,9 +548,10 @@ def repair_cross_space_links_in_storage(
                     if resolved_sk:
                         if resolved_sk == cur_sk:
                             resolved_ref_confirmed_same += 1
-                            return match.group(0)
+                            continue
                         if resolved_sk in all_spaces:
-                            return _apply_space(resolved_sk, "resolved_references")
+                            _record_space_patch(resolved_sk, "resolved_references")
+                            continue
                     ambiguous_same_and_other.append({
                         "title": raw_title,
                         "current_space": cur_sk,
@@ -349,10 +559,12 @@ def repair_cross_space_links_in_storage(
                     })
                 else:
                     same_space_only += 1
-                return match.group(0)
+                continue
+
             if not other_spaces:
                 same_space_only += 1
-                return match.group(0)
+                continue
+
             if len(other_spaces) > 1:
                 link_body_text = _extract_link_body_text(xml_chunk, match.end())
                 resolved_sk = _lookup_resolved_ref_space(
@@ -362,30 +574,24 @@ def repair_cross_space_links_in_storage(
                     allow_title_only_fallback=True,
                 )
                 if resolved_sk and resolved_sk != cur_sk and resolved_sk in all_spaces:
-                    return _apply_space(resolved_sk, "resolved_references")
+                    _record_space_patch(resolved_sk, "resolved_references")
+                    continue
                 ambiguous_multi_target.append({
                     "title": raw_title,
                     "current_space": cur_sk,
                     "candidate_spaces": other_spaces,
                 })
-                return match.group(0)
-            return _apply_space(other_spaces[0], "unique_title")
+                continue
 
-        return _replace_tag
+            _record_space_patch(other_spaces[0], "unique_title")
 
-    if not storage_body or "<ri:page" not in storage_body.lower():
-        return storage_body, {
-            "changed": False,
-            "repaired": repaired,
-            "ambiguous_same_and_other": ambiguous_same_and_other,
-            "ambiguous_multi_target": ambiguous_multi_target,
-            "already_scoped": already_scoped,
-            "same_space_only": same_space_only,
-            "unknown_title": unknown_title,
-            "filtered_out_target": filtered_out_target,
-            "resolved_ref_repaired": resolved_ref_repaired,
-            "resolved_ref_confirmed_same": resolved_ref_confirmed_same,
-        }
+        if not edits:
+            return xml_chunk
+        edits.sort(key=lambda e: e[0], reverse=True)
+        out = xml_chunk
+        for start, end, repl in edits:
+            out = out[:start] + repl + out[end:]
+        return out
 
     parts = _CDATA_SPLIT_RE.split(storage_body)
     new_parts: List[str] = []
@@ -394,20 +600,11 @@ def repair_cross_space_links_in_storage(
             # CDATA セクション内は変更しない
             new_parts.append(part)
         else:
-            new_parts.append(_RI_PAGE_TAG_RE.sub(_build_replace_fn(part), part))
+            new_parts.append(_repair_xml_chunk(part))
     updated_body = "".join(new_parts)
-    return updated_body, {
-        "changed": updated_body != storage_body,
-        "repaired": repaired,
-        "ambiguous_same_and_other": ambiguous_same_and_other,
-        "ambiguous_multi_target": ambiguous_multi_target,
-        "already_scoped": already_scoped,
-        "same_space_only": same_space_only,
-        "unknown_title": unknown_title,
-        "filtered_out_target": filtered_out_target,
-        "resolved_ref_repaired": resolved_ref_repaired,
-        "resolved_ref_confirmed_same": resolved_ref_confirmed_same,
-    }
+    stats = _empty_stats()
+    stats["changed"] = updated_body != storage_body
+    return updated_body, stats
 
 
 def _load_checkpoint(path: str) -> Set[str]:
@@ -460,10 +657,13 @@ def _render_markdown_report(summary: Dict[str, Any]) -> str:
         f"| 修復対象ページ数 | {summary['pages_with_repairs']} |",
         f"| 更新成功ページ数 | {summary['updated_pages']} |",
         f"| 修復リンク数 | {summary['repaired_links']} |",
+        f"| うち anchor で確定修復 | {summary.get('anchor_repaired_links', 0)} |",
+        f"| うち集約DB行タイトルから集約ページへ修復 | {summary.get('agg_row_promoted_links', 0)} |",
         f"| うち resolved_references で確定修復 | {summary.get('resolved_ref_repaired_links', 0)} |",
         f"| うち resolved_references で自スペース確定維持 | {summary.get('resolved_ref_confirmed_same_space', 0)} |",
         f"| 曖昧リンク（自スペース＆他スペース同名） | {summary['ambiguous_same_and_other_count']} |",
         f"| 曖昧リンク（複数の別スペースで同名） | {summary['ambiguous_multi_target_count']} |",
+        f"| レジストリ未登録タイトル数 | {summary.get('unknown_title_count', 0)} |",
         f"| 取得/更新エラーページ数 | {summary['error_pages']} |",
         "",
     ]
@@ -493,6 +693,17 @@ def _render_markdown_report(summary: Dict[str, Any]) -> str:
             lines.append(
                 f"| {amb['kind']} | `{amb['page_id']}` | `{amb['current_space']}` | {t_esc} | {cands} |"
             )
+        lines.append("")
+    if summary.get("unknown_title_samples"):
+        lines.extend([
+            "## レジストリ未登録タイトルのリンク（最大100件）",
+            "",
+            "| ページID | 元スペース | 未登録タイトル |",
+            "| :--- | :--- | :--- |",
+        ])
+        for unk in summary["unknown_title_samples"][:100]:
+            t_esc = str(unk.get("title") or "").replace("|", "\\|")
+            lines.append(f"| `{unk['page_id']}` | `{unk['current_space']}` | {t_esc} |")
         lines.append("")
     if summary["errors"]:
         lines.extend([
@@ -528,6 +739,9 @@ def run_repair(
     pages_by_conf_id = index["pages_by_conf_id"]
     resolved_ref_ids = index.get("resolved_ref_page_ids") or set()
     resolved_links_by_page = index.get("resolved_links_by_page") or {}
+    spaces_by_anchor = index.get("spaces_by_anchor") or {}
+    aggregated_rows_by_title = index.get("aggregated_rows_by_title") or {}
+    nodes_by_notion_id = index.get("nodes_by_notion_id") or {}
 
     candidates: List[Dict[str, str]] = []
     if page_ids:
@@ -557,10 +771,14 @@ def run_repair(
     lock = threading.Lock()
     repaired_pages: List[Dict[str, Any]] = []
     ambiguous_samples: List[Dict[str, Any]] = []
+    unknown_title_samples: List[Dict[str, str]] = []
     errors: List[Dict[str, Any]] = []
     repaired_links_total = 0
+    anchor_repaired_total = 0
+    agg_row_promoted_total = 0
     resolved_ref_repaired_total = 0
     resolved_ref_confirmed_same_total = 0
+    unknown_title_total = 0
     updated_pages_total = 0
     amb_same_count = 0
     amb_multi_count = 0
@@ -568,7 +786,8 @@ def run_repair(
     last_log_ts = time.monotonic()
 
     def _process_one(info: Dict[str, str]) -> None:
-        nonlocal repaired_links_total, resolved_ref_repaired_total, resolved_ref_confirmed_same_total
+        nonlocal repaired_links_total, anchor_repaired_total, agg_row_promoted_total
+        nonlocal resolved_ref_repaired_total, resolved_ref_confirmed_same_total, unknown_title_total
         nonlocal updated_pages_total, amb_same_count, amb_multi_count, scanned_count, last_log_ts
         pid = info["confluence_id"]
         fallback_sk = info.get("space_key") or ""
@@ -620,6 +839,9 @@ def run_repair(
                 spaces_by_title=spaces_by_title,
                 target_spaces=target_spaces,
                 resolved_links_for_page=resolved_links_by_page.get(pid),
+                spaces_by_anchor=spaces_by_anchor,
+                aggregated_rows_by_title=aggregated_rows_by_title,
+                nodes_by_notion_id=nodes_by_notion_id,
             )
 
             status = "unchanged"
@@ -638,8 +860,11 @@ def run_repair(
 
             with lock:
                 scanned_count += 1
+                anchor_repaired_total += int(stats.get("anchor_repaired", 0))
+                agg_row_promoted_total += int(stats.get("agg_row_promoted", 0))
                 resolved_ref_repaired_total += int(stats.get("resolved_ref_repaired", 0))
                 resolved_ref_confirmed_same_total += int(stats.get("resolved_ref_confirmed_same", 0))
+                unknown_title_total += int(stats.get("unknown_title", 0))
                 amb_same_count += len(stats["ambiguous_same_and_other"])
                 amb_multi_count += len(stats["ambiguous_multi_target"])
                 for a in stats["ambiguous_same_and_other"]:
@@ -659,6 +884,13 @@ def run_repair(
                             "current_space": actual_sk,
                             "title": a["title"],
                             "spaces": a["candidate_spaces"],
+                        })
+                for ut in stats.get("unknown_titles") or []:
+                    if len(unknown_title_samples) < 500:
+                        unknown_title_samples.append({
+                            "page_id": pid,
+                            "current_space": actual_sk,
+                            "title": ut,
                         })
                 if stats["changed"]:
                     repaired_links_total += len(stats["repaired"])
@@ -716,13 +948,17 @@ def run_repair(
         "pages_with_repairs": len(repaired_pages),
         "updated_pages": updated_pages_total,
         "repaired_links": repaired_links_total,
+        "anchor_repaired_links": anchor_repaired_total,
+        "agg_row_promoted_links": agg_row_promoted_total,
         "resolved_ref_repaired_links": resolved_ref_repaired_total,
         "resolved_ref_confirmed_same_space": resolved_ref_confirmed_same_total,
         "ambiguous_same_and_other_count": amb_same_count,
         "ambiguous_multi_target_count": amb_multi_count,
+        "unknown_title_count": unknown_title_total,
         "error_pages": len(errors),
         "repaired_pages": repaired_pages,
         "ambiguous_samples": ambiguous_samples,
+        "unknown_title_samples": unknown_title_samples,
         "errors": errors,
     }
 
@@ -793,10 +1029,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"- モード                            : {'APPLY (更新実行)' if summary['applied'] else 'DRY-RUN (調査のみ)'}")
     print(f"- スキャン対象 / 実施 / CPスキップ  : {summary['target_pages']} / {summary['scanned_pages']} / {summary['checkpoint_skipped']}")
     print(f"- 修復対象ページ数 / 更新成功数     : {summary['pages_with_repairs']} / {summary['updated_pages']}")
-    print(f"- 修復リンク数                      : {summary['repaired_links']} (resolved_references確定: {summary['resolved_ref_repaired_links']})")
+    print(
+        f"- 修復リンク数                      : {summary['repaired_links']} "
+        f"(anchor確定: {summary['anchor_repaired_links']}, "
+        f"集約DB行昇格: {summary['agg_row_promoted_links']}, "
+        f"resolved_references確定: {summary['resolved_ref_repaired_links']})"
+    )
     print(f"- 自スペース確定維持                : {summary['resolved_ref_confirmed_same_space']}")
     print(f"- 曖昧（自＆他スペース同名）スキップ: {summary['ambiguous_same_and_other_count']}")
     print(f"- 曖昧（複数の他スペース同名）      : {summary['ambiguous_multi_target_count']}")
+    print(f"- レジストリ未登録タイトル数        : {summary['unknown_title_count']}")
     print(f"- エラーページ数                    : {summary['error_pages']}")
     print("=" * 70)
 
