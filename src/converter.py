@@ -1321,14 +1321,14 @@ class NotionToConfluenceConverter:
                 elif not target_info and (skipped_info := self._lookup_skipped_db_row(target_uuid)):
                     raw_label = re.sub(r"<[^>]+>", "", (item.get("plain_text") or (item.get("text") or {}).get("content", ""))).strip()
                     escaped = self._render_skipped_db_row_link(skipped_info, label=raw_label or target_title)
-                elif self._is_aggregated_row_entry(target_info) and not item.get("_is_unresolved_external_page"):
+                elif self._is_aggregated_row_entry(target_info):
                     raw_label = re.sub(r"<[^>]+>", "", (item.get("plain_text") or (item.get("text") or {}).get("content", ""))).strip()
                     escaped = self._render_aggregated_row_link(
                         target_info,
                         label=raw_label or target_info.get("title") or target_title,
                         current_space_key=getattr(self, "space_key", ""),
                     )
-                elif not item.get("_is_unresolved_external_page") and (target_info or target_title or (href and href.startswith("#"))):
+                elif target_info or (not item.get("_is_unresolved_external_page") and (target_title or (href and href.startswith("#")))):
                     disp_title = (target_info.get("title") if target_info else None) or target_title or getattr(self, "current_page_title", "") or escaped
                     escaped_title = html.escape(disp_title)
 

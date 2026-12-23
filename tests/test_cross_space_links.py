@@ -404,6 +404,133 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
             self.assertIn('<ri:page ri:content-title="Same" />', html_same)
             self.assertNotIn("ri:space-key", html_same)
 
+    def test_cross_space_aggregated_db_row_link_resolution(self):
+        row_id = "dddd1111222233334444555566667777"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "nodes": {
+                        row_id: {
+                            "notion_id": row_id,
+                            "title": "Agg Record A",
+                            "confluence_id": "500",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/500#row-dddd1111222233334444555566667777",
+                            "node_type": "database_row",
+                            "aggregated_page_title": "DB A - 詳細ページ一覧",
+                            "aggregated_anchor": f"row-{row_id}",
+                        }
+                    },
+                    "unresolved_references": [],
+                    "resolved_references": [],
+                },
+            )
+            with patch("src.importer.ConfluenceClient") as mock_cls:
+                client = mock_cls.return_value
+                client.base_url = "https://example.atlassian.net/wiki"
+                client.web_url = "https://example.atlassian.net/wiki"
+                client.get_page_by_title.return_value = None
+                imp = ConfluenceImporter(
+                    url="https://example.atlassian.net/wiki",
+                    username="u",
+                    token="t",
+                    space_key="SPACEB",
+                    page_workers=1,
+                    registry_path=reg_path,
+                )
+
+                # 1. _resolve_remote_page finds database_row in external_migration_map
+                resolved = imp._resolve_remote_page(candidate_ids=[row_id], candidate_title="Agg Record A")
+                self.assertIsNotNone(resolved)
+                self.assertEqual(resolved["aggregated_page_title"], "DB A - 詳細ページ一覧")
+                self.assertEqual(resolved["space_key"], "SPACEA")
+                client.get_page_by_title.assert_not_called()
+
+                # 2. resolve_external_references clears _is_unresolved_external_page on inline link to aggregated DB row
+                page = PageNode(
+                    id="src-b-1",
+                    title="Page In B",
+                    node_type="page",
+                    blocks=[
+                        {
+                            "id": "blk-1",
+                            "type": "paragraph",
+                            "paragraph": {
+                                "rich_text": [
+                                    {
+                                        "type": "text",
+                                        "text": {"content": "Open Record", "link": {"url": f"https://www.notion.so/{row_id}"}},
+                                        "plain_text": "Open Record",
+                                        "_is_unresolved_external_page": True,
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                )
+                imp._resolve_external_and_remote_references(page)
+                rt = page.blocks[0]["paragraph"]["rich_text"][0]
+                self.assertNotIn("_is_unresolved_external_page", rt)
+
+                # 3. Converter renders cross-space anchor link (NOT raw Notion URL)
+                out_html = imp.converter.convert_rich_text([rt])
+                self.assertIn(f'ac:anchor="row-{row_id}"', out_html)
+                self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="DB A - 詳細ページ一覧" />', out_html)
+                self.assertIn("<ac:link-body>Open Record</ac:link-body>", out_html)
+                self.assertNotIn("notion.so", out_html)
+
+                # 4. Even if stale _is_unresolved_external_page=True remains, resolved target_info still renders cross-space link
+                out_stale = imp.converter.convert_rich_text([
+                    {
+                        "type": "text",
+                        "text": {"content": "Stale Flag Record", "link": {"url": f"https://www.notion.so/{row_id}"}},
+                        "plain_text": "Stale Flag Record",
+                        "_is_unresolved_external_page": True,
+                    }
+                ])
+                self.assertIn(f'ac:anchor="row-{row_id}"', out_stale)
+                self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="DB A - 詳細ページ一覧" />', out_stale)
+                self.assertNotIn("notion.so", out_stale)
+
+    def test_load_external_mapping_preserves_space_and_aggregated_fields(self):
+        row_id = "eeee2222333344445555666677778888"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext_path = os.path.join(tmpdir, "ext.json")
+            with open(ext_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "mapping": {
+                            row_id: {
+                                "title": "Mapped Agg Row",
+                                "confluence_id": "600",
+                                "url": f"https://example.atlassian.net/wiki/spaces/SPACEA/pages/600#row-{row_id}",
+                                "node_type": "database_row",
+                                "aggregated_page_title": "Mapped DB - 詳細ページ一覧",
+                                "aggregated_anchor": f"row-{row_id}",
+                            }
+                        }
+                    },
+                    f,
+                )
+            with patch("src.importer.ConfluenceClient") as mock_cls:
+                client = mock_cls.return_value
+                client.base_url = "https://example.atlassian.net/wiki"
+                client.web_url = "https://example.atlassian.net/wiki"
+                imp = ConfluenceImporter(
+                    url="https://example.atlassian.net/wiki",
+                    username="u",
+                    token="t",
+                    space_key="SPACEB",
+                    page_workers=1,
+                    external_mapping=[ext_path],
+                )
+                entry = imp.migration_map[row_id]
+                self.assertEqual(entry["space_key"], "SPACEA")
+                self.assertEqual(entry["aggregated_page_title"], "Mapped DB - 詳細ページ一覧")
+                self.assertEqual(entry["aggregated_anchor"], f"row-{row_id}")
+
 
 class TestRepairCrossSpaceLinksScript(unittest.TestCase):
     def _sample_registry(self, path: str) -> None:

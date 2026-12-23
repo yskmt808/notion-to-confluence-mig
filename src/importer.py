@@ -108,6 +108,7 @@ from src.title_rules import (
 )
 from src.registry import (
     empty_registry,
+    extract_space_key_from_url,
     load_external_registry_maps,
     load_registry_file,
     merge_nodes_into_registry,
@@ -3003,10 +3004,25 @@ class ConfluenceImporter:
                         "url": url,
                         "node_type": node_type,
                     }
+                    inferred_space = str(ninfo.get("space_key") or "").strip() or extract_space_key_from_url(
+                        url or ninfo.get("aggregated_detail_page_url")
+                    )
+                    if inferred_space:
+                        entry["space_key"] = inferred_space
                     if "views" in ninfo and isinstance(ninfo["views"], dict):
                         entry["views"] = ninfo["views"]
                     if "views_info" in ninfo and isinstance(ninfo["views_info"], list):
                         entry["views_info"] = ninfo["views_info"]
+                    for extra_k in (
+                        "aggregated_page_title",
+                        "aggregated_anchor",
+                        "wrapper_page_id",
+                        "aggregated_detail_page_id",
+                        "aggregated_detail_page_title",
+                        "aggregated_detail_page_url",
+                    ):
+                        if ninfo.get(extra_k):
+                            entry[extra_k] = ninfo[extra_k]
 
                     self.migration_map[nid] = entry
                     if norm_id != nid:
@@ -3164,15 +3180,15 @@ class ConfluenceImporter:
         with self._lock:
             for cid in cand_list:
                 norm = cid.replace("-", "").lower()
-                if cid in self.migration_map and self.migration_map[cid].get("node_type") == "page":
+                if cid in self.migration_map and self.migration_map[cid].get("node_type") in ("page", "database_row"):
                     return self.migration_map[cid]
-                if norm in self.migration_map and self.migration_map[norm].get("node_type") == "page":
+                if norm in self.migration_map and self.migration_map[norm].get("node_type") in ("page", "database_row"):
                     return self.migration_map[norm]
 
             if clean_t:
                 norm_t = normalize_db_title(clean_t)
                 for mid, minfo in list(self.migration_map.items()):
-                    if minfo.get("node_type") == "page":
+                    if minfo.get("node_type") in ("page", "database_row"):
                         m_title = minfo.get("title", "")
                         norm_m = normalize_db_title(m_title)
                         if m_title == clean_t or (norm_t and norm_m == norm_t):
@@ -3181,7 +3197,7 @@ class ConfluenceImporter:
             ext_page = self._lookup_external_entry(
                 candidate_ids=cand_list,
                 candidate_title=candidate_title,
-                allowed_types=("page",),
+                allowed_types=("page", "database_row"),
             )
             if ext_page:
                 return ext_page
