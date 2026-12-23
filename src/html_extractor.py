@@ -17,6 +17,7 @@ import shutil
 import time
 import atexit
 import tempfile
+import threading
 import zipfile
 import logging
 import unicodedata
@@ -855,6 +856,7 @@ class HtmlZipExtractor:
         self._inline_html_total = 0
         self._inline_html_start_ts = 0.0
         self._inline_html_last_log_ts = 0.0
+        self._tls = threading.local()
         if not os.path.exists(self.zip_path):
             raise FileNotFoundError(f"Export zip file not found: {self.zip_path}")
         if not os.path.isfile(self.zip_path):
@@ -1329,7 +1331,15 @@ class HtmlZipExtractor:
         blocks: List[Dict[str, Any]] = []
         page_body = soup.find(class_="page-body")
         if page_body and not is_database:
-            blocks = self._parse_elements_to_blocks(page_body, zf, os.path.dirname(html_file), db_csv_map=db_csv_map)
+            tls = getattr(self, "_tls", None)
+            prev_cands = getattr(tls, "current_child_dir_candidates", None) if tls is not None else None
+            if tls is not None:
+                tls.current_child_dir_candidates = self._compute_child_dir_candidates(html_file)
+            try:
+                blocks = self._parse_elements_to_blocks(page_body, zf, os.path.dirname(html_file), db_csv_map=db_csv_map)
+            finally:
+                if tls is not None:
+                    tls.current_child_dir_candidates = prev_cands
             dom_collections = [
                 cc for cc in page_body.find_all("div", class_="collection-content")
                 if not cc.find_parent("div", class_="collection-content")
@@ -3305,24 +3315,75 @@ class HtmlZipExtractor:
                     real_db_id = norm_el_id
                 norm_db_title = normalize_db_title(db_title)
                 if not real_db_id and norm_db_title and db_csv_map:
+                    tls = getattr(self, "_tls", None)
+                    raw_cands = getattr(tls, "current_child_dir_candidates", None) if tls is not None else None
+                    child_dir_cands = [
+                        c.replace("\\", "/").rstrip("/") + "/"
+                        for c in (raw_cands or [])
+                        if c
+                    ]
+                    cur_dir_norm = (current_dir or "").replace("\\", "/").strip("/")
+                    cur_dir_parts = [p for p in cur_dir_norm.split("/") if p] if cur_dir_norm else []
+
+                    def _db_locality_score(csv_path: str, cand_id: str) -> Tuple[int, int, int, str]:
+                        v_norm = urllib.parse.unquote(str(csv_path or "")).replace("\\", "/").lstrip("/")
+                        v_dir = os.path.dirname(v_norm).strip("/")
+                        tier = 5
+                        extra = 0
+                        if child_dir_cands:
+                            for cd in child_dir_cands:
+                                cd_unq = urllib.parse.unquote(cd).lstrip("/")
+                                if v_norm.startswith(cd_unq):
+                                    rel = v_norm[len(cd_unq):]
+                                    if "/" not in rel:
+                                        tier = 0
+                                    else:
+                                        tier = min(tier, 1)
+                                        extra = rel.count("/")
+                                    break
+                        if tier > 2 and cur_dir_norm:
+                            if v_dir == cur_dir_norm:
+                                tier = 2
+                            elif v_norm.startswith(cur_dir_norm + "/"):
+                                tier = 3
+                                extra = v_norm[len(cur_dir_norm) + 1 :].count("/")
+                            elif cur_dir_parts:
+                                v_parts = [p for p in v_dir.split("/") if p] if v_dir else []
+                                common = 0
+                                for a_p, b_p in zip(cur_dir_parts, v_parts):
+                                    if a_p == b_p:
+                                        common += 1
+                                    else:
+                                        break
+                                if common > 0:
+                                    tier = 4
+                                    extra = -common
+                        is_all = 1 if v_norm.lower().endswith("_all.csv") else 0
+                        return (tier, extra, is_all, v_norm)
+
+                    best_score: Optional[Tuple[int, int, int, str]] = None
+                    best_db_id: Optional[str] = None
                     for k, v in db_csv_map.items():
-                        # キーが32桁UUID / 正規化UUIDの場合、値(CSVパス)のベース名からタイトル正規化比較
-                        base_v = os.path.splitext(os.path.basename(v))[0]
-                        v_title = re.sub(r"\s+[0-9a-fA-F]{32}$", "", base_v).strip()
+                        cand_id: Optional[str] = None
+                        base_v = os.path.splitext(os.path.basename(urllib.parse.unquote(str(v))))[0]
+                        v_title = re.sub(r"\s+[0-9a-fA-F]{32}(?:_all)?$", "", base_v).strip()
                         if normalize_db_title(v_title) == norm_db_title:
                             v_uids = UUID_PATTERN.findall(base_v)
                             if v_uids:
-                                real_db_id = normalize_id(v_uids[-1])
-                                break
+                                cand_id = normalize_id(v_uids[-1])
                             elif len(k) in (32, 36) and k != base_v:
-                                real_db_id = k
-                                break
-                        # キー自体がタイトルまたはパスの場合
-                        elif normalize_db_title(os.path.basename(k)) == norm_db_title:
+                                cand_id = k
+                        elif normalize_db_title(os.path.basename(urllib.parse.unquote(str(k)))) == norm_db_title:
                             k_uids = UUID_PATTERN.findall(k)
                             if k_uids:
-                                real_db_id = normalize_id(k_uids[-1])
-                                break
+                                cand_id = normalize_id(k_uids[-1])
+                        if cand_id:
+                            sc = _db_locality_score(v, cand_id)
+                            if best_score is None or sc < best_score:
+                                best_score = sc
+                                best_db_id = cand_id
+                    if best_db_id:
+                        real_db_id = best_db_id
 
                 target_db_id = real_db_id or db_el_id
 

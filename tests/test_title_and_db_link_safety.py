@@ -659,6 +659,126 @@ class TestTitleAndDbLinkSafety(unittest.TestCase):
         self.assertEqual(assigned, "課題・TODO (2)")
         self.assertIsNone(existing)
 
+    def test_sibling_pages_same_name_wrapped_db_views_resolve_own_db(self):
+        """親A・親B・親C（兄弟ページ）がそれぞれ配下に同名ラッパー付きDBを持ち、
+        各自のページ内にDBビュー(collection-content)がある場合、すべてAのDBではなく各自のDBを参照すること"""
+        import os
+        import tempfile
+        import zipfile
+        from unittest.mock import MagicMock
+        from src.html_extractor import HtmlZipExtractor
+        from src.importer import ConfluenceImporter
+
+        root_id = "00000000000000000000000000000001"
+        a_id = "aaaa0000000000000000000000000001"
+        b_id = "bbbb0000000000000000000000000002"
+        c_id = "cccc0000000000000000000000000003"
+        dba_id = "1111aaaa000000000000000000000001"
+        dbb_id = "2222bbbb000000000000000000000002"
+        dbc_id = "3333cccc000000000000000000000003"
+
+        def _page_html(pid, title, body_html):
+            return (
+                f'<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title></head>'
+                f'<body><article id="{pid}" class="page sans"><header><h1 class="page-title">{title}</h1></header>'
+                f'<div class="page-body">{body_html}</div></article></body></html>'
+            )
+
+        def _db_html(did, title, desc):
+            return (
+                f'<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title></head>'
+                f'<body><article id="{did}" class="page sans"><header><h1 class="page-title">{title}</h1></header>'
+                f'<p class="page-description">{desc}</p>'
+                f'<div class="page-body"></div></article></body></html>'
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zpath = os.path.join(tmpdir, "siblings_same_db.zip")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr(
+                    f"Root {root_id}.html",
+                    _page_html(
+                        root_id,
+                        "Root",
+                        f'<p><a href="Root/親A {a_id}.html">親A</a></p>'
+                        f'<p><a href="Root/親B {b_id}.html">親B</a></p>'
+                        f'<p><a href="Root/親C {c_id}.html">親C</a></p>',
+                    ),
+                )
+                for label, pid, did in [("親A", a_id, dba_id), ("親B", b_id, dbb_id), ("親C", c_id, dbc_id)]:
+                    zf.writestr(
+                        f"Root/{label} {pid}.html",
+                        _page_html(
+                            pid,
+                            label,
+                            f'<div class="collection-content" id="view-{pid[:8]}">'
+                            f'<h4 class="collection-title">課題DB</h4></div>',
+                        ),
+                    )
+                    zf.writestr(
+                        f"Root/{label}/課題DB {did}.html",
+                        _db_html(did, "課題DB", f"{label}のDB説明"),
+                    )
+                    zf.writestr(f"Root/{label}/課題DB {did}.csv", "Name\nRow1\n")
+
+            root = HtmlZipExtractor(zpath, max_workers=1).extract_tree()
+            by_title = {ch.title: ch for ch in root.children}
+            self.assertEqual(by_title["親A"].blocks[0]["database_id"].replace("-", ""), dba_id)
+            self.assertEqual(by_title["親B"].blocks[0]["database_id"].replace("-", ""), dbb_id)
+            self.assertEqual(by_title["親C"].blocks[0]["database_id"].replace("-", ""), dbc_id)
+
+            # Importer 通し確認: 親A・親B・親C がそれぞれ自分の DB URL を埋め込むこと
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="user",
+                token="token",
+                space_key="TEST",
+                page_workers=1,
+                metadata_template="",
+            )
+            pages = {}
+            seq = {"p": 100, "d": 500}
+
+            def _create_page(space_key, title, body, parent_id=None):
+                seq["p"] += 1
+                pid = str(seq["p"])
+                obj = {"id": pid, "title": title, "version": {"number": 1}, "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"}}
+                pages[pid] = obj
+                return obj
+
+            def _update_page(page_id, space_key, title, body, current_version, **kwargs):
+                obj = {"id": str(page_id), "title": title, "version": {"number": current_version + 1}, "body": {"storage": {"value": body}}, "_links": {"webui": f"/spaces/{space_key}/pages/{page_id}"}}
+                pages[str(page_id)] = obj
+                return obj
+
+            def _create_db(space_key, title, parent_id=None):
+                seq["d"] += 1
+                did = f"db-{seq['d']}"
+                return {"id": did, "title": title, "_links": {"webui": f"/spaces/{space_key}/database/{did}"}}
+
+            importer.client = MagicMock()
+            importer.client.base_url = "https://example.atlassian.net/wiki"
+            importer.client.web_url = "https://example.atlassian.net/wiki"
+            importer.client.get_page_by_title.return_value = None
+            importer.client.get_database_by_title.return_value = None
+            importer.client.get_page_by_id.side_effect = lambda pid, **kw: pages.get(str(pid))
+            importer.client.create_page.side_effect = _create_page
+            importer.client.update_page.side_effect = _update_page
+            importer.client.create_database.side_effect = _create_db
+            importer.client.create_database_view.return_value = {"id": "v1", "name": "すべてのデータ", "type": "table"}
+
+            importer.import_tree(root)
+
+            seen_db_conf_ids = set()
+            for label, did in [("親A", dba_id), ("親B", dbb_id), ("親C", dbc_id)]:
+                hyphen_did = f"{did[:8]}-{did[8:12]}-{did[12:16]}-{did[16:20]}-{did[20:]}"
+                parent_conf_id = importer.migration_map[by_title[label].id]["confluence_id"]
+                expected_db_conf_id = importer.migration_map[hyphen_did]["confluence_id"]
+                seen_db_conf_ids.add(expected_db_conf_id)
+                body_html = pages[parent_conf_id]["body"]["storage"]["value"]
+                self.assertIn(f"/{expected_db_conf_id}", body_html)
+            self.assertEqual(len(seen_db_conf_ids), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
