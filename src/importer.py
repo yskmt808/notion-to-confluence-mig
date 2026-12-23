@@ -8322,12 +8322,37 @@ class ConfluenceImporter:
                         w_webui = existing_wrapper.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{wrapper_page_id}")
                         wrapper_url = f"{self._web_base_url()}{w_webui}"
                     else:
-                        wrapper_page_id, wrapper_url = self._create_or_update_page(
-                            title=wrapper_title,
-                            body="<p>データベースを埋め込み中...</p>",
-                            parent_id=parent_id,
-                            overwrite=False,
-                        )
+                        reused_wrapper = None
+                        if overwrite:
+                            w_ext = self._lookup_external_entry([wrapper_node_id], allowed_types=("page",))
+                            w_cid = str((w_ext or {}).get("confluence_id") or "").strip()
+                            w_space = str((w_ext or {}).get("space_key") or "").strip()
+                            if not w_cid:
+                                db_ext = self._lookup_external_entry([node.id], allowed_types=("database", "page"))
+                                w_cid = str((db_ext or {}).get("wrapper_page_id") or "").strip()
+                                w_space = str((db_ext or {}).get("space_key") or "").strip()
+                            if w_cid and (not w_space or not self.space_key or w_space == self.space_key):
+                                try:
+                                    cand_w = self.client.get_page_by_id(w_cid)
+                                    if isinstance(cand_w, dict) and cand_w.get("id") and cand_w.get("status") != "trashed":
+                                        reused_wrapper = cand_w
+                                except Exception as e:
+                                    logger.debug(f"Registry wrapper lookup failed for {w_cid} ({wrapper_node_id}): {e}")
+                        if reused_wrapper:
+                            wrapper_page_id = str(reused_wrapper["id"])
+                            w_webui = reused_wrapper.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{wrapper_page_id}")
+                            wrapper_url = f"{self._web_base_url()}{w_webui}"
+                            logger.info(
+                                f"Reusing existing DB wrapper page from registry for [{wrapper_title}] "
+                                f"(Notion ID: {wrapper_node_id}, Confluence ID: {wrapper_page_id})"
+                            )
+                        else:
+                            wrapper_page_id, wrapper_url = self._create_or_update_page(
+                                title=wrapper_title,
+                                body="<p>データベースを埋め込み中...</p>",
+                                parent_id=parent_id,
+                                overwrite=False,
+                            )
                 with self._lock:
                     self._shell_created_claims[norm_wrapper_nid] = wrapper_page_id
                     self.migration_map[wrapper_node_id] = {
@@ -9141,26 +9166,79 @@ class ConfluenceImporter:
             )
             return confluence_page_id, confluence_url, target_title, remaining_children
 
-        target_title, existing_page = self._resolve_unique_page_title(
-            base_title=node.title,
-            notion_node_id=node.id,
-            allow_existing_overwrite=overwrite,
-        )
-        node.title = target_title
+        reused_page = None
+        if overwrite:
+            ext_entry = self._lookup_external_entry(
+                [node.id],
+                allowed_types=("page", "database_row"),
+            )
+            ext_conf_id = str((ext_entry or {}).get("confluence_id") or "").strip()
+            ext_space = str((ext_entry or {}).get("space_key") or "").strip()
+            if ext_conf_id and (not ext_space or not self.space_key or ext_space == self.space_key):
+                try:
+                    cand_remote = self.client.get_page_by_id(ext_conf_id)
+                    if isinstance(cand_remote, dict) and cand_remote.get("id") and cand_remote.get("status") != "trashed":
+                        reused_page = cand_remote
+                except Exception as e:
+                    logger.debug(f"Registry page lookup failed for {ext_conf_id} ({node.id}): {e}")
 
-        if existing_page and overwrite:
-            confluence_page_id = str(existing_page["id"])
+        if reused_page:
+            confluence_page_id = str(reused_page["id"])
             confluence_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}"
-            self._apply_root_private_restriction(node, confluence_page_id)
-        else:
-            dummy_body = "<p>読み込み中...</p>"
-            confluence_page_id, confluence_url = self._create_or_update_page(
-                title=target_title,
-                body=dummy_body,
-                parent_id=parent_id,
-                overwrite=False,
+            remote_title = str(reused_page.get("title") or "").strip()
+            cleaned_node_title = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", (node.title or "Untitled")).strip()
+            prefixed_node_title = (
+                f"{self.title_prefix}{cleaned_node_title}"
+                if getattr(self, "title_prefix", "") and not cleaned_node_title.startswith(self.title_prefix)
+                else cleaned_node_title
+            )
+            if remote_title and (remote_title == cleaned_node_title or remote_title == prefixed_node_title):
+                target_title = remote_title
+                with self._lock:
+                    self._reserved_titles.add(target_title)
+                    self._node_to_title[node.id] = target_title
+                    norm_nid = normalize_notion_id(node.id) or node.id
+                    self._shell_created_claims[norm_nid] = confluence_page_id
+                    if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
+                        if self.converter.id_to_title_map is None:
+                            self.converter.id_to_title_map = {}
+                        self.converter.id_to_title_map[node.id] = target_title
+            else:
+                target_title, _ = self._resolve_unique_page_title(
+                    base_title=node.title,
+                    notion_node_id=node.id,
+                    allow_existing_overwrite=overwrite,
+                )
+                with self._lock:
+                    norm_nid = normalize_notion_id(node.id) or node.id
+                    self._shell_created_claims[norm_nid] = confluence_page_id
+            node.title = target_title
+            logger.info(
+                f"Reusing existing Confluence page from registry for [{target_title}] "
+                f"(Notion ID: {node.id}, Confluence ID: {confluence_page_id})"
             )
             self._apply_root_private_restriction(node, confluence_page_id)
+        else:
+            target_title, existing_page = self._resolve_unique_page_title(
+                base_title=node.title,
+                notion_node_id=node.id,
+                allow_existing_overwrite=overwrite,
+            )
+            node.title = target_title
+
+            if existing_page and overwrite:
+                confluence_page_id = str(existing_page["id"])
+                confluence_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}"
+                self._apply_root_private_restriction(node, confluence_page_id)
+            else:
+                dummy_body = "<p>読み込み中...</p>"
+                confluence_page_id, confluence_url = self._create_or_update_page(
+                    title=target_title,
+                    body=dummy_body,
+                    parent_id=parent_id,
+                    overwrite=False,
+                )
+                self._apply_root_private_restriction(node, confluence_page_id)
 
         if record_shell and self.checkpoint:
             self.checkpoint.record_shell_created(

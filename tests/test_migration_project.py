@@ -814,6 +814,145 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertIn("1002", updated_ids)
             importer.client.create_page.assert_not_called()
 
+    def test_importer_delta_updates_existing_registry_page_when_title_lookup_misses(self):
+        from src.importer import ConfluenceImporter
+
+        n_renamed = _mk_page(_mk_uuid("b"), "RenamedTitle", blocks=[{"type": "paragraph", "text": "updated body"}])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "registry.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    _mk_uuid("b"): {
+                        "confluence_id": "1002",
+                        "title": "OldTitle",
+                        "node_type": "page",
+                        "space_key": "SP",
+                        "url": "https://conf/1002",
+                    },
+                },
+            })
+            checkpoint = MagicMock()
+            checkpoint.get_migration_map.return_value = {}
+            checkpoint.is_migrated.return_value = False
+            checkpoint.is_pass1_done.return_value = False
+            checkpoint.is_pass2_done.return_value = False
+            checkpoint.is_shell_created.return_value = False
+            checkpoint.mark_pass2_done = MagicMock()
+            cancel_mgr = MagicMock()
+            cancel_mgr.check_cancelled = MagicMock()
+            telemetry = MagicMock()
+            telemetry.errors = []
+            telemetry.warnings = []
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=checkpoint,
+                cancel_manager=cancel_mgr,
+                telemetry=telemetry,
+                registry_path=reg_path,
+            )
+            importer.client = MagicMock()
+            importer.client.get_space_id.return_value = "sp-1"
+            importer.client.get_page_by_title.return_value = None
+            importer.client.get_database_by_title.return_value = None
+            importer.client.get_page_by_id.return_value = {
+                "id": "1002",
+                "title": "OldTitle",
+                "status": "current",
+                "version": {"number": 1},
+                "_links": {"webui": "/spaces/SP/pages/1002"},
+            }
+            importer.client.update_page.return_value = {
+                "id": "1002",
+                "title": "RenamedTitle",
+                "version": {"number": 2},
+                "_links": {"webui": "/spaces/SP/pages/1002"},
+            }
+
+            importer._import_node_recursive(n_renamed, parent_id="999", overwrite=True, allow_sub_parallel=False)
+
+            importer.client.create_page.assert_not_called()
+            updated_calls = importer.client.update_page.call_args_list
+            self.assertTrue(any((c.kwargs.get("page_id") == "1002" and c.kwargs.get("title") == "RenamedTitle") for c in updated_calls))
+
+    def test_importer_delta_reuses_registry_page_without_spurious_suffix_when_title_unchanged(self):
+        from src.importer import ConfluenceImporter
+
+        n_same = _mk_page(_mk_uuid("b"), "SameTitle", blocks=[{"type": "paragraph", "text": "updated body"}])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "registry.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    _mk_uuid("b"): {
+                        "confluence_id": "1002",
+                        "title": "SameTitle",
+                        "node_type": "page",
+                        "space_key": "SP",
+                        "url": "https://conf/1002",
+                    },
+                    _mk_uuid("c"): {
+                        "confluence_id": "1003",
+                        "title": "SameTitle",
+                        "node_type": "page",
+                        "space_key": "SP",
+                        "url": "https://conf/1003",
+                    },
+                },
+            })
+            checkpoint = MagicMock()
+            checkpoint.get_migration_map.return_value = {}
+            checkpoint.is_migrated.return_value = False
+            checkpoint.is_pass1_done.return_value = False
+            checkpoint.is_pass2_done.return_value = False
+            checkpoint.is_shell_created.return_value = False
+            checkpoint.mark_pass2_done = MagicMock()
+            cancel_mgr = MagicMock()
+            cancel_mgr.check_cancelled = MagicMock()
+            telemetry = MagicMock()
+            telemetry.errors = []
+            telemetry.warnings = []
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=checkpoint,
+                cancel_manager=cancel_mgr,
+                telemetry=telemetry,
+                registry_path=reg_path,
+            )
+            importer.client = MagicMock()
+            importer.client.get_space_id.return_value = "sp-1"
+            importer.client.get_page_by_title.return_value = {"id": "1003", "title": "SameTitle", "version": {"number": 1}}
+            importer.client.get_database_by_title.return_value = None
+            importer.client.get_page_by_id.return_value = {
+                "id": "1002",
+                "title": "SameTitle",
+                "status": "current",
+                "version": {"number": 1},
+                "_links": {"webui": "/spaces/SP/pages/1002"},
+            }
+            importer.client.update_page.return_value = {
+                "id": "1002",
+                "title": "SameTitle",
+                "version": {"number": 2},
+                "_links": {"webui": "/spaces/SP/pages/1002"},
+            }
+
+            importer._import_node_recursive(n_same, parent_id="999", overwrite=True, allow_sub_parallel=False)
+
+            importer.client.create_page.assert_not_called()
+            updated_calls = importer.client.update_page.call_args_list
+            self.assertTrue(any((c.kwargs.get("page_id") == "1002" and c.kwargs.get("title") == "SameTitle") for c in updated_calls))
+
     @patch("project.subprocess.run")
     def test_project_run_final_passes_skip_notion_ids_file(self, mock_run):
         import zipfile
