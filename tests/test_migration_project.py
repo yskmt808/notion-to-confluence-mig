@@ -1325,6 +1325,38 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertEqual(res["warnings"], [])
         self.assertEqual(res["issues"], [])
 
+    def test_api_enricher_skips_unchanged_nodes_and_returns_fast_when_all_skipped(self):
+        from src.api_enricher import NotionApiEnricher
+
+        db_skip = _mk_page(_mk_uuid("a"), "SkipDB", node_type="database")
+        db_mod = _mk_page(_mk_uuid("b"), "ModifiedDB", node_type="database")
+        root = _mk_page(_mk_uuid("0"), "Root", children=[db_skip, db_mod])
+
+        enricher = NotionApiEnricher(token="tok", skip_row_query=True)
+        enricher._fetch_workspace_users = MagicMock()
+        enricher._enrich_database = MagicMock()
+        enricher._enrich_node_external_synced_blocks = MagicMock()
+        enricher._enrich_node_users = MagicMock()
+        enricher._enrich_linked_database_views = MagicMock(return_value=[])
+
+        # 1) Root と db_skip をスキップすると db_mod のみエンリッチされる
+        enricher.enrich_tree(root, skip_notion_ids={_mk_uuid("0"), _mk_uuid("a")})
+        enricher._fetch_workspace_users.assert_called_once()
+        enriched_dbs = [c.args[0].id for c in enricher._enrich_database.call_args_list]
+        self.assertEqual(enriched_dbs, [_mk_uuid("b")])
+        enriched_user_nodes = [c.args[0].id for c in enricher._enrich_node_users.call_args_list]
+        self.assertEqual(enriched_user_nodes, [_mk_uuid("b")])
+
+        # 2) 全ノードスキップ時は API 呼び出し 0 回で即終了する
+        enricher._fetch_workspace_users.reset_mock()
+        enricher._enrich_database.reset_mock()
+        enricher._enrich_node_users.reset_mock()
+        summary = enricher.enrich_tree(root, skip_notion_ids={_mk_uuid("0"), _mk_uuid("a"), _mk_uuid("b")})
+        enricher._fetch_workspace_users.assert_not_called()
+        enricher._enrich_database.assert_not_called()
+        enricher._enrich_node_users.assert_not_called()
+        self.assertEqual(summary["databases_enriched"], 0)
+
     def test_recreate_database_for_delta_updates_parent_embed_ref(self):
         r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
         db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1])

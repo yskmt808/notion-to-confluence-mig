@@ -2330,6 +2330,53 @@ def _main_cli():
     use_cache = not getattr(args, "no_step1_cache", False)
     refresh_cache = bool(getattr(args, "refresh_step1_cache", False))
     explicit_cache = getattr(args, "step1_cache", None)
+    early_skip_notion_ids: set = set()
+    if args.enrich_via_api and not is_rollback_mode:
+        if getattr(args, "skip_notion_ids_file", None) and os.path.exists(args.skip_notion_ids_file):
+            try:
+                from src.registry import normalize_notion_id as _norm_nid_early
+                with open(args.skip_notion_ids_file, "r", encoding="utf-8") as _sf:
+                    _raw_txt = _sf.read().strip()
+                if _raw_txt:
+                    try:
+                        _parsed = json.loads(_raw_txt)
+                        if isinstance(_parsed, dict):
+                            _raw_ids = _parsed.get("skip_ids") or _parsed.get("unchanged_ids") or []
+                        elif isinstance(_parsed, list):
+                            _raw_ids = _parsed
+                        else:
+                            _raw_ids = []
+                    except json.JSONDecodeError:
+                        _raw_ids = [_ln.strip() for _ln in _raw_txt.splitlines() if _ln.strip()]
+                    for _rid in _raw_ids:
+                        _nk = _norm_nid_early(str(_rid))
+                        if _nk:
+                            early_skip_notion_ids.add(_nk)
+            except Exception:
+                pass
+        if getattr(args, "only_unmigrated", False):
+            try:
+                from src.registry import load_external_registry_maps as _load_ext_early, normalize_notion_id as _norm_nid_early
+                _early_reg_paths = []
+                if getattr(args, "registry", None):
+                    _early_reg_paths.append(args.registry)
+                if getattr(args, "link_registry", None):
+                    _early_reg_paths.extend(args.link_registry)
+                if getattr(args, "external_mapping", None):
+                    _ext_m = args.external_mapping
+                    if isinstance(_ext_m, str):
+                        _early_reg_paths.extend([p.strip() for p in _ext_m.split(",") if p.strip()])
+                    elif isinstance(_ext_m, list):
+                        _early_reg_paths.extend(_ext_m)
+                if _early_reg_paths:
+                    _loaded_early_map, _ = _load_ext_early(_early_reg_paths, default_space_key=conf_space or "")
+                    for _ek, _ev in _loaded_early_map.items():
+                        if isinstance(_ev, dict) and _ev.get("confluence_id"):
+                            _nk = _norm_nid_early(_ek)
+                            if _nk:
+                                early_skip_notion_ids.add(_nk)
+            except Exception:
+                pass
     if use_zip:
         print(f"📥 [Step 1/3] Notion HTMLエクスポートZIP（{len(zip_files)}ファイル）から並行解析中... (開始: {step1_start.strftime('%H:%M:%S')})")
         try:
@@ -2508,7 +2555,13 @@ def _main_cli():
                         _apply_exclude_child_subtrees(tree)
                         already_pruned_child_subtrees = True
                     skip_note = " (--enrich-skip-row-query)" if skip_row_query_flag else ""
-                    print(f"⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中{skip_note}...")
+                    if early_skip_notion_ids:
+                        print(
+                            f"⚡ [Task B.3] 差分/未移行スキップ最適化: {len(early_skip_notion_ids)} ノードを除外し、"
+                            f"変更・追加ノードのみ Notion API から補完中{skip_note}..."
+                        )
+                    else:
+                        print(f"⚡ [Task B.3] Notion APIからDBプロパティスキーマ・ビュー属性をピンポイント取得中{skip_note}...")
                     enricher = _build_api_enricher(
                         notion_token,
                         args,
@@ -2518,14 +2571,23 @@ def _main_cli():
                         refresh_cache=refresh_cache,
                     )
                     if args.dump_api_enrichment:
-                        cached_enrich_summary = enricher.enrich_tree(tree, dump_path=args.dump_api_enrichment)
+                        cached_enrich_summary = enricher.enrich_tree(
+                            tree,
+                            dump_path=args.dump_api_enrichment,
+                            skip_notion_ids=(early_skip_notion_ids or None),
+                        )
                     else:
-                        cached_enrich_summary = enricher.enrich_tree(tree)
+                        cached_enrich_summary = enricher.enrich_tree(
+                            tree,
+                            skip_notion_ids=(early_skip_notion_ids or None),
+                        )
                     ws_u = getattr(enricher, "workspace_users", None)
                     if isinstance(ws_u, list):
                         workspace_users = ws_u
                     api_enriched_done = True
-                    if enriched_cache_path and save_step1_cache(
+                    if early_skip_notion_ids:
+                        print("⏭️ 差分/未移行スキップ実行のため、Step 1 + API補完キャッシュの保存をスキップしました。")
+                    elif enriched_cache_path and save_step1_cache(
                         enriched_cache_path,
                         zip_files,
                         tree,

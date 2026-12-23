@@ -548,8 +548,15 @@ class NotionApiEnricher:
         for u in UserMappingManager._iter_block_user_mentions(getattr(node, "blocks", []) or []):
             self._enrich_user_dict(u, summary)
 
-    def enrich_tree(self, root_node: PageNode, dump_path: Optional[str] = None) -> Dict[str, Any]:
-        """ツリー内の全データベース・ユーザー情報をNotion APIから補完し、同姓同名警告を検知する。"""
+    def enrich_tree(
+        self,
+        root_node: PageNode,
+        dump_path: Optional[str] = None,
+        skip_notion_ids: Optional[Set[str]] = None,
+    ) -> Dict[str, Any]:
+        """ツリー内のデータベース・ユーザー情報をNotion APIから補完し、同姓同名警告を検知する。
+        skip_notion_ids が指定された場合は該当ノードを補完対象から除外し、子孫ノードのみ走査する。
+        """
         summary: Dict[str, Any] = {
             "databases_enriched": 0,
             "properties_mapped": 0,
@@ -565,22 +572,34 @@ class NotionApiEnricher:
         }
 
         try:
-            # 1. ワークスペースユーザー一覧を最初に一括キャッシュ
-            self._fetch_workspace_users(summary)
+            norm_skip = {
+                str(x).replace("-", "").lower()
+                for x in (skip_notion_ids or ())
+                if x
+            }
 
-            # 2. ツリー走査（DB補完＋未展開同期ブロックのピンポイント解決＋全ノードのユーザー補完）
+            # 1. ツリー走査（スキップ対象を除いた変更・新規ノードを収集）
             db_nodes_by_norm_id: Dict[str, PageNode] = {}
             db_nodes_order: List[PageNode] = []
             target_nodes: List[PageNode] = []
 
             def _collect_nodes(node: PageNode):
                 if not getattr(node, "_is_virtual_container", False):
-                    target_nodes.append(node)
+                    norm_nid = (getattr(node, "id", "") or "").replace("-", "").lower()
+                    if not norm_skip or norm_nid not in norm_skip:
+                        target_nodes.append(node)
                 for child in node.children:
                     _collect_nodes(child)
 
             _collect_nodes(root_node)
             total_nodes = len(target_nodes)
+            if total_nodes == 0:
+                logger.info("[0/0] [API-ENRICH] All nodes are skipped by delta/unmigrated filter; skipping Notion API enrichment.")
+                return summary
+
+            # 2. ワークスペースユーザー一覧を最初に一括キャッシュ
+            self._fetch_workspace_users(summary)
+
             db_items: List[Tuple[int, PageNode]] = []
             for node_idx, node in enumerate(target_nodes, 1):
                 if node.node_type == "database":
@@ -640,10 +659,16 @@ class NotionApiEnricher:
                 self._enrich_node_users(node, summary)
 
             # 2.5. ページ内に埋め込まれた Linked View (child_database ブロック) 側のビュー定義も取得・統合
-            dumped_linked_views = self._enrich_linked_database_views(root_node, db_nodes_by_norm_id, summary)
+            dumped_linked_views = self._enrich_linked_database_views(
+                root_node,
+                db_nodes_by_norm_id,
+                summary,
+                skip_notion_ids=norm_skip or None,
+            )
 
             # 2.6. APIで新規展開された同期ブロック内のリンク・DB参照を含め、内部/外部参照判定を再実行
-            mark_unresolved_external_references(root_node)
+            if not norm_skip or summary.get("synced_blocks_resolved", 0) > 0:
+                mark_unresolved_external_references(root_node)
 
             # 3. 同姓同名検知
             summary["homonym_warnings"] = UserMappingManager.detect_homonyms(
@@ -854,11 +879,17 @@ class NotionApiEnricher:
         root_node: PageNode,
         db_nodes_by_norm_id: Dict[str, PageNode],
         summary: Dict[str, Any],
+        skip_notion_ids: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """ページ本文中の Linked View (child_database ブロック) からビュー定義を取得し、埋め込みと元DBへ統合する。"""
         linked_dumps: List[Dict[str, Any]] = []
         fetched_block_cache: Dict[str, List[Dict[str, Any]]] = {}
         linked_candidates: List[Tuple[Dict[str, Any], str]] = []
+        norm_skip = {
+            str(x).replace("-", "").lower()
+            for x in (skip_notion_ids or ())
+            if x
+        }
 
         def _collect_blocks(blocks: List[Dict[str, Any]], page_title: str) -> None:
             for b in blocks or []:
@@ -870,7 +901,8 @@ class NotionApiEnricher:
                     _collect_blocks(b["children_blocks"], page_title)
 
         def _collect_nodes(node: PageNode) -> None:
-            if getattr(node, "blocks", None):
+            norm_nid = (getattr(node, "id", "") or "").replace("-", "").lower()
+            if (not norm_skip or norm_nid not in norm_skip) and getattr(node, "blocks", None):
                 _collect_blocks(node.blocks, node.title or "")
             for c in getattr(node, "children", None) or []:
                 _collect_nodes(c)
