@@ -648,6 +648,238 @@ class TestRepairCrossSpaceLinksScript(unittest.TestCase):
                 self.assertEqual(data["repaired_links"], 1)
                 client.update_page.assert_not_called()
 
+    def test_resolved_references_disambiguates_ambiguous_links(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "nodes": {
+                        "n_src": {
+                            "notion_id": "n_src",
+                            "title": "Source Page",
+                            "confluence_id": "201",
+                            "space_key": "SPACEB",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEB/pages/201",
+                            "node_type": "page",
+                        },
+                        "n_both_a": {
+                            "notion_id": "aaaabbbbccccddddeeeeffff00000001",
+                            "title": "Both A And B",
+                            "confluence_id": "102",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/102",
+                            "node_type": "page",
+                        },
+                        "n_both_b": {
+                            "notion_id": "aaaabbbbccccddddeeeeffff00000002",
+                            "title": "Both A And B",
+                            "confluence_id": "202",
+                            "space_key": "SPACEB",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEB/pages/202",
+                            "node_type": "page",
+                        },
+                        "n_multi_a": {
+                            "notion_id": "aaaabbbbccccddddeeeeffff00000003",
+                            "title": "Multi Target",
+                            "confluence_id": "103",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/103",
+                            "node_type": "page",
+                        },
+                        "n_multi_c": {
+                            "notion_id": "aaaabbbbccccddddeeeeffff00000004",
+                            "title": "Multi Target",
+                            "confluence_id": "303",
+                            "space_key": "SPACEC",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/303",
+                            "node_type": "page",
+                        },
+                        "n_conflict_a": {
+                            "notion_id": "aaaabbbbccccddddeeeeffff00000005",
+                            "title": "Conflict Target",
+                            "confluence_id": "104",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/104",
+                            "node_type": "page",
+                        },
+                        "n_conflict_c": {
+                            "notion_id": "aaaabbbbccccddddeeeeffff00000006",
+                            "title": "Conflict Target",
+                            "confluence_id": "304",
+                            "space_key": "SPACEC",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/304",
+                            "node_type": "page",
+                        },
+                        "db_amb": {
+                            "notion_id": "ddddbbbbccccddddeeeeffff00000007",
+                            "title": "Wrapped Ambig DB (DB)",
+                            "confluence_id": "700",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/database/700",
+                            "node_type": "database",
+                            "wrapper_page_id": "701",
+                        },
+                        "db_amb__wrapper": {
+                            "notion_id": "ddddbbbbccccddddeeeeffff00000007__wrapper",
+                            "title": "Wrapped Ambig DB",
+                            "confluence_id": "701",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/701",
+                            "node_type": "page",
+                        },
+                        "db_amb_c": {
+                            "notion_id": "ddddbbbbccccddddeeeeffff00000008",
+                            "title": "Wrapped Ambig DB",
+                            "confluence_id": "801",
+                            "space_key": "SPACEC",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/801",
+                            "node_type": "page",
+                        },
+                    },
+                    "resolved_references": [
+                        # 1. same_and_other -> SPACEA (title + label match)
+                        {
+                            "id": "r1",
+                            "ref_type": "page_link",
+                            "source_confluence_id": "201",
+                            "target_notion_id": "aaaabbbbccccddddeeeeffff00000001",
+                            "link_label": "Go To A",
+                            "resolved_confluence_id": "102",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/102",
+                        },
+                        # 2. same_and_other -> SPACEB (same space confirmed)
+                        {
+                            "id": "r2",
+                            "ref_type": "page_link",
+                            "source_confluence_id": "201",
+                            "target_notion_id": "aaaabbbbccccddddeeeeffff00000002",
+                            "link_label": "Stay In B",
+                            "resolved_confluence_id": "202",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEB/pages/202",
+                        },
+                        # 3. multiple_target_spaces -> SPACEC (title-only fallback when no label)
+                        {
+                            "id": "r3",
+                            "ref_type": "page_link",
+                            "source_confluence_id": "201",
+                            "target_notion_id": "aaaabbbbccccddddeeeeffff00000004",
+                            "link_label": "Multi Target",
+                            "resolved_confluence_id": "303",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/303",
+                        },
+                        # 4. conflicting resolved_references (both A and C for same title & label) -> stay ambiguous
+                        {
+                            "id": "r4a",
+                            "ref_type": "page_link",
+                            "source_confluence_id": "201",
+                            "target_notion_id": "aaaabbbbccccddddeeeeffff00000005",
+                            "link_label": "Same Label",
+                            "resolved_confluence_id": "104",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/104",
+                        },
+                        {
+                            "id": "r4c",
+                            "ref_type": "page_link",
+                            "source_confluence_id": "201",
+                            "target_notion_id": "aaaabbbbccccddddeeeeffff00000006",
+                            "link_label": "Same Label",
+                            "resolved_confluence_id": "304",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/304",
+                        },
+                        # 5. simple DB link resolves via __wrapper node
+                        {
+                            "id": "r5",
+                            "ref_type": "link_to_page_db",
+                            "is_simple_link": True,
+                            "source_confluence_id": "201",
+                            "target_notion_id": "ddddbbbbccccddddeeeeffff00000007",
+                            "link_label": "Wrapped Ambig DB",
+                            "resolved_confluence_id": "700",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEA/database/700",
+                        },
+                        # 6. non-ri:page types ignored
+                        {
+                            "id": "r6",
+                            "ref_type": "db_view",
+                            "source_confluence_id": "201",
+                            "target_notion_id": "ddddbbbbccccddddeeeeffff00000007",
+                            "resolved_confluence_id": "700",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEA/database/700",
+                        },
+                        {
+                            "id": "r7",
+                            "ref_type": "link_to_page_db",
+                            "is_simple_link": False,
+                            "source_confluence_id": "201",
+                            "target_notion_id": "ddddbbbbccccddddeeeeffff00000007",
+                            "resolved_confluence_id": "700",
+                            "resolved_url": "https://example.atlassian.net/wiki/spaces/SPACEA/database/700",
+                        },
+                    ],
+                },
+            )
+            idx = build_registry_space_index([reg_path])
+            body = (
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Both A And B" />'
+                '<ac:link-body>Go To A</ac:link-body></ac:link></p>'
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Both A And B" />'
+                '<ac:link-body>Stay In B</ac:link-body></ac:link></p>'
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Both A And B" />'
+                '<ac:link-body>Unmatched Label</ac:link-body></ac:link></p>'
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Multi Target" /></ac:link></p>'
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Conflict Target" />'
+                '<ac:link-body>Same Label</ac:link-body></ac:link></p>'
+                '<p><ac:link ac:card-appearance="inline"><ri:page ri:content-title="Wrapped Ambig DB" />'
+                '<ac:link-body>Wrapped Ambig DB</ac:link-body></ac:link></p>'
+            )
+            client = MagicMock()
+            client.get_page_by_id.return_value = {
+                "id": "201",
+                "title": "Source Page",
+                "version": {"number": 2},
+                "space": {"key": "SPACEB"},
+                "body": {"storage": {"value": body}},
+            }
+            summary = run_repair(
+                client=client,
+                index=idx,
+                apply=True,
+                page_ids={"201"},
+                workers=1,
+            )
+            self.assertEqual(summary["repaired_links"], 3)
+            self.assertEqual(summary["resolved_ref_repaired_links"], 3)
+            self.assertEqual(summary["resolved_ref_confirmed_same_space"], 1)
+            self.assertEqual(summary["ambiguous_same_and_other_count"], 1)
+            self.assertEqual(summary["ambiguous_multi_target_count"], 1)
+
+            updated = client.update_page.call_args.kwargs["body"]
+            self.assertIn(
+                '<ri:page ri:space-key="SPACEA" ri:content-title="Both A And B" /><ac:link-body>Go To A</ac:link-body>',
+                updated,
+            )
+            self.assertIn(
+                '<ri:page ri:content-title="Both A And B" /><ac:link-body>Stay In B</ac:link-body>',
+                updated,
+            )
+            self.assertIn(
+                '<ri:page ri:content-title="Both A And B" /><ac:link-body>Unmatched Label</ac:link-body>',
+                updated,
+            )
+            self.assertIn(
+                '<ri:page ri:space-key="SPACEC" ri:content-title="Multi Target" />',
+                updated,
+            )
+            self.assertIn(
+                '<ri:page ri:content-title="Conflict Target" /><ac:link-body>Same Label</ac:link-body>',
+                updated,
+            )
+            self.assertIn(
+                '<ri:page ri:space-key="SPACEA" ri:content-title="Wrapped Ambig DB" />',
+                updated,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

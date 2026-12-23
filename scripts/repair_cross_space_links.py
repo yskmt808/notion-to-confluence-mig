@@ -48,7 +48,7 @@ from dotenv import load_dotenv
 
 from src.atomic_io import atomic_write_text
 from src.importer import ConfluenceClient
-from src.registry import extract_space_key_from_url, load_registry_file
+from src.registry import extract_space_key_from_url, load_registry_file, normalize_notion_id
 
 logger = logging.getLogger("repair_cross_space_links")
 
@@ -62,6 +62,27 @@ _RI_CONTENT_TITLE_ATTR_RE = re.compile(
     r'\bri:content-title\s*=\s*"(?P<dq>[^"]*)"|\bri:content-title\s*=\s*\'(?P<sq>[^\']*)\'',
     re.IGNORECASE,
 )
+_LINK_BODY_RE = re.compile(
+    r"<ac:(?:plain-text-)?link-body\b[^>]*>(.*?)</ac:(?:plain-text-)?link-body>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _extract_link_body_text(xml_chunk: str, start_pos: int) -> str:
+    """<ri:page> タグ直後〜</ac:link> 内のリンク表示テキストを取得する。"""
+    end_idx = xml_chunk.lower().find("</ac:link>", start_pos)
+    if end_idx == -1:
+        return ""
+    segment = xml_chunk[start_pos:end_idx]
+    bm = _LINK_BODY_RE.search(segment)
+    if not bm:
+        return ""
+    raw = bm.group(1)
+    # <![CDATA[...]]> を含む場合もテキストを抽出
+    raw = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", raw, flags=re.DOTALL)
+    plain = _HTML_TAG_STRIP_RE.sub("", raw)
+    return html.unescape(plain).strip()
 
 
 def _is_real_page_entry(entry: Dict[str, Any]) -> bool:
@@ -85,14 +106,70 @@ def _is_real_page_entry(entry: Dict[str, Any]) -> bool:
     return True
 
 
+def _resolve_target_from_ref(
+    ref: Dict[str, Any],
+    nodes_by_notion_id: Dict[str, Dict[str, Any]],
+    pages_by_conf_id: Dict[str, Dict[str, str]],
+) -> Tuple[str, str, str]:
+    """resolved_references 1件から (target_title, link_label, target_space_key) を解決する。"""
+    ref_type = str(ref.get("ref_type") or "").strip()
+    if ref_type == "db_view":
+        return "", "", ""
+    if ref_type == "link_to_page_db" and not ref.get("is_simple_link"):
+        return "", "", ""
+
+    target_nid = normalize_notion_id(ref.get("target_notion_id"))
+    target_node = nodes_by_notion_id.get(target_nid) if target_nid else None
+    wrapper_node: Optional[Dict[str, Any]] = None
+
+    if isinstance(target_node, dict) and str(target_node.get("node_type") or "").lower() == "database":
+        wrapper_node = nodes_by_notion_id.get(f"{target_nid}__wrapper") if target_nid else None
+        if not wrapper_node and target_node.get("wrapper_page_id"):
+            wpid = str(target_node["wrapper_page_id"]).strip()
+            wrapper_node = pages_by_conf_id.get(wpid)
+
+    effective_node = wrapper_node or target_node
+    target_title = ""
+    if isinstance(effective_node, dict):
+        if effective_node.get("aggregated_page_title"):
+            target_title = str(effective_node["aggregated_page_title"]).strip()
+        else:
+            target_title = str(effective_node.get("title") or "").strip()
+    if not target_title:
+        target_title = str(ref.get("link_label") or ref.get("target_raw_title") or "").strip()
+
+    target_space_key = ""
+    for cand_node in (wrapper_node, target_node):
+        if isinstance(cand_node, dict):
+            sk = str(cand_node.get("space_key") or "").strip()
+            if not sk:
+                sk = extract_space_key_from_url(
+                    cand_node.get("url") or cand_node.get("aggregated_detail_page_url")
+                )
+            if sk:
+                target_space_key = sk
+                break
+    if not target_space_key:
+        target_space_key = extract_space_key_from_url(str(ref.get("resolved_url") or ""))
+    if not target_space_key:
+        res_cid = str(ref.get("resolved_confluence_id") or "").strip()
+        if res_cid and res_cid in pages_by_conf_id:
+            target_space_key = str(pages_by_conf_id[res_cid].get("space_key") or "").strip()
+
+    link_label = str(ref.get("link_label") or target_title or "").strip()
+    return target_title, link_label, target_space_key
+
+
 def build_registry_space_index(
     registry_paths: List[str],
     default_space_key: str = "",
 ) -> Dict[str, Any]:
-    """複数レジストリJSONから実ページ一覧・スペース別タイトル集合・タイトル別スペース集合を構築する。"""
+    """複数レジストリJSONから実ページ一覧・スペース別タイトル集合・タイトル別スペース集合・resolved_references索引を構築する。"""
     titles_by_space: Dict[str, Set[str]] = {}
     spaces_by_title: Dict[str, Set[str]] = {}
     pages_by_conf_id: Dict[str, Dict[str, str]] = {}
+    nodes_by_notion_id: Dict[str, Dict[str, Any]] = {}
+    raw_resolved_refs: List[Dict[str, Any]] = []
     resolved_ref_page_ids: Set[str] = set()
 
     for reg_path in registry_paths:
@@ -100,6 +177,12 @@ def build_registry_space_index(
             raise FileNotFoundError(f"レジストリファイルが見つかりません: {reg_path}")
         reg = load_registry_file(reg_path, default_space_key=default_space_key)
         for nid, entry in (reg.get("nodes") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            norm_nid = normalize_notion_id(entry.get("notion_id") or nid)
+            if norm_nid:
+                nodes_by_notion_id[norm_nid] = entry
+            nodes_by_notion_id[str(nid)] = entry
             if not _is_real_page_entry(entry):
                 continue
             conf_id = str(entry.get("confluence_id") or "").strip()
@@ -130,13 +213,56 @@ def build_registry_space_index(
             src_cid = str(ref.get("source_confluence_id") or "").strip()
             if src_cid:
                 resolved_ref_page_ids.add(src_cid)
+                raw_resolved_refs.append(ref)
+
+    resolved_links_by_page: Dict[str, Dict[str, Any]] = {}
+    for ref in raw_resolved_refs:
+        src_cid = str(ref.get("source_confluence_id") or "").strip()
+        target_title, link_label, target_space_key = _resolve_target_from_ref(
+            ref,
+            nodes_by_notion_id=nodes_by_notion_id,
+            pages_by_conf_id=pages_by_conf_id,
+        )
+        if not src_cid or not target_title or not target_space_key:
+            continue
+        page_bucket = resolved_links_by_page.setdefault(
+            src_cid,
+            {"by_title_and_label": {}, "by_title": {}},
+        )
+        page_bucket["by_title"].setdefault(target_title, set()).add(target_space_key)
+        page_bucket["by_title_and_label"].setdefault((target_title, link_label), set()).add(target_space_key)
 
     return {
         "titles_by_space": titles_by_space,
         "spaces_by_title": spaces_by_title,
         "pages_by_conf_id": pages_by_conf_id,
         "resolved_ref_page_ids": resolved_ref_page_ids,
+        "resolved_links_by_page": resolved_links_by_page,
     }
+
+
+def _lookup_resolved_ref_space(
+    resolved_links_for_page: Optional[Dict[str, Any]],
+    raw_title: str,
+    link_body_text: str,
+    allow_title_only_fallback: bool,
+) -> str:
+    """resolved_references 索引から単一スペースが一意に確定できる場合のみそのスペースキーを返す。"""
+    if not resolved_links_for_page:
+        return ""
+    by_tl = resolved_links_for_page.get("by_title_and_label") or {}
+    if link_body_text:
+        cands = by_tl.get((raw_title, link_body_text))
+        if cands and len(cands) == 1:
+            return next(iter(cands))
+        if cands and len(cands) > 1:
+            return ""
+    if allow_title_only_fallback:
+        by_t = resolved_links_for_page.get("by_title") or {}
+        cands = by_t.get(raw_title)
+        if cands and len(cands) == 1:
+            return next(iter(cands))
+    return ""
 
 
 def repair_cross_space_links_in_storage(
@@ -145,10 +271,12 @@ def repair_cross_space_links_in_storage(
     titles_by_space: Dict[str, Set[str]],
     spaces_by_title: Dict[str, Set[str]],
     target_spaces: Optional[Set[str]] = None,
+    resolved_links_for_page: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Storage Format XML 内の <ri:page> タグを検査し、一意に別スペースと判明したリンクに ri:space-key を付与する。
 
-    CDATA セクション (<![CDATA[...]]>) 内は変更しない。
+    タイトルのみで曖昧なリンク（同名ページが複数スペースに存在）でも、resolved_links_for_page に
+    一意な解決履歴がある場合はそのスペースキーで確定する。CDATA セクション (<![CDATA[...]]>) 内は変更しない。
     """
     cur_sk = (current_space_key or "").strip()
     local_titles = titles_by_space.get(cur_sk, set())
@@ -160,54 +288,90 @@ def repair_cross_space_links_in_storage(
     same_space_only = 0
     unknown_title = 0
     filtered_out_target = 0
+    resolved_ref_repaired = 0
+    resolved_ref_confirmed_same = 0
 
-    def _replace_tag(match: re.Match[str]) -> str:
-        nonlocal already_scoped, same_space_only, unknown_title, filtered_out_target
-        attrs = match.group("attrs") or ""
-        close = match.group("close") or ""
-        if _RI_SPACE_KEY_ATTR_RE.search(attrs):
-            already_scoped += 1
-            return match.group(0)
-        tm = _RI_CONTENT_TITLE_ATTR_RE.search(attrs)
-        if not tm:
-            return match.group(0)
-        raw_attr_val = tm.group("dq") if tm.group("dq") is not None else tm.group("sq")
-        raw_title = html.unescape(raw_attr_val)
-        all_spaces = spaces_by_title.get(raw_title, set())
-        if not all_spaces:
-            unknown_title += 1
-            return match.group(0)
-        other_spaces = sorted(s for s in all_spaces if s and s != cur_sk)
-        if raw_title in local_titles:
-            if other_spaces:
-                ambiguous_same_and_other.append({
+    def _build_replace_fn(xml_chunk: str):
+        def _replace_tag(match: re.Match[str]) -> str:
+            nonlocal already_scoped, same_space_only, unknown_title, filtered_out_target
+            nonlocal resolved_ref_repaired, resolved_ref_confirmed_same
+            attrs = match.group("attrs") or ""
+            close = match.group("close") or ""
+            if _RI_SPACE_KEY_ATTR_RE.search(attrs):
+                already_scoped += 1
+                return match.group(0)
+            tm = _RI_CONTENT_TITLE_ATTR_RE.search(attrs)
+            if not tm:
+                return match.group(0)
+            raw_attr_val = tm.group("dq") if tm.group("dq") is not None else tm.group("sq")
+            raw_title = html.unescape(raw_attr_val)
+            all_spaces = spaces_by_title.get(raw_title, set())
+            if not all_spaces:
+                unknown_title += 1
+                return match.group(0)
+            other_spaces = sorted(s for s in all_spaces if s and s != cur_sk)
+
+            def _apply_space(target_sk: str, method: str) -> str:
+                nonlocal filtered_out_target, resolved_ref_repaired
+                if target_spaces and target_sk not in target_spaces:
+                    filtered_out_target += 1
+                    return match.group(0)
+                if method == "resolved_references":
+                    resolved_ref_repaired += 1
+                repaired.append({
+                    "title": raw_title,
+                    "target_space": target_sk,
+                    "method": method,
+                })
+                sep = "" if (not attrs or attrs[0].isspace()) else " "
+                return f'<ri:page ri:space-key="{html.escape(target_sk)}"{sep}{attrs}{close}>'
+
+            if raw_title in local_titles:
+                if other_spaces:
+                    link_body_text = _extract_link_body_text(xml_chunk, match.end())
+                    # 自スペース同名リンクが混在する恐れがあるため、title + link_body 完全一致時のみ確定する
+                    resolved_sk = _lookup_resolved_ref_space(
+                        resolved_links_for_page,
+                        raw_title=raw_title,
+                        link_body_text=link_body_text,
+                        allow_title_only_fallback=False,
+                    )
+                    if resolved_sk:
+                        if resolved_sk == cur_sk:
+                            resolved_ref_confirmed_same += 1
+                            return match.group(0)
+                        if resolved_sk in all_spaces:
+                            return _apply_space(resolved_sk, "resolved_references")
+                    ambiguous_same_and_other.append({
+                        "title": raw_title,
+                        "current_space": cur_sk,
+                        "other_spaces": other_spaces,
+                    })
+                else:
+                    same_space_only += 1
+                return match.group(0)
+            if not other_spaces:
+                same_space_only += 1
+                return match.group(0)
+            if len(other_spaces) > 1:
+                link_body_text = _extract_link_body_text(xml_chunk, match.end())
+                resolved_sk = _lookup_resolved_ref_space(
+                    resolved_links_for_page,
+                    raw_title=raw_title,
+                    link_body_text=link_body_text,
+                    allow_title_only_fallback=True,
+                )
+                if resolved_sk and resolved_sk != cur_sk and resolved_sk in all_spaces:
+                    return _apply_space(resolved_sk, "resolved_references")
+                ambiguous_multi_target.append({
                     "title": raw_title,
                     "current_space": cur_sk,
-                    "other_spaces": other_spaces,
+                    "candidate_spaces": other_spaces,
                 })
-            else:
-                same_space_only += 1
-            return match.group(0)
-        if not other_spaces:
-            same_space_only += 1
-            return match.group(0)
-        if len(other_spaces) > 1:
-            ambiguous_multi_target.append({
-                "title": raw_title,
-                "current_space": cur_sk,
-                "candidate_spaces": other_spaces,
-            })
-            return match.group(0)
-        target_sk = other_spaces[0]
-        if target_spaces and target_sk not in target_spaces:
-            filtered_out_target += 1
-            return match.group(0)
-        repaired.append({
-            "title": raw_title,
-            "target_space": target_sk,
-        })
-        sep = "" if (not attrs or attrs[0].isspace()) else " "
-        return f'<ri:page ri:space-key="{html.escape(target_sk)}"{sep}{attrs}{close}>'
+                return match.group(0)
+            return _apply_space(other_spaces[0], "unique_title")
+
+        return _replace_tag
 
     if not storage_body or "<ri:page" not in storage_body.lower():
         return storage_body, {
@@ -219,6 +383,8 @@ def repair_cross_space_links_in_storage(
             "same_space_only": same_space_only,
             "unknown_title": unknown_title,
             "filtered_out_target": filtered_out_target,
+            "resolved_ref_repaired": resolved_ref_repaired,
+            "resolved_ref_confirmed_same": resolved_ref_confirmed_same,
         }
 
     parts = _CDATA_SPLIT_RE.split(storage_body)
@@ -228,7 +394,7 @@ def repair_cross_space_links_in_storage(
             # CDATA セクション内は変更しない
             new_parts.append(part)
         else:
-            new_parts.append(_RI_PAGE_TAG_RE.sub(_replace_tag, part))
+            new_parts.append(_RI_PAGE_TAG_RE.sub(_build_replace_fn(part), part))
     updated_body = "".join(new_parts)
     return updated_body, {
         "changed": updated_body != storage_body,
@@ -239,6 +405,8 @@ def repair_cross_space_links_in_storage(
         "same_space_only": same_space_only,
         "unknown_title": unknown_title,
         "filtered_out_target": filtered_out_target,
+        "resolved_ref_repaired": resolved_ref_repaired,
+        "resolved_ref_confirmed_same": resolved_ref_confirmed_same,
     }
 
 
@@ -292,6 +460,8 @@ def _render_markdown_report(summary: Dict[str, Any]) -> str:
         f"| 修復対象ページ数 | {summary['pages_with_repairs']} |",
         f"| 更新成功ページ数 | {summary['updated_pages']} |",
         f"| 修復リンク数 | {summary['repaired_links']} |",
+        f"| うち resolved_references で確定修復 | {summary.get('resolved_ref_repaired_links', 0)} |",
+        f"| うち resolved_references で自スペース確定維持 | {summary.get('resolved_ref_confirmed_same_space', 0)} |",
         f"| 曖昧リンク（自スペース＆他スペース同名） | {summary['ambiguous_same_and_other_count']} |",
         f"| 曖昧リンク（複数の別スペースで同名） | {summary['ambiguous_multi_target_count']} |",
         f"| 取得/更新エラーページ数 | {summary['error_pages']} |",
@@ -357,6 +527,7 @@ def run_repair(
     spaces_by_title = index["spaces_by_title"]
     pages_by_conf_id = index["pages_by_conf_id"]
     resolved_ref_ids = index.get("resolved_ref_page_ids") or set()
+    resolved_links_by_page = index.get("resolved_links_by_page") or {}
 
     candidates: List[Dict[str, str]] = []
     if page_ids:
@@ -388,6 +559,8 @@ def run_repair(
     ambiguous_samples: List[Dict[str, Any]] = []
     errors: List[Dict[str, Any]] = []
     repaired_links_total = 0
+    resolved_ref_repaired_total = 0
+    resolved_ref_confirmed_same_total = 0
     updated_pages_total = 0
     amb_same_count = 0
     amb_multi_count = 0
@@ -395,7 +568,8 @@ def run_repair(
     last_log_ts = time.monotonic()
 
     def _process_one(info: Dict[str, str]) -> None:
-        nonlocal repaired_links_total, updated_pages_total, amb_same_count, amb_multi_count, scanned_count, last_log_ts
+        nonlocal repaired_links_total, resolved_ref_repaired_total, resolved_ref_confirmed_same_total
+        nonlocal updated_pages_total, amb_same_count, amb_multi_count, scanned_count, last_log_ts
         pid = info["confluence_id"]
         fallback_sk = info.get("space_key") or ""
         fallback_title = info.get("title") or ""
@@ -445,6 +619,7 @@ def run_repair(
                 titles_by_space=titles_by_space,
                 spaces_by_title=spaces_by_title,
                 target_spaces=target_spaces,
+                resolved_links_for_page=resolved_links_by_page.get(pid),
             )
 
             status = "unchanged"
@@ -463,6 +638,8 @@ def run_repair(
 
             with lock:
                 scanned_count += 1
+                resolved_ref_repaired_total += int(stats.get("resolved_ref_repaired", 0))
+                resolved_ref_confirmed_same_total += int(stats.get("resolved_ref_confirmed_same", 0))
                 amb_same_count += len(stats["ambiguous_same_and_other"])
                 amb_multi_count += len(stats["ambiguous_multi_target"])
                 for a in stats["ambiguous_same_and_other"]:
@@ -539,6 +716,8 @@ def run_repair(
         "pages_with_repairs": len(repaired_pages),
         "updated_pages": updated_pages_total,
         "repaired_links": repaired_links_total,
+        "resolved_ref_repaired_links": resolved_ref_repaired_total,
+        "resolved_ref_confirmed_same_space": resolved_ref_confirmed_same_total,
         "ambiguous_same_and_other_count": amb_same_count,
         "ambiguous_multi_target_count": amb_multi_count,
         "error_pages": len(errors),
@@ -614,7 +793,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"- モード                            : {'APPLY (更新実行)' if summary['applied'] else 'DRY-RUN (調査のみ)'}")
     print(f"- スキャン対象 / 実施 / CPスキップ  : {summary['target_pages']} / {summary['scanned_pages']} / {summary['checkpoint_skipped']}")
     print(f"- 修復対象ページ数 / 更新成功数     : {summary['pages_with_repairs']} / {summary['updated_pages']}")
-    print(f"- 修復リンク数                      : {summary['repaired_links']}")
+    print(f"- 修復リンク数                      : {summary['repaired_links']} (resolved_references確定: {summary['resolved_ref_repaired_links']})")
+    print(f"- 自スペース確定維持                : {summary['resolved_ref_confirmed_same_space']}")
     print(f"- 曖昧（自＆他スペース同名）スキップ: {summary['ambiguous_same_and_other_count']}")
     print(f"- 曖昧（複数の他スペース同名）      : {summary['ambiguous_multi_target_count']}")
     print(f"- エラーページ数                    : {summary['error_pages']}")
