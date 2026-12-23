@@ -12,12 +12,26 @@ import gc
 import json
 import logging
 import os
+import re
 import tempfile
+import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.atomic_io import atomic_write_text
 
 logger = logging.getLogger(__name__)
+
+_SPACE_KEY_URL_RE = re.compile(r"/spaces/([^/?#]+)")
+
+
+def extract_space_key_from_url(url: Optional[str]) -> str:
+    """Confluence URL (/spaces/<KEY>/...) からスペースキーを抽出して返す。"""
+    if not url or not isinstance(url, str):
+        return ""
+    m = _SPACE_KEY_URL_RE.search(url)
+    if not m:
+        return ""
+    return urllib.parse.unquote(m.group(1)).strip()
 
 
 class RegistryLockError(RuntimeError):
@@ -173,13 +187,20 @@ def _normalize_node_entry(nid: str, info: Dict[str, Any], default_space_key: str
     title = str(info.get("title") or "")
     raw_title = str(info.get("raw_title") or title)
     conf_id = str(info.get("confluence_id")) if info.get("confluence_id") is not None else ""
+    url_val = str(info.get("url") or info.get("web_url") or "")
+    resolved_space = (
+        str(info.get("space_key") or "").strip()
+        or extract_space_key_from_url(url_val)
+        or extract_space_key_from_url(info.get("aggregated_detail_page_url"))
+        or str(default_space_key or "").strip()
+    )
     entry: Dict[str, Any] = {
         "notion_id": norm_id or str(nid),
         "raw_title": raw_title,
         "title": title,
         "confluence_id": conf_id,
-        "space_key": str(info.get("space_key") or default_space_key or ""),
-        "url": str(info.get("url") or ""),
+        "space_key": resolved_space,
+        "url": url_val,
         "node_type": str(info.get("node_type") or "page"),
     }
     if isinstance(info.get("views"), dict):
@@ -336,8 +357,14 @@ def merge_nodes_into_registry(
         raw_t = info.get("raw_title") or raw_map.get(nid) or raw_map.get(norm_id) or info.get("title") or ""
         merged = dict(info)
         merged["raw_title"] = raw_t
-        if not merged.get("space_key") and space_key:
-            merged["space_key"] = space_key
+        if not merged.get("space_key"):
+            inferred_sk = extract_space_key_from_url(
+                merged.get("url") or merged.get("web_url") or merged.get("aggregated_detail_page_url")
+            )
+            if inferred_sk:
+                merged["space_key"] = inferred_sk
+            elif space_key:
+                merged["space_key"] = space_key
         nodes[key] = _normalize_node_entry(key, merged, default_space_key=space_key)
 
     if external_updates:

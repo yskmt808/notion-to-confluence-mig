@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""レジストリ情報を用いて、別スペース宛の <ri:page> リンクに欠落した ri:space-key を検出・修復するリカバリツール。
+
+デフォルトは DRY-RUN（調査・レポート出力のみ）で動作し、--apply 指定時に Confluence ページを更新します。
+
+使用例:
+  # 1. 全スペース横断で DRY-RUN 調査（レポート出力付き）
+  python3 scripts/repair_cross_space_links.py \
+      --registry projects/myproj/prod/registry.json \
+      --output-json reports/cross_space_repair.json \
+      --output-md reports/cross_space_repair.md
+
+  # 2. 特定1ページだけで適用テスト
+  python3 scripts/repair_cross_space_links.py \
+      --registry projects/myproj/prod/registry.json \
+      --page-id 123456789 \
+      --apply
+
+  # 3. 特定スペース（または全スペース）で本番適用
+  python3 scripts/repair_cross_space_links.py \
+      --registry projects/myproj/prod/registry.json \
+      --source-space SPACEB \
+      --workers 4 \
+      --checkpoint reports/cross_space_repair_cp.json \
+      --apply
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import html
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from dotenv import load_dotenv
+
+from src.atomic_io import atomic_write_text
+from src.importer import ConfluenceClient
+from src.registry import extract_space_key_from_url, load_registry_file
+
+logger = logging.getLogger("repair_cross_space_links")
+
+_CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", re.DOTALL)
+_RI_PAGE_TAG_RE = re.compile(
+    r"<ri:page\b(?P<attrs>[^>]*?)(?P<close>\s*/?)>",
+    re.IGNORECASE,
+)
+_RI_SPACE_KEY_ATTR_RE = re.compile(r"\bri:space-key\s*=", re.IGNORECASE)
+_RI_CONTENT_TITLE_ATTR_RE = re.compile(
+    r'\bri:content-title\s*=\s*"(?P<dq>[^"]*)"|\bri:content-title\s*=\s*\'(?P<sq>[^\']*)\'',
+    re.IGNORECASE,
+)
+
+
+def _is_real_page_entry(entry: Dict[str, Any]) -> bool:
+    """レジストリエントリが Confluence の実ページ（DB本体やアンカー行ではない）かどうかを判定する。"""
+    if not isinstance(entry, dict):
+        return False
+    conf_id = str(entry.get("confluence_id") or "").strip()
+    if not conf_id:
+        return False
+    node_type = str(entry.get("node_type") or "page").strip().lower()
+    if node_type == "database":
+        return False
+    if entry.get("aggregated_page_title"):
+        return False
+    url = str(entry.get("url") or "").strip()
+    if url:
+        if "#" in url:
+            return False
+        if "/database/" in url and "/pages/" not in url:
+            return False
+    return True
+
+
+def build_registry_space_index(
+    registry_paths: List[str],
+    default_space_key: str = "",
+) -> Dict[str, Any]:
+    """複数レジストリJSONから実ページ一覧・スペース別タイトル集合・タイトル別スペース集合を構築する。"""
+    titles_by_space: Dict[str, Set[str]] = {}
+    spaces_by_title: Dict[str, Set[str]] = {}
+    pages_by_conf_id: Dict[str, Dict[str, str]] = {}
+    resolved_ref_page_ids: Set[str] = set()
+
+    for reg_path in registry_paths:
+        if not reg_path or not os.path.exists(reg_path):
+            raise FileNotFoundError(f"レジストリファイルが見つかりません: {reg_path}")
+        reg = load_registry_file(reg_path, default_space_key=default_space_key)
+        for nid, entry in (reg.get("nodes") or {}).items():
+            if not _is_real_page_entry(entry):
+                continue
+            conf_id = str(entry.get("confluence_id") or "").strip()
+            title = str(entry.get("title") or "").strip()
+            url = str(entry.get("url") or "").strip()
+            space_key = (
+                str(entry.get("space_key") or "").strip()
+                or extract_space_key_from_url(url)
+                or extract_space_key_from_url(entry.get("aggregated_detail_page_url"))
+                or str(default_space_key or "").strip()
+            )
+            if not conf_id or not space_key:
+                continue
+            if title:
+                titles_by_space.setdefault(space_key, set()).add(title)
+                spaces_by_title.setdefault(title, set()).add(space_key)
+            if conf_id not in pages_by_conf_id:
+                pages_by_conf_id[conf_id] = {
+                    "confluence_id": conf_id,
+                    "space_key": space_key,
+                    "title": title,
+                    "url": url,
+                    "notion_id": str(entry.get("notion_id") or nid),
+                }
+        for ref in (reg.get("resolved_references") or []):
+            if not isinstance(ref, dict):
+                continue
+            src_cid = str(ref.get("source_confluence_id") or "").strip()
+            if src_cid:
+                resolved_ref_page_ids.add(src_cid)
+
+    return {
+        "titles_by_space": titles_by_space,
+        "spaces_by_title": spaces_by_title,
+        "pages_by_conf_id": pages_by_conf_id,
+        "resolved_ref_page_ids": resolved_ref_page_ids,
+    }
+
+
+def repair_cross_space_links_in_storage(
+    storage_body: str,
+    current_space_key: str,
+    titles_by_space: Dict[str, Set[str]],
+    spaces_by_title: Dict[str, Set[str]],
+    target_spaces: Optional[Set[str]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Storage Format XML 内の <ri:page> タグを検査し、一意に別スペースと判明したリンクに ri:space-key を付与する。
+
+    CDATA セクション (<![CDATA[...]]>) 内は変更しない。
+    """
+    cur_sk = (current_space_key or "").strip()
+    local_titles = titles_by_space.get(cur_sk, set())
+
+    repaired: List[Dict[str, str]] = []
+    ambiguous_same_and_other: List[Dict[str, Any]] = []
+    ambiguous_multi_target: List[Dict[str, Any]] = []
+    already_scoped = 0
+    same_space_only = 0
+    unknown_title = 0
+    filtered_out_target = 0
+
+    def _replace_tag(match: re.Match[str]) -> str:
+        nonlocal already_scoped, same_space_only, unknown_title, filtered_out_target
+        attrs = match.group("attrs") or ""
+        close = match.group("close") or ""
+        if _RI_SPACE_KEY_ATTR_RE.search(attrs):
+            already_scoped += 1
+            return match.group(0)
+        tm = _RI_CONTENT_TITLE_ATTR_RE.search(attrs)
+        if not tm:
+            return match.group(0)
+        raw_attr_val = tm.group("dq") if tm.group("dq") is not None else tm.group("sq")
+        raw_title = html.unescape(raw_attr_val)
+        all_spaces = spaces_by_title.get(raw_title, set())
+        if not all_spaces:
+            unknown_title += 1
+            return match.group(0)
+        other_spaces = sorted(s for s in all_spaces if s and s != cur_sk)
+        if raw_title in local_titles:
+            if other_spaces:
+                ambiguous_same_and_other.append({
+                    "title": raw_title,
+                    "current_space": cur_sk,
+                    "other_spaces": other_spaces,
+                })
+            else:
+                same_space_only += 1
+            return match.group(0)
+        if not other_spaces:
+            same_space_only += 1
+            return match.group(0)
+        if len(other_spaces) > 1:
+            ambiguous_multi_target.append({
+                "title": raw_title,
+                "current_space": cur_sk,
+                "candidate_spaces": other_spaces,
+            })
+            return match.group(0)
+        target_sk = other_spaces[0]
+        if target_spaces and target_sk not in target_spaces:
+            filtered_out_target += 1
+            return match.group(0)
+        repaired.append({
+            "title": raw_title,
+            "target_space": target_sk,
+        })
+        sep = "" if (not attrs or attrs[0].isspace()) else " "
+        return f'<ri:page ri:space-key="{html.escape(target_sk)}"{sep}{attrs}{close}>'
+
+    if not storage_body or "<ri:page" not in storage_body.lower():
+        return storage_body, {
+            "changed": False,
+            "repaired": repaired,
+            "ambiguous_same_and_other": ambiguous_same_and_other,
+            "ambiguous_multi_target": ambiguous_multi_target,
+            "already_scoped": already_scoped,
+            "same_space_only": same_space_only,
+            "unknown_title": unknown_title,
+            "filtered_out_target": filtered_out_target,
+        }
+
+    parts = _CDATA_SPLIT_RE.split(storage_body)
+    new_parts: List[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            # CDATA セクション内は変更しない
+            new_parts.append(part)
+        else:
+            new_parts.append(_RI_PAGE_TAG_RE.sub(_replace_tag, part))
+    updated_body = "".join(new_parts)
+    return updated_body, {
+        "changed": updated_body != storage_body,
+        "repaired": repaired,
+        "ambiguous_same_and_other": ambiguous_same_and_other,
+        "ambiguous_multi_target": ambiguous_multi_target,
+        "already_scoped": already_scoped,
+        "same_space_only": same_space_only,
+        "unknown_title": unknown_title,
+        "filtered_out_target": filtered_out_target,
+    }
+
+
+def _load_checkpoint(path: str) -> Set[str]:
+    if not path or not os.path.exists(path):
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("processed_page_ids"), list):
+            return {str(x) for x in data["processed_page_ids"] if x}
+    except Exception as e:
+        logger.warning(f"Failed to load checkpoint {path}: {e}")
+    return set()
+
+
+def _save_checkpoint(path: str, processed_ids: Set[str]) -> None:
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = {
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "processed_page_ids": sorted(processed_ids),
+    }
+    atomic_write_text(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        prefix=".cross_space_cp_",
+        suffix=".tmp",
+        encoding="utf-8",
+    )
+
+
+def _render_markdown_report(summary: Dict[str, Any]) -> str:
+    lines = [
+        "# 別スペース間リンク (ri:space-key) リカバリレポート",
+        "",
+        f"- **実行日時 (UTC)**: {summary['generated_at']}",
+        f"- **モード**: {'APPLY (更新実行)' if summary['applied'] else 'DRY-RUN (調査のみ)'}",
+        f"- **対象レジストリ**: {', '.join(summary['registries'])}",
+        "",
+        "## サマリー",
+        "",
+        "| 項目 | 件数 |",
+        "| :--- | ---: |",
+        f"| スキャン対象ページ数 | {summary['target_pages']} |",
+        f"| スキャン済みページ数 | {summary['scanned_pages']} |",
+        f"| チェックポイントスキップ | {summary['checkpoint_skipped']} |",
+        f"| 修復対象ページ数 | {summary['pages_with_repairs']} |",
+        f"| 更新成功ページ数 | {summary['updated_pages']} |",
+        f"| 修復リンク数 | {summary['repaired_links']} |",
+        f"| 曖昧リンク（自スペース＆他スペース同名） | {summary['ambiguous_same_and_other_count']} |",
+        f"| 曖昧リンク（複数の別スペースで同名） | {summary['ambiguous_multi_target_count']} |",
+        f"| 取得/更新エラーページ数 | {summary['error_pages']} |",
+        "",
+    ]
+    if summary["repaired_pages"]:
+        lines.extend([
+            "## 修復対象ページ一覧（最大200件）",
+            "",
+            "| Confluence ID | スペース | タイトル | 修復リンク数 | 状態 |",
+            "| :--- | :--- | :--- | ---: | :--- |",
+        ])
+        for item in summary["repaired_pages"][:200]:
+            t_esc = str(item.get("title") or "").replace("|", "\\|")
+            lines.append(
+                f"| `{item['confluence_id']}` | `{item['space_key']}` | {t_esc} | {item['repaired_count']} | {item['status']} |"
+            )
+        lines.append("")
+    if summary["ambiguous_samples"]:
+        lines.extend([
+            "## 曖昧のため自動スキップしたリンク（最大100件）",
+            "",
+            "| 種別 | ページID | 元スペース | リンク先タイトル | 候補他スペース |",
+            "| :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for amb in summary["ambiguous_samples"][:100]:
+            t_esc = str(amb.get("title") or "").replace("|", "\\|")
+            cands = ", ".join(amb.get("spaces") or [])
+            lines.append(
+                f"| {amb['kind']} | `{amb['page_id']}` | `{amb['current_space']}` | {t_esc} | {cands} |"
+            )
+        lines.append("")
+    if summary["errors"]:
+        lines.extend([
+            "## エラー一覧（最大100件）",
+            "",
+            "| ページID | スペース | タイトル | エラー |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for err in summary["errors"][:100]:
+            t_esc = str(err.get("title") or "").replace("|", "\\|")
+            e_esc = str(err.get("error") or "").replace("|", "\\|").replace("\n", " ")[:200]
+            lines.append(f"| `{err['confluence_id']}` | `{err['space_key']}` | {t_esc} | {e_esc} |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_repair(
+    client: ConfluenceClient,
+    index: Dict[str, Any],
+    *,
+    apply: bool = False,
+    source_spaces: Optional[Set[str]] = None,
+    target_spaces: Optional[Set[str]] = None,
+    page_ids: Optional[Set[str]] = None,
+    only_from_resolved: bool = False,
+    workers: int = 4,
+    checkpoint_path: str = "",
+    registries: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """レジストリ対象ページをスキャンし、別スペース宛の <ri:page> に ri:space-key を付与する。"""
+    titles_by_space = index["titles_by_space"]
+    spaces_by_title = index["spaces_by_title"]
+    pages_by_conf_id = index["pages_by_conf_id"]
+    resolved_ref_ids = index.get("resolved_ref_page_ids") or set()
+
+    candidates: List[Dict[str, str]] = []
+    if page_ids:
+        for pid in sorted(page_ids):
+            if pid in pages_by_conf_id:
+                candidates.append(pages_by_conf_id[pid])
+            else:
+                candidates.append({
+                    "confluence_id": pid,
+                    "space_key": "",
+                    "title": "",
+                    "url": "",
+                    "notion_id": "",
+                })
+    else:
+        for pid, info in sorted(pages_by_conf_id.items()):
+            if only_from_resolved and pid not in resolved_ref_ids:
+                continue
+            if source_spaces and info["space_key"] not in source_spaces:
+                continue
+            candidates.append(info)
+
+    processed_ids = _load_checkpoint(checkpoint_path) if checkpoint_path else set()
+    pending_candidates = [c for c in candidates if c["confluence_id"] not in processed_ids]
+    checkpoint_skipped = len(candidates) - len(pending_candidates)
+
+    lock = threading.Lock()
+    repaired_pages: List[Dict[str, Any]] = []
+    ambiguous_samples: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    repaired_links_total = 0
+    updated_pages_total = 0
+    amb_same_count = 0
+    amb_multi_count = 0
+    scanned_count = 0
+    last_log_ts = time.monotonic()
+
+    def _process_one(info: Dict[str, str]) -> None:
+        nonlocal repaired_links_total, updated_pages_total, amb_same_count, amb_multi_count, scanned_count, last_log_ts
+        pid = info["confluence_id"]
+        fallback_sk = info.get("space_key") or ""
+        fallback_title = info.get("title") or ""
+        try:
+            page_obj = client.get_page_by_id(pid, expand="body.storage,version,title,space")
+            if not page_obj:
+                with lock:
+                    scanned_count += 1
+                    errors.append({
+                        "confluence_id": pid,
+                        "space_key": fallback_sk,
+                        "title": fallback_title,
+                        "error": "get_page_by_id returned empty response (404 or deleted)",
+                    })
+                    if checkpoint_path:
+                        processed_ids.add(pid)
+                return
+
+            body_container = page_obj.get("body")
+            storage_container = body_container.get("storage") if isinstance(body_container, dict) else None
+            body_val = storage_container.get("value") if isinstance(storage_container, dict) else None
+            if not isinstance(body_val, str):
+                with lock:
+                    scanned_count += 1
+                    errors.append({
+                        "confluence_id": pid,
+                        "space_key": fallback_sk,
+                        "title": fallback_title,
+                        "error": "body.storage.value missing",
+                    })
+                return
+
+            actual_sk = str(((page_obj.get("space") or {}).get("key")) or fallback_sk or "").strip()
+            actual_title = str(page_obj.get("title") or fallback_title or "")
+            cur_ver = int(((page_obj.get("version") or {}).get("number")) or 1)
+
+            if source_spaces and actual_sk and actual_sk not in source_spaces:
+                with lock:
+                    scanned_count += 1
+                    if checkpoint_path:
+                        processed_ids.add(pid)
+                return
+
+            updated_body, stats = repair_cross_space_links_in_storage(
+                storage_body=body_val,
+                current_space_key=actual_sk,
+                titles_by_space=titles_by_space,
+                spaces_by_title=spaces_by_title,
+                target_spaces=target_spaces,
+            )
+
+            status = "unchanged"
+            if stats["changed"]:
+                if apply:
+                    client.update_page(
+                        page_id=pid,
+                        space_key=actual_sk,
+                        title=actual_title,
+                        body=updated_body,
+                        current_version=cur_ver,
+                    )
+                    status = f"updated (v{cur_ver} -> v{cur_ver + 1})"
+                else:
+                    status = "dry-run (would update)"
+
+            with lock:
+                scanned_count += 1
+                amb_same_count += len(stats["ambiguous_same_and_other"])
+                amb_multi_count += len(stats["ambiguous_multi_target"])
+                for a in stats["ambiguous_same_and_other"]:
+                    if len(ambiguous_samples) < 500:
+                        ambiguous_samples.append({
+                            "kind": "same_and_other_space",
+                            "page_id": pid,
+                            "current_space": actual_sk,
+                            "title": a["title"],
+                            "spaces": a["other_spaces"],
+                        })
+                for a in stats["ambiguous_multi_target"]:
+                    if len(ambiguous_samples) < 500:
+                        ambiguous_samples.append({
+                            "kind": "multiple_target_spaces",
+                            "page_id": pid,
+                            "current_space": actual_sk,
+                            "title": a["title"],
+                            "spaces": a["candidate_spaces"],
+                        })
+                if stats["changed"]:
+                    repaired_links_total += len(stats["repaired"])
+                    if apply:
+                        updated_pages_total += 1
+                    repaired_pages.append({
+                        "confluence_id": pid,
+                        "space_key": actual_sk,
+                        "title": actual_title,
+                        "repaired_count": len(stats["repaired"]),
+                        "links": stats["repaired"],
+                        "status": status,
+                    })
+                if checkpoint_path:
+                    processed_ids.add(pid)
+                    if scanned_count % 50 == 0:
+                        _save_checkpoint(checkpoint_path, processed_ids)
+                now_ts = time.monotonic()
+                if scanned_count % 50 == 0 or (now_ts - last_log_ts >= 10.0):
+                    last_log_ts = now_ts
+                    logger.info(
+                        f"Progress: {scanned_count}/{len(pending_candidates)} scanned "
+                        f"(repair_pages={len(repaired_pages)}, repaired_links={repaired_links_total}, errors={len(errors)})"
+                    )
+        except Exception as e:
+            with lock:
+                scanned_count += 1
+                errors.append({
+                    "confluence_id": pid,
+                    "space_key": fallback_sk,
+                    "title": fallback_title,
+                    "error": str(e),
+                })
+
+    max_workers = max(1, int(workers or 1))
+    if max_workers == 1 or len(pending_candidates) <= 1:
+        for item in pending_candidates:
+            _process_one(item)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(_process_one, item) for item in pending_candidates]
+            for fut in concurrent.futures.as_completed(futures):
+                fut.result()
+
+    if checkpoint_path:
+        _save_checkpoint(checkpoint_path, processed_ids)
+
+    return {
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "applied": bool(apply),
+        "registries": list(registries or []),
+        "target_pages": len(candidates),
+        "checkpoint_skipped": checkpoint_skipped,
+        "scanned_pages": scanned_count,
+        "pages_with_repairs": len(repaired_pages),
+        "updated_pages": updated_pages_total,
+        "repaired_links": repaired_links_total,
+        "ambiguous_same_and_other_count": amb_same_count,
+        "ambiguous_multi_target_count": amb_multi_count,
+        "error_pages": len(errors),
+        "repaired_pages": repaired_pages,
+        "ambiguous_samples": ambiguous_samples,
+        "errors": errors,
+    }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    load_dotenv()
+
+    parser = argparse.ArgumentParser(
+        description="レジストリ情報をもとに別スペース宛の <ri:page> リンクに ri:space-key を補完・修復するツール"
+    )
+    parser.add_argument("--registry", nargs="+", required=True, help="移行済みレジストリ JSON パス（複数指定可）")
+    parser.add_argument("--source-space", nargs="+", help="スキャン対象の元スペースキー（未指定時は全スペース）")
+    parser.add_argument("--target-space", nargs="+", help="修復先の別スペースキー絞り込み（未指定時は全別スペース）")
+    parser.add_argument("--page-id", nargs="+", help="特定の Confluence ページIDのみを対象にする（検証・テスト用）")
+    parser.add_argument(
+        "--only-from-resolved",
+        action="store_true",
+        help="レジストリの resolved_references に記録された元ページのみを高速スキャンする",
+    )
+    parser.add_argument("--workers", type=int, default=4, help="並列スキャン・更新ワーカー数（既定: 4）")
+    parser.add_argument("--checkpoint", type=str, default="", help="中断・再開用チェックポイントJSONパス")
+    parser.add_argument("--output-json", type=str, default="", help="検出・修復結果JSONの出力先")
+    parser.add_argument("--output-md", type=str, default="", help="検出・修復結果Markdownの出力先")
+    parser.add_argument("--apply", action="store_true", help="実際に Confluence ページを更新する（未指定時は DRY-RUN）")
+    args = parser.parse_args(argv)
+
+    conf_url = (os.getenv("CONFLUENCE_URL") or "").strip()
+    conf_api_url = (os.getenv("CONFLUENCE_API_URL") or conf_url).strip()
+    conf_user = (os.getenv("CONFLUENCE_SCOPED_USERNAME") or os.getenv("CONFLUENCE_USERNAME") or "").strip()
+    conf_token = (os.getenv("CONFLUENCE_SCOPED_API_TOKEN") or os.getenv("CONFLUENCE_API_TOKEN") or "").strip()
+    conf_space = (os.getenv("CONFLUENCE_SPACE_KEY") or "").strip()
+
+    if not conf_api_url or not conf_user or not conf_token:
+        print("❌ Confluence の接続情報 (CONFLUENCE_URL / CONFLUENCE_API_URL, CONFLUENCE_USERNAME, CONFLUENCE_API_TOKEN) を設定してください。")
+        return 1
+
+    index = build_registry_space_index(args.registry, default_space_key=conf_space)
+    all_spaces = sorted(index["titles_by_space"].keys())
+    print(
+        f"📚 レジストリ読込完了: スペース数={len(all_spaces)} ({', '.join(all_spaces)}), "
+        f"実ページ数={len(index['pages_by_conf_id'])}, "
+        f"resolved_references 元ページ数={len(index['resolved_ref_page_ids'])}"
+    )
+
+    client = ConfluenceClient(
+        base_url=conf_api_url,
+        username=conf_user,
+        token=conf_token,
+        web_url=conf_url or conf_api_url,
+    )
+
+    summary = run_repair(
+        client=client,
+        index=index,
+        apply=args.apply,
+        source_spaces=set(args.source_space) if args.source_space else None,
+        target_spaces=set(args.target_space) if args.target_space else None,
+        page_ids=set(args.page_id) if args.page_id else None,
+        only_from_resolved=bool(args.only_from_resolved),
+        workers=args.workers,
+        checkpoint_path=args.checkpoint,
+        registries=args.registry,
+    )
+
+    print("\n🔍 別スペース間リンク (ri:space-key) リカバリ結果")
+    print("=" * 70)
+    print(f"- モード                            : {'APPLY (更新実行)' if summary['applied'] else 'DRY-RUN (調査のみ)'}")
+    print(f"- スキャン対象 / 実施 / CPスキップ  : {summary['target_pages']} / {summary['scanned_pages']} / {summary['checkpoint_skipped']}")
+    print(f"- 修復対象ページ数 / 更新成功数     : {summary['pages_with_repairs']} / {summary['updated_pages']}")
+    print(f"- 修復リンク数                      : {summary['repaired_links']}")
+    print(f"- 曖昧（自＆他スペース同名）スキップ: {summary['ambiguous_same_and_other_count']}")
+    print(f"- 曖昧（複数の他スペース同名）      : {summary['ambiguous_multi_target_count']}")
+    print(f"- エラーページ数                    : {summary['error_pages']}")
+    print("=" * 70)
+
+    if args.output_json:
+        parent = os.path.dirname(os.path.abspath(args.output_json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        atomic_write_text(
+            args.output_json,
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            prefix=".cross_space_rep_",
+            suffix=".tmp",
+            encoding="utf-8",
+        )
+        print(f"💾 JSONレポートを出力しました: {args.output_json}")
+
+    if args.output_md:
+        parent = os.path.dirname(os.path.abspath(args.output_md))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        atomic_write_text(
+            args.output_md,
+            _render_markdown_report(summary),
+            prefix=".cross_space_rep_",
+            suffix=".tmp",
+            encoding="utf-8",
+        )
+        print(f"💾 Markdownレポートを出力しました: {args.output_md}")
+
+    if not args.apply and summary["pages_with_repairs"] > 0:
+        print("💡 DRY-RUN のため更新は行っていません。修復を反映するには --apply を付けて再実行してください。")
+
+    return 0 if summary["error_pages"] == 0 else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

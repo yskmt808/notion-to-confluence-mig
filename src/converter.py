@@ -24,9 +24,39 @@ from src.extractor import (
     is_substanceless_unsupported_block,
     normalize_db_title,
 )
+from src.registry import extract_space_key_from_url
 from src.user_mapper import DELETED_USER_LABEL, resolve_fallback_user_label
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_target_space_key(target_info: Optional[Dict[str, Any]]) -> str:
+    """レジストリ/移行マップエントリからリンク先 Confluence スペースキーを解決する。"""
+    if not isinstance(target_info, dict):
+        return ""
+    sk = str(target_info.get("space_key") or "").strip()
+    if sk:
+        return sk
+    return (
+        extract_space_key_from_url(target_info.get("web_url") or target_info.get("url"))
+        or extract_space_key_from_url(target_info.get("aggregated_detail_page_url"))
+    )
+
+
+def format_ri_page(
+    title: str,
+    target_info: Optional[Dict[str, Any]] = None,
+    current_space_key: str = "",
+    target_space_key: str = "",
+) -> str:
+    """Confluence Storage Format の <ri:page> 要素を生成する。別スペースの場合は ri:space-key を付与する。"""
+    escaped_title = html.escape(title)
+    tgt_sk = str(target_space_key or resolve_target_space_key(target_info) or "").strip()
+    cur_sk = str(current_space_key or "").strip()
+    if tgt_sk and cur_sk and tgt_sk != cur_sk:
+        return f'<ri:page ri:space-key="{html.escape(tgt_sk)}" ri:content-title="{escaped_title}" />'
+    return f'<ri:page ri:content-title="{escaped_title}" />'
+
 
 UUID_PATTERN = re.compile(
     r"(?<![0-9a-fA-F])([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})(?![0-9a-fA-F])"
@@ -433,21 +463,24 @@ class NotionToConfluenceConverter:
         candidate_ids: Optional[List[str]] = None,
         label: Optional[str] = None,
         link_body_html: Optional[str] = None,
+        current_space_key: Optional[str] = None,
     ) -> Optional[str]:
         """DBへの単純リンクをConfluenceインラインリンクHTMLへ変換する（ラッパーページ優先）。"""
         if not isinstance(db_info, dict):
             return None
 
+        cur_sk = (current_space_key if current_space_key is not None else getattr(self, "space_key", "")) or ""
         wrapper_info = self._lookup_wrapper_page_entry(db_info, candidate_ids=candidate_ids)
         if wrapper_info:
             w_title = str(wrapper_info.get("title") or "").strip()
             w_url = str(wrapper_info.get("url") or wrapper_info.get("web_url") or "").strip()
             if w_title:
-                escaped_wt = html.escape(w_title)
+                w_space = resolve_target_space_key(wrapper_info) or resolve_target_space_key(db_info)
+                ri_page_xml = format_ri_page(w_title, current_space_key=cur_sk, target_space_key=w_space)
                 body_html = link_body_html if link_body_html is not None else html.escape(label or w_title)
                 return (
                     f'<ac:link ac:card-appearance="inline">'
-                    f'<ri:page ri:content-title="{escaped_wt}" />'
+                    f'{ri_page_xml}'
                     f'<ac:link-body>{body_html}</ac:link-body>'
                     f'</ac:link>'
                 )
@@ -469,11 +502,11 @@ class NotionToConfluenceConverter:
         if node_type == "page":
             p_title = str(db_info.get("title") or "").strip()
             if p_title:
-                escaped_pt = html.escape(p_title)
+                ri_page_xml = format_ri_page(p_title, target_info=db_info, current_space_key=cur_sk)
                 body_html = link_body_html if link_body_html is not None else html.escape(label or p_title)
                 return (
                     f'<ac:link ac:card-appearance="inline">'
-                    f'<ri:page ri:content-title="{escaped_pt}" />'
+                    f'{ri_page_xml}'
                     f'<ac:link-body>{body_html}</ac:link-body>'
                     f'</ac:link>'
                 )
@@ -565,8 +598,8 @@ class NotionToConfluenceConverter:
             for key in (u_norm, f"{u_norm[:8]}-{u_norm[8:12]}-{u_norm[12:16]}-{u_norm[16:20]}-{u_norm[20:]}"):
                 if self.id_to_title_map and key in self.id_to_title_map:
                     target_title = self.id_to_title_map[key]
-                if self.migration_map and key in self.migration_map:
-                    target_info = self.migration_map[key]
+                if not target_info:
+                    target_info = self._lookup_migration_entry(key)
                 if target_title or target_info:
                     return u_norm, target_info, target_title
             if self._lookup_skipped_db_row(u_norm):
@@ -586,7 +619,11 @@ class NotionToConfluenceConverter:
         )
 
     @staticmethod
-    def _render_aggregated_row_link(target_info: Dict[str, Any], label: Optional[str] = None) -> str:
+    def _render_aggregated_row_link(
+        target_info: Dict[str, Any],
+        label: Optional[str] = None,
+        current_space_key: str = "",
+    ) -> str:
         """集約詳細ページ内のDB行への参照を、詳細ページ＋見出しアンカーへのリンクへ変換する。"""
         disp = label or target_info.get("title") or "Page"
         escaped_disp = html.escape(disp)
@@ -594,9 +631,10 @@ class NotionToConfluenceConverter:
         agg_anchor = target_info.get("aggregated_anchor") or target_info.get("title") or ""
         if agg_page_title:
             anchor_attr = f' ac:anchor="{html.escape(agg_anchor)}"' if agg_anchor else ""
+            ri_page_xml = format_ri_page(agg_page_title, target_info=target_info, current_space_key=current_space_key)
             return (
                 f'<ac:link{anchor_attr}>'
-                f'<ri:page ri:content-title="{html.escape(agg_page_title)}" />'
+                f'{ri_page_xml}'
                 f'<ac:link-body>{escaped_disp}</ac:link-body>'
                 f'</ac:link>'
             )
@@ -850,13 +888,22 @@ class NotionToConfluenceConverter:
             if not target_info and target_uuid and (skipped_info := self._lookup_skipped_db_row(target_uuid)):
                 return self._render_skipped_db_row_link(skipped_info, label=target_title or skipped_info.get("title"))
             if self._is_aggregated_row_entry(target_info):
-                return self._render_aggregated_row_link(target_info, label=target_info.get("title") or target_title)
+                return self._render_aggregated_row_link(
+                    target_info,
+                    label=target_info.get("title") or target_title,
+                    current_space_key=getattr(self, "space_key", ""),
+                )
             if target_info or target_title:
                 disp_title = (target_info.get("title") if target_info else None) or target_title or s_url
                 escaped_title = html.escape(disp_title)
+                ri_page_xml = format_ri_page(
+                    disp_title,
+                    target_info=target_info,
+                    current_space_key=getattr(self, "space_key", ""),
+                )
                 return (
                     f'<ac:link ac:card-appearance="inline">'
-                    f'<ri:page ri:content-title="{escaped_title}" />'
+                    f'{ri_page_xml}'
                     f'<ac:link-body>{escaped_title}</ac:link-body>'
                     f'</ac:link>'
                 )
@@ -922,14 +969,25 @@ class NotionToConfluenceConverter:
                         db_url = target_info.get("url") or f"{self.confluence_base_url}/database/{target_info.get('confluence_id')}"
                         links.append(f'<a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a>')
                 elif self._is_aggregated_row_entry(target_info):
-                    links.append(self._render_aggregated_row_link(target_info, label=disp_title))
+                    links.append(
+                        self._render_aggregated_row_link(
+                            target_info,
+                            label=disp_title,
+                            current_space_key=getattr(self, "space_key", ""),
+                        )
+                    )
                 elif (skipped_info := self._lookup_skipped_db_row(target_id)):
                     links.append(self._render_skipped_db_row_link(skipped_info, label=disp_title or skipped_info.get("title")))
                 elif disp_title:
                     escaped_title = html.escape(disp_title)
+                    ri_page_xml = format_ri_page(
+                        disp_title,
+                        target_info=target_info,
+                        current_space_key=getattr(self, "space_key", ""),
+                    )
                     links.append(
                         f'<ac:link ac:card-appearance="inline">'
-                        f'<ri:page ri:content-title="{escaped_title}" />'
+                        f'{ri_page_xml}'
                         f'<ac:link-body>{escaped_title}</ac:link-body>'
                         f'</ac:link>'
                     )
@@ -1036,7 +1094,13 @@ class NotionToConfluenceConverter:
                         continue
 
                     if self._is_aggregated_row_entry(target_info):
-                        result.append(self._render_aggregated_row_link(target_info, label=target_title))
+                        result.append(
+                            self._render_aggregated_row_link(
+                                target_info,
+                                label=target_title,
+                                current_space_key=getattr(self, "space_key", ""),
+                            )
+                        )
                         continue
 
                     escaped_title = html.escape(target_title)
@@ -1067,9 +1131,14 @@ class NotionToConfluenceConverter:
                         )
                         continue
 
+                    ri_page_xml = format_ri_page(
+                        target_title,
+                        target_info=target_info,
+                        current_space_key=getattr(self, "space_key", ""),
+                    )
                     link_html = (
                         f'<ac:link ac:card-appearance="inline">'
-                        f'<ri:page ri:content-title="{escaped_title}" />'
+                        f'{ri_page_xml}'
                         f'<ac:link-body>{escaped_title}</ac:link-body>'
                         f'</ac:link>'
                     )
@@ -1097,9 +1166,14 @@ class NotionToConfluenceConverter:
                             target_title = item.get("plain_text", "").replace("@", "").strip() or "Database"
 
                         escaped_title = html.escape(target_title)
+                        ri_page_xml = format_ri_page(
+                            target_title,
+                            target_info=target_info,
+                            current_space_key=getattr(self, "space_key", ""),
+                        )
                         link_html = (
                             f'<ac:link ac:card-appearance="inline">'
-                            f'<ri:page ri:content-title="{escaped_title}" />'
+                            f'{ri_page_xml}'
                             f'<ac:link-body>{escaped_title}</ac:link-body>'
                             f'</ac:link>'
                         )
@@ -1249,15 +1323,25 @@ class NotionToConfluenceConverter:
                     escaped = self._render_skipped_db_row_link(skipped_info, label=raw_label or target_title)
                 elif self._is_aggregated_row_entry(target_info) and not item.get("_is_unresolved_external_page"):
                     raw_label = re.sub(r"<[^>]+>", "", (item.get("plain_text") or (item.get("text") or {}).get("content", ""))).strip()
-                    escaped = self._render_aggregated_row_link(target_info, label=raw_label or target_info.get("title") or target_title)
+                    escaped = self._render_aggregated_row_link(
+                        target_info,
+                        label=raw_label or target_info.get("title") or target_title,
+                        current_space_key=getattr(self, "space_key", ""),
+                    )
                 elif not item.get("_is_unresolved_external_page") and (target_info or target_title or (href and href.startswith("#"))):
                     disp_title = (target_info.get("title") if target_info else None) or target_title or getattr(self, "current_page_title", "") or escaped
                     escaped_title = html.escape(disp_title)
+
+                    cur_space_key = str(getattr(self, "space_key", "") or "").strip()
+                    tgt_space_key = resolve_target_space_key(target_info)
+                    is_cross_space = bool(cur_space_key and tgt_space_key and tgt_space_key != cur_space_key)
 
                     # 自ページ（現在変換中のページ）へのリンクかどうか判定
                     is_self_page = False
                     if href and href.startswith("#"):
                         is_self_page = True
+                    elif is_cross_space:
+                        is_self_page = False
                     elif target_uuid and getattr(self, "current_node_id", None):
                         norm_target = target_uuid.replace("-", "").lower()
                         norm_current = self.current_node_id.replace("-", "").lower()
@@ -1318,7 +1402,15 @@ class NotionToConfluenceConverter:
                     is_in_page_link = bool(anchor_name or is_self_page)
                     card_attr = "" if is_in_page_link else ' ac:card-appearance="inline"'
                     anchor_attr = f' ac:anchor="{html.escape(anchor_name)}"' if anchor_name else ""
-                    ri_page_xml = "" if (is_self_page and anchor_name) else f'<ri:page ri:content-title="{escaped_title}" />'
+                    ri_page_xml = (
+                        ""
+                        if (is_self_page and anchor_name)
+                        else format_ri_page(
+                            disp_title,
+                            target_info=target_info,
+                            current_space_key=cur_space_key,
+                        )
+                    )
                     escaped = (
                         f'<ac:link{card_attr}{anchor_attr}>'
                         f'{ri_page_xml}'
@@ -1820,7 +1912,9 @@ class NotionToConfluenceConverter:
                     )
                 elif self._is_aggregated_row_entry(target_info):
                     disp_title = (target_info.get("title") if target_info else None) or child_title
-                    output.append(f"<p>{self._render_aggregated_row_link(target_info, label=disp_title)}</p>")
+                    output.append(
+                        f"<p>{self._render_aggregated_row_link(target_info, label=disp_title, current_space_key=getattr(self, 'space_key', ''))}</p>"
+                    )
                 elif target_info and target_info.get("node_type") == "database":
                     simple_html = self._render_database_simple_link(
                         target_info,
@@ -1831,18 +1925,28 @@ class NotionToConfluenceConverter:
                     else:
                         disp_title = (target_info.get("title") if target_info else None) or child_title
                         escaped_title = html.escape(disp_title)
+                        ri_page_xml = format_ri_page(
+                            disp_title,
+                            target_info=target_info,
+                            current_space_key=getattr(self, "space_key", ""),
+                        )
                         output.append(
                             f'<p><ac:link ac:card-appearance="inline">'
-                            f'<ri:page ri:content-title="{escaped_title}" />'
+                            f'{ri_page_xml}'
                             f'<ac:link-body>{escaped_title}</ac:link-body>'
                             f'</ac:link></p>'
                         )
                 else:
                     disp_title = (target_info.get("title") if target_info else None) or child_title
                     escaped_title = html.escape(disp_title)
+                    ri_page_xml = format_ri_page(
+                        disp_title,
+                        target_info=target_info,
+                        current_space_key=getattr(self, "space_key", ""),
+                    )
                     output.append(
                         f'<p><ac:link ac:card-appearance="inline">'
-                        f'<ri:page ri:content-title="{escaped_title}" />'
+                        f'{ri_page_xml}'
                         f'<ac:link-body>{escaped_title}</ac:link-body>'
                         f'</ac:link></p>'
                     )
@@ -1874,10 +1978,16 @@ class NotionToConfluenceConverter:
                                     f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
                                 )
                             else:
-                                disp_name = html.escape(str(db_info.get("title") or source_name or "Database"))
+                                raw_disp_name = str(db_info.get("title") or source_name or "Database")
+                                disp_name = html.escape(raw_disp_name)
+                                ri_page_xml = format_ri_page(
+                                    raw_disp_name,
+                                    target_info=db_info,
+                                    current_space_key=getattr(self, "space_key", ""),
+                                )
                                 output.append(
                                     f'<p><ac:link ac:card-appearance="inline">'
-                                    f'<ri:page ri:content-title="{disp_name}" />'
+                                    f'{ri_page_xml}'
                                     f'<ac:link-body>{disp_name}</ac:link-body>'
                                     f'</ac:link></p>'
                                 )
@@ -2053,9 +2163,14 @@ class NotionToConfluenceConverter:
                                 )
                             )
                         else:
+                            ri_page_xml = format_ri_page(
+                                db_title,
+                                target_info=m_entry,
+                                current_space_key=getattr(self, "space_key", ""),
+                            )
                             output.append(
                                 f'<p><ac:link ac:card-appearance="inline">'
-                                f'<ri:page ri:content-title="{escaped_title}" />'
+                                f'{ri_page_xml}'
                                 f'<ac:link-body>{escaped_title}</ac:link-body>'
                                 f'</ac:link></p>'
                             )
@@ -2102,9 +2217,14 @@ class NotionToConfluenceConverter:
                             )
                         )
                     else:
+                        ri_page_xml = format_ri_page(
+                            db_title,
+                            target_info=m_entry,
+                            current_space_key=getattr(self, "space_key", ""),
+                        )
                         output.append(
                             f'<p><ac:link ac:card-appearance="inline">'
-                            f'<ri:page ri:content-title="{escaped_title}" />'
+                            f'{ri_page_xml}'
                             f'<ac:link-body>{escaped_title}</ac:link-body>'
                             f'</ac:link></p>'
                         )
@@ -2115,15 +2235,21 @@ class NotionToConfluenceConverter:
                 saved_view_id = link_data.get("saved_view_id")
                 db_url = link_data.get("db_url")
 
-                # migration_map からデータベース/ページ情報を逆引き
+                # migration_map / external_migration_map からデータベース/ページ情報を逆引き
                 db_info = None
-                if target_page_id and hasattr(self, "migration_map") and self.migration_map:
+                if target_page_id:
                     norm_id = target_page_id.replace("-", "").lower()
-                    db_info = self.migration_map.get(target_page_id) or self.migration_map.get(norm_id)
+                    db_info = self._lookup_migration_entry(target_page_id)
                     if not db_info:
-                        for mid, minfo in list(self.migration_map.items()):
-                            if mid.replace("-", "").lower() == norm_id:
-                                db_info = minfo
+                        for store_name in ("migration_map", "external_migration_map"):
+                            store = getattr(self, store_name, None)
+                            if not store:
+                                continue
+                            for mid, minfo in list(store.items()):
+                                if mid.replace("-", "").lower() == norm_id:
+                                    db_info = minfo
+                                    break
+                            if db_info:
                                 break
 
                 if db_info and db_info.get("node_type") == "database":
@@ -2162,20 +2288,24 @@ class NotionToConfluenceConverter:
                     if target_page_id and self.id_to_title_map:
                         norm_id = target_page_id.replace("-", "").lower()
                         target_title = self.id_to_title_map.get(target_page_id) or self.id_to_title_map.get(norm_id)
-                    if not target_title and target_page_id and hasattr(self, "migration_map") and self.migration_map:
-                        norm_id = target_page_id.replace("-", "").lower()
-                        m_entry = self.migration_map.get(target_page_id) or self.migration_map.get(norm_id)
-                        if m_entry:
-                            target_title = m_entry.get("title")
+                    if not target_title and db_info:
+                        target_title = db_info.get("title")
                     if target_page_id and not db_info and (skipped_info := self._lookup_skipped_db_row(target_page_id)):
                         output.append(f"<p>{self._render_skipped_db_row_link(skipped_info, label=target_title)}</p>")
                     elif self._is_aggregated_row_entry(db_info):
-                        output.append(f"<p>{self._render_aggregated_row_link(db_info, label=target_title or db_info.get('title'))}</p>")
+                        output.append(
+                            f"<p>{self._render_aggregated_row_link(db_info, label=target_title or db_info.get('title'), current_space_key=getattr(self, 'space_key', ''))}</p>"
+                        )
                     elif target_title:
                         escaped_title = html.escape(target_title)
+                        ri_page_xml = format_ri_page(
+                            target_title,
+                            target_info=db_info,
+                            current_space_key=getattr(self, "space_key", ""),
+                        )
                         output.append(
                             f'<p><ac:link ac:card-appearance="inline">'
-                            f'<ri:page ri:content-title="{escaped_title}" />'
+                            f'{ri_page_xml}'
                             f'<ac:link-body>{escaped_title}</ac:link-body>'
                             f'</ac:link></p>'
                         )
@@ -3666,9 +3796,14 @@ class NotionToConfluenceConverter:
                 if u:
                     items_html.append(f'<li><a href="{html.escape(u)}">{html.escape(t)}</a></li>')
                 else:
+                    ri_page_xml = format_ri_page(
+                        t,
+                        target_info=lk,
+                        current_space_key=getattr(self, "space_key", ""),
+                    )
                     items_html.append(
                         f'<li><ac:link ac:card-appearance="inline">'
-                        f'<ri:page ri:content-title="{html.escape(t)}" />'
+                        f'{ri_page_xml}'
                         f'</ac:link></li>'
                     )
             backlinks_html = (

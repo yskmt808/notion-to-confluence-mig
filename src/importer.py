@@ -83,7 +83,12 @@ from src.extractor import (
     is_unsupported_page_element_block,
     normalize_db_title,
 )
-from src.converter import NotionToConfluenceConverter, make_aggregated_row_anchor_id
+from src.converter import (
+    NotionToConfluenceConverter,
+    format_ri_page,
+    make_aggregated_row_anchor_id,
+    resolve_target_space_key,
+)
 from src.checkpoint import CheckpointWriteError
 from src.db_triage import (
     DEFAULT_STATIC_TABLE_MAX_COLS,
@@ -4544,13 +4549,20 @@ class ConfluenceImporter:
         return None
 
     def _render_resolved_reference_html(
-        self, ref: Dict[str, Any], target_info: Dict[str, Any]
+        self,
+        ref: Dict[str, Any],
+        target_info: Dict[str, Any],
+        source_space_key: Optional[str] = None,
     ) -> str:
         """解決済みターゲット情報から、未解決マーカーを置換する Confluence Storage Format HTML を生成する。"""
         ref_type = ref.get("ref_type") or ""
+        src_space_key = str(
+            source_space_key if source_space_key is not None else (self.space_key or "")
+        ).strip()
+        tgt_space_key = resolve_target_space_key(target_info) or self.space_key
         if ref_type == "db_view":
             db_url = target_info.get("url") or (
-                f"{self._web_base_url()}/spaces/{self.space_key}/database/{target_info['confluence_id']}"
+                f"{self._web_base_url()}/spaces/{tgt_space_key}/database/{target_info['confluence_id']}"
             )
             view_spec = ref.get("view_spec") or {}
             v_type = (view_spec.get("type") or "").lower()
@@ -4613,11 +4625,12 @@ class ConfluenceImporter:
                     target_info,
                     candidate_ids=[ref.get("target_notion_id")] if ref.get("target_notion_id") else None,
                     label=ref.get("link_label") or ref.get("target_raw_title"),
+                    current_space_key=src_space_key,
                 )
                 if simple_html:
                     return f"<p>{simple_html}</p>"
             db_url = target_info.get("url") or (
-                f"{self._web_base_url()}/spaces/{self.space_key}/database/{target_info['confluence_id']}"
+                f"{self._web_base_url()}/spaces/{tgt_space_key}/database/{target_info['confluence_id']}"
             )
             conf_views = target_info.get("views", {}) or {}
             saved_vid = next(iter(conf_views.values()), None) if conf_views else None
@@ -4628,21 +4641,40 @@ class ConfluenceImporter:
                 target_info,
                 candidate_ids=[ref.get("target_notion_id")] if ref.get("target_notion_id") else None,
                 label=ref.get("link_label") or ref.get("target_raw_title"),
+                current_space_key=src_space_key,
             )
             if simple_html:
                 return f"<p>{simple_html}</p>"
 
+        if hasattr(self, "converter") and self.converter._is_aggregated_row_entry(target_info):
+            agg_html = self.converter._render_aggregated_row_link(
+                target_info,
+                label=ref.get("link_label") or target_info.get("title") or ref.get("target_raw_title"),
+                current_space_key=src_space_key,
+            )
+            return f"<p>{agg_html}</p>" if ref_type == "link_to_page" else agg_html
+
         # page_link / mention / link_to_page
         target_title = target_info.get("title") or ref.get("link_label") or ref.get("target_raw_title") or "Page"
-        escaped_title = html.escape(target_title)
         link_label = html.escape(ref.get("link_label") or target_title)
         anchor_name = ref.get("anchor") or ""
         anchor_attr = f' ac:anchor="{html.escape(anchor_name)}"' if anchor_name else ""
         src_nid = normalize_notion_id(ref.get("source_notion_id"))
         tgt_nid = normalize_notion_id(ref.get("target_notion_id"))
-        is_self_anchor = bool(anchor_name and src_nid and tgt_nid and src_nid == tgt_nid)
-        card_attr = "" if (anchor_name or (src_nid and tgt_nid and src_nid == tgt_nid)) else ' ac:card-appearance="inline"'
-        ri_page_xml = "" if is_self_anchor else f'<ri:page ri:content-title="{escaped_title}" />'
+        raw_tgt_space = resolve_target_space_key(target_info)
+        is_cross_space = bool(src_space_key and raw_tgt_space and raw_tgt_space != src_space_key)
+        is_self_page = bool(not is_cross_space and src_nid and tgt_nid and src_nid == tgt_nid)
+        is_self_anchor = bool(anchor_name and is_self_page)
+        card_attr = "" if (anchor_name or is_self_page) else ' ac:card-appearance="inline"'
+        ri_page_xml = (
+            ""
+            if is_self_anchor
+            else format_ri_page(
+                target_title,
+                target_info=target_info,
+                current_space_key=src_space_key,
+            )
+        )
         link_xml = (
             f'<ac:link{card_attr}{anchor_attr}>'
             f'{ri_page_xml}'
@@ -4757,7 +4789,11 @@ class ConfluenceImporter:
                         else:
                             local_unresolved.append(ref)
                         continue
-                    replacement_html = self._render_resolved_reference_html(ref, target_info)
+                    replacement_html = self._render_resolved_reference_html(
+                        ref,
+                        target_info,
+                        source_space_key=space_key,
+                    )
                     updated_body = pattern.sub(lambda _m, r=replacement_html: r, updated_body)
                     page_resolved_refs.append((ref, target_info))
 

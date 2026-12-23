@@ -1,0 +1,653 @@
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from scripts.repair_cross_space_links import (
+    build_registry_space_index,
+    main as repair_main,
+    repair_cross_space_links_in_storage,
+    run_repair,
+)
+from src.converter import NotionToConfluenceConverter, format_ri_page
+from src.extractor import PageNode
+from src.importer import ConfluenceImporter
+from src.registry import (
+    extract_space_key_from_url,
+    load_external_registry_maps,
+    load_registry_file,
+    merge_nodes_into_registry,
+    save_registry_file,
+)
+
+
+class TestRegistrySpaceKeyResolution(unittest.TestCase):
+    def test_extract_space_key_from_url(self):
+        self.assertEqual(
+            extract_space_key_from_url("https://example.atlassian.net/wiki/spaces/SPACEA/pages/12345"),
+            "SPACEA",
+        )
+        self.assertEqual(
+            extract_space_key_from_url("https://example.atlassian.net/wiki/spaces/~712020abc/database/999"),
+            "~712020abc",
+        )
+        self.assertEqual(
+            extract_space_key_from_url("https://example.atlassian.net/wiki/spaces/TEAM%20A/pages/1"),
+            "TEAM A",
+        )
+        self.assertEqual(extract_space_key_from_url(""), "")
+
+    def test_load_registry_preserves_url_space_key_over_default(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            with open(reg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "nodes": {
+                            "aaaa1111222233334444555566667777": {
+                                "notion_id": "aaaa1111222233334444555566667777",
+                                "title": "Cross Space Page",
+                                "confluence_id": "101",
+                                "space_key": "",
+                                "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/101",
+                                "node_type": "page",
+                            }
+                        }
+                    },
+                    f,
+                )
+            reg = load_registry_file(reg_path, default_space_key="SPACEB")
+            self.assertEqual(reg["nodes"]["aaaa1111222233334444555566667777"]["space_key"], "SPACEA")
+            ext_map, _ = load_external_registry_maps([reg_path], default_space_key="SPACEB")
+            self.assertEqual(ext_map["aaaa1111222233334444555566667777"]["space_key"], "SPACEA")
+
+    def test_merge_nodes_infers_space_key_from_url_before_default(self):
+        reg_data = {"nodes": {}}
+        merge_nodes_into_registry(
+            reg_data,
+            {
+                "bbbb1111222233334444555566667777": {
+                    "notion_id": "bbbb1111222233334444555566667777",
+                    "title": "From Space C",
+                    "confluence_id": "202",
+                    "url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/202",
+                    "node_type": "page",
+                }
+            },
+            space_key="SPACEB",
+        )
+        self.assertEqual(reg_data["nodes"]["bbbb1111222233334444555566667777"]["space_key"], "SPACEC")
+
+
+class TestConverterCrossSpaceLinks(unittest.TestCase):
+    def _make_converter(self) -> NotionToConfluenceConverter:
+        conv = NotionToConfluenceConverter()
+        conv.space_key = "SPACEB"
+        conv.confluence_base_url = "https://example.atlassian.net/wiki"
+        conv.migration_map = {
+            "11111111222233334444555566667777": {
+                "notion_id": "11111111222233334444555566667777",
+                "title": "Same Space Page",
+                "confluence_id": "10",
+                "space_key": "SPACEB",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEB/pages/10",
+                "node_type": "page",
+            }
+        }
+        conv.external_migration_map = {
+            "aaaa1111222233334444555566667777": {
+                "notion_id": "aaaa1111222233334444555566667777",
+                "title": "Remote Page",
+                "confluence_id": "20",
+                "space_key": "SPACEA",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/20",
+                "node_type": "page",
+            },
+            "bbbb1111222233334444555566667777": {
+                "notion_id": "bbbb1111222233334444555566667777",
+                "title": "Shared Title",
+                "confluence_id": "21",
+                "space_key": "SPACEA",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/21",
+                "node_type": "page",
+            },
+            "cccc1111222233334444555566667777": {
+                "notion_id": "cccc1111222233334444555566667777",
+                "title": "Remote DB (DB)",
+                "confluence_id": "30",
+                "space_key": "SPACEA",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEA/database/30",
+                "node_type": "database",
+                "wrapper_page_id": "31",
+            },
+            "cccc1111222233334444555566667777__wrapper": {
+                "notion_id": "cccc1111222233334444555566667777__wrapper",
+                "title": "Remote DB",
+                "confluence_id": "31",
+                "space_key": "SPACEA",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/31",
+                "node_type": "page",
+            },
+            "dddd1111222233334444555566667777": {
+                "notion_id": "dddd1111222233334444555566667777",
+                "title": "Remote Row",
+                "confluence_id": "40",
+                "space_key": "SPACEA",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/40#row-dddd",
+                "node_type": "database_row",
+                "aggregated_page_title": "Remote Agg Details",
+                "aggregated_anchor": "row-dddd",
+            },
+            "eeee1111222233334444555566667777": {
+                "notion_id": "eeee1111222233334444555566667777",
+                "title": "URL Inferred Page",
+                "confluence_id": "50",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/50",
+                "node_type": "page",
+            },
+        }
+        return conv
+
+    def test_format_ri_page_rules(self):
+        self.assertEqual(
+            format_ri_page("Foo", target_space_key="SPACEA", current_space_key="SPACEB"),
+            '<ri:page ri:space-key="SPACEA" ri:content-title="Foo" />',
+        )
+        self.assertEqual(
+            format_ri_page("Foo", target_space_key="SPACEB", current_space_key="SPACEB"),
+            '<ri:page ri:content-title="Foo" />',
+        )
+        self.assertEqual(
+            format_ri_page("Foo", target_space_key="SPACEA", current_space_key=""),
+            '<ri:page ri:content-title="Foo" />',
+        )
+
+    def test_rich_text_links_and_mentions_cross_space(self):
+        conv = self._make_converter()
+        conv.current_node_id = "99999999888877776666555544443333"
+        conv.current_page_title = "Shared Title"
+
+        # 1. Cross-space inline link
+        out_remote = conv.convert_rich_text([
+            {
+                "type": "text",
+                "text": {"content": "Go", "link": {"url": "https://www.notion.so/aaaa1111222233334444555566667777"}},
+                "plain_text": "Go",
+                "annotations": {},
+            }
+        ])
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote Page" />', out_remote)
+
+        # 2. Same-space inline link omits ri:space-key
+        out_same = conv.convert_rich_text([
+            {
+                "type": "text",
+                "text": {"content": "Local", "link": {"url": "https://www.notion.so/11111111222233334444555566667777"}},
+                "plain_text": "Local",
+                "annotations": {},
+            }
+        ])
+        self.assertIn('<ri:page ri:content-title="Same Space Page" />', out_same)
+        self.assertNotIn("ri:space-key", out_same)
+
+        # 3. Same-title page in another space is NOT treated as self-page
+        out_shared = conv.convert_rich_text([
+            {
+                "type": "text",
+                "text": {"content": "Other Shared", "link": {"url": "https://www.notion.so/bbbb1111222233334444555566667777"}},
+                "plain_text": "Other Shared",
+                "annotations": {},
+            }
+        ])
+        self.assertIn('ac:card-appearance="inline"', out_shared)
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Shared Title" />', out_shared)
+
+        # 4. Page mention
+        out_mention = conv.convert_rich_text([
+            {
+                "type": "mention",
+                "mention": {"type": "page", "page": {"id": "aaaa1111-2222-3333-4444-555566667777"}},
+                "plain_text": "@Remote Page",
+            }
+        ])
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote Page" />', out_mention)
+
+        # 5. Database mention (wrapper page in SPACEA)
+        out_db_mention = conv.convert_rich_text([
+            {
+                "type": "mention",
+                "mention": {"type": "database", "database": {"id": "cccc1111-2222-3333-4444-555566667777"}},
+                "plain_text": "@Remote DB",
+            }
+        ])
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote DB" />', out_db_mention)
+
+        # 6. Aggregated row link in another space
+        out_agg = conv.convert_rich_text([
+            {
+                "type": "text",
+                "text": {"content": "Row Ref", "link": {"url": "https://www.notion.so/dddd1111222233334444555566667777"}},
+                "plain_text": "Row Ref",
+                "annotations": {},
+            }
+        ])
+        self.assertIn('ac:anchor="row-dddd"', out_agg)
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote Agg Details" />', out_agg)
+
+    def test_properties_blocks_and_backlinks_cross_space(self):
+        conv = self._make_converter()
+
+        # URL property resolves external_migration_map (including URL-inferred space_key)
+        prop_url = conv.format_property_for_confluence(
+            {"type": "url", "url": "https://www.notion.so/eeee1111222233334444555566667777"}
+        )
+        self.assertIn('<ri:page ri:space-key="SPACEC" ri:content-title="URL Inferred Page" />', prop_url)
+
+        # Relation property
+        prop_rel = conv.format_property_for_confluence(
+            {"type": "relation", "relations": [{"id": "aaaa1111222233334444555566667777"}]}
+        )
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote Page" />', prop_rel)
+
+        # child_page and link_to_page blocks (both consult external_migration_map)
+        block_html = conv.blocks_to_storage_format([
+            {"id": "aaaa1111222233334444555566667777", "type": "child_page", "child_page": {"title": "Remote Page"}},
+            {"id": "ltp-1", "type": "link_to_page", "link_to_page": {"page_id": "eeee1111222233334444555566667777"}},
+        ])
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote Page" />', block_html)
+        self.assertIn('<ri:page ri:space-key="SPACEC" ri:content-title="URL Inferred Page" />', block_html)
+
+        # Backlinks without explicit URL
+        node = PageNode(id="cur-1", title="Current", node_type="page", blocks=[])
+        page_html = conv.generate_page_content(
+            node,
+            incoming_links=[{"title": "Caller Page", "space_key": "SPACEA"}],
+        )
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Caller Page" />', page_html)
+
+
+class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
+    def test_backward_resolve_emits_ri_space_key_using_source_page_space(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            target_nid = "aaaa1111222233334444555566667777"
+            save_registry_file(
+                reg_path,
+                {
+                    "nodes": {
+                        target_nid: {
+                            "notion_id": target_nid,
+                            "title": "Target In SpaceA",
+                            "confluence_id": "200",
+                            "space_key": "SPACEA",
+                            "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/200",
+                            "node_type": "page",
+                        }
+                    },
+                    "unresolved_references": [
+                        {
+                            "id": "u-cross1",
+                            "marker_id": "u-cross1",
+                            "ref_type": "page_link",
+                            "source_confluence_id": "900",
+                            "source_notion_id": "src-1",
+                            "target_notion_id": target_nid,
+                            "link_label": "See Target",
+                        }
+                    ],
+                    "resolved_references": [],
+                },
+            )
+            with patch("src.importer.ConfluenceClient") as mock_cls:
+                client = mock_cls.return_value
+                client.base_url = "https://example.atlassian.net/wiki"
+                client.web_url = "https://example.atlassian.net/wiki"
+                client.get_page_by_id.return_value = {
+                    "id": "900",
+                    "title": "Old Page In SpaceB",
+                    "version": {"number": 3},
+                    "space": {"key": "SPACEB"},
+                    "body": {
+                        "storage": {
+                            "value": (
+                                '<p><ac:structured-macro ac:name="anchor">'
+                                '<ac:parameter ac:name="">unresolved-start:u-cross1</ac:parameter>'
+                                '</ac:structured-macro><span>placeholder</span>'
+                                '<ac:structured-macro ac:name="anchor">'
+                                '<ac:parameter ac:name="">unresolved-end:u-cross1</ac:parameter>'
+                                '</ac:structured-macro></p>'
+                            )
+                        }
+                    },
+                }
+
+                imp = ConfluenceImporter(
+                    url="https://example.atlassian.net/wiki",
+                    username="u",
+                    token="t",
+                    space_key="SPACEA",  # Current run is SPACEA, but old page is in SPACEB!
+                    page_workers=1,
+                    registry_path=reg_path,
+                )
+                count = imp.resolve_pending_external_references(scope="all")
+                self.assertEqual(count, 1)
+                updated_body = client.update_page.call_args.kwargs["body"]
+                self.assertIn(
+                    '<ri:page ri:space-key="SPACEA" ri:content-title="Target In SpaceA" />',
+                    updated_body,
+                )
+                self.assertIn("<ac:link-body>See Target</ac:link-body>", updated_body)
+
+    def test_render_resolved_reference_db_fallback_url_and_wrapper(self):
+        with patch("src.importer.ConfluenceClient") as mock_cls:
+            client = mock_cls.return_value
+            client.base_url = "https://example.atlassian.net/wiki"
+            client.web_url = "https://example.atlassian.net/wiki"
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SPACEB",
+                page_workers=1,
+            )
+            db_id = "cccc1111222233334444555566667777"
+            imp.external_migration_map = {
+                db_id: {
+                    "notion_id": db_id,
+                    "title": "OtherDB (DB)",
+                    "confluence_id": "300",
+                    "space_key": "SPACEA",
+                    "node_type": "database",
+                    "wrapper_page_id": "301",
+                },
+                f"{db_id}__wrapper": {
+                    "notion_id": f"{db_id}__wrapper",
+                    "title": "OtherDB",
+                    "confluence_id": "301",
+                    "space_key": "SPACEA",
+                    "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/301",
+                    "node_type": "page",
+                },
+            }
+            imp.converter.external_migration_map = imp.external_migration_map
+
+            html_view = imp._render_resolved_reference_html(
+                {"ref_type": "db_view", "target_notion_id": db_id},
+                imp.external_migration_map[db_id],
+                source_space_key="SPACEB",
+            )
+            self.assertIn("/spaces/SPACEA/database/300", html_view)
+
+            html_simple = imp._render_resolved_reference_html(
+                {
+                    "ref_type": "link_to_page_db",
+                    "target_notion_id": db_id,
+                    "link_label": "OtherDB",
+                    "is_simple_link": True,
+                },
+                imp.external_migration_map[db_id],
+                source_space_key="SPACEB",
+            )
+            self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="OtherDB" />', html_simple)
+
+            # Same space omits ri:space-key
+            html_same = imp._render_resolved_reference_html(
+                {
+                    "ref_type": "page_link",
+                    "target_notion_id": "x",
+                    "link_label": "Same",
+                },
+                {"title": "Same", "space_key": "SPACEB", "confluence_id": "1"},
+                source_space_key="SPACEB",
+            )
+            self.assertIn('<ri:page ri:content-title="Same" />', html_same)
+            self.assertNotIn("ri:space-key", html_same)
+
+
+class TestRepairCrossSpaceLinksScript(unittest.TestCase):
+    def _sample_registry(self, path: str) -> None:
+        save_registry_file(
+            path,
+            {
+                "nodes": {
+                    "n1": {
+                        "notion_id": "n1",
+                        "title": "Unique In A & B",
+                        "confluence_id": "101",
+                        "space_key": "SPACEA",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/101",
+                        "node_type": "page",
+                    },
+                    "n2": {
+                        "notion_id": "n2",
+                        "title": "Local Only",
+                        "confluence_id": "201",
+                        "space_key": "SPACEB",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEB/pages/201",
+                        "node_type": "page",
+                    },
+                    "n3": {
+                        "notion_id": "n3",
+                        "title": "Both A And B",
+                        "confluence_id": "102",
+                        "space_key": "SPACEA",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/102",
+                        "node_type": "page",
+                    },
+                    "n4": {
+                        "notion_id": "n4",
+                        "title": "Both A And B",
+                        "confluence_id": "202",
+                        "space_key": "SPACEB",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEB/pages/202",
+                        "node_type": "page",
+                    },
+                    "n5": {
+                        "notion_id": "n5",
+                        "title": "Multi Target",
+                        "confluence_id": "103",
+                        "space_key": "SPACEA",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/103",
+                        "node_type": "page",
+                    },
+                    "n6": {
+                        "notion_id": "n6",
+                        "title": "Multi Target",
+                        "confluence_id": "303",
+                        "space_key": "SPACEC",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEC/pages/303",
+                        "node_type": "page",
+                    },
+                    "db1": {
+                        "notion_id": "db1",
+                        "title": "Pure DB",
+                        "confluence_id": "900",
+                        "space_key": "SPACEA",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEA/database/900",
+                        "node_type": "database",
+                    },
+                    "db1__wrapper": {
+                        "notion_id": "db1__wrapper",
+                        "title": "Wrapped DB Page",
+                        "confluence_id": "901",
+                        "space_key": "SPACEA",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/901",
+                        "node_type": "page",
+                    },
+                    "agg_row": {
+                        "notion_id": "agg_row",
+                        "title": "Agg Row Title",
+                        "confluence_id": "902",
+                        "space_key": "SPACEA",
+                        "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/902#row-1",
+                        "node_type": "database_row",
+                        "aggregated_page_title": "Agg Page",
+                    },
+                },
+                "resolved_references": [
+                    {"id": "r1", "source_confluence_id": "201"},
+                ],
+            },
+        )
+
+    def test_build_index_filters_non_pages(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            self._sample_registry(reg_path)
+            idx = build_registry_space_index([reg_path])
+            # DB body and aggregated anchor rows are excluded from real pages
+            self.assertNotIn("900", idx["pages_by_conf_id"])
+            self.assertNotIn("902", idx["pages_by_conf_id"])
+            # Wrapper page IS included
+            self.assertIn("901", idx["pages_by_conf_id"])
+            self.assertIn("Wrapped DB Page", idx["titles_by_space"]["SPACEA"])
+            self.assertEqual(idx["resolved_ref_page_ids"], {"201"})
+
+    def test_repair_storage_handles_entities_cdata_and_ambiguity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            self._sample_registry(reg_path)
+            idx = build_registry_space_index([reg_path])
+
+            body = (
+                '<p><ac:link ac:card-appearance="inline">'
+                '<ri:page ri:content-title="Unique In A &amp; B" />'
+                '<ac:link-body>Unique</ac:link-body></ac:link></p>'
+                '<p><ac:link><ri:page ri:content-title="Wrapped DB Page" /></ac:link></p>'
+                '<p><ac:link><ri:page ri:content-title="Local Only" /></ac:link></p>'
+                '<p><ac:link><ri:page ri:space-key="SPACEA" ri:content-title="Unique In A &amp; B" /></ac:link></p>'
+                '<p><ac:link><ri:page ri:content-title="Both A And B" /></ac:link></p>'
+                '<p><ac:link><ri:page ri:content-title="Multi Target" /></ac:link></p>'
+                '<ac:plain-text-body><![CDATA[<ri:page ri:content-title="Unique In A &amp; B" />]]></ac:plain-text-body>'
+            )
+            updated, stats = repair_cross_space_links_in_storage(
+                storage_body=body,
+                current_space_key="SPACEB",
+                titles_by_space=idx["titles_by_space"],
+                spaces_by_title=idx["spaces_by_title"],
+            )
+            self.assertTrue(stats["changed"])
+            self.assertEqual(len(stats["repaired"]), 2)
+            self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Unique In A &amp; B" />', updated)
+            self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Wrapped DB Page" />', updated)
+            self.assertIn('<ri:page ri:content-title="Local Only" />', updated)
+            self.assertIn('<ri:page ri:content-title="Both A And B" />', updated)
+            self.assertIn('<ri:page ri:content-title="Multi Target" />', updated)
+            # CDATA content untouched
+            self.assertIn(
+                '<![CDATA[<ri:page ri:content-title="Unique In A &amp; B" />]]>',
+                updated,
+            )
+            self.assertEqual(len(stats["ambiguous_same_and_other"]), 1)
+            self.assertEqual(len(stats["ambiguous_multi_target"]), 1)
+
+    def test_run_repair_dry_run_apply_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            cp_path = os.path.join(tmpdir, "cp.json")
+            self._sample_registry(reg_path)
+            idx = build_registry_space_index([reg_path])
+
+            client = MagicMock()
+            client.get_page_by_id.return_value = {
+                "id": "201",
+                "title": "Local Only",
+                "version": {"number": 5},
+                "space": {"key": "SPACEB"},
+                "body": {
+                    "storage": {
+                        "value": '<p><ac:link><ri:page ri:content-title="Wrapped DB Page" /></ac:link></p>'
+                    }
+                },
+            }
+
+            # DRY-RUN
+            dry = run_repair(
+                client=client,
+                index=idx,
+                apply=False,
+                source_spaces={"SPACEB"},
+                only_from_resolved=True,
+                workers=1,
+            )
+            self.assertEqual(dry["target_pages"], 1)
+            self.assertEqual(dry["pages_with_repairs"], 1)
+            self.assertEqual(dry["updated_pages"], 0)
+            client.update_page.assert_not_called()
+
+            # APPLY
+            applied = run_repair(
+                client=client,
+                index=idx,
+                apply=True,
+                source_spaces={"SPACEB"},
+                only_from_resolved=True,
+                workers=1,
+                checkpoint_path=cp_path,
+            )
+            self.assertEqual(applied["updated_pages"], 1)
+            client.update_page.assert_called_once()
+            self.assertEqual(client.update_page.call_args.kwargs["current_version"], 5)
+            self.assertIn(
+                '<ri:page ri:space-key="SPACEA" ri:content-title="Wrapped DB Page" />',
+                client.update_page.call_args.kwargs["body"],
+            )
+
+            # Re-run skips via checkpoint
+            resumed = run_repair(
+                client=client,
+                index=idx,
+                apply=True,
+                source_spaces={"SPACEB"},
+                only_from_resolved=True,
+                workers=1,
+                checkpoint_path=cp_path,
+            )
+            self.assertEqual(resumed["checkpoint_skipped"], 1)
+            self.assertEqual(resumed["scanned_pages"], 0)
+
+    def test_cli_smoke_dry_run_reports(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            out_json = os.path.join(tmpdir, "out.json")
+            out_md = os.path.join(tmpdir, "out.md")
+            self._sample_registry(reg_path)
+
+            env = {
+                "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                "CONFLUENCE_USERNAME": "u",
+                "CONFLUENCE_API_TOKEN": "t",
+            }
+            with patch.dict(os.environ, env, clear=False), patch(
+                "scripts.repair_cross_space_links.ConfluenceClient"
+            ) as mock_cls:
+                client = mock_cls.return_value
+                client.get_page_by_id.return_value = {
+                    "id": "201",
+                    "title": "Local Only",
+                    "version": {"number": 1},
+                    "space": {"key": "SPACEB"},
+                    "body": {
+                        "storage": {
+                            "value": '<p><ac:link><ri:page ri:content-title="Wrapped DB Page" /></ac:link></p>'
+                        }
+                    },
+                }
+                rc = repair_main([
+                    "--registry", reg_path,
+                    "--page-id", "201",
+                    "--output-json", out_json,
+                    "--output-md", out_md,
+                ])
+                self.assertEqual(rc, 0)
+                self.assertTrue(os.path.exists(out_json))
+                self.assertTrue(os.path.exists(out_md))
+                with open(out_json, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.assertEqual(data["repaired_links"], 1)
+                client.update_page.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
