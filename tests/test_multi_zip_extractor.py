@@ -607,7 +607,8 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertIn("HTMLマルチコア並列パース開始", joined_logs)
             self.assertIn("HTML解析進捗", joined_logs)
             self.assertIn("HTMLマルチコア並列パース完了", joined_logs)
-            self.assertIn("Image attachment not found in ZIP: src='Root/missing.png'", joined_logs)
+            self.assertEqual(len(mp_root.missing_zip_attachments), 1)
+            self.assertEqual(mp_root.missing_zip_attachments[0]["src"], "Root/missing.png")
 
             def _snapshot(node):
                 return {

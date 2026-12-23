@@ -21,7 +21,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import requests
 
 from src.atomic_io import atomic_write_text
-from src.extractor import is_empty_database_row, normalize_notion_id
+from src.extractor import (
+    collect_missing_zip_attachments_from_blocks,
+    is_empty_database_row,
+    normalize_notion_id,
+)
 from src.network_retry import execute_with_dns_recovery
 
 logger = logging.getLogger(__name__)
@@ -1546,6 +1550,7 @@ def hydrate_missing_attachments_via_api(
                     b["_attachment_bytes"] = r_bin.content
                     b["_attachment_missing_in_zip"] = False
                     b.pop("_missing_attachment_warning", None)
+                    b.pop("_missing_attachment_src", None)
                     fn = str(b.get("_attachment_filename") or os.path.basename(s3_url.split("?")[0]) or "attachment")
                     if btype in ("image", "file", "pdf", "video", "audio") and isinstance(b.get(btype), dict):
                         b[btype]["type"] = "file"
@@ -1565,6 +1570,8 @@ def hydrate_missing_attachments_via_api(
             if not norm_skip or nid not in norm_skip:
                 if getattr(node, "blocks", None):
                     _hydrate_blocks(node.blocks)
+                    if hasattr(node, "missing_zip_attachments"):
+                        node.missing_zip_attachments = collect_missing_zip_attachments_from_blocks(node.blocks)
         for c in (getattr(node, "children", None) or []):
             _walk(c)
 

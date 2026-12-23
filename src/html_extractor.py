@@ -3595,7 +3595,7 @@ class HtmlZipExtractor:
                                 block_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline image attachment in ZIP: {resolved_path}")
                             elif not is_external:
-                                logger.warning(f"Image attachment not found in ZIP: src='{src}'")
+                                logger.debug(f"Image attachment not found in ZIP: src='{src}'")
                                 _mark_missing_zip_attachment(block_obj, src, img_filename)
                             blocks.append(block_obj)
                 else:
@@ -3720,7 +3720,7 @@ class HtmlZipExtractor:
                                 pdf_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline PDF attachment in ZIP: {resolved_path}")
                             elif not is_external:
-                                logger.warning(f"PDF attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
+                                logger.debug(f"PDF attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
                                 _mark_missing_zip_attachment(pdf_obj, clean_href, display_name or att_filename)
                             blocks.append(pdf_obj)
                         elif href_path_lower.endswith((".mp3", ".wav", ".m4a", ".aac")) or att_filename.lower().endswith((".mp3", ".wav", ".m4a", ".aac")):
@@ -3740,7 +3740,7 @@ class HtmlZipExtractor:
                                 audio_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline audio attachment in ZIP: {resolved_path}")
                             elif not is_external:
-                                logger.warning(f"Audio attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
+                                logger.debug(f"Audio attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
                                 _mark_missing_zip_attachment(audio_obj, clean_href, display_name or att_filename)
                             blocks.append(audio_obj)
                         elif (
@@ -3765,7 +3765,7 @@ class HtmlZipExtractor:
                                 video_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline video attachment in ZIP: {resolved_path}")
                             elif not is_external:
-                                logger.warning(f"Video attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
+                                logger.debug(f"Video attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
                                 _mark_missing_zip_attachment(video_obj, clean_href, display_name or att_filename)
                             blocks.append(video_obj)
                         elif media_tag_present and not resolved_path and not is_attachment_uri:
@@ -3821,7 +3821,7 @@ class HtmlZipExtractor:
                                 file_obj["_attachment_zip_entry"] = resolved_path
                                 self._record_attachment_loaded(f"Resolved inline file attachment in ZIP: {resolved_path}")
                             elif not is_external:
-                                logger.warning(f"File attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
+                                logger.debug(f"File attachment not found in ZIP: href='{clean_href}', filename='{att_filename}'")
                                 _mark_missing_zip_attachment(file_obj, clean_href, display_name or att_filename)
                             blocks.append(file_obj)
 
@@ -3868,7 +3868,7 @@ class HtmlZipExtractor:
                             block_obj["_attachment_zip_entry"] = resolved_path
                             self._record_attachment_loaded(f"Resolved inline image attachment in ZIP: {resolved_path}")
                         elif not is_external:
-                            logger.warning(f"Image attachment not found in ZIP: src='{src}'")
+                            logger.debug(f"Image attachment not found in ZIP: src='{src}'")
                             _mark_missing_zip_attachment(block_obj, src, img_filename)
                         blocks.append(block_obj)
 

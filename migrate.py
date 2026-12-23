@@ -462,7 +462,13 @@ def print_dry_run_summary(
         show_details=show_external_warnings,
         detail_hint="詳細を表示するには `--show-external-warnings` を指定して `--dry-run` を実行してください。",
     )
-    _print_dry_run_warning_section("ZIP未収録の添付ファイル・メディア", missing_att_total, affected_att_pages)
+    _print_dry_run_warning_section(
+        "ZIP未収録の添付ファイル・メディア",
+        missing_att_total,
+        affected_att_pages,
+        show_details=show_external_warnings,
+        detail_hint="詳細を表示するには `--show-external-warnings` を指定して `--dry-run` を実行してください。",
+    )
     _print_dry_run_warning_section("未対応要素・外部アプリ埋め込み（フォールバック注記対象）", unsup_total, affected_unsup_pages)
 
 

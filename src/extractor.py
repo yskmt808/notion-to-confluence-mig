@@ -636,10 +636,13 @@ def collect_missing_zip_attachments_from_blocks(blocks: List[Dict[str, Any]]) ->
 
 def get_node_missing_zip_attachments(node: Any) -> List[Dict[str, Any]]:
     """PageNodeに記録されたZIP未収録添付ファイル・メディア一覧を取得する。"""
+    blocks = getattr(node, "blocks", None)
+    if blocks:
+        return collect_missing_zip_attachments_from_blocks(blocks)
     recorded = getattr(node, "missing_zip_attachments", None)
     if recorded:
         return list(recorded)
-    return collect_missing_zip_attachments_from_blocks(getattr(node, "blocks", None) or [])
+    return []
 
 
 _ATTACHMENT_LINK_EXTENSIONS = (
@@ -1192,7 +1195,7 @@ def mark_unresolved_external_references(
                     f"({getattr(node, 'id', '')}): {len(ext_pages)} item(s)"
                 )
             if missing_atts:
-                logger.warning(
+                logger.debug(
                     f"Missing ZIP attachment detected in [{getattr(node, 'title', '')}] "
                     f"({getattr(node, 'id', '')}): {len(missing_atts)} item(s)"
                 )

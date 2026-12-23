@@ -1141,6 +1141,51 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertFalse(blk_need["_attachment_missing_in_zip"])
         self.assertTrue(blk_skip["_attachment_missing_in_zip"])
 
+    @patch("src.delta_planner.requests.get")
+    def test_hydrate_missing_attachments_clears_recorded_warnings_and_passes_verifier(self, mock_get):
+        from src.extractor import get_node_missing_zip_attachments
+        from src.verifier import MigrationVerifier
+
+        blk = {
+            "id": _mk_uuid("d"),
+            "type": "image",
+            "image": {"type": "external", "external": {"url": "Page/photo.png"}, "caption": []},
+            "_attachment_missing_in_zip": True,
+            "_attachment_filename": "photo.png",
+            "_missing_attachment_src": "Page/photo.png",
+            "_missing_attachment_warning": "ZIP未収録の添付ファイル・メディア 'photo.png' (image) を検出しました",
+        }
+        node = _mk_page(_mk_uuid("3"), "HydratedPage", blocks=[blk])
+        node.missing_zip_attachments = [
+            {"block_id": _mk_uuid("d"), "type": "image", "filename": "photo.png", "src": "Page/photo.png", "message": "warn"}
+        ]
+        mock_get.side_effect = [
+            SimpleNamespace(ok=True, status_code=200, json=lambda: {"type": "image", "image": {"type": "file", "file": {"url": "https://s3.example/photo.png"}}}),
+            SimpleNamespace(ok=True, status_code=200, content=b"PNGDATA"),
+        ]
+        stats = hydrate_missing_attachments_via_api(node, "tok")
+        self.assertEqual(stats, {"checked_blocks": 1, "hydrated": 1, "failed": 0})
+        self.assertEqual(node.missing_zip_attachments, [])
+        self.assertEqual(get_node_missing_zip_attachments(node), [])
+        blk["_attachment_uploaded"] = True
+
+        client = MagicMock()
+        client.get_page_by_id.return_value = {
+            "id": "conf-1",
+            "title": "HydratedPage",
+            "ancestors": [{"id": "root-1"}],
+            "body": {
+                "storage": {"value": '<p><ac:image><ri:attachment ri:filename="photo.png" /></ac:image></p>'},
+                "view": {"value": ""},
+            },
+        }
+        client.get_page_attachments.return_value = [{"title": "photo.png"}]
+        verifier = MigrationVerifier(confluence_client=client)
+        res = verifier.verify_page_node(node, "conf-1", "root-1")
+        self.assertEqual(res["status"], "PASS", res)
+        self.assertEqual(res["warnings"], [])
+        self.assertEqual(res["issues"], [])
+
     def test_recreate_database_for_delta_updates_parent_embed_ref(self):
         r1 = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
         db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[r1])
