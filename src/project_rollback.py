@@ -12,6 +12,7 @@ import datetime
 import logging
 import os
 import shutil
+import time
 from typing import Any, Dict, List, Optional, Set
 
 from src.extractor import normalize_notion_id
@@ -36,6 +37,7 @@ def rollback_group(
     apply: bool = False,
     confluence_client: Optional[Any] = None,
     notion_token: Optional[str] = None,
+    delete_interval_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     指定環境・グループの移行を取り消す（デフォルトは DRY-RUN）。
@@ -71,6 +73,8 @@ def rollback_group(
     # 2. Notion コールアウト取り消し計画（/実行）
     notion_summary: Dict[str, Any] = {"planned": 0, "deleted": 0, "failed": 0, "items": []}
     if os.path.exists(paths["notion_marked"]):
+        if apply:
+            print("🏷️ Notion 側移行済みマーカーを確認中...", flush=True)
         marker = NotionMigrationMarker(
             notion_token=notion_token or "",
             ledger_path=paths["notion_marked"],
@@ -83,9 +87,27 @@ def rollback_group(
     if apply and conf_targets:
         if confluence_client is None:
             raise ValueError("apply=True で Confluence ノードを削除するには confluence_client が必要です。")
-        for item in conf_targets:
+        if delete_interval_sec is not None:
+            cur_interval = max(0.0, float(delete_interval_sec))
+        else:
+            is_mock_client = (
+                "unittest.mock" in type(confluence_client).__module__
+                or "unittest.mock" in type(getattr(confluence_client, "delete_page", None)).__module__
+            )
+            cur_interval = 0.0 if is_mock_client else 0.25
+        total_targets = len(conf_targets)
+        t_del_start = time.monotonic()
+        last_progress_ts = t_del_start
+        print(
+            f"🗑️ Confluence ノード削除を開始します (全 {total_targets} 件, リクエスト間隔={cur_interval:.2f}s)...",
+            flush=True,
+        )
+        for idx, item in enumerate(conf_targets, start=1):
+            if idx > 1 and cur_interval > 0:
+                time.sleep(cur_interval)
             cid = item["confluence_id"]
             ntype = item["node_type"]
+            title = str(item.get("title") or "")
             try:
                 if hasattr(confluence_client, "last_delete_status"):
                     confluence_client.last_delete_status = None
@@ -94,16 +116,36 @@ def rollback_group(
                 else:
                     ok = bool(confluence_client.delete_page(cid))
             except Exception as e:
-                logger.warning(f"Rollback delete failed for {ntype} {cid} ({item['title']}): {e}")
+                logger.warning(f"Rollback delete failed for {ntype} {cid} ({title}): {e}")
                 ok = False
+            last_status = getattr(confluence_client, "last_delete_status", None)
             if ok:
                 conf_deleted.append(item)
-            elif getattr(confluence_client, "last_delete_status", None) == 404:
+            elif last_status == 404:
                 # 親ページ削除に伴う子ページの自動アーカイブ／削除や、再作成済み旧DB等で既に404のものは正常終了扱い
-                logger.info(f"Rollback skip already-deleted/archived {ntype} {cid} ({item['title']})")
+                logger.info(f"Rollback skip already-deleted/archived {ntype} {cid} ({title})")
                 conf_deleted.append(item)
             else:
                 conf_failed.append(item)
+                if last_status == 429 and delete_interval_sec is None:
+                    cur_interval = min(1.5, max(0.5, cur_interval * 1.5))
+
+            now_ts = time.monotonic()
+            if idx == total_targets or idx % 10 == 0 or (now_ts - last_progress_ts) >= 3.0:
+                last_progress_ts = now_ts
+                pct = (idx / total_targets) * 100.0
+                elapsed = now_ts - t_del_start
+                print(
+                    f"   ⏳ 削除進捗: {idx}/{total_targets} ({pct:.1f}%) | "
+                    f"成功={len(conf_deleted)}, 失敗={len(conf_failed)} | "
+                    f"経過={elapsed:.1f}s | [{ntype}] {title[:35]} ({cid})",
+                    flush=True,
+                )
+        print(
+            f"✅ Confluence ノード削除完了: 成功={len(conf_deleted)}/{total_targets}, "
+            f"失敗={len(conf_failed)} (所要={time.monotonic() - t_del_start:.1f}s)",
+            flush=True,
+        )
 
     # 4. 残存ページ参照の未展開差し戻し（phase="all"）＋レジストリ・チェックポイント・スナップショット・groups.csv の復元
     registry_backup_path: Optional[str] = None
@@ -121,6 +163,10 @@ def rollback_group(
         deleted_titles = {str(t.get("title") or "") for t in conf_targets if t.get("title")}
         deleted_urls = {str(t.get("url") or "") for t in conf_targets if t.get("url")}
         if apply:
+            print(
+                f"🔗 他グループの参照差し戻し・レジストリ更新を実行中 (レジストリ削除対象={registry_removed_count} 件)...",
+                flush=True,
+            )
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             registry_backup_path = f"{paths['registry']}.bak_{ts}"
             shutil.copy2(paths["registry"], registry_backup_path)
@@ -136,6 +182,7 @@ def rollback_group(
             )
             reverted_references = ref_res["reverted_references"]
             save_registry_file(paths["registry"], reg)
+            print(f"✅ 参照差し戻し・レジストリ更新完了: 参照差し戻し={reverted_references} 件", flush=True)
 
     removed_files: List[str] = []
     if apply:

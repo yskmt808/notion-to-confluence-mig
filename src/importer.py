@@ -1469,14 +1469,14 @@ class ConfluenceClient:
     def delete_page(self, page_id: str) -> bool:
         """Confluenceページを削除する。"""
         url = f"{self.base_url}/rest/api/content/{page_id}"
-        res = self._http_request("delete", url, action=f"delete_page({page_id})", auth=self.auth, timeout=30)
+        res = self._request_with_retry("delete", url, action=f"delete_page({page_id})", max_retries=6, auth=self.auth, timeout=30)
         self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/rest/api/content/{page_id}"
-            res2 = self._http_request(
-                "delete", fallback_url, action=f"delete_page_fallback({page_id})", auth=self._db_put_auth, timeout=30
+            res2 = self._request_with_retry(
+                "delete", fallback_url, action=f"delete_page_fallback({page_id})", max_retries=6, auth=self._db_put_auth, timeout=30
             )
             self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):
@@ -1704,14 +1704,14 @@ class ConfluenceClient:
     def delete_database(self, database_id: str) -> bool:
         """Confluence Databases を削除する（スコープ付きトークンで401/403時はClassic認証へフォールバック）。"""
         url = f"{self.base_url}/api/v2/databases/{database_id}"
-        res = self._http_request("delete", url, action=f"delete_database({database_id})", auth=self.auth, timeout=30)
+        res = self._request_with_retry("delete", url, action=f"delete_database({database_id})", max_retries=6, auth=self.auth, timeout=30)
         self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
             fallback_url = f"{self._db_put_base_url}/api/v2/databases/{database_id}"
-            res2 = self._http_request(
-                "delete", fallback_url, action=f"delete_database_fallback({database_id})", auth=self._db_put_auth, timeout=30
+            res2 = self._request_with_retry(
+                "delete", fallback_url, action=f"delete_database_fallback({database_id})", max_retries=6, auth=self._db_put_auth, timeout=30
             )
             self.last_delete_status = res2.status_code
             if res2.status_code in (200, 204):

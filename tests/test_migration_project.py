@@ -745,6 +745,60 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertNotIn(n_child, reg_after["nodes"])
             self.assertEqual(get_group(proj_dir, "g1")["phase_status"], "planned")
 
+    def test_delete_page_and_db_retry_429_and_rollback_prints_progress(self):
+        import contextlib
+        import io
+        from src.importer import ConfluenceClient
+
+        client = ConfluenceClient("https://example.atlassian.net/wiki", "u", "t")
+        client._sleep_with_rate_limit = MagicMock()
+        r_429 = SimpleNamespace(status_code=429, headers={"Retry-After": "0"}, text="rate limited")
+        r_ok = SimpleNamespace(status_code=204, headers={}, text="")
+        client._http_request = MagicMock(side_effect=[r_429, r_ok, r_429, r_ok])
+
+        self.assertTrue(client.delete_page("p-1"))
+        self.assertTrue(client.delete_database("d-1"))
+        self.assertEqual(client._http_request.call_count, 4)
+        self.assertEqual(client._sleep_with_rate_limit.call_count, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_rb_prog", base_dir=tmp, prod_space_key="PROD")
+            add_group(proj_dir, group_id="g1", group_name="総務部")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            n1 = _mk_uuid("1")
+            save_registry_file(paths["registry"], {
+                "version": 1,
+                "nodes": {n1: {"confluence_id": "100", "title": "Page1", "node_type": "page"}},
+            })
+            manifest_dir = os.path.join(paths["runs_dir"], "20261223_010000_g1_pre")
+            os.makedirs(manifest_dir, exist_ok=True)
+            with open(os.path.join(manifest_dir, "run_manifest.json"), "w", encoding="utf-8") as mf:
+                json.dump({
+                    "group_id": "g1",
+                    "env": "prod",
+                    "phase": "pre",
+                    "created_nodes": [{"notion_id": n1, "confluence_id": "100", "title": "Page1", "node_type": "page"}],
+                }, mf)
+
+            mock_client = MagicMock()
+            mock_client.delete_page.return_value = True
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                res = rollback_group(
+                    proj_dir,
+                    env="prod",
+                    group_id="g1",
+                    phase="all",
+                    apply=True,
+                    confluence_client=mock_client,
+                    delete_interval_sec=0.0,
+                )
+            out = buf.getvalue()
+            self.assertEqual(res["confluence_deleted"], 1)
+            self.assertIn("Confluence ノード削除を開始します", out)
+            self.assertIn("削除進捗: 1/1 (100.0%)", out)
+            self.assertIn("Confluence ノード削除完了", out)
+
     def test_project_cli_smoke(self):
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
