@@ -511,6 +511,154 @@ class TestTitleAndDbLinkSafety(unittest.TestCase):
             call("2/2件 テストページ", node_type="attachment"),
         ])
 
+    def test_case_insensitive_wrapper_page_collision_not_overwritten(self):
+        """Confluence の大文字小文字を区別しないタイトル空間において、
+        『課題・ToDo』と『課題・TODO』が複数存在してもラッパーページが取り違え・上書きされないこと"""
+        from unittest.mock import MagicMock
+        from src.extractor import PageNode
+        from src.importer import ConfluenceImporter
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+            page_workers=1,
+            metadata_template="",
+        )
+
+        pages_by_id = {}
+        pages_by_cf = {}
+        dbs_by_cf = {}
+        seq = {"p": 100, "d": 500}
+
+        def _get_page_by_title(space_key, title, **kwargs):
+            return pages_by_cf.get((title or "").strip().casefold())
+
+        def _get_db_by_title(space_key, title, **kwargs):
+            return dbs_by_cf.get((title or "").strip().casefold())
+
+        def _get_page_by_id(page_id, **kwargs):
+            return pages_by_id.get(str(page_id))
+
+        def _create_page(space_key, title, body, parent_id=None):
+            cf = title.strip().casefold()
+            if cf in pages_by_cf:
+                raise AssertionError(f"Duplicate case-insensitive page creation attempted: {title}")
+            seq["p"] += 1
+            pid = str(seq["p"])
+            obj = {
+                "id": pid,
+                "title": title,
+                "version": {"number": 1},
+                "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"},
+            }
+            pages_by_id[pid] = obj
+            pages_by_cf[cf] = obj
+            return obj
+
+        def _update_page(page_id, space_key, title, body, current_version, **kwargs):
+            pid = str(page_id)
+            old = pages_by_id[pid]
+            old_cf = old["title"].strip().casefold()
+            new_cf = title.strip().casefold()
+            if old_cf != new_cf and new_cf in pages_by_cf:
+                raise AssertionError(f"Case-insensitive rename collision: {old['title']} -> {title}")
+            pages_by_cf.pop(old_cf, None)
+            obj = {
+                "id": pid,
+                "title": title,
+                "version": {"number": current_version + 1},
+                "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"},
+            }
+            pages_by_id[pid] = obj
+            pages_by_cf[new_cf] = obj
+            return obj
+
+        def _create_db(space_key, title, parent_id=None):
+            cf = title.strip().casefold()
+            if cf in dbs_by_cf:
+                raise AssertionError(f"Duplicate case-insensitive DB creation attempted: {title}")
+            seq["d"] += 1
+            did = str(seq["d"])
+            obj = {
+                "id": did,
+                "title": title,
+                "_links": {"webui": f"/spaces/{space_key}/database/{did}"},
+            }
+            dbs_by_cf[cf] = obj
+            return obj
+
+        importer.client = MagicMock()
+        importer.client.base_url = "https://example.atlassian.net/wiki"
+        importer.client.web_url = "https://example.atlassian.net/wiki"
+        importer.client.get_page_by_title.side_effect = _get_page_by_title
+        importer.client.get_database_by_title.side_effect = _get_db_by_title
+        importer.client.get_page_by_id.side_effect = _get_page_by_id
+        importer.client.create_page.side_effect = _create_page
+        importer.client.update_page.side_effect = _update_page
+        importer.client.create_database.side_effect = _create_db
+        importer.client.create_database_view.return_value = {"id": "v1", "name": "すべてのデータ", "type": "table"}
+
+        db_specs = [
+            ("11111111-1111-1111-1111-111111111111", "課題・ToDo"),
+            ("22222222-2222-2222-2222-222222222222", "課題・TODO"),
+            ("33333333-3333-3333-3333-333333333333", "課題・ToDo"),
+            ("44444444-4444-4444-4444-444444444444", "課題・TODO"),
+        ]
+        for nid, title in db_specs:
+            db_node = PageNode(
+                id=nid,
+                title=title,
+                node_type="database",
+                properties={"_db_description": f"desc for {nid}", "schema": {}},
+                children=[],
+            )
+            importer._import_node_recursive(db_node, parent_id="root-1", overwrite=True)
+
+        wrapper_ids = [importer.migration_map[f"{nid}__wrapper"]["confluence_id"] for nid, _ in db_specs]
+        wrapper_titles = [importer.migration_map[f"{nid}__wrapper"]["title"] for nid, _ in db_specs]
+        self.assertEqual(len(set(wrapper_ids)), 4)
+        self.assertEqual(wrapper_titles, ["課題・ToDo", "課題・TODO (2)", "課題・ToDo (3)", "課題・TODO (4)"])
+
+    def test_case_insensitive_external_registry_claim_blocks_overwrite(self):
+        """external_migration_map に『課題・ToDo』がある場合、別ノードの『課題・TODO』が既存ページを上書きしないこと"""
+        from unittest.mock import MagicMock
+        from src.importer import ConfluenceImporter
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+        )
+        importer.external_migration_map = {
+            "aaaa1111222233334444555566667777__wrapper": {
+                "notion_id": "aaaa1111222233334444555566667777__wrapper",
+                "confluence_id": "901",
+                "space_key": "TEST",
+                "title": "課題・ToDo",
+                "node_type": "page",
+            }
+        }
+        importer.client.get_page_by_title = MagicMock(
+            side_effect=lambda space_key, title: (
+                {"id": "901", "title": "課題・ToDo"}
+                if title.strip().casefold() == "課題・todo"
+                else None
+            )
+        )
+        importer.client.get_database_by_title = MagicMock(return_value=None)
+
+        assigned, existing = importer._resolve_unique_page_title(
+            base_title="課題・TODO",
+            notion_node_id="bbbb1111222233334444555566667777__wrapper",
+            allow_existing_overwrite=True,
+            is_database=False,
+        )
+        self.assertEqual(assigned, "課題・TODO (2)")
+        self.assertIsNone(existing)
+
 
 if __name__ == "__main__":
     unittest.main()

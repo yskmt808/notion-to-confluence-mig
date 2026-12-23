@@ -2669,6 +2669,8 @@ class ConfluenceImporter:
         self._available_parallel_slots = self.page_workers
         self._parent_locks: Dict[str, threading.Lock] = {}
         self._reserved_titles: Set[str] = set()
+        self._reserved_titles_cf: Set[str] = set()
+        self._reserved_titles_sync_len: int = 0
         self._node_to_title: Dict[str, str] = {}
         self._attachment_page_titles: Dict[str, str] = {}
         self._attachment_progress: Dict[str, Dict[str, int]] = {}
@@ -7761,13 +7763,43 @@ class ConfluenceImporter:
                 valid_d = d if _is_valid_item(d) else None
                 return valid_p, valid_d
 
+            def _sync_reserved_cf() -> Set[str]:
+                cf_set = getattr(self, "_reserved_titles_cf", None)
+                if cf_set is None:
+                    cf_set = set()
+                    self._reserved_titles_cf = cf_set
+                cur_len = len(self._reserved_titles)
+                if getattr(self, "_reserved_titles_sync_len", -1) != cur_len:
+                    cf_set.clear()
+                    for rt in self._reserved_titles:
+                        if rt:
+                            cf_set.add(str(rt).strip().casefold())
+                    self._reserved_titles_sync_len = cur_len
+                return cf_set
+
+            def _is_title_reserved(title_to_check: str) -> bool:
+                t_cf = (title_to_check or "").strip().casefold()
+                if not t_cf:
+                    return False
+                if title_to_check in self._reserved_titles:
+                    return True
+                return t_cf in _sync_reserved_cf()
+
+            def _reserve_title_both(title_to_reserve: str) -> None:
+                if not title_to_reserve:
+                    return
+                self._reserved_titles.add(title_to_reserve)
+                cf_set = _sync_reserved_cf()
+                cf_set.add(title_to_reserve.strip().casefold())
+                self._reserved_titles_sync_len = len(self._reserved_titles)
+
             norm_target_nid = normalize_notion_id(notion_node_id)
             ext_map = getattr(self, "external_migration_map", None) or {}
 
             def _is_title_claimed_externally(title_to_check: str) -> bool:
-                """別ZIP移行等のレジストリ (external_migration_map) 上で、同一スペース内の別ノードに同じタイトルが既に割り当てられているか判定する。"""
-                t_clean = (title_to_check or "").strip()
-                if not t_clean:
+                """別ZIP移行等のレジストリ (external_migration_map) 上で、同一スペース内の別ノードに同じタイトル(大文字小文字無視)が既に割り当てられているか判定する。"""
+                t_clean_cf = (title_to_check or "").strip().casefold()
+                if not t_clean_cf:
                     return False
                 for mid, minfo in ext_map.items():
                     if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
@@ -7779,7 +7811,7 @@ class ConfluenceImporter:
                     if m_space and self.space_key and m_space != self.space_key:
                         continue
                     m_title = str(minfo.get("title") or "").strip()
-                    if m_title and m_title == t_clean:
+                    if m_title and m_title.casefold() == t_clean_cf:
                         return True
                 return False
 
@@ -7819,7 +7851,7 @@ class ConfluenceImporter:
                 target_diff_type_existing is None
                 and target_same_type_existing is not None
                 and allow_existing_overwrite
-                and target_title not in self._reserved_titles
+                and not _is_title_reserved(target_title)
                 and not claimed_by_other
             )
 
@@ -7830,7 +7862,7 @@ class ConfluenceImporter:
             # - 別ZIP等のレジストリ上で別ノードが同一タイトルを使用している場合
             has_conflict = (
                 target_diff_type_existing is not None
-                or target_title in self._reserved_titles
+                or _is_title_reserved(target_title)
                 or ext_claimed
                 or (target_same_type_existing is not None and not can_overwrite)
             )
@@ -7849,7 +7881,7 @@ class ConfluenceImporter:
                         else cleaned_title
                     )
                     candidate = f"{base_for_tag}{tag}"[:max_title_len]
-                    if candidate not in self._reserved_titles and not _is_title_claimed_externally(candidate):
+                    if not _is_title_reserved(candidate) and not _is_title_claimed_externally(candidate):
                         cand_p, cand_d = _inspect_existing(candidate)
                         cand_same = cand_d if is_database else cand_p
                         cand_diff = cand_p if is_database else cand_d
@@ -7893,7 +7925,7 @@ class ConfluenceImporter:
                         tag = f" ({short_nid})" if extra_idx == 1 else f" ({short_nid}-{extra_idx})"
                         trimmed_base = base_trim[: max(1, max_title_len - len(tag))].strip()
                         candidate = f"{trimmed_base}{tag}"[:max_title_len]
-                        if candidate not in self._reserved_titles and not _is_title_claimed_externally(candidate):
+                        if not _is_title_reserved(candidate) and not _is_title_claimed_externally(candidate):
                             cand_p, cand_d = _inspect_existing(candidate)
                             if cand_p is None and cand_d is None:
                                 resolved_conflict_title = candidate
@@ -7917,7 +7949,7 @@ class ConfluenceImporter:
                     f"[{base_title}] -> [{target_title}] (Node ID: {notion_node_id})"
                 )
 
-            self._reserved_titles.add(target_title)
+            _reserve_title_both(target_title)
             self._node_to_title[notion_node_id] = target_title
             if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
                 self.converter.id_to_title_map[notion_node_id] = target_title
@@ -8137,13 +8169,18 @@ class ConfluenceImporter:
                     if "views_info" in cached:
                         self.migration_map[node.id]["views_info"] = cached["views_info"]
                     if cp_wrapper and cp_wrapper.get("confluence_id"):
-                        self.migration_map[node.id]["wrapper_page_id"] = str(cp_wrapper["confluence_id"])
+                        w_cid = str(cp_wrapper["confluence_id"])
+                        w_title = str(cp_wrapper.get("title") or saved_title)
+                        self.migration_map[node.id]["wrapper_page_id"] = w_cid
                         self.migration_map[f"{node.id}__wrapper"] = {
-                            "confluence_id": str(cp_wrapper["confluence_id"]),
-                            "title": cp_wrapper.get("title") or saved_title,
+                            "confluence_id": w_cid,
+                            "title": w_title,
                             "url": cp_wrapper.get("url") or "",
                             "node_type": "page",
                         }
+                        self._reserved_titles.add(w_title)
+                        self._node_to_title[f"{node.id}__wrapper"] = w_title
+                        self._shell_created_claims[normalize_notion_id(f"{node.id}__wrapper")] = w_cid
 
                 if node.node_type == "database":
                     resume_db_web_url = f"{self._web_base_url()}/spaces/{self.space_key}/database/{confluence_page_id}"
@@ -8254,35 +8291,65 @@ class ConfluenceImporter:
             db_base_title = node.title
             if has_db_header_meta:
                 wrapper_node_id = f"{node.id}__wrapper"
-                wrapper_title, existing_wrapper = self._resolve_unique_page_title(
-                    base_title=node.title,
-                    notion_node_id=wrapper_node_id,
-                    allow_existing_overwrite=overwrite,
-                    is_database=False,
-                )
-                if existing_wrapper and overwrite:
-                    wrapper_page_id = str(existing_wrapper["id"])
-                    w_webui = existing_wrapper.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{wrapper_page_id}")
-                    wrapper_url = f"{self._web_base_url()}{w_webui}"
-                else:
-                    wrapper_page_id, wrapper_url = self._create_or_update_page(
-                        title=wrapper_title,
-                        body="<p>データベースを埋め込み中...</p>",
-                        parent_id=parent_id,
-                        overwrite=False,
+                norm_wrapper_nid = normalize_notion_id(wrapper_node_id) or wrapper_node_id
+                cp_existing_wrapper = (
+                    self.checkpoint.get_node_info(wrapper_node_id)
+                    if self.checkpoint and (
+                        self.checkpoint.is_pass1_done(wrapper_node_id)
+                        or self.checkpoint.is_shell_created(wrapper_node_id)
                     )
-                self._apply_root_private_restriction(node, wrapper_page_id)
-                if has_explicit_icon and node.icon:
-                    self.client.set_page_emoji(wrapper_page_id, node.icon)
-                if getattr(node, "cover", None):
-                    self._process_cover(node, wrapper_page_id)
+                    else None
+                )
+                if cp_existing_wrapper and cp_existing_wrapper.get("confluence_id"):
+                    wrapper_page_id = str(cp_existing_wrapper["confluence_id"])
+                    wrapper_title = str(cp_existing_wrapper.get("title") or node.title)
+                    wrapper_url = str(
+                        cp_existing_wrapper.get("url")
+                        or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{wrapper_page_id}"
+                    )
+                    with self._lock:
+                        self._reserved_titles.add(wrapper_title)
+                        self._node_to_title[wrapper_node_id] = wrapper_title
+                else:
+                    wrapper_title, existing_wrapper = self._resolve_unique_page_title(
+                        base_title=node.title,
+                        notion_node_id=wrapper_node_id,
+                        allow_existing_overwrite=overwrite,
+                        is_database=False,
+                    )
+                    if existing_wrapper and overwrite:
+                        wrapper_page_id = str(existing_wrapper["id"])
+                        w_webui = existing_wrapper.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{wrapper_page_id}")
+                        wrapper_url = f"{self._web_base_url()}{w_webui}"
+                    else:
+                        wrapper_page_id, wrapper_url = self._create_or_update_page(
+                            title=wrapper_title,
+                            body="<p>データベースを埋め込み中...</p>",
+                            parent_id=parent_id,
+                            overwrite=False,
+                        )
                 with self._lock:
+                    self._shell_created_claims[norm_wrapper_nid] = wrapper_page_id
                     self.migration_map[wrapper_node_id] = {
                         "confluence_id": wrapper_page_id,
                         "title": wrapper_title,
                         "url": wrapper_url,
                         "node_type": "page",
                     }
+                    if self.checkpoint and not (cp_existing_wrapper and self.checkpoint.is_pass1_done(wrapper_node_id)):
+                        self.checkpoint.record_shell_created(
+                            node_id=wrapper_node_id,
+                            confluence_id=wrapper_page_id,
+                            title=wrapper_title,
+                            url=wrapper_url,
+                            node_type="page",
+                        )
+                self._apply_root_private_restriction(node, wrapper_page_id)
+                if has_explicit_icon and node.icon:
+                    self.client.set_page_emoji(wrapper_page_id, node.icon)
+                if getattr(node, "cover", None):
+                    self._process_cover(node, wrapper_page_id)
+                with self._lock:
                     if self.checkpoint:
                         self.checkpoint.record_pass1(
                             node_id=wrapper_node_id,
