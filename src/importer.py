@@ -2678,6 +2678,7 @@ class ConfluenceImporter:
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
         self._row_subpage_agg_nodes: List[PageNode] = []
+        self._recreated_db_id_map: Dict[str, Tuple[str, str]] = {}
         self.pass2_errors: List[Dict[str, str]] = []
         db_put_auth = (db_put_user, db_put_token) if (db_put_user and db_put_token) else None
         self.client = ConfluenceClient(
@@ -6321,6 +6322,78 @@ class ConfluenceImporter:
 
         self._update_row_subpage_agg_pages_pass2()
 
+        if self._recreated_db_id_map:
+            self._refresh_recreated_db_references_on_skipped_pages(updated_in_pass2_cids=seen_conf_ids)
+
+    def _refresh_recreated_db_references_on_skipped_pages(
+        self,
+        updated_in_pass2_cids: Optional[Set[str]] = None,
+    ) -> int:
+        """差分移行等で再作成された DB の旧 ID を、未変更（スキップ済み）ページ本文内の参照リンクからも新 ID へ張り替える。"""
+        with self._lock:
+            recreated_items = list(self._recreated_db_id_map.items())
+        if not recreated_items:
+            return 0
+        if not hasattr(self.client, "search_pages_containing_text") or not hasattr(self.client, "get_page_by_id") or not hasattr(self.client, "update_page"):
+            return 0
+
+        skip_cids = set(updated_in_pass2_cids or ())
+        project_spaces: List[str] = []
+        if self.space_key:
+            project_spaces.append(self.space_key)
+        for minfo in (getattr(self, "external_migration_map", None) or {}).values():
+            if isinstance(minfo, dict):
+                sk = str(minfo.get("space_key") or "").strip()
+                if sk and sk not in project_spaces:
+                    project_spaces.append(sk)
+
+        updated_count = 0
+        for old_db_id, (new_db_id, new_db_url) in recreated_items:
+            if not old_db_id or not new_db_id or old_db_id == new_db_id:
+                continue
+            try:
+                cand_pids = self.client.search_pages_containing_text(
+                    self.space_key,
+                    old_db_id,
+                    space_keys=project_spaces or None,
+                ) or []
+            except Exception as e:
+                logger.warning(f"Failed searching pages referencing recreated DB {old_db_id}: {e}")
+                continue
+            for raw_pid in cand_pids:
+                ref_pid = str(raw_pid or "").strip()
+                if not ref_pid or ref_pid in skip_cids or ref_pid == new_db_id:
+                    continue
+                try:
+                    p_obj = self.client.get_page_by_id(ref_pid, expand="space,body.storage,version,title")
+                    p_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+                    if old_db_id not in p_body:
+                        continue
+                    new_body = p_body
+                    if "/pages/" in (new_db_url or ""):
+                        new_body = new_body.replace(f"/database/{old_db_id}", f"/pages/{new_db_id}")
+                    new_body = new_body.replace(old_db_id, new_db_id)
+                    if new_body == p_body:
+                        continue
+                    cur_v = ((p_obj or {}).get("version") or {}).get("number") or 1
+                    p_title = str((p_obj or {}).get("title") or "")
+                    ref_space_key = str(((p_obj or {}).get("space") or {}).get("key") or self.space_key).strip() or self.space_key
+                    self.client.update_page(
+                        page_id=ref_pid,
+                        space_key=ref_space_key,
+                        title=p_title,
+                        body=new_body,
+                        current_version=cur_v,
+                    )
+                    updated_count += 1
+                    logger.info(
+                        f"Updated recreated DB reference {old_db_id} -> {new_db_id} "
+                        f"in existing page [{p_title}] (ID: {ref_pid})"
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to update recreated DB reference {old_db_id} -> {new_db_id} on page {ref_pid}: {e}")
+        return updated_count
+
     @staticmethod
     def _build_text_key_to_entry_map(entries: Optional[List[Dict[str, Any]]]) -> Dict[str, str]:
         """Confluence DB エントリ一覧から text キー値(plain) -> entryId マップを構築する。"""
@@ -8389,13 +8462,55 @@ class ConfluenceImporter:
                     db_base_title = f"{_truncate_confluence_title(wrapper_title, MAX_CONFLUENCE_DB_TITLE_LEN - 5)} (DB)"
 
             # 重複タイトル解決（同名DBが存在する場合に安全にユニークタイトルを採番）
-            target_title, existing_db = self._resolve_unique_page_title(
-                base_title=db_base_title,
-                notion_node_id=node.id,
-                allow_existing_overwrite=overwrite,
-                is_database=True,
-            )
-            node.title = target_title
+            reused_db = None
+            if overwrite:
+                ext_db_entry = self._lookup_external_entry([node.id], allowed_types=("database",))
+                ext_db_id = str((ext_db_entry or {}).get("confluence_id") or "").strip()
+                ext_db_space = str((ext_db_entry or {}).get("space_key") or "").strip()
+                if ext_db_id and (not ext_db_space or not self.space_key or ext_db_space == self.space_key):
+                    try:
+                        cand_db = self.client.get_database_by_id(ext_db_id)
+                        if isinstance(cand_db, dict) and cand_db.get("id") and cand_db.get("status") != "trashed":
+                            reused_db = cand_db
+                    except Exception as e:
+                        logger.debug(f"Registry database lookup failed for {ext_db_id} ({node.id}): {e}")
+
+            existing_db = None
+            if reused_db:
+                remote_db_title = str(reused_db.get("title") or "").strip()
+                cleaned_db_base = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", (db_base_title or "Untitled Database")).strip()
+                if len(cleaned_db_base) > MAX_CONFLUENCE_DB_TITLE_LEN:
+                    cleaned_db_base = _truncate_confluence_title(cleaned_db_base, MAX_CONFLUENCE_DB_TITLE_LEN)
+                prefixed_db_base = (
+                    _truncate_confluence_title(f"{self.title_prefix}{cleaned_db_base}", MAX_CONFLUENCE_DB_TITLE_LEN)
+                    if getattr(self, "title_prefix", "") and not cleaned_db_base.startswith(self.title_prefix)
+                    else cleaned_db_base
+                )
+                if remote_db_title and (remote_db_title == cleaned_db_base or remote_db_title == prefixed_db_base):
+                    target_title = remote_db_title
+                    with self._lock:
+                        self._reserved_titles.add(target_title)
+                        self._node_to_title[node.id] = target_title
+                        if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
+                            if self.converter.id_to_title_map is None:
+                                self.converter.id_to_title_map = {}
+                            self.converter.id_to_title_map[node.id] = target_title
+                else:
+                    target_title, existing_db = self._resolve_unique_page_title(
+                        base_title=db_base_title,
+                        notion_node_id=node.id,
+                        allow_existing_overwrite=overwrite,
+                        is_database=True,
+                    )
+                node.title = target_title
+            else:
+                target_title, existing_db = self._resolve_unique_page_title(
+                    base_title=db_base_title,
+                    notion_node_id=node.id,
+                    allow_existing_overwrite=overwrite,
+                    is_database=True,
+                )
+                node.title = target_title
 
             # Confluence Databases (type: database) をネイティブ作成
             legacy_page = self.client.get_page_by_title(
@@ -8415,9 +8530,21 @@ class ConfluenceImporter:
                 else:
                     logger.warning(f"Protected active migrated page [{node.title}] (ID: {legacy_page['id']}) from database deletion.")
 
+            deleted_old_db_ids: List[str] = []
+            if reused_db and overwrite:
+                reused_db_id = str(reused_db["id"])
+                logger.info(f"Removing existing Confluence Database from registry for fresh recreation: [{node.title}] (ID: {reused_db_id})")
+                self.client.delete_database(reused_db_id)
+                deleted_old_db_ids.append(reused_db_id)
+                if existing_db and str(existing_db.get("id")) == reused_db_id:
+                    existing_db = None
+
             if existing_db and overwrite:
-                logger.info(f"Removing existing Confluence Database for fresh recreation: [{node.title}] (ID: {existing_db['id']})")
-                self.client.delete_database(existing_db["id"])
+                old_ex_id = str(existing_db["id"])
+                logger.info(f"Removing existing Confluence Database for fresh recreation: [{node.title}] (ID: {old_ex_id})")
+                self.client.delete_database(old_ex_id)
+                if old_ex_id not in deleted_old_db_ids:
+                    deleted_old_db_ids.append(old_ex_id)
                 existing_db = None
 
             existing_db_url = (
@@ -9083,6 +9210,9 @@ class ConfluenceImporter:
 
             recorded_node_type = "page" if created_as_fallback_page else "database"
             with self._lock:
+                for old_db_id in deleted_old_db_ids:
+                    if old_db_id and str(old_db_id) != str(confluence_page_id):
+                        self._recreated_db_id_map[str(old_db_id)] = (str(confluence_page_id), str(confluence_url))
                 db_map_entry = {
                     "confluence_id": confluence_page_id,
                     "title": node.title,

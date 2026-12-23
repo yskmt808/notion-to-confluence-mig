@@ -953,6 +953,172 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             updated_calls = importer.client.update_page.call_args_list
             self.assertTrue(any((c.kwargs.get("page_id") == "1002" and c.kwargs.get("title") == "SameTitle") for c in updated_calls))
 
+    def test_importer_delta_deletes_existing_registry_db_before_recreate_when_title_lookup_misses(self):
+        from src.importer import ConfluenceImporter
+
+        row = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[row])
+        db_node.properties = {"schema": {"Name": {"type": "title"}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "registry.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    _mk_uuid("d"): {
+                        "confluence_id": "db-old-1",
+                        "title": "Tasks",
+                        "node_type": "database",
+                        "space_key": "SP",
+                        "url": "https://conf/database/db-old-1",
+                    },
+                },
+            })
+            checkpoint = MagicMock()
+            checkpoint.get_migration_map.return_value = {}
+            checkpoint.is_migrated.return_value = False
+            checkpoint.is_pass1_done.return_value = False
+            checkpoint.is_pass2_done.return_value = False
+            checkpoint.is_shell_created.return_value = False
+            checkpoint.mark_pass2_done = MagicMock()
+            cancel_mgr = MagicMock()
+            cancel_mgr.check_cancelled = MagicMock()
+            telemetry = MagicMock()
+            telemetry.errors = []
+            telemetry.warnings = []
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=checkpoint,
+                cancel_manager=cancel_mgr,
+                telemetry=telemetry,
+                registry_path=reg_path,
+            )
+            call_order = []
+            importer.client = MagicMock()
+            importer.client.get_space_id.return_value = "sp-1"
+            importer.client.get_page_by_title.return_value = None
+            importer.client.get_database_by_title.return_value = None
+            importer.client.get_database_by_id.return_value = {
+                "id": "db-old-1",
+                "title": "Tasks",
+                "status": "current",
+            }
+            importer.client.delete_database.side_effect = lambda did: call_order.append(("delete", did)) or True
+            importer.client.create_database.side_effect = lambda **kw: (
+                call_order.append(("create", kw.get("title")))
+                or {"id": "db-new-2", "title": kw.get("title"), "_links": {"webui": "/spaces/SP/database/db-new-2"}}
+            )
+            importer.client.create_database_view.return_value = {"id": "v1", "name": "すべてのデータ", "type": "table"}
+            importer.client.get_database_entries.return_value = []
+
+            importer._import_node_recursive(db_node, parent_id="999", overwrite=True, allow_sub_parallel=False)
+
+            importer.client.delete_database.assert_called_once_with("db-old-1")
+            importer.client.create_database.assert_called_once()
+            self.assertEqual(call_order, [("delete", "db-old-1"), ("create", "Tasks")])
+            importer.client.create_page.assert_not_called()
+
+    def test_importer_delta_refreshes_recreated_db_links_on_skipped_pages(self):
+        from src.importer import ConfluenceImporter
+
+        n_skip = _mk_page(_mk_uuid("a"), "UnchangedRefPage")
+        row = _mk_page(_mk_uuid("1"), "Row1", node_type="database_row")
+        db_node = _mk_page(_mk_uuid("d"), "Tasks", node_type="database", children=[row])
+        db_node.properties = {"schema": {"Name": {"type": "title"}}}
+        n_skip.children = [db_node]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "registry.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    _mk_uuid("a"): {
+                        "confluence_id": "1001",
+                        "title": "UnchangedRefPage",
+                        "node_type": "page",
+                        "space_key": "SP",
+                        "url": "https://example.atlassian.net/wiki/spaces/SP/pages/1001",
+                    },
+                    _mk_uuid("d"): {
+                        "confluence_id": "db-old-1",
+                        "title": "Tasks",
+                        "node_type": "database",
+                        "space_key": "SP",
+                        "url": "https://example.atlassian.net/wiki/spaces/SP/database/db-old-1",
+                    },
+                },
+            })
+            checkpoint = MagicMock()
+            checkpoint.get_migration_map.return_value = {}
+            checkpoint.is_migrated.return_value = False
+            checkpoint.is_pass1_done.return_value = False
+            checkpoint.is_pass2_done.return_value = False
+            checkpoint.is_shell_created.return_value = False
+            checkpoint.mark_pass2_done = MagicMock()
+            cancel_mgr = MagicMock()
+            cancel_mgr.check_cancelled = MagicMock()
+            telemetry = MagicMock()
+            telemetry.errors = []
+            telemetry.warnings = []
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=checkpoint,
+                cancel_manager=cancel_mgr,
+                telemetry=telemetry,
+                registry_path=reg_path,
+                skip_notion_ids={_mk_uuid("a")},
+            )
+            importer.client = MagicMock()
+            importer.client.base_url = "https://example.atlassian.net/wiki"
+            importer.client.web_url = "https://example.atlassian.net/wiki"
+            importer.client.get_space_id.return_value = "sp-1"
+            importer.client.get_page_by_title.return_value = None
+            importer.client.get_database_by_title.return_value = None
+            importer.client.get_database_by_id.return_value = {
+                "id": "db-old-1",
+                "title": "Tasks",
+                "status": "current",
+            }
+            importer.client.delete_database.return_value = True
+            importer.client.create_database.return_value = {
+                "id": "db-new-2",
+                "title": "Tasks",
+                "_links": {"webui": "/spaces/SP/database/db-new-2"},
+            }
+            importer.client.create_database_view.return_value = {"id": "v1", "name": "すべてのデータ", "type": "table"}
+            importer.client.get_database_entries.return_value = []
+            importer.client.search_pages_containing_text.return_value = ["1001"]
+            importer.client.get_page_by_id.return_value = {
+                "id": "1001",
+                "title": "UnchangedRefPage",
+                "space": {"key": "SP"},
+                "version": {"number": 3},
+                "body": {
+                    "storage": {
+                        "value": '<p><a href="https://example.atlassian.net/wiki/spaces/SP/database/db-old-1">Tasks</a></p>'
+                    }
+                },
+            }
+            importer.client.update_page.return_value = {"id": "1001", "version": {"number": 4}}
+
+            importer.import_tree(n_skip, parent_id="999", overwrite=True)
+
+            updated_1001 = [
+                c for c in importer.client.update_page.call_args_list
+                if c.kwargs.get("page_id") == "1001"
+            ]
+            self.assertEqual(len(updated_1001), 1)
+            self.assertIn("/database/db-new-2", updated_1001[0].kwargs["body"])
+            self.assertNotIn("db-old-1", updated_1001[0].kwargs["body"])
+
     @patch("project.subprocess.run")
     def test_project_run_final_passes_skip_notion_ids_file(self, mock_run):
         import zipfile
