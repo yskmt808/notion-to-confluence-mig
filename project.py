@@ -1822,8 +1822,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     # 既存DB維持モードの後処理: migrate.py 完了後に差分CSV添付＋詳細ページ/子ページ集約のページ更新を適用
     if use_delta_plan and deferred_zip_db_deltas and os.path.exists(paths["registry"]):
         try:
+            from src.cancellation import CancellationManager
             from src.checkpoint import MigrationCheckpoint
-            from src.importer import CancelManager, ConfluenceImporter, TelemetryTracker
+            from src.importer import ConfluenceImporter
+            from src.telemetry import SanitizedTelemetry
 
             group_space, default_parent_id, title_prefix = _resolve_env_space_and_parent(cfg, group, args.env)
             conf_url = os.getenv("CONFLUENCE_URL", "").strip()
@@ -1844,8 +1846,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                     token=conf_token,
                     space_key=group_space,
                     checkpoint=MigrationCheckpoint(paths["checkpoint"]),
-                    cancel_manager=CancelManager(),
-                    telemetry=TelemetryTracker(),
+                    cancel_manager=CancellationManager(),
+                    telemetry=SanitizedTelemetry(),
                     title_prefix=title_prefix,
                     metadata_template="",
                     registry_path=paths["registry"],

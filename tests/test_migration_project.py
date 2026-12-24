@@ -3200,13 +3200,27 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 },
             })
 
-            with patch.dict(os.environ, {"CONFLUENCE_URL": "", "CONFLUENCE_USERNAME": "", "CONFLUENCE_API_TOKEN": ""}, clear=False):
+            with patch.dict(
+                os.environ,
+                {
+                    "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                    "CONFLUENCE_USERNAME": "u",
+                    "CONFLUENCE_API_TOKEN": "t",
+                    "NOTION_TOKEN": "",
+                },
+                clear=False,
+            ), patch("project.apply_zip_db_delta_without_recreate", return_value={
+                "csv_rows": 1, "csv_uploaded": True, "agg_replaced": 0, "agg_appended": 0, "subpages_updated": 0, "subpages_created": 0,
+            }) as mock_apply_delta:
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = project_cli.main([
                         "--base-dir", tmp, "run", "p_dbkeep", "g1", "--env", "test", "--phase", "pre", "--no-notion-mark", "--apply"
                     ])
             self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertNotIn("差分CSV添付・詳細ページ更新中にエラーが発生しました", out)
+            mock_apply_delta.assert_called_once()
             called_cmd = mock_run.call_args.args[0]
             self.assertIn("--skip-notion-ids-file", called_cmd)
             skip_path = called_cmd[called_cmd.index("--skip-notion-ids-file") + 1]
