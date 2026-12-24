@@ -925,9 +925,14 @@ def _run_final_via_api_inner(
                             child_link_map[r_norm] = agg_detail_url
 
                 agg_reparent_ids: List[str] = []
-                agg_pid_str = str((reg_nodes.get(db_id) or {}).get("aggregated_detail_page_id") or "").strip()
+                agg_pid_str = str(db_reg_entry.get("aggregated_detail_page_id") or "").strip()
                 if agg_pid_str:
                     agg_reparent_ids.append(agg_pid_str)
+                for agg_pm in db_reg_entry.get("aggregated_detail_pages") or []:
+                    if isinstance(agg_pm, dict):
+                        pm_cid = str(agg_pm.get("confluence_id") or "").strip()
+                        if pm_cid and pm_cid not in agg_reparent_ids:
+                            agg_reparent_ids.append(pm_cid)
 
                 rec_ok, rec_info = recreate_database_for_delta(
                     client=importer.client,

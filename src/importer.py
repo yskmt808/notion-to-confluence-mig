@@ -23,7 +23,7 @@ import concurrent.futures
 import threading
 import datetime
 import ipaddress
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 from PIL import Image
 import matplotlib
 matplotlib.use("Agg")
@@ -1488,6 +1488,32 @@ class ConfluenceClient:
         log_fn(f"Failed to delete page {page_id}: HTTP {res.status_code} - {res.text[:200]}")
         return False
 
+    def delete_attachment(self, attachment_id: str) -> bool:
+        """Confluence添付ファイルを削除する。"""
+        att_id = str(attachment_id or "").strip()
+        if not att_id:
+            return False
+        if self._prefer_v2_content_read:
+            v2_url = f"{self.base_url}/api/v2/attachments/{att_id}"
+            res = self._request_with_retry("delete", v2_url, action=f"delete_attachment_v2({att_id})", max_retries=4, auth=self.auth, timeout=30)
+            if res.status_code in (200, 204, 404):
+                return True
+            logger.warning(f"Failed to delete attachment {att_id} (v2): HTTP {res.status_code} - {res.text[:200]}")
+            return False
+        url = f"{self.base_url}/rest/api/content/{att_id}"
+        res = self._request_with_retry("delete", url, action=f"delete_attachment({att_id})", max_retries=4, auth=self.auth, timeout=30)
+        if res.status_code in (200, 204, 404):
+            return True
+        if res.status_code in (401, 403):
+            v2_url = f"{self.base_url}/api/v2/attachments/{att_id}"
+            res2 = self._request_with_retry("delete", v2_url, action=f"delete_attachment_v2({att_id})", max_retries=4, auth=self.auth, timeout=30)
+            if res2.status_code in (200, 204, 404):
+                return True
+            logger.warning(f"Failed to delete attachment {att_id} (v2 fallback): HTTP {res2.status_code} - {res2.text[:200]}")
+            return False
+        logger.warning(f"Failed to delete attachment {att_id}: HTTP {res.status_code} - {res.text[:200]}")
+        return False
+
     def get_database_by_title(
         self,
         space_key: str,
@@ -2211,13 +2237,32 @@ class ConfluenceClient:
         cql = f'{space_clause} AND type = "page" AND text ~ "{safe_text}"'
         url = f"{self.base_url}/rest/api/content/search"
         page_ids: List[str] = []
+        next_url: Optional[str] = url
+        is_first = True
+        visited_urls: Set[str] = set()
         try:
-            res = self._http_request("get", url, action="search_pages_containing_text", params={"cql": cql, "limit": limit}, auth=self.auth, timeout=20)
-            if res.ok:
-                for item in res.json().get("results", []) or []:
+            for _ in range(20):
+                if not next_url or next_url in visited_urls:
+                    break
+                visited_urls.add(next_url)
+                if is_first:
+                    res = self._http_request("get", next_url, action="search_pages_containing_text", params={"cql": cql, "limit": limit}, auth=self.auth, timeout=20)
+                    is_first = False
+                else:
+                    res = self._http_request("get", next_url, action="search_pages_containing_text", auth=self.auth, timeout=20)
+                if not res.ok:
+                    break
+                data = res.json() or {}
+                results = data.get("results", []) or []
+                for item in results:
                     pid = str(item.get("id") or "").strip()
                     if pid and pid not in page_ids:
                         page_ids.append(pid)
+                next_link = (data.get("_links") or {}).get("next")
+                if next_link and results:
+                    next_url = self._resolve_next_link(next_link)
+                else:
+                    next_url = None
         except Exception as e:
             logger.debug(f"search_pages_containing_text error ({spaces}, {text}): {e}")
         return page_ids
@@ -2677,8 +2722,10 @@ class ConfluenceImporter:
         self._verified_resume_remote: Dict[str, bool] = {}
         self._db_view_requirements: Dict[str, Dict[str, Any]] = {}
         self._pending_db_csv_notices: Dict[str, List[Dict[str, Any]]] = {}
+        self._pending_db_csv_notice_removals: Dict[str, List[Dict[str, Any]]] = {}
         self._row_subpage_agg_nodes: List[PageNode] = []
         self._recreated_db_id_map: Dict[str, Tuple[str, str]] = {}
+        self._recreated_db_notion_ids: Set[str] = set()
         self.pass2_errors: List[Dict[str, str]] = []
         db_put_auth = (db_put_user, db_put_token) if (db_put_user and db_put_token) else None
         self.client = ConfluenceClient(
@@ -4934,17 +4981,136 @@ class ConfluenceImporter:
         )
         return self.registry_path
 
+    @staticmethod
+    def _strip_db_csv_notice_panels(
+        body: str,
+        db_titles: Iterable[str],
+        filenames: Iterable[str] = (),
+    ) -> str:
+        """ページ本文から指定DBのAPI上限CSV添付案内infoマクロを削除する。"""
+        if not body:
+            return body
+        from html import escape as _xml_escape
+
+        title_variants: Set[str] = set()
+        safe_names: Set[str] = set()
+        for raw_t in (db_titles or ()):
+            t = str(raw_t or "").strip()
+            if not t:
+                continue
+            title_variants.add(t)
+            title_variants.add(_xml_escape(t))
+            safe_n = re.sub(r'[\\/:*?"<>|]+', "_", t).strip()
+            if safe_n:
+                safe_names.add(safe_n)
+                safe_names.add(_xml_escape(safe_n))
+        exact_fnames: Set[str] = set()
+        for fn in (filenames or ()):
+            f = str(fn or "").strip()
+            if f:
+                exact_fnames.add(f)
+                exact_fnames.add(_xml_escape(f))
+
+        if not title_variants and not safe_names and not exact_fnames:
+            return body
+
+        overflow_fname_pats = [
+            re.compile(rf'ri:filename="{re.escape(sn)}_(?:webui_import|delta)_remaining_\d+rows\.csv"')
+            for sn in safe_names
+        ]
+        exact_fname_pats = [f'ri:filename="{ef}"' for ef in exact_fnames]
+
+        def _is_target_notice(macro_xml: str) -> bool:
+            if "API 作成上限" not in macro_xml and "remaining_" not in macro_xml:
+                return False
+            for tv in title_variants:
+                if f"データベース「{tv}」は API 作成上限" in macro_xml:
+                    return True
+            for ep in exact_fname_pats:
+                if ep in macro_xml:
+                    return True
+            for pat in overflow_fname_pats:
+                if pat.search(macro_xml):
+                    return True
+            return False
+
+        # ネストを避けて info マクロ単位で置換（非貪欲）
+        macro_pat = re.compile(
+            r'<ac:structured-macro\b[^>]*ac:name="info"[^>]*>.*?</ac:structured-macro>',
+            re.DOTALL,
+        )
+        return macro_pat.sub(lambda m: "" if _is_target_notice(m.group(0)) else m.group(0), body)
+
+    def _cleanup_old_db_overflow_csv_attachments(
+        self,
+        page_id: str,
+        db_titles: Iterable[str],
+        keep_filename: Optional[str] = None,
+    ) -> int:
+        """指定ページ上に残っている対象DBの古い残余行CSV添付ファイルを削除する。"""
+        if not page_id or not hasattr(self.client, "get_page_attachments") or not hasattr(self.client, "delete_attachment"):
+            return 0
+        safe_names: List[str] = []
+        seen_sn: Set[str] = set()
+        for raw_t in (db_titles or ()):
+            t = str(raw_t or "").strip()
+            if not t:
+                continue
+            sn = re.sub(r'[\\/:*?"<>|]+', "_", t).strip()
+            if sn and sn not in seen_sn:
+                seen_sn.add(sn)
+                safe_names.append(sn)
+        if not safe_names:
+            return 0
+        patterns = [
+            re.compile(rf"^{re.escape(sn)}_(?:webui_import|delta)_remaining_\d+rows\.csv$")
+            for sn in safe_names
+        ]
+        keep_norm = str(keep_filename or "").strip()
+        deleted = 0
+        try:
+            atts = self.client.get_page_attachments(str(page_id)) or []
+        except Exception as e:
+            logger.debug(f"Could not list attachments for overflow CSV cleanup on page {page_id}: {e}")
+            return 0
+        for att in atts:
+            if not isinstance(att, dict):
+                continue
+            att_id = str(att.get("id") or "").strip()
+            att_title = str(att.get("title") or "").strip()
+            if not att_id or not att_title or (keep_norm and att_title == keep_norm):
+                continue
+            if not any(p.match(att_title) for p in patterns):
+                continue
+            try:
+                if self.client.delete_attachment(att_id):
+                    deleted += 1
+                    if hasattr(self.client, "_page_attachments_cache") and hasattr(self.client, "_cache_lock"):
+                        with self.client._cache_lock:
+                            cmap = self.client._page_attachments_cache.get(str(page_id))
+                            if isinstance(cmap, dict):
+                                cmap.pop(att_title, None)
+                    logger.info(f"Deleted obsolete overflow CSV attachment [{att_title}] (ID: {att_id}) from page {page_id}.")
+            except Exception as e:
+                logger.warning(f"Failed to delete obsolete overflow CSV attachment [{att_title}] (ID: {att_id}) from page {page_id}: {e}")
+        return deleted
+
     def _flush_pending_db_csv_notices(self) -> None:
-        """600件超DBのWebUIインポート用CSVを添付したページの本文先頭に、ダウンロードリンク付き案内パネルを追記する。"""
+        """600件超DBのWebUIインポート用CSVを添付したページの本文先頭に、ダウンロードリンク付き案内パネルを追記（古い案内は削除）する。"""
         with self._lock:
-            items = list(self._pending_db_csv_notices.items())
+            add_items = dict(self._pending_db_csv_notices)
             self._pending_db_csv_notices.clear()
-        if not items:
+            rem_items = dict(self._pending_db_csv_notice_removals)
+            self._pending_db_csv_notice_removals.clear()
+        page_ids = list(dict.fromkeys([*add_items.keys(), *rem_items.keys()]))
+        if not page_ids:
             return
 
         from html import escape as _xml_escape
 
-        for page_id, notices in items:
+        for page_id in page_ids:
+            notices = add_items.get(page_id, [])
+            removals = rem_items.get(page_id, [])
             try:
                 latest = self.client.get_page_by_id(page_id, expand="version,body.storage,space")
                 if not latest:
@@ -4954,10 +5120,26 @@ class ConfluenceImporter:
                 cur_body = ((latest.get("body") or {}).get("storage") or {}).get("value") or ""
                 cur_space = ((latest.get("space") or {}).get("key")) or self.space_key
 
+                strip_titles: List[str] = []
+                strip_fnames: List[str] = []
+                for entry in (*removals, *notices):
+                    if entry.get("db_title"):
+                        strip_titles.append(str(entry["db_title"]))
+                    for dt in (entry.get("db_titles") or ()):
+                        if dt:
+                            strip_titles.append(str(dt))
+                    if entry.get("filename"):
+                        strip_fnames.append(str(entry["filename"]))
+                    for fn in (entry.get("filenames") or ()):
+                        if fn:
+                            strip_fnames.append(str(fn))
+
+                cleaned_body = self._strip_db_csv_notice_panels(cur_body, strip_titles, strip_fnames)
+
                 panel_parts: List[str] = []
                 for n in notices:
                     fname = str(n.get("filename") or "")
-                    if not fname or fname in cur_body:
+                    if not fname:
                         continue
                     db_title = _xml_escape(str(n.get("db_title") or ""))
                     row_count = int(n.get("rows") or 0)
@@ -4979,9 +5161,9 @@ class ConfluenceImporter:
                         f"<ac:plain-text-link-body><![CDATA[{fname}]]></ac:plain-text-link-body></ac:link></p>"
                         f"</ac:rich-text-body></ac:structured-macro>"
                     )
-                if not panel_parts:
+                new_body = "".join(panel_parts) + cleaned_body
+                if new_body == cur_body:
                     continue
-                new_body = "".join(panel_parts) + cur_body
                 self.client.update_page(
                     page_id=page_id,
                     space_key=cur_space,
@@ -4989,9 +5171,12 @@ class ConfluenceImporter:
                     body=new_body,
                     current_version=cur_ver,
                 )
-                logger.info(f"Added WebUI import CSV download notice to page [{cur_title}] (ID: {page_id}, v{cur_ver + 1}).")
+                if panel_parts:
+                    logger.info(f"Updated WebUI import CSV download notice on page [{cur_title}] (ID: {page_id}, v{cur_ver + 1}).")
+                else:
+                    logger.info(f"Removed obsolete WebUI import CSV download notice from page [{cur_title}] (ID: {page_id}, v{cur_ver + 1}).")
             except Exception as e:
-                logger.warning(f"Failed adding WebUI import CSV notice to page {page_id}: {e}")
+                logger.warning(f"Failed updating WebUI import CSV notice on page {page_id}: {e}")
 
     def save_inpage_repair_candidates(self, output_path: str = "reports/inpage_link_repair_candidates.json") -> Optional[str]:
         """移行中に検出されたアンカー欠落の可能性のある自ページリンク一覧をJSONレポートとして出力する。"""
@@ -5102,8 +5287,9 @@ class ConfluenceImporter:
         _traverse(root_node)
         return incoming_map
 
-    def _resolve_and_update_single_node(self, node: PageNode):
-        """パス2: 単一ノードの相互リンクおよび埋め込みDBビューを解決して更新する。"""
+    def _resolve_and_update_single_node(self, node: PageNode) -> bool:
+        """パス2: 単一ノードの相互リンクおよび埋め込みDBビューを解決して更新する。実際に更新した場合 True を返す。"""
+        updated_remote = False
         if self.cancel_manager:
             self.cancel_manager.check_cancelled()
 
@@ -5114,7 +5300,7 @@ class ConfluenceImporter:
             if self.prune_blocks_on_pass2:
                 node.blocks = []
                 node.properties = {}
-            return
+            return False
 
         if node.node_type in ("page", "database_row") and (node.blocks or node.properties):
             with self._lock:
@@ -5162,6 +5348,7 @@ class ConfluenceImporter:
                             if node.icon and not pass1_emoji_done:
                                 self.client.set_page_emoji(conf_id, node.icon)
                             logger.info(f"Pass 2 updated page [{node.title}] (ID: {conf_id}, v{current_ver + 1}) with resolved views & links")
+                            updated_remote = True
                             if self.checkpoint:
                                 self.checkpoint.record_pass2(node.id)
                             if self.dashboard:
@@ -5200,6 +5387,7 @@ class ConfluenceImporter:
         if self.prune_blocks_on_pass2:
             node.blocks = []
             node.properties = {}
+        return updated_remote
 
     def _get_db_migration_mode(self, db_node: PageNode) -> str:
         """DBノードの移行方式 ('aggregated' / 'individual' / 'skip' / 'csv_only' / 'static_table' 等) を返す。"""
@@ -5599,11 +5787,17 @@ class ConfluenceImporter:
                 except Exception as att_err:
                     logger.warning(f"Failed to attach 413-recovered CSV [{csv_filename}] to page {target_att_page_id}: {att_err}")
             if attached_ok and target_att_page_id:
+                self._cleanup_old_db_overflow_csv_attachments(
+                    str(target_att_page_id),
+                    [node.title],
+                    keep_filename=csv_filename,
+                )
                 with self._lock:
                     existing_notices = self._pending_db_csv_notices.get(str(target_att_page_id), [])
                     existing_notices = [n for n in existing_notices if n.get("db_title") != node.title]
                     existing_notices.append({
                         "db_title": node.title,
+                        "db_titles": [node.title],
                         "filename": csv_filename,
                         "rows": total_data_rows,
                         "created_rows": new_created_rows,
@@ -5629,6 +5823,11 @@ class ConfluenceImporter:
             )
 
         with self._lock:
+            if confluence_page_id and cur_db_id and str(confluence_page_id) != str(cur_db_id):
+                self._recreated_db_id_map[str(confluence_page_id)] = (str(cur_db_id), str(new_db_url))
+                norm_db_nid = normalize_notion_id(node.id)
+                if norm_db_nid:
+                    self._recreated_db_notion_ids.add(norm_db_nid)
             entry = self.migration_map.get(node.id)
             if entry:
                 entry["confluence_id"] = cur_db_id
@@ -6303,19 +6502,28 @@ class ConfluenceImporter:
         _collect(root_node)
 
         workers = min(self.page_workers, len(all_nodes))
+        actually_updated_cids: Set[str] = set()
         if workers > 1:
             logger.info(f"Pass 2: Concurrently resolving links for {len(all_nodes)} nodes with {workers} worker threads...")
             if self.dashboard:
                 self.dashboard.set_main_task(f"Pass 2: リンク・ビュー並行更新中 (ワーカー待機中: {len(all_nodes)} 件)")
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                futures = [executor.submit(self._resolve_and_update_single_node, n) for n in all_nodes]
-                for future in concurrent.futures.as_completed(futures):
-                    future.result()
+                fut_to_node = {executor.submit(self._resolve_and_update_single_node, n): n for n in all_nodes}
+                for future in concurrent.futures.as_completed(fut_to_node):
+                    did_upd = bool(future.result())
+                    if did_upd:
+                        n_done = fut_to_node[future]
+                        info_done = self.migration_map.get(n_done.id)
+                        if info_done and info_done.get("confluence_id"):
+                            actually_updated_cids.add(str(info_done["confluence_id"]))
         else:
             if self.dashboard:
                 self.dashboard.set_main_task(f"Pass 2: リンク・ビュー更新中 ({len(all_nodes)} 件)")
             for n in all_nodes:
-                self._resolve_and_update_single_node(n)
+                if bool(self._resolve_and_update_single_node(n)):
+                    info_done = self.migration_map.get(n.id)
+                    if info_done and info_done.get("confluence_id"):
+                        actually_updated_cids.add(str(info_done["confluence_id"]))
 
         if aggregated_dbs:
             self._update_aggregated_detail_pages_pass2(aggregated_dbs)
@@ -6323,18 +6531,23 @@ class ConfluenceImporter:
         self._update_row_subpage_agg_pages_pass2()
 
         if self._recreated_db_id_map:
-            self._refresh_recreated_db_references_on_skipped_pages(updated_in_pass2_cids=seen_conf_ids)
+            self._refresh_recreated_db_references_on_skipped_pages(
+                updated_in_pass2_cids=actually_updated_cids,
+                root_node=root_node,
+            )
 
     def _refresh_recreated_db_references_on_skipped_pages(
         self,
         updated_in_pass2_cids: Optional[Set[str]] = None,
+        root_node: Optional[PageNode] = None,
     ) -> int:
         """差分移行等で再作成された DB の旧 ID を、未変更（スキップ済み）ページ本文内の参照リンクからも新 ID へ張り替える。"""
         with self._lock:
             recreated_items = list(self._recreated_db_id_map.items())
+            recreated_nids = set(self._recreated_db_notion_ids)
         if not recreated_items:
             return 0
-        if not hasattr(self.client, "search_pages_containing_text") or not hasattr(self.client, "get_page_by_id") or not hasattr(self.client, "update_page"):
+        if not hasattr(self.client, "get_page_by_id") or not hasattr(self.client, "update_page"):
             return 0
 
         skip_cids = set(updated_in_pass2_cids or ())
@@ -6347,21 +6560,71 @@ class ConfluenceImporter:
                 if sk and sk not in project_spaces:
                     project_spaces.append(sk)
 
+        # ツリー上の blocks 参照とレジストリ情報から、CQL 検索漏れになりやすい URL/埋め込み参照ページを補完
+        tree_ref_cids: Set[str] = set()
+        if root_node is not None and recreated_nids:
+            def _scan_tree_refs(n: PageNode) -> None:
+                if n is None:
+                    return
+                if getattr(n, "node_type", None) in ("page", "database_row") and getattr(n, "blocks", None):
+                    refs = self._extract_referenced_node_ids(n.blocks)
+                    if refs & recreated_nids:
+                        for store in (self.migration_map, getattr(self, "external_migration_map", None) or {}):
+                            e = store.get(n.id) or store.get(normalize_notion_id(n.id))
+                            if isinstance(e, dict) and e.get("confluence_id"):
+                                tree_ref_cids.add(str(e["confluence_id"]))
+                for ch in (getattr(n, "children", None) or []):
+                    _scan_tree_refs(ch)
+            _scan_tree_refs(root_node)
+
+        # 再作成DB自身の wrapper / aggregated_detail_page も確認対象に含める
+        meta_ref_cids: Set[str] = set()
+        for rnid in recreated_nids:
+            for store in (self.migration_map, getattr(self, "external_migration_map", None) or {}):
+                e = store.get(rnid)
+                if not isinstance(e, dict):
+                    continue
+                for k_cid in ("wrapper_page_id", "aggregated_detail_page_id"):
+                    v_cid = str(e.get(k_cid) or "").strip()
+                    if v_cid:
+                        meta_ref_cids.add(v_cid)
+                for pm in (e.get("aggregated_detail_pages") or []):
+                    if isinstance(pm, dict) and pm.get("confluence_id"):
+                        meta_ref_cids.add(str(pm["confluence_id"]))
+
         updated_count = 0
         for old_db_id, (new_db_id, new_db_url) in recreated_items:
             if not old_db_id or not new_db_id or old_db_id == new_db_id:
                 continue
-            try:
-                cand_pids = self.client.search_pages_containing_text(
-                    self.space_key,
-                    old_db_id,
-                    space_keys=project_spaces or None,
-                ) or []
-            except Exception as e:
-                logger.warning(f"Failed searching pages referencing recreated DB {old_db_id}: {e}")
-                continue
-            for raw_pid in cand_pids:
-                ref_pid = str(raw_pid or "").strip()
+            cand_pids: List[str] = []
+            seen_cand: Set[str] = set()
+
+            def _add_cand(raw_id: Any) -> None:
+                s_id = str(raw_id or "").strip()
+                if s_id and s_id not in seen_cand:
+                    seen_cand.add(s_id)
+                    cand_pids.append(s_id)
+
+            if hasattr(self.client, "search_pages_containing_text"):
+                try:
+                    for found_pid in self.client.search_pages_containing_text(
+                        self.space_key,
+                        old_db_id,
+                        space_keys=project_spaces or None,
+                    ) or []:
+                        _add_cand(found_pid)
+                except Exception as e:
+                    logger.warning(f"Failed searching pages referencing recreated DB {old_db_id}: {e}")
+
+            for extra_pid in (*tree_ref_cids, *meta_ref_cids):
+                _add_cand(extra_pid)
+
+            old_id_pat = (
+                re.compile(rf"(?<!\d){re.escape(old_db_id)}(?!\d)")
+                if old_db_id.isdigit()
+                else None
+            )
+            for ref_pid in cand_pids:
                 if not ref_pid or ref_pid in skip_cids or ref_pid == new_db_id:
                     continue
                 try:
@@ -6372,7 +6635,10 @@ class ConfluenceImporter:
                     new_body = p_body
                     if "/pages/" in (new_db_url or ""):
                         new_body = new_body.replace(f"/database/{old_db_id}", f"/pages/{new_db_id}")
-                    new_body = new_body.replace(old_db_id, new_db_id)
+                    if old_id_pat is not None:
+                        new_body = old_id_pat.sub(new_db_id, new_body)
+                    else:
+                        new_body = new_body.replace(old_db_id, new_db_id)
                     if new_body == p_body:
                         continue
                     cur_v = ((p_obj or {}).get("version") or {}).get("number") or 1
@@ -6793,6 +7059,227 @@ class ConfluenceImporter:
                     b["_attachment_filename"] = candidate
             if b.get("children_blocks"):
                 self._disambiguate_row_attachment_filenames(b["children_blocks"], row_idx, used_filenames)
+
+    def _collect_old_aggregated_entries_for_db(
+        self,
+        db_node_id: str,
+        ext_db_entry: Optional[Dict[str, Any]],
+    ) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+        """レジストリ上の旧DBエントリおよび external_migration_map から旧集約詳細ページ・旧子ページ集約ページの (node_id, confluence_id) 一覧を収集する。"""
+        agg_entries: List[Tuple[str, str]] = []
+        sub_agg_entries: List[Tuple[str, str]] = []
+        seen_agg_cids: Set[str] = set()
+        seen_sub_cids: Set[str] = set()
+        norm_db_id = normalize_notion_id(db_node_id) or str(db_node_id or "")
+        ext_map = getattr(self, "external_migration_map", None) or {}
+
+        def _add_agg(nid: Any, cid: Any) -> None:
+            cid_s = str(cid or "").strip()
+            nid_s = str(nid or "").strip()
+            if cid_s and cid_s not in seen_agg_cids:
+                seen_agg_cids.add(cid_s)
+                agg_entries.append((nid_s, cid_s))
+
+        def _add_sub(nid: Any, cid: Any) -> None:
+            cid_s = str(cid or "").strip()
+            nid_s = str(nid or "").strip()
+            if cid_s and cid_s not in seen_sub_cids:
+                seen_sub_cids.add(cid_s)
+                sub_agg_entries.append((nid_s, cid_s))
+
+        old_row_ids: Set[str] = set()
+        if isinstance(ext_db_entry, dict):
+            first_cid = ext_db_entry.get("aggregated_detail_page_id")
+            if first_cid:
+                _add_agg(f"{norm_db_id}__details", first_cid)
+            for pm in (ext_db_entry.get("aggregated_detail_pages") or []):
+                if isinstance(pm, dict):
+                    _add_agg(pm.get("node_id") or f"{norm_db_id}__details", pm.get("confluence_id"))
+                    for rid in (pm.get("row_ids") or []):
+                        rn = normalize_notion_id(rid)
+                        if rn:
+                            old_row_ids.add(rn)
+                        if rid:
+                            old_row_ids.add(str(rid))
+
+        if norm_db_id:
+            det_prefix = f"{norm_db_id}__details"
+            for mid, minfo in list(ext_map.items()):
+                if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                    continue
+                m_space = str(minfo.get("space_key") or "").strip()
+                if m_space and self.space_key and m_space != self.space_key:
+                    continue
+                m_norm = normalize_notion_id(mid)
+                if m_norm == det_prefix or m_norm.startswith(f"{det_prefix}__"):
+                    _add_agg(mid, minfo.get("confluence_id"))
+
+        for rid in old_row_ids:
+            for cand_key in (f"{rid}__subpages", f"{normalize_notion_id(rid)}__subpages"):
+                e = ext_map.get(cand_key)
+                if isinstance(e, dict) and e.get("confluence_id"):
+                    m_space = str(e.get("space_key") or "").strip()
+                    if not m_space or not self.space_key or m_space == self.space_key:
+                        _add_sub(cand_key, e.get("confluence_id"))
+
+        return agg_entries, sub_agg_entries
+
+    def _cleanup_obsolete_aggregated_detail_pages(
+        self,
+        old_agg_entries: List[Tuple[str, str]],
+        old_sub_agg_entries: List[Tuple[str, str]],
+        new_agg_ids: Set[str],
+        current_db_id: str,
+        wrapper_page_id: Optional[str] = None,
+        parent_id: Optional[str] = None,
+        safe_reparent_id: Optional[str] = None,
+    ) -> int:
+        """DB再作成時に不要となった旧レコード詳細集約ページおよびその子ページを削除する（スキップ済み・有効な子ページは退避）。"""
+        if not hasattr(self.client, "delete_page"):
+            return 0
+
+        obsolete_agg_cids: List[Tuple[str, str]] = []
+        obsolete_nids: Set[str] = set()
+        for old_nid, old_cid in (old_agg_entries or []):
+            if not old_cid or old_cid in new_agg_ids:
+                continue
+            if old_cid in (current_db_id, wrapper_page_id, parent_id):
+                continue
+            obsolete_agg_cids.append((old_nid, old_cid))
+            if old_nid:
+                obsolete_nids.add(old_nid)
+                obsolete_nids.add(normalize_notion_id(old_nid))
+
+        # 現在の実行で有効な subpages ページIDを保護対象に収集
+        new_sub_agg_cids: Set[str] = set()
+        with self._lock:
+            for mid, minfo in self.migration_map.items():
+                if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                    continue
+                if str(mid).endswith("__subpages"):
+                    new_sub_agg_cids.add(str(minfo["confluence_id"]))
+
+        obsolete_sub_cids: List[Tuple[str, str]] = []
+        for old_nid, old_cid in (old_sub_agg_entries or []):
+            if not old_cid or old_cid in new_sub_agg_cids or old_cid in new_agg_ids:
+                continue
+            if old_cid in (current_db_id, wrapper_page_id, parent_id):
+                continue
+            obsolete_sub_cids.append((old_nid, old_cid))
+            if old_nid:
+                obsolete_nids.add(old_nid)
+                obsolete_nids.add(normalize_notion_id(old_nid))
+
+        if not obsolete_agg_cids and not obsolete_sub_cids:
+            return 0
+
+        obsolete_cid_set = {cid for _, cid in obsolete_agg_cids} | {cid for _, cid in obsolete_sub_cids}
+        protected_ids: Set[str] = set(new_agg_ids) | set(new_sub_agg_cids)
+        for p in (current_db_id, wrapper_page_id, parent_id, safe_reparent_id):
+            if p:
+                protected_ids.add(str(p))
+
+        with self._lock:
+            for mid, minfo in self.migration_map.items():
+                if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                    continue
+                if mid in obsolete_nids or normalize_notion_id(mid) in obsolete_nids:
+                    continue
+                cid_s = str(minfo["confluence_id"])
+                if cid_s not in obsolete_cid_set:
+                    protected_ids.add(cid_s)
+            ext_map = getattr(self, "external_migration_map", None) or {}
+            skipped_set = set(self._skipped_existing_ids) | set(self.skip_notion_ids)
+            for mid, minfo in ext_map.items():
+                if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                    continue
+                m_norm = normalize_notion_id(mid)
+                if m_norm in skipped_set and mid not in obsolete_nids and m_norm not in obsolete_nids:
+                    cid_s = str(minfo["confluence_id"])
+                    if cid_s not in obsolete_cid_set:
+                        protected_ids.add(cid_s)
+
+        evac_parent = str(safe_reparent_id or parent_id or "").strip()
+        visited: Set[str] = set()
+        actually_deleted_cids: Set[str] = set()
+        deleted_count = 0
+
+        def _evacuate_child(child_cid: str) -> None:
+            if not evac_parent or child_cid == evac_parent:
+                return
+            if not hasattr(self.client, "get_page_by_id") or not hasattr(self.client, "update_page"):
+                return
+            try:
+                rp_obj = self.client.get_page_by_id(child_cid, expand="space,body.storage,version,title")
+                if not rp_obj:
+                    return
+                rp_body = (((rp_obj.get("body") or {}).get("storage") or {}).get("value")) or ""
+                rp_ver = (rp_obj.get("version") or {}).get("number") or 1
+                rp_title = str(rp_obj.get("title") or "")
+                rp_space = str(((rp_obj.get("space") or {}).get("key")) or self.space_key).strip() or self.space_key
+                self.client.update_page(
+                    page_id=child_cid,
+                    space_key=rp_space,
+                    title=rp_title,
+                    body=rp_body,
+                    current_version=rp_ver,
+                    parent_id=evac_parent,
+                )
+                logger.info(f"Evacuated active child page [{rp_title}] (ID: {child_cid}) to parent {evac_parent} before deleting obsolete detail page.")
+            except Exception as e:
+                logger.warning(f"Failed to evacuate child page {child_cid} to {evac_parent}: {e}")
+
+        def _delete_subtree(page_cid: str) -> None:
+            nonlocal deleted_count
+            if not page_cid or page_cid in visited:
+                return
+            visited.add(page_cid)
+            if hasattr(self.client, "get_direct_child_pages"):
+                try:
+                    children = self.client.get_direct_child_pages(page_cid) or []
+                except Exception as e:
+                    logger.debug(f"Could not list children of obsolete page {page_cid}: {e}")
+                    children = []
+                for ch in children:
+                    ch_s = str(ch or "").strip()
+                    if not ch_s or ch_s in visited:
+                        continue
+                    if ch_s in protected_ids:
+                        _evacuate_child(ch_s)
+                    else:
+                        _delete_subtree(ch_s)
+            try:
+                if self.client.delete_page(page_cid):
+                    deleted_count += 1
+                    actually_deleted_cids.add(str(page_cid))
+                    logger.info(f"Deleted obsolete aggregated detail/child page (ID: {page_cid}).")
+            except Exception as e:
+                logger.warning(f"Failed to delete obsolete page {page_cid}: {e}")
+
+        # 先に旧子ページ集約、次に旧詳細集約ページ本体を下から順に削除
+        for _, sub_cid in obsolete_sub_cids:
+            if sub_cid not in protected_ids:
+                _delete_subtree(sub_cid)
+        for _, agg_cid in obsolete_agg_cids:
+            if agg_cid not in protected_ids:
+                _delete_subtree(agg_cid)
+
+        # レジストリ・マップ上の古い削除済みキー（子ページ・別名キー含む）を confluence_id 一致で除去
+        cleanup_cids = obsolete_cid_set | actually_deleted_cids
+        with self._lock:
+            reg_nodes = self._registry_data.get("nodes") if isinstance(self._registry_data, dict) else None
+            ext_map = getattr(self, "external_migration_map", None)
+            for store in (reg_nodes, ext_map, self.migration_map):
+                if not isinstance(store, dict):
+                    continue
+                keys_to_pop = [
+                    k for k, v in store.items()
+                    if isinstance(v, dict) and str(v.get("confluence_id") or "").strip() in cleanup_cids
+                ]
+                for k in keys_to_pop:
+                    store.pop(k, None)
+
+        return deleted_count
 
     def _provision_aggregated_detail_pages(
         self,
@@ -8462,10 +8949,12 @@ class ConfluenceImporter:
                     db_base_title = f"{_truncate_confluence_title(wrapper_title, MAX_CONFLUENCE_DB_TITLE_LEN - 5)} (DB)"
 
             # 重複タイトル解決（同名DBが存在する場合に安全にユニークタイトルを採番）
+            ext_db_entry = self._lookup_external_entry([node.id], allowed_types=("database",))
+            ext_db_id = str((ext_db_entry or {}).get("confluence_id") or "").strip()
+            ext_db_title = str((ext_db_entry or {}).get("title") or "").strip()
+            old_agg_entries, old_sub_agg_entries = self._collect_old_aggregated_entries_for_db(node.id, ext_db_entry)
             reused_db = None
             if overwrite:
-                ext_db_entry = self._lookup_external_entry([node.id], allowed_types=("database",))
-                ext_db_id = str((ext_db_entry or {}).get("confluence_id") or "").strip()
                 ext_db_space = str((ext_db_entry or {}).get("space_key") or "").strip()
                 if ext_db_id and (not ext_db_space or not self.space_key or ext_db_space == self.space_key):
                     try:
@@ -9001,6 +9490,9 @@ class ConfluenceImporter:
                         with open(local_csv_path, "wb") as lf:
                             lf.write(csv_bytes)
                         target_att_page_id = wrapper_page_id or parent_id or agg_page_id
+                        notice_db_titles = list(dict.fromkeys(
+                            t for t in (node.title, orig_db_title, ext_db_title) if t
+                        ))
                         attached_ok = False
                         if target_att_page_id:
                             try:
@@ -9014,10 +9506,20 @@ class ConfluenceImporter:
                             except Exception as att_err:
                                 logger.warning(f"Failed to attach WebUI import CSV [{csv_filename}] to page {target_att_page_id}: {att_err}")
                         if attached_ok:
+                            self._cleanup_old_db_overflow_csv_attachments(
+                                str(target_att_page_id),
+                                notice_db_titles,
+                                keep_filename=csv_filename,
+                            )
                             with self._lock:
-                                self._pending_db_csv_notices.setdefault(str(target_att_page_id), []).append(
+                                cur_notices = [
+                                    n for n in self._pending_db_csv_notices.get(str(target_att_page_id), [])
+                                    if n.get("db_title") != node.title
+                                ]
+                                cur_notices.append(
                                     {
                                         "db_title": node.title,
+                                        "db_titles": notice_db_titles,
                                         "filename": csv_filename,
                                         "rows": total_data_rows,
                                         "created_rows": created_data_rows,
@@ -9025,6 +9527,7 @@ class ConfluenceImporter:
                                         "max_cells": db_max_cells,
                                     }
                                 )
+                                self._pending_db_csv_notices[str(target_att_page_id)] = cur_notices
                             target_page_url = f"{self._web_base_url()}/spaces/{self.space_key}/pages/{target_att_page_id}"
                             msg = (
                                 f"Database [{node.title}] ({total_data_rows} rows, API limit {MAX_CONFLUENCE_DB_CREATE_ROWS} rows / {db_max_cells} cells): "
@@ -9041,6 +9544,19 @@ class ConfluenceImporter:
                         logger.warning(msg)
                         if self.telemetry:
                             self.telemetry.record_warning(msg)
+                    elif overwrite and (deleted_old_db_ids or (ext_db_id and str(ext_db_id) != str(confluence_page_id))):
+                        cleanup_db_titles = list(dict.fromkeys(
+                            t for t in (node.title, orig_db_title, ext_db_title) if t
+                        ))
+                        for cand_att_pid in dict.fromkeys(str(p) for p in (wrapper_page_id, parent_id, agg_page_id) if p):
+                            self._cleanup_old_db_overflow_csv_attachments(cand_att_pid, cleanup_db_titles, keep_filename=None)
+                            with self._lock:
+                                self._pending_db_csv_notice_removals.setdefault(cand_att_pid, []).append(
+                                    {
+                                        "db_title": node.title,
+                                        "db_titles": cleanup_db_titles,
+                                    }
+                                )
                 except Exception as e:
                     warn_msg = (
                         f"Failed to create native Confluence Database for [{node.title}] (ID: {node.id}) ({e}). "
@@ -9209,10 +9725,16 @@ class ConfluenceImporter:
                 )
 
             recorded_node_type = "page" if created_as_fallback_page else "database"
+            recreated_old_ids = list(deleted_old_db_ids)
+            if overwrite and ext_db_id and ext_db_id not in recreated_old_ids:
+                recreated_old_ids.append(ext_db_id)
             with self._lock:
-                for old_db_id in deleted_old_db_ids:
+                for old_db_id in recreated_old_ids:
                     if old_db_id and str(old_db_id) != str(confluence_page_id):
                         self._recreated_db_id_map[str(old_db_id)] = (str(confluence_page_id), str(confluence_url))
+                        norm_db_nid = normalize_notion_id(node.id)
+                        if norm_db_nid:
+                            self._recreated_db_notion_ids.add(norm_db_nid)
                 db_map_entry = {
                     "confluence_id": confluence_page_id,
                     "title": node.title,
@@ -9242,6 +9764,26 @@ class ConfluenceImporter:
                         views_info=views_info_list,
                         pending_row_views=pending_child_ids,
                     )
+            is_db_recreation = overwrite and any(
+                oid and str(oid) != str(confluence_page_id) for oid in recreated_old_ids
+            )
+            if is_db_recreation and (old_agg_entries or old_sub_agg_entries):
+                new_agg_ids_set = {
+                    str(pm["confluence_id"])
+                    for pm in (getattr(node, "_aggregated_detail_pages", None) or [])
+                    if isinstance(pm, dict) and pm.get("confluence_id")
+                }
+                if agg_page_id:
+                    new_agg_ids_set.add(str(agg_page_id))
+                self._cleanup_obsolete_aggregated_detail_pages(
+                    old_agg_entries=old_agg_entries,
+                    old_sub_agg_entries=old_sub_agg_entries,
+                    new_agg_ids=new_agg_ids_set,
+                    current_db_id=str(confluence_page_id),
+                    wrapper_page_id=str(wrapper_page_id) if wrapper_page_id else None,
+                    parent_id=str(parent_id) if parent_id else None,
+                    safe_reparent_id=str(agg_page_id or parent_id or "") or None,
+                )
             if self.dashboard:
                 self.dashboard.record_pass1_done(node.title, node_type="database")
             return confluence_page_id

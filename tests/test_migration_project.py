@@ -2622,6 +2622,286 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(glob.glob(f"{paths['registry']}.bak_*"), [])
             self.assertFalse(os.path.exists(paths["snapshot"]))
 
+    def test_db_csv_notice_replaces_and_removes_old_panels_and_attachments(self):
+        from src.importer import ConfluenceImporter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = MagicMock()
+            cancel_mgr = MagicMock()
+            telemetry = MagicMock()
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=cp,
+                cancel_manager=cancel_mgr,
+                telemetry=telemetry,
+                registry_path=os.path.join(tmp, "reg.json"),
+            )
+            imp.client = MagicMock()
+
+            old_notice = (
+                '<ac:structured-macro ac:name="info"><ac:rich-text-body>'
+                '<p><strong>データベース「BigDB」は API 作成上限（500件 / 7500セル）を超えるため（全600件）、先頭 500 件で作成しました。</strong></p>'
+                '<p>Web UI から残り 100 件: <ac:link><ri:attachment ri:filename="BigDB_webui_import_remaining_100rows.csv" />'
+                '<ac:plain-text-link-body><![CDATA[BigDB_webui_import_remaining_100rows.csv]]></ac:plain-text-link-body></ac:link></p>'
+                '</ac:rich-text-body></ac:structured-macro>'
+            )
+            other_info = '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>一般のお知らせ</p></ac:rich-text-body></ac:structured-macro>'
+            page_state = {"body": old_notice + other_info + "<p>本文</p>", "version": 2}
+
+            def _get_page(pid, expand=""):
+                return {
+                    "id": pid,
+                    "title": "ParentPage",
+                    "space": {"key": "SP"},
+                    "version": {"number": page_state["version"]},
+                    "body": {"storage": {"value": page_state["body"]}},
+                }
+
+            def _upd_page(**kwargs):
+                page_state["body"] = kwargs["body"]
+                page_state["version"] += 1
+                return {"id": kwargs["page_id"], "version": {"number": page_state["version"]}}
+
+            imp.client.get_page_by_id.side_effect = _get_page
+            imp.client.update_page.side_effect = _upd_page
+
+            # 1) 古い100件案内が新しい120件案内に置き換わり、無関係なinfoマクロは保持される
+            imp._pending_db_csv_notices["p-parent"] = [{
+                "db_title": "BigDB",
+                "db_titles": ["BigDB"],
+                "filename": "BigDB_webui_import_remaining_120rows.csv",
+                "rows": 620,
+                "created_rows": 500,
+                "remaining_rows": 120,
+                "max_cells": 7500,
+            }]
+            imp._flush_pending_db_csv_notices()
+            self.assertNotIn("BigDB_webui_import_remaining_100rows.csv", page_state["body"])
+            self.assertIn("BigDB_webui_import_remaining_120rows.csv", page_state["body"])
+            self.assertIn("一般のお知らせ", page_state["body"])
+
+            # 2) 上限未満になった再作成時は案内パネル自体が削除される
+            imp._pending_db_csv_notice_removals["p-parent"] = [{"db_title": "BigDB", "db_titles": ["BigDB"]}]
+            imp._flush_pending_db_csv_notices()
+            self.assertNotIn("BigDB_webui_import_remaining_120rows.csv", page_state["body"])
+            self.assertIn("一般のお知らせ", page_state["body"])
+
+            # 3) 古い残余行CSV添付ファイル削除（keep_filename と無関係添付は保持）
+            imp.client.get_page_attachments.return_value = [
+                {"id": "att-old", "title": "BigDB_webui_import_remaining_100rows.csv"},
+                {"id": "att-delta", "title": "BigDB_delta_remaining_80rows.csv"},
+                {"id": "att-keep", "title": "BigDB_webui_import_remaining_120rows.csv"},
+                {"id": "att-other", "title": "manual.csv"},
+            ]
+            imp.client.delete_attachment.return_value = True
+            deleted = imp._cleanup_old_db_overflow_csv_attachments(
+                "p-parent", ["BigDB"], keep_filename="BigDB_webui_import_remaining_120rows.csv"
+            )
+            self.assertEqual(deleted, 2)
+            del_ids = [c.args[0] for c in imp.client.delete_attachment.call_args_list]
+            self.assertEqual(del_ids, ["att-old", "att-delta"])
+
+    def test_recreated_db_links_refreshed_via_tree_scan_and_boundary_safe(self):
+        from src.importer import ConfluenceImporter
+        from src.registry import normalize_notion_id
+
+        db_id = _mk_uuid("d")
+        page_id = _mk_uuid("a")
+        db_node = _mk_page(db_id, "Tasks", node_type="database")
+        ref_page = _mk_page(page_id, "RefPage", node_type="page")
+        ref_page.blocks = [{
+            "type": "paragraph",
+            "paragraph": {
+                "rich_text": [{"type": "text", "text": {"content": "DB", "link": {"url": f"https://www.notion.so/{db_id.replace('-', '')}"}}}]
+            },
+        }]
+        root = _mk_page(_mk_uuid("0"), "Root", node_type="page", children=[ref_page, db_node])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "reg.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    page_id: {
+                        "confluence_id": "2001",
+                        "title": "RefPage",
+                        "node_type": "page",
+                        "space_key": "SP",
+                        "url": "https://example.atlassian.net/wiki/spaces/SP/pages/2001",
+                    },
+                },
+            })
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=MagicMock(),
+                cancel_manager=MagicMock(),
+                telemetry=MagicMock(),
+                registry_path=reg_path,
+                skip_notion_ids={page_id},
+            )
+            imp.client = MagicMock()
+            imp.client.search_pages_containing_text.return_value = []  # CQL が URL 内 ID を取りこぼす状況
+            imp._recreated_db_id_map["1234"] = ("9999", "https://example.atlassian.net/wiki/spaces/SP/database/9999")
+            imp._recreated_db_notion_ids.add(normalize_notion_id(db_id))
+
+            imp.client.get_page_by_id.return_value = {
+                "id": "2001",
+                "title": "RefPage",
+                "space": {"key": "SP"},
+                "version": {"number": 5},
+                "body": {
+                    "storage": {
+                        "value": (
+                            '<p><a href="https://example.atlassian.net/wiki/spaces/SP/database/1234">Tasks</a></p>'
+                            '<p><a href="https://example.atlassian.net/wiki/spaces/SP/database/123456">OtherDB</a></p>'
+                        )
+                    }
+                },
+            }
+            imp.client.update_page.return_value = {"id": "2001", "version": {"number": 6}}
+
+            updated = imp._refresh_recreated_db_references_on_skipped_pages(updated_in_pass2_cids=set(), root_node=root)
+            self.assertEqual(updated, 1)
+            new_body = imp.client.update_page.call_args.kwargs["body"]
+            self.assertIn("/database/9999", new_body)
+            self.assertIn("/database/123456", new_body)
+            self.assertNotIn("/database/1234\"", new_body)
+
+    def test_cleanup_obsolete_aggregated_detail_pages_deletes_children_and_evacuates_protected(self):
+        from src.importer import ConfluenceImporter
+
+        db_id = _mk_uuid("d")
+        row_old_id = _mk_uuid("1")
+        nested_skip_id = _mk_uuid("2")
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "reg.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    db_id: {
+                        "confluence_id": "db-old-1",
+                        "title": "Tasks",
+                        "node_type": "database",
+                        "space_key": "SP",
+                        "aggregated_detail_page_id": "agg-old-1",
+                        "aggregated_detail_pages": [
+                            {"node_id": f"{db_id}__details__1", "confluence_id": "agg-old-1", "row_ids": [row_old_id]},
+                            {"node_id": f"{db_id}__details__2", "confluence_id": "agg-old-2", "row_ids": []},
+                        ],
+                    },
+                    f"{db_id}__details__1": {"confluence_id": "agg-old-1", "title": "Tasks - 詳細ページ一覧 (1/2)", "node_type": "page", "space_key": "SP"},
+                    f"{db_id}__details__2": {"confluence_id": "agg-old-2", "title": "Tasks - 詳細ページ一覧 (2/2)", "node_type": "page", "space_key": "SP"},
+                    f"{row_old_id}__subpages": {"confluence_id": "sub-old-1", "title": "Row1 - 子ページ集約", "node_type": "page", "space_key": "SP"},
+                    nested_skip_id: {"confluence_id": "nested-keep-1", "title": "KeepNested", "node_type": "page", "space_key": "SP"},
+                },
+            })
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=MagicMock(),
+                cancel_manager=MagicMock(),
+                telemetry=MagicMock(),
+                registry_path=reg_path,
+                skip_notion_ids={nested_skip_id},
+            )
+            imp.client = MagicMock()
+            imp.client.get_direct_child_pages.side_effect = lambda pid: {
+                "agg-old-1": ["sub-old-1", "nested-keep-1"],
+                "sub-old-1": ["orphan-grandchild-1"],
+                "agg-old-2": [],
+                "orphan-grandchild-1": [],
+            }.get(str(pid), [])
+            imp.client.get_page_by_id.return_value = {
+                "id": "nested-keep-1",
+                "title": "KeepNested",
+                "space": {"key": "SP"},
+                "version": {"number": 2},
+                "body": {"storage": {"value": "<p>keep</p>"}},
+            }
+            imp.client.delete_page.return_value = True
+
+            ext_db = imp._lookup_external_entry([db_id], allowed_types=("database",))
+            old_agg, old_sub = imp._collect_old_aggregated_entries_for_db(db_id, ext_db)
+            deleted = imp._cleanup_obsolete_aggregated_detail_pages(
+                old_agg_entries=old_agg,
+                old_sub_agg_entries=old_sub,
+                new_agg_ids={"agg-new-1"},
+                current_db_id="db-new-2",
+                wrapper_page_id=None,
+                parent_id="parent-1",
+                safe_reparent_id="agg-new-1",
+            )
+            self.assertEqual(deleted, 4)
+            del_ids = [c.args[0] for c in imp.client.delete_page.call_args_list]
+            # 子が先に削除され、その後親の旧集約詳細ページが削除される
+            self.assertLess(del_ids.index("orphan-grandchild-1"), del_ids.index("sub-old-1"))
+            self.assertEqual(set(del_ids), {"orphan-grandchild-1", "sub-old-1", "agg-old-1", "agg-old-2"})
+            # スキップ済み（変更なし）ネスト子ページは削除せず新詳細ページへ退避される
+            self.assertNotIn("nested-keep-1", del_ids)
+            imp.client.update_page.assert_called_once()
+            self.assertEqual(imp.client.update_page.call_args.kwargs["page_id"], "nested-keep-1")
+            self.assertEqual(imp.client.update_page.call_args.kwargs["parent_id"], "agg-new-1")
+            # レジストリの古い削除済みエントリが除去されている
+            self.assertNotIn(f"{db_id}__details__1", imp._registry_data["nodes"])
+            self.assertNotIn(f"{db_id}__details__2", imp._registry_data["nodes"])
+            self.assertNotIn(f"{row_old_id}__subpages", imp._registry_data["nodes"])
+
+    def test_recreate_database_for_delta_uploads_overflow_csv_with_file_bytes_kwarg(self):
+        from src.converter import NotionToConfluenceConverter
+        from src.importer import ConfluenceClient
+
+        rows = [_mk_page(_mk_uuid(f"{i:02x}"), f"R{i}", node_type="database_row") for i in range(1, 4)]
+        db_node = _mk_page(_mk_uuid("d"), "HugeDB", node_type="database", children=rows)
+        db_node.properties = {"schema": {"Name": {"type": "title"}}}
+
+        converter = NotionToConfluenceConverter()
+        client = MagicMock(spec=ConfluenceClient)
+        client.base_url = "https://example.atlassian.net/wiki"
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.get_space_id.return_value = "sp-1"
+        client.get_database_by_id.return_value = None
+        client.get_database_fields.return_value = []
+        client.get_database_views.return_value = []
+        client.get_direct_child_pages.return_value = []
+        client.search_pages_containing_text.return_value = []
+        client.delete_database.return_value = True
+        client.create_database.return_value = {"id": "new-db-2", "_links": {"webui": "/spaces/SP/database/new-db-2"}}
+        client.get_page_by_id.return_value = None
+        client.upload_attachment.return_value = {"id": "att-new"}
+        client.get_page_attachments.return_value = [
+            {"id": "att-old", "title": "HugeDB_webui_import_remaining_1rows.csv"},
+            {"id": "att-new", "title": "HugeDB_delta_remaining_2rows.csv"},
+        ]
+        client.delete_attachment.return_value = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with patch("src.importer.MAX_CONFLUENCE_DB_CREATE_ROWS", 1):
+                    ok, info = recreate_database_for_delta(
+                        client, converter, db_node, "old-db-1", "SP", parent_id="parent-1"
+                    )
+            finally:
+                os.chdir(cwd)
+
+        self.assertTrue(ok)
+        self.assertEqual(info["overflow_rows"], 2)
+        client.upload_attachment.assert_called_once()
+        up_kw = client.upload_attachment.call_args.kwargs
+        self.assertIn("file_bytes", up_kw)
+        self.assertNotIn("data", up_kw)
+        self.assertEqual(up_kw["filename"], "HugeDB_delta_remaining_2rows.csv")
+        client.delete_attachment.assert_called_once_with("att-old")
+
 
 if __name__ == "__main__":
     unittest.main()

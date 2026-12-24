@@ -719,12 +719,24 @@ def recreate_database_for_delta(
             logger.warning(f"Failed to save overflow CSV {csv_filename}: {e}")
         if eff_parent_id and hasattr(client, "upload_attachment"):
             try:
-                client.upload_attachment(
+                att_res = client.upload_attachment(
                     page_id=eff_parent_id,
                     filename=csv_filename,
-                    data=overflow_plain_csv.encode("utf-8-sig"),
+                    file_bytes=overflow_plain_csv.encode("utf-8-sig"),
                     mime_type="text/csv",
                 )
+                if att_res and hasattr(client, "get_page_attachments") and hasattr(client, "delete_attachment"):
+                    obsolete_pat = re.compile(rf"^{re.escape(safe_name)}_(?:webui_import|delta)_remaining_\d+rows\.csv$")
+                    for att in client.get_page_attachments(eff_parent_id) or []:
+                        if not isinstance(att, dict):
+                            continue
+                        att_id = str(att.get("id") or "").strip()
+                        att_title = str(att.get("title") or "").strip()
+                        if att_id and att_title and att_title != csv_filename and obsolete_pat.match(att_title):
+                            try:
+                                client.delete_attachment(att_id)
+                            except Exception:
+                                pass
             except Exception as e:
                 logger.warning(f"Failed to attach overflow CSV {csv_filename} to page {eff_parent_id}: {e}")
 
