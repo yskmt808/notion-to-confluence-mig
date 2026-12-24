@@ -31,7 +31,9 @@ from dotenv import load_dotenv
 from src.db_triage import apply_db_consolidations, load_db_triage_config
 from src.delta_planner import (
     DatabaseRowDelta,
+    _db_has_changed_row_descendant,
     apply_database_row_level_delta,
+    apply_zip_db_delta_without_recreate,
     build_tree_snapshot,
     compute_node_content_hash,
     compute_tree_delta,
@@ -1697,6 +1699,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     delta_summary: Optional[Dict[str, Any]] = None
     final_tree = None
     delta_skip_ids: Set[str] = set()
+    deferred_zip_db_deltas: List[Tuple[str, Optional[DatabaseRowDelta]]] = []
+    parent_by_nid: Dict[str, str] = {}
+    triage_mode_overrides: Dict[str, str] = {}
+    delta_changed_ids: Set[str] = set()
 
     # 差分計画の算出: phase=final または (phase=pre で既存スナップショットがあり --full 未指定時)
     prev_snapshot = load_snapshot(paths["snapshot"])
@@ -1707,6 +1713,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         final_tree = _extract_group_tree(proj_dir, group, phase=phase)
         plan = compute_tree_delta(final_tree, prev_snapshot)
         delta_skip_ids = set(plan.unchanged_ids)
+        delta_changed_ids = set(plan.added_ids) | set(plan.modified_ids)
         delta_summary = plan.summary_dict()
         phase_label = "最終差分サマリ" if phase == "final" else "事前転送差分サマリ"
         print(
@@ -1718,52 +1725,61 @@ def cmd_run(args: argparse.Namespace) -> int:
         if plan.deleted_nodes:
             print(f"   ℹ️ Notion側で削除されたノードが {len(plan.deleted_nodes)} 件あります（自動削除は行いません）。")
 
-        if not bool(getattr(args, "apply", False)):
-            print("🛑 DRY-RUN（確認のみ）のため、差分サマリ出力のみで終了します。")
-            print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
-            return 0
+        triage_csv_path = paths.get("db_triage") or ""
+        if triage_csv_path and os.path.exists(triage_csv_path):
+            try:
+                triage_mode_overrides, _ = load_db_triage_config(triage_csv_path)
+            except Exception:
+                triage_mode_overrides = {}
 
-        # レコード単位DB差分更新を適用できる既存DBを先に処理
-        if plan.db_row_deltas and os.path.exists(paths["registry"]):
+        # 親ノード対応表を構築（差分CSV添付先の親ページ特定用）
+        def _walk_parents(n: Any, p_nid: str = "") -> None:
+            if n is None:
+                return
+            is_virt = bool(getattr(n, "_is_virtual_container", False))
+            cur_nid = "" if is_virt else (normalize_notion_id(getattr(n, "id", "") or "") or str(getattr(n, "id", "") or ""))
+            if cur_nid and p_nid:
+                parent_by_nid[cur_nid] = p_nid
+            next_p = cur_nid or p_nid
+            for ch in (getattr(n, "children", None) or []):
+                _walk_parents(ch, next_p)
+        _walk_parents(final_tree)
+
+        # 既定動作: 既存DBは差分転送で作り直さず維持し、差分CSV添付＋詳細ページ/子ページ集約のページ更新のみ行う
+        if os.path.exists(paths["registry"]):
             reg_cur = load_registry_file(paths["registry"])
             reg_nodes = reg_cur.get("nodes") or {}
             node_by_id = _index_nodes_by_id(final_tree)
             prev_nodes = (prev_snapshot or {}).get("nodes") or {}
-            row_delta_targets = [
-                (db_id, rd)
-                for db_id, rd in plan.db_row_deltas.items()
-                if rd.has_changes and not rd.schema_changed and db_id in node_by_id
-            ]
-            if row_delta_targets:
-                from src.converter import NotionToConfluenceConverter
-
-                conf_client = _build_confluence_client_from_env()
-                converter = NotionToConfluenceConverter()
-                for db_id, rd in row_delta_targets:
-                    reg_entry = reg_nodes.get(db_id) or {}
-                    db_conf_id = str(reg_entry.get("confluence_id") or "").strip()
-                    if not db_conf_id:
-                        continue
-                    prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
-                    ok, info = apply_database_row_level_delta(
-                        client=conf_client,
-                        converter=converter,
-                        db_node=node_by_id[db_id],
-                        db_conf_id=db_conf_id,
-                        row_delta=rd,
-                        prev_snapshot_rows=prev_rows,
+            for db_id, db_node in node_by_id.items():
+                if getattr(db_node, "node_type", "") != "database":
+                    continue
+                reg_entry = reg_nodes.get(db_id) or {}
+                db_conf_id = str(reg_entry.get("confluence_id") or "").strip()
+                if not db_conf_id:
+                    continue
+                # 既存DB本体は常にスキップして作り直しを回避（必要時は redo-subtree を実行）
+                delta_skip_ids.add(db_id)
+                rd = plan.db_row_deltas.get(db_id)
+                prev_db_hash = (prev_nodes.get(db_id) or {}).get("content_hash")
+                db_meta_changed = bool(prev_db_hash and compute_node_content_hash(db_node) != prev_db_hash)
+                has_desc_change = _db_has_changed_row_descendant(db_node, delta_changed_ids)
+                if rd and rd.schema_changed:
+                    redo_cmd = f"python project.py redo-subtree {args.project_id} {args.group_id} --env {args.env} --subtree-id {db_id} --apply"
+                    print(
+                        f"   ⚠️ スキーマ変更検知 [{db_node.title}]: DB本体は再作成しません。"
+                        f"列変更を反映する場合は別途実行してください: {redo_cmd}"
                     )
-                    if ok:
-                        print(
-                            f"   ✅ DB行差分更新成功 [{rd.db_title}]: "
-                            f"add={info.get('added', 0)}, update={info.get('updated', 0)}, delete={info.get('deleted', 0)}"
-                        )
-                        # DB本体のメタデータが変わっていなければ後続migrate.pyでのDB本体再処理をスキップ
-                        prev_db_hash = (prev_nodes.get(db_id) or {}).get("content_hash")
-                        if prev_db_hash and compute_node_content_hash(node_by_id[db_id]) == prev_db_hash:
-                            delta_skip_ids.add(db_id)
-                    else:
-                        print(f"   ⚠️ DB行差分更新フォールバック [{rd.db_title}]: {info.get('reason')}")
+                if (rd and rd.has_changes) or db_meta_changed or has_desc_change:
+                    deferred_zip_db_deltas.append((db_id, rd))
+
+        if deferred_zip_db_deltas:
+            print(f"   🧩 既存DB維持モード: {len(deferred_zip_db_deltas)} 件のDBを差分CSV添付＋詳細ページ更新で処理します（再作成なし）")
+
+        if not bool(getattr(args, "apply", False)):
+            print("🛑 DRY-RUN（確認のみ）のため、差分サマリ出力のみで終了します。")
+            print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
+            return 0
 
     # 実行ごとのレポート出力先ディレクトリを用意
     run_ts = time.strftime("%Y%m%d_%H%M%S")
@@ -1802,6 +1818,109 @@ def cmd_run(args: argparse.Namespace) -> int:
     if is_dry_run:
         print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
         return 0
+
+    # 既存DB維持モードの後処理: migrate.py 完了後に差分CSV添付＋詳細ページ/子ページ集約のページ更新を適用
+    if use_delta_plan and deferred_zip_db_deltas and os.path.exists(paths["registry"]):
+        try:
+            from src.checkpoint import MigrationCheckpoint
+            from src.importer import CancelManager, ConfluenceImporter, TelemetryTracker
+
+            group_space, default_parent_id, title_prefix = _resolve_env_space_and_parent(cfg, group, args.env)
+            conf_url = os.getenv("CONFLUENCE_URL", "").strip()
+            conf_api_url = os.getenv("CONFLUENCE_API_URL", "").strip()
+            conf_user = os.getenv("CONFLUENCE_USERNAME", "").strip()
+            conf_token = os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+            if conf_url and conf_user and conf_token:
+                reg_after = load_registry_file(paths["registry"])
+                reg_after_nodes = reg_after.get("nodes") or {}
+                node_by_id_after = _index_nodes_by_id(final_tree)
+                prev_nodes_after = (prev_snapshot or {}).get("nodes") or {}
+                defaults_cfg = cfg.get("defaults") or {}
+                agg_row_subpages = str(defaults_cfg.get("aggregate_row_subpages", True)).strip().lower() not in ("false", "0", "no")
+                row_sub_max_blocks = int(defaults_cfg.get("row_subpage_max_blocks") or 50)
+                imp_delta = ConfluenceImporter(
+                    url=conf_url,
+                    username=conf_user,
+                    token=conf_token,
+                    space_key=group_space,
+                    checkpoint=MigrationCheckpoint(paths["checkpoint"]),
+                    cancel_manager=CancelManager(),
+                    telemetry=TelemetryTracker(),
+                    title_prefix=title_prefix,
+                    metadata_template="",
+                    registry_path=paths["registry"],
+                    api_url=conf_api_url or None,
+                    aggregate_row_subpages=agg_row_subpages,
+                    row_subpage_max_blocks=row_sub_max_blocks,
+                )
+                imp_delta.converter.migration_map = imp_delta.migration_map
+                if not getattr(imp_delta.converter, "id_to_title_map", None):
+                    imp_delta.converter.id_to_title_map = {}
+                notion_tok_delta = os.getenv("NOTION_TOKEN", "").strip()
+                if notion_tok_delta:
+                    try:
+                        from src.delta_planner import hydrate_missing_attachments_via_api
+                        from src.extractor import PageNode as _PN
+                        _db_targets = [node_by_id_after[d_id] for d_id, _ in deferred_zip_db_deltas if d_id in node_by_id_after]
+                        if _db_targets:
+                            _tmp_root = _PN(id="__delta_att__", title="__delta_att__", node_type="page", children=_db_targets)
+                            _tmp_root._is_virtual_container = True
+                            hydrate_missing_attachments_via_api(_tmp_root, notion_tok_delta, skip_notion_ids=delta_skip_ids)
+                    except Exception as _he:
+                        print(f"⚠️ 差分レコード/集約子ページの添付補完をスキップしました: {_he}")
+                for rn_id, rn_info in reg_after_nodes.items():
+                    if isinstance(rn_info, dict) and rn_info.get("title"):
+                        norm_rn = normalize_notion_id(rn_id) or rn_id
+                        imp_delta.converter.id_to_title_map.setdefault(rn_id, rn_info["title"])
+                        imp_delta.converter.id_to_title_map.setdefault(norm_rn, rn_info["title"])
+                for db_id, rd in deferred_zip_db_deltas:
+                    db_node = node_by_id_after.get(db_id)
+                    if db_node is None:
+                        continue
+                    db_reg = reg_after_nodes.get(db_id) or {}
+                    db_conf_id = str(db_reg.get("confluence_id") or "").strip()
+                    if not db_conf_id:
+                        continue
+                    db_url = str(db_reg.get("url") or f"{conf_url.rstrip('/')}/spaces/{group_space}/database/{db_conf_id}")
+                    p_nid = parent_by_nid.get(db_id, "")
+                    p_reg = reg_after_nodes.get(p_nid) or {} if p_nid else {}
+                    target_notice_pid = (
+                        str(db_reg.get("wrapper_page_id") or "").strip()
+                        or str(p_reg.get("confluence_id") or "").strip()
+                        or str(db_reg.get("aggregated_detail_page_id") or "").strip()
+                        or str(default_parent_id or "").strip()
+                        or None
+                    )
+                    redo_cmd = f"python project.py redo-subtree {args.project_id} {args.group_id} --env {args.env} --subtree-id {db_id} --apply"
+                    st = apply_zip_db_delta_without_recreate(
+                        client=imp_delta.client,
+                        importer=imp_delta,
+                        converter=imp_delta.converter,
+                        db_node=db_node,
+                        db_conf_id=db_conf_id,
+                        db_url=db_url,
+                        row_delta=rd,
+                        plan=plan,
+                        reg_nodes=reg_after_nodes,
+                        space_key=group_space,
+                        target_notice_page_id=target_notice_pid,
+                        triage_mode=triage_mode_overrides.get(db_id),
+                        prev_snapshot_rows=(prev_nodes_after.get(db_id) or {}).get("rows") or {},
+                        reports_dir=report_dir,
+                        redo_hint_cmd=redo_cmd,
+                    )
+                    print(
+                        f"   ✅ 既存DB維持・差分更新完了 [{db_node.title}]: "
+                        f"CSV={st['csv_rows']}行(添付={'OK' if st['csv_uploaded'] else 'スキップ/未添付'}), "
+                        f"詳細更新={st['agg_replaced']}置換/{st['agg_appended']}追記, "
+                        f"子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成"
+                    )
+                reg_after["nodes"] = reg_after_nodes
+                save_registry_file(paths["registry"], reg_after)
+            else:
+                print("⚠️ Confluence接続情報が未設定のため、差分CSV添付・詳細ページ更新をスキップしました。")
+        except Exception as e:
+            print(f"⚠️ 差分CSV添付・詳細ページ更新中にエラーが発生しました: {e}")
 
     mapping, result_elapsed = _load_migration_result_mapping("migration_result.json")
     elapsed_sec = result_elapsed or wall_elapsed

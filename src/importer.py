@@ -2292,6 +2292,57 @@ class ConfluenceClient:
             logger.debug(f"get_direct_child_pages error ({parent_id}): {e}")
         return child_ids
 
+    def get_direct_child_databases(self, parent_id: str, limit: int = 100) -> List[str]:
+        """指定ページ直下に配置されたネイティブ Database の ID 一覧を v2 direct-children API で取得する。"""
+        if not parent_id:
+            return []
+        db_ids: List[str] = []
+        next_url: Optional[str] = f"{self.base_url}/api/v2/pages/{parent_id}/direct-children"
+        is_first = True
+        visited: Set[str] = set()
+        try:
+            for _ in range(20):
+                if not next_url or next_url in visited:
+                    break
+                visited.add(next_url)
+                if is_first:
+                    res = self._http_request(
+                        "get",
+                        next_url,
+                        action=f"get_direct_child_databases({parent_id})",
+                        params={"limit": limit},
+                        auth=self.auth,
+                        timeout=20,
+                    )
+                    is_first = False
+                else:
+                    res = self._http_request(
+                        "get",
+                        next_url,
+                        action=f"get_direct_child_databases({parent_id})",
+                        auth=self.auth,
+                        timeout=20,
+                    )
+                if not res.ok:
+                    break
+                data = res.json() or {}
+                results = data.get("results") or []
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    if str(item.get("type") or "").strip().lower() == "database":
+                        cid = str(item.get("id") or "").strip()
+                        if cid and cid not in db_ids:
+                            db_ids.append(cid)
+                next_link = (data.get("_links") or {}).get("next")
+                if next_link and results:
+                    next_url = self._resolve_next_link(next_link)
+                else:
+                    next_url = None
+        except Exception as e:
+            logger.debug(f"get_direct_child_databases error ({parent_id}): {e}")
+        return db_ids
+
     def get_current_user(self) -> Optional[Dict[str, Any]]:
         """現在のAPI認証ユーザー情報を取得する。"""
         url = f"{self.base_url}/rest/api/user/current"
@@ -7133,8 +7184,9 @@ class ConfluenceImporter:
         wrapper_page_id: Optional[str] = None,
         parent_id: Optional[str] = None,
         safe_reparent_id: Optional[str] = None,
+        child_target_parent_map: Optional[Dict[str, str]] = None,
     ) -> int:
-        """DB再作成時に不要となった旧レコード詳細集約ページおよびその子ページを削除する（スキップ済み・有効な子ページは退避）。"""
+        """DB再作成時に不要となった旧レコード詳細集約ページおよびその子ページを削除する（スキップ済み・有効な子ページ/ラッパー/子DBは適切な新詳細ページへ退避）。"""
         if not hasattr(self.client, "delete_page"):
             return 0
 
@@ -7179,40 +7231,53 @@ class ConfluenceImporter:
             if p:
                 protected_ids.add(str(p))
 
+        def _protect_entry_ids(ent: Dict[str, Any]) -> None:
+            for k_id in ("confluence_id", "wrapper_page_id"):
+                val = str(ent.get(k_id) or "").strip()
+                if val and val not in obsolete_cid_set:
+                    protected_ids.add(val)
+
         with self._lock:
             for mid, minfo in self.migration_map.items():
                 if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
                     continue
                 if mid in obsolete_nids or normalize_notion_id(mid) in obsolete_nids:
                     continue
-                cid_s = str(minfo["confluence_id"])
-                if cid_s not in obsolete_cid_set:
-                    protected_ids.add(cid_s)
+                _protect_entry_ids(minfo)
             ext_map = getattr(self, "external_migration_map", None) or {}
             skipped_set = set(self._skipped_existing_ids) | set(self.skip_notion_ids)
             for mid, minfo in ext_map.items():
                 if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
                     continue
                 m_norm = normalize_notion_id(mid)
-                if m_norm in skipped_set and mid not in obsolete_nids and m_norm not in obsolete_nids:
-                    cid_s = str(minfo["confluence_id"])
-                    if cid_s not in obsolete_cid_set:
-                        protected_ids.add(cid_s)
+                if mid in obsolete_nids or m_norm in obsolete_nids:
+                    continue
+                is_skipped_or_wrapper = (
+                    m_norm in skipped_set
+                    or (m_norm.endswith("__wrapper") and m_norm[:-9] in skipped_set)
+                )
+                if is_skipped_or_wrapper:
+                    _protect_entry_ids(minfo)
 
         evac_parent = str(safe_reparent_id or parent_id or "").strip()
+        target_map = {str(k): str(v) for k, v in (child_target_parent_map or {}).items() if k and v}
         visited: Set[str] = set()
         actually_deleted_cids: Set[str] = set()
         deleted_count = 0
 
-        def _evacuate_child(child_cid: str) -> None:
-            if not evac_parent or child_cid == evac_parent:
-                return
+        def _resolve_dest_parent(child_cid: str) -> str:
+            return target_map.get(str(child_cid)) or evac_parent
+
+        def _evacuate_child(child_cid: str) -> bool:
+            dest_parent = _resolve_dest_parent(child_cid)
+            if not dest_parent or child_cid == dest_parent:
+                return True
             if not hasattr(self.client, "get_page_by_id") or not hasattr(self.client, "update_page"):
-                return
+                return False
             try:
                 rp_obj = self.client.get_page_by_id(child_cid, expand="space,body.storage,version,title")
                 if not rp_obj:
-                    return
+                    return False
                 rp_body = (((rp_obj.get("body") or {}).get("storage") or {}).get("value")) or ""
                 rp_ver = (rp_obj.get("version") or {}).get("number") or 1
                 rp_title = str(rp_obj.get("title") or "")
@@ -7223,20 +7288,41 @@ class ConfluenceImporter:
                     title=rp_title,
                     body=rp_body,
                     current_version=rp_ver,
-                    parent_id=evac_parent,
+                    parent_id=dest_parent,
                 )
-                logger.info(f"Evacuated active child page [{rp_title}] (ID: {child_cid}) to parent {evac_parent} before deleting obsolete detail page.")
+                logger.info(f"Evacuated active child page [{rp_title}] (ID: {child_cid}) to parent {dest_parent} before deleting obsolete detail page.")
+                return True
             except Exception as e:
-                logger.warning(f"Failed to evacuate child page {child_cid} to {evac_parent}: {e}")
+                logger.warning(f"Failed to evacuate child page {child_cid} to {dest_parent}: {e}")
+                return False
 
-        def _delete_subtree(page_cid: str) -> None:
+        def _evacuate_child_database(db_cid: str) -> bool:
+            dest_parent = _resolve_dest_parent(db_cid)
+            if not dest_parent or db_cid == dest_parent:
+                return True
+            if not hasattr(self.client, "move_page_position"):
+                return False
+            try:
+                moved = bool(self.client.move_page_position(db_cid, "append", dest_parent))
+                if moved:
+                    logger.info(f"Evacuated child database (ID: {db_cid}) to parent {dest_parent} before deleting obsolete detail page.")
+                    return True
+                logger.warning(f"Failed to move child database (ID: {db_cid}) to parent {dest_parent}.")
+                return False
+            except Exception as e:
+                logger.warning(f"Error moving child database (ID: {db_cid}) to parent {dest_parent}: {e}")
+                return False
+
+        def _delete_subtree(page_cid: str) -> bool:
             nonlocal deleted_count
             if not page_cid or page_cid in visited:
-                return
+                return True
             visited.add(page_cid)
+            has_unmoved_child = False
             if hasattr(self.client, "get_direct_child_pages"):
                 try:
-                    children = self.client.get_direct_child_pages(page_cid) or []
+                    raw_children = self.client.get_direct_child_pages(page_cid)
+                    children = list(raw_children) if isinstance(raw_children, (list, tuple)) else []
                 except Exception as e:
                     logger.debug(f"Could not list children of obsolete page {page_cid}: {e}")
                     children = []
@@ -7245,16 +7331,38 @@ class ConfluenceImporter:
                     if not ch_s or ch_s in visited:
                         continue
                     if ch_s in protected_ids:
-                        _evacuate_child(ch_s)
+                        if not _evacuate_child(ch_s):
+                            has_unmoved_child = True
                     else:
-                        _delete_subtree(ch_s)
+                        if not _delete_subtree(ch_s):
+                            has_unmoved_child = True
+            if hasattr(self.client, "get_direct_child_databases"):
+                try:
+                    raw_child_dbs = self.client.get_direct_child_databases(page_cid)
+                    child_dbs = list(raw_child_dbs) if isinstance(raw_child_dbs, (list, tuple)) else []
+                except Exception as e:
+                    logger.debug(f"Could not list child databases of obsolete page {page_cid}: {e}")
+                    child_dbs = []
+                for db_ch in child_dbs:
+                    db_ch_s = str(db_ch or "").strip()
+                    if not db_ch_s:
+                        continue
+                    if not _evacuate_child_database(db_ch_s):
+                        has_unmoved_child = True
+            if has_unmoved_child:
+                logger.warning(
+                    f"Skipping deletion of obsolete detail page (ID: {page_cid}) because one or more child pages/databases could not be evacuated."
+                )
+                return False
             try:
                 if self.client.delete_page(page_cid):
                     deleted_count += 1
                     actually_deleted_cids.add(str(page_cid))
                     logger.info(f"Deleted obsolete aggregated detail/child page (ID: {page_cid}).")
+                    return True
             except Exception as e:
                 logger.warning(f"Failed to delete obsolete page {page_cid}: {e}")
+            return False
 
         # 先に旧子ページ集約、次に旧詳細集約ページ本体を下から順に削除
         for _, sub_cid in obsolete_sub_cids:
@@ -9057,6 +9165,7 @@ class ConfluenceImporter:
             agg_page_id: Optional[str] = None
             agg_page_title: Optional[str] = None
             agg_page_url: Optional[str] = None
+            nested_child_target_parents: Dict[str, str] = {}
             if skip_row_pages:
                 logger.info(
                     f"Skipping row child page creation for database [{node.title}] (ID: {node.id}) "
@@ -9114,6 +9223,19 @@ class ConfluenceImporter:
                             allow_sub_parallel=allow_sub_parallel,
                             depth=depth + 1,
                         )
+                        if target_pid:
+                            for gc in group_children:
+                                gc_nid = getattr(gc, "id", "")
+                                if not gc_nid:
+                                    continue
+                                for store in (self.migration_map, getattr(self, "external_migration_map", None) or {}):
+                                    for k_cand in (gc_nid, normalize_notion_id(gc_nid), f"{gc_nid}__wrapper", f"{normalize_notion_id(gc_nid)}__wrapper"):
+                                        ent = store.get(k_cand)
+                                        if isinstance(ent, dict):
+                                            for k_id in ("confluence_id", "wrapper_page_id"):
+                                                v_id = str(ent.get(k_id) or "").strip()
+                                                if v_id:
+                                                    nested_child_target_parents[v_id] = str(target_pid)
             else:
                 logger.info(
                     f"Individual child-page mode DB [{node.title}] ({db_stats['body_rows']}/{db_stats['total_rows']} rows with body <= {self.individual_db_child_threshold})"
@@ -9783,6 +9905,7 @@ class ConfluenceImporter:
                     wrapper_page_id=str(wrapper_page_id) if wrapper_page_id else None,
                     parent_id=str(parent_id) if parent_id else None,
                     safe_reparent_id=str(agg_page_id or parent_id or "") or None,
+                    child_target_parent_map=nested_child_target_parents or None,
                 )
             if self.dashboard:
                 self.dashboard.record_pass1_done(node.title, node_type="database")

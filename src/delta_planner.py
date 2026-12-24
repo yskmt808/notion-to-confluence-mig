@@ -1147,6 +1147,509 @@ def sync_db_row_bodies_for_delta(
     }
 
 
+def _db_has_changed_row_descendant(db_node: Any, changed_ids: Set[str]) -> bool:
+    """DB配下のレコード子孫ページ（子ページ集約対象含む）に追加・更新があるか判定する。"""
+    if not db_node or not changed_ids:
+        return False
+
+    def _walk_desc(n: Any) -> bool:
+        for ch in (getattr(n, "children", None) or []):
+            cnid = normalize_notion_id(getattr(ch, "id", "") or "")
+            if cnid and cnid in changed_ids:
+                return True
+            if _walk_desc(ch):
+                return True
+        return False
+
+    for row_c in (getattr(db_node, "children", None) or []):
+        if getattr(row_c, "node_type", "") != "database_row":
+            continue
+        if _walk_desc(row_c):
+            return True
+    return False
+
+
+def _collect_row_ids_with_changed_descendants(db_node: Any, changed_ids: Set[str]) -> Set[str]:
+    """配下の子孫ページ（集約対象含む）に追加・更新があるレコードの正規化Notion ID集合を返す。"""
+    result: Set[str] = set()
+    if not db_node or not changed_ids:
+        return result
+
+    def _has_changed(n: Any) -> bool:
+        for ch in (getattr(n, "children", None) or []):
+            cnid = normalize_notion_id(getattr(ch, "id", "") or "")
+            if cnid and cnid in changed_ids:
+                return True
+            if _has_changed(ch):
+                return True
+        return False
+
+    for row_c in (getattr(db_node, "children", None) or []):
+        if getattr(row_c, "node_type", "") != "database_row":
+            continue
+        if _has_changed(row_c):
+            rnid = normalize_notion_id(getattr(row_c, "id", "") or "")
+            if rnid:
+                result.add(rnid)
+    return result
+
+
+def _strip_delta_db_csv_notice_panels(body: str, db_titles: List[str]) -> str:
+    """ページ本文から指定DBの差分レコードCSV案内infoマクロを除去する。"""
+    if not body or not db_titles:
+        return body
+    import html as _html
+
+    title_variants: Set[str] = set()
+    safe_names: Set[str] = set()
+    for raw_t in db_titles:
+        t = str(raw_t or "").strip()
+        if not t:
+            continue
+        title_variants.add(t)
+        title_variants.add(_html.escape(t))
+        sn = re.sub(r'[\\/:*?"<>|]+', "_", t).strip()
+        if sn:
+            safe_names.add(sn)
+            safe_names.add(_html.escape(sn))
+
+    fname_pats = [
+        re.compile(rf'ri:filename="{re.escape(sn)}_delta_rows_\d+rows\.csv"')
+        for sn in safe_names
+    ]
+
+    def _is_target(macro_xml: str) -> bool:
+        if "差分レコードCSV" not in macro_xml and "_delta_rows_" not in macro_xml:
+            return False
+        for tv in title_variants:
+            if f"データベース「{tv}」の差分レコードCSV" in macro_xml:
+                return True
+        for pat in fname_pats:
+            if pat.search(macro_xml):
+                return True
+        return False
+
+    macro_pat = re.compile(
+        r'<ac:structured-macro\b[^>]*ac:name="info"[^>]*>.*?</ac:structured-macro>',
+        re.DOTALL,
+    )
+    return macro_pat.sub(lambda m: "" if _is_target(m.group(0)) else m.group(0), body)
+
+
+def apply_zip_db_delta_without_recreate(
+    client: Any,
+    importer: Any,
+    converter: Any,
+    db_node: Any,
+    db_conf_id: str,
+    db_url: str,
+    row_delta: Optional[DatabaseRowDelta],
+    plan: Optional[DeltaPlan],
+    reg_nodes: Dict[str, Any],
+    space_key: str,
+    target_notice_page_id: Optional[str] = None,
+    triage_mode: Optional[str] = None,
+    prev_snapshot_rows: Optional[Dict[str, Dict[str, Any]]] = None,
+    reports_dir: str = "reports",
+    redo_hint_cmd: str = "",
+) -> Dict[str, Any]:
+    """
+    ZIP差分転送の既定動作: 既存DB本体は作り直さずに維持し、
+    1) 追加・変更レコードの差分CSV（手動WebUIインポート用）を親/ラッパーページへ添付＋案内更新
+    2) aggregatedモードでは変更レコードの集約詳細セクションおよび {row_id}__subpages 集約子ページを差分更新
+    を行う。
+    """
+    import copy
+    import html as _html
+    from src.converter import make_aggregated_row_anchor_id
+    from src.extractor import database_row_has_substantive_body
+    from src.importer import _extract_plain_csv_from_structured_db_csv
+
+    stats: Dict[str, Any] = {
+        "csv_path": "",
+        "csv_rows": 0,
+        "csv_uploaded": False,
+        "notice_updated": False,
+        "agg_replaced": 0,
+        "agg_appended": 0,
+        "agg_created": False,
+        "subpages_updated": 0,
+        "subpages_created": 0,
+        "schema_changed": bool(row_delta and row_delta.schema_changed),
+    }
+
+    db_id = normalize_notion_id(getattr(db_node, "id", "") or "") or str(getattr(db_node, "id", "") or "")
+    db_reg = dict(reg_nodes.get(db_id) or {}) if isinstance(reg_nodes.get(db_id), dict) else {}
+    db_title = str(db_reg.get("title") or getattr(db_node, "title", "") or "database").strip()
+    base_db_title = db_title.removesuffix(" (DB)").strip() or db_title
+    notice_titles = list(dict.fromkeys(t for t in (db_title, base_db_title, getattr(db_node, "title", "")) if t))
+
+    norm_mode = (triage_mode or "").strip().lower()
+    is_individual_mode = norm_mode == "individual"
+    is_skip_mode = norm_mode in ("skip", "consolidate")
+    is_aggregated_mode = not is_individual_mode and not is_skip_mode
+
+    added_rids = [normalize_notion_id(r) or r for r in ((row_delta.added_row_ids if row_delta else None) or [])]
+    mod_rids = [normalize_notion_id(r) or r for r in ((row_delta.modified_row_ids if row_delta else None) or [])]
+    del_rids = [normalize_notion_id(r) or r for r in ((row_delta.deleted_row_ids if row_delta else None) or [])]
+    csv_target_rid_set = set(added_rids) | set(mod_rids)
+
+    changed_node_ids: Set[str] = set()
+    if plan is not None:
+        changed_node_ids.update(normalize_notion_id(x) or x for x in (plan.added_ids or ()))
+        changed_node_ids.update(normalize_notion_id(x) or x for x in (plan.modified_ids or ()))
+    desc_changed_rids = _collect_row_ids_with_changed_descendants(db_node, changed_node_ids)
+    body_target_rid_set = set(csv_target_rid_set) | desc_changed_rids
+
+    rows_by_norm: Dict[str, Any] = {}
+    ordered_rows: List[Any] = []
+    for row_c in (getattr(db_node, "children", None) or []):
+        if getattr(row_c, "node_type", "") != "database_row" or is_empty_database_row(row_c):
+            continue
+        rnid = normalize_notion_id(getattr(row_c, "id", "") or "") or str(getattr(row_c, "id", "") or "")
+        rows_by_norm[rnid] = row_c
+        ordered_rows.append((rnid, row_c))
+
+    # 既存詳細ページ情報をレジストリ（なければタイトル検索）から解決
+    default_agg_page_id = str(db_reg.get("aggregated_detail_page_id") or "").strip()
+    default_agg_page_url = str(db_reg.get("aggregated_detail_page_url") or "").strip()
+    default_agg_page_title = str(db_reg.get("aggregated_detail_page_title") or "").strip()
+    if is_aggregated_mode and not default_agg_page_id and hasattr(client, "get_page_by_title"):
+        for ct in dict.fromkeys(
+            t for t in (
+                default_agg_page_title,
+                f"{base_db_title} - 詳細ページ一覧" if base_db_title else "",
+                f"{db_title} - 詳細ページ一覧" if db_title else "",
+            ) if t
+        ):
+            try:
+                found_agg = client.get_page_by_title(space_key=space_key, title=ct)
+                if isinstance(found_agg, dict) and found_agg.get("id"):
+                    default_agg_page_id = str(found_agg["id"]).strip()
+                    f_webui = ((found_agg.get("_links") or {}).get("webui")) or f"/spaces/{space_key}/pages/{default_agg_page_id}"
+                    web_base = getattr(client, "web_url", None) or getattr(client, "base_url", "")
+                    default_agg_page_url = f"{str(web_base).rstrip('/')}{f_webui}"
+                    default_agg_page_title = str(found_agg.get("title") or ct)
+                    db_reg["aggregated_detail_page_id"] = default_agg_page_id
+                    db_reg["aggregated_detail_page_title"] = default_agg_page_title
+                    db_reg["aggregated_detail_page_url"] = default_agg_page_url
+                    reg_nodes[db_id] = db_reg
+                    break
+            except Exception:
+                pass
+
+    # 分割詳細ページごとの行ID対応表
+    row_to_split_agg: Dict[str, Tuple[str, str, str]] = {}
+    for pm in (db_reg.get("aggregated_detail_pages") or []):
+        if isinstance(pm, dict) and pm.get("confluence_id"):
+            pm_cid = str(pm["confluence_id"]).strip()
+            pm_url = str(pm.get("url") or "").strip()
+            pm_title = str(pm.get("title") or default_agg_page_title).strip()
+            for r_id in (pm.get("row_ids") or []):
+                row_to_split_agg[normalize_notion_id(r_id) or str(r_id)] = (pm_cid, pm_url, pm_title)
+
+    web_base = str(getattr(client, "web_url", None) or getattr(client, "base_url", "") or "").rstrip("/")
+
+    def _resolve_row_agg_target(rnid: str) -> Tuple[str, str, str]:
+        row_reg = reg_nodes.get(rnid) or {}
+        if isinstance(row_reg, dict):
+            rcid = str(row_reg.get("confluence_id") or "").strip()
+            rurl = str(row_reg.get("url") or "").split("#", 1)[0].strip()
+            rtitle = str(row_reg.get("aggregated_page_title") or default_agg_page_title).strip()
+            if rcid and rcid != str(db_conf_id):
+                if not rurl and web_base:
+                    rurl = f"{web_base}/spaces/{space_key}/pages/{rcid}"
+                return rcid, rurl, rtitle
+        if rnid in row_to_split_agg:
+            return row_to_split_agg[rnid]
+        if default_agg_page_id:
+            url_v = default_agg_page_url or (f"{web_base}/spaces/{space_key}/pages/{default_agg_page_id}" if web_base else "")
+            return default_agg_page_id, url_v, default_agg_page_title
+        return "", "", ""
+
+    # 1. レコード詳細ページ（aggregated）および子ページ集約（{row_id}__subpages）の差分更新
+    #    ※ 先に詳細ページURL・アンカーを確定させ、後続の差分CSVの _詳細 列へ正しいURLを入れる
+    if is_aggregated_mode and body_target_rid_set:
+        rows_by_agg_page: Dict[str, List[Tuple[str, Any, str, str]]] = {}
+        parent_for_new_agg = str(db_conf_id or target_notice_page_id or "").strip() or None
+
+        for rnid, row_c in ordered_rows:
+            if rnid not in body_target_rid_set:
+                continue
+            agg_subs: List[Any] = []
+            if getattr(row_c, "children", None) and importer is not None and hasattr(importer, "_prepare_row_subpage_aggregation"):
+                agg_subs, _rem_subs = importer._prepare_row_subpage_aggregation(row_c)
+            has_body = database_row_has_substantive_body(row_c)
+            if not has_body and not agg_subs:
+                continue
+
+            t_agg_id, t_agg_url, t_agg_title = _resolve_row_agg_target(rnid)
+            if not t_agg_id and hasattr(client, "create_page"):
+                new_agg_title = f"{base_db_title} - 詳細ページ一覧"
+                created_agg = client.create_page(
+                    space_key=space_key,
+                    title=new_agg_title,
+                    body="<p>詳細ページを生成中...</p>",
+                    parent_id=parent_for_new_agg,
+                )
+                new_cid = str((created_agg or {}).get("id") or "").strip()
+                if new_cid:
+                    t_agg_id = new_cid
+                    t_agg_title = new_agg_title
+                    webui = ((created_agg or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/pages/{new_cid}"
+                    t_agg_url = f"{web_base}{webui}" if web_base else webui
+                    default_agg_page_id = t_agg_id
+                    default_agg_page_url = t_agg_url
+                    default_agg_page_title = t_agg_title
+                    db_reg["aggregated_detail_page_id"] = t_agg_id
+                    db_reg["aggregated_detail_page_title"] = t_agg_title
+                    db_reg["aggregated_detail_page_url"] = t_agg_url
+                    reg_nodes[db_id] = db_reg
+                    reg_nodes[f"{db_id}__details"] = {
+                        "confluence_id": t_agg_id,
+                        "title": t_agg_title,
+                        "node_type": "page",
+                        "space_key": space_key,
+                        "url": t_agg_url,
+                    }
+                    stats["agg_created"] = True
+
+            if not t_agg_id:
+                continue
+
+            anchor_id = make_aggregated_row_anchor_id(row_c.id, row_c.title)
+            row_anchor_url = f"{t_agg_url}#{anchor_id}" if (t_agg_url and anchor_id) else t_agg_url
+
+            # レコード配下の集約子ページ（{row_id}__subpages）を作成・更新
+            if agg_subs:
+                sub_agg_key = f"{rnid}__subpages"
+                sub_agg_raw_key = f"{row_c.id}__subpages"
+                sub_ext = reg_nodes.get(sub_agg_key) or reg_nodes.get(sub_agg_raw_key)
+                sub_agg_id = str((sub_ext or {}).get("confluence_id") or "").strip()
+                sub_agg_title = str((sub_ext or {}).get("title") or f"{row_c.title} - 子ページ集約").strip()
+                sub_agg_url = str((sub_ext or {}).get("url") or "").strip()
+
+                if not sub_agg_id and hasattr(client, "create_page"):
+                    created_sub = client.create_page(
+                        space_key=space_key,
+                        title=sub_agg_title,
+                        body="<p>子ページ集約ページを生成中...</p>",
+                        parent_id=t_agg_id,
+                    )
+                    sub_agg_id = str((created_sub or {}).get("id") or "").strip()
+                    if sub_agg_id:
+                        if hasattr(client, "mark_page_attachments_empty"):
+                            client.mark_page_attachments_empty(sub_agg_id)
+                        s_webui = ((created_sub or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/pages/{sub_agg_id}"
+                        sub_agg_url = f"{web_base}{s_webui}" if web_base else s_webui
+                        stats["subpages_created"] += 1
+                elif sub_agg_id:
+                    if not sub_agg_url and web_base:
+                        sub_agg_url = f"{web_base}/spaces/{space_key}/pages/{sub_agg_id}"
+                    stats["subpages_updated"] += 1
+
+                if sub_agg_id:
+                    if importer is not None and hasattr(importer, "_upload_aggregated_subpages_attachments"):
+                        try:
+                            importer._upload_aggregated_subpages_attachments(
+                                row_c, sub_agg_id, uploaded_filenames=set(), row_idx=1, page_title=sub_agg_title
+                            )
+                        except Exception as e:
+                            logger.warning(f"Failed uploading attachments for row subpage agg {sub_agg_id}: {e}")
+                    sub_body = converter.generate_row_subpage_aggregation_html(
+                        row_c,
+                        parent_title=t_agg_title or row_c.title,
+                        parent_url=row_anchor_url,
+                        parent_anchor=anchor_id,
+                    )
+                    if sub_body.strip() and hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+                        latest_s = client.get_page_by_id(sub_agg_id, expand="space,version,title")
+                        cur_sv = ((latest_s or {}).get("version") or {}).get("number") or 1
+                        s_space = str(((latest_s or {}).get("space") or {}).get("key") or space_key).strip() or space_key
+                        s_title = str((latest_s or {}).get("title") or sub_agg_title)
+                        client.update_page(
+                            page_id=sub_agg_id,
+                            space_key=s_space,
+                            title=s_title,
+                            body=sub_body,
+                            current_version=cur_sv,
+                            parent_id=t_agg_id,
+                        )
+                    setattr(row_c, "_subpages_agg_page_id", sub_agg_id)
+                    setattr(row_c, "_subpages_agg_page_title", sub_agg_title)
+                    setattr(row_c, "_subpages_agg_page_url", sub_agg_url)
+                    reg_nodes[sub_agg_key] = {
+                        "confluence_id": sub_agg_id,
+                        "title": sub_agg_title,
+                        "node_type": "page",
+                        "space_key": space_key,
+                        "url": sub_agg_url,
+                    }
+                    if importer is not None and hasattr(importer, "_register_aggregated_subpages_in_map"):
+                        importer._register_aggregated_subpages_in_map(row_c, sub_agg_id, sub_agg_url, sub_agg_title)
+                        if hasattr(importer, "_iter_aggregated_subpage_descendants"):
+                            for sp in importer._iter_aggregated_subpage_descendants(agg_subs):
+                                sp_nid = normalize_notion_id(getattr(sp, "id", "") or "") or str(getattr(sp, "id", "") or "")
+                                sp_anchor = make_aggregated_row_anchor_id(sp.id, sp.title)
+                                reg_nodes[sp_nid] = {
+                                    "confluence_id": sub_agg_id,
+                                    "title": sp.title,
+                                    "node_type": getattr(sp, "node_type", "page"),
+                                    "space_key": space_key,
+                                    "url": f"{sub_agg_url}#{sp_anchor}" if sp_anchor else sub_agg_url,
+                                    "aggregated_page_title": sub_agg_title,
+                                    "aggregated_anchor": sp_anchor,
+                                }
+
+            rows_by_agg_page.setdefault(t_agg_id, []).append((rnid, row_c, row_anchor_url, anchor_id))
+            reg_nodes[rnid] = {
+                **(reg_nodes.get(rnid) if isinstance(reg_nodes.get(rnid), dict) else {}),
+                "confluence_id": t_agg_id,
+                "title": row_c.title,
+                "node_type": "database_row",
+                "space_key": space_key,
+                "url": row_anchor_url,
+                "aggregated_page_title": t_agg_title,
+                "aggregated_anchor": anchor_id,
+            }
+
+        for t_agg_id, items in rows_by_agg_page.items():
+            updated_row_objs = [x[1] for x in items]
+            _, up_st = upsert_aggregated_detail_page_sections(
+                client=client,
+                converter=converter,
+                db_node=db_node,
+                db_web_url=db_url,
+                agg_page_id=t_agg_id,
+                space_key=space_key,
+                updated_rows=updated_row_objs,
+                importer=importer,
+                parent_id=str(db_conf_id) if db_conf_id else None,
+            )
+            stats["agg_replaced"] += up_st.get("replaced", 0)
+            stats["agg_appended"] += up_st.get("appended", 0)
+
+    # 2. 追加・変更レコードの差分CSV（手動WebUIインポート用）を生成・添付・案内パネル更新
+    has_csv_changes = bool(csv_target_rid_set or del_rids or stats["schema_changed"])
+    if has_csv_changes and not is_skip_mode:
+        subset_rows = [row_c for rnid, row_c in ordered_rows if rnid in csv_target_rid_set]
+        plain_csv = ""
+        csv_row_count = 0
+        csv_filename = ""
+        if subset_rows:
+            child_link_map: Dict[str, str] = {}
+            for rnid, row_c in ordered_rows:
+                if rnid not in csv_target_rid_set:
+                    continue
+                rr = reg_nodes.get(rnid) or {}
+                rurl = str(rr.get("url") or "").strip() if isinstance(rr, dict) else ""
+                if rurl:
+                    child_link_map[row_c.id] = rurl
+                    child_link_map[rnid] = rurl
+            subset_db = copy.copy(db_node)
+            subset_db.children = subset_rows
+            use_text_title = not is_individual_mode
+            struct_csv = converter.generate_database_csv(
+                subset_db,
+                child_link_map,
+                use_text_title=use_text_title,
+                add_hidden_link_col=is_aggregated_mode,
+            )
+            plain_csv, csv_row_count = _extract_plain_csv_from_structured_db_csv(struct_csv)
+
+        safe_db_name = re.sub(r'[\\/:*?"<>|]+', "_", (base_db_title or "database")).strip() or "database"
+        if plain_csv and csv_row_count > 0:
+            csv_filename = f"{safe_db_name}_delta_rows_{csv_row_count}rows.csv"
+            csv_bytes = plain_csv.encode("utf-8-sig")
+            try:
+                os.makedirs(reports_dir, exist_ok=True)
+                local_csv_path = os.path.join(reports_dir, csv_filename)
+                with open(local_csv_path, "wb") as lf:
+                    lf.write(csv_bytes)
+                stats["csv_path"] = local_csv_path
+                stats["csv_rows"] = csv_row_count
+            except Exception as e:
+                logger.warning(f"Failed to save delta CSV {csv_filename}: {e}")
+
+            if target_notice_page_id and hasattr(client, "upload_attachment"):
+                try:
+                    att_res = client.upload_attachment(
+                        page_id=str(target_notice_page_id),
+                        filename=csv_filename,
+                        file_bytes=csv_bytes,
+                        mime_type="text/csv",
+                    )
+                    stats["csv_uploaded"] = bool(att_res)
+                except Exception as e:
+                    logger.warning(f"Failed to upload delta CSV {csv_filename} to page {target_notice_page_id}: {e}")
+
+            if stats["csv_uploaded"] and hasattr(client, "get_page_attachments") and hasattr(client, "delete_attachment"):
+                obsolete_pat = re.compile(rf"^{re.escape(safe_db_name)}_delta_rows_\d+rows\.csv$")
+                try:
+                    for att in client.get_page_attachments(str(target_notice_page_id)) or []:
+                        if not isinstance(att, dict):
+                            continue
+                        att_id = str(att.get("id") or "").strip()
+                        att_title = str(att.get("title") or "").strip()
+                        if att_id and att_title and att_title != csv_filename and obsolete_pat.match(att_title):
+                            client.delete_attachment(att_id)
+                except Exception:
+                    pass
+
+        if target_notice_page_id and hasattr(client, "get_page_by_id") and hasattr(client, "update_page"):
+            try:
+                latest_n = client.get_page_by_id(str(target_notice_page_id), expand="space,body.storage,version,title")
+                if latest_n:
+                    cur_body = (((latest_n.get("body") or {}).get("storage") or {}).get("value")) or ""
+                    cur_ver = (latest_n.get("version") or {}).get("number") or 1
+                    cur_title = str(latest_n.get("title") or "")
+                    cur_space = str(((latest_n.get("space") or {}).get("key")) or space_key).strip() or space_key
+                    cleaned_body = _strip_delta_db_csv_notice_panels(cur_body, notice_titles)
+                    esc_t = _html.escape(base_db_title)
+                    lines_html = [
+                        f"<p><strong>データベース「{esc_t}」の差分レコードCSV（DB本体は再作成していません）</strong></p>",
+                        f"<p>追加 {len(added_rids)} 件 / 更新 {len(mod_rids)} 件 / 削除 {len(del_rids)} 件</p>",
+                    ]
+                    if del_rids and prev_snapshot_rows:
+                        del_labels = [
+                            _html.escape(str((prev_snapshot_rows.get(d) or {}).get("title") or d))
+                            for d in del_rids[:10]
+                        ]
+                        extra_del = f" ほか {len(del_rids) - 10} 件" if len(del_rids) > 10 else ""
+                        lines_html.append(f"<p>削除検知行（手動削除対象）: {', '.join(del_labels)}{extra_del}</p>")
+                    if stats["csv_uploaded"] and csv_filename:
+                        esc_fn = _html.escape(csv_filename)
+                        lines_html.append(
+                            f"<p>Web UI から次の差分 CSV をインポートしてください: "
+                            f'<ac:link><ri:attachment ri:filename="{esc_fn}" />'
+                            f"<ac:plain-text-link-body><![CDATA[{csv_filename}]]></ac:plain-text-link-body></ac:link></p>"
+                        )
+                    if stats["schema_changed"]:
+                        hint = f"<code>{_html.escape(redo_hint_cmd)}</code>" if redo_hint_cmd else "<code>redo-subtree</code>"
+                        lines_html.append(
+                            f"<p><strong>⚠️ スキーマ変更が検出されました。</strong>列構成を反映する場合は {hint} で作り直してください。</p>"
+                        )
+                    panel_xml = (
+                        '<ac:structured-macro ac:name="info"><ac:rich-text-body>'
+                        + "".join(lines_html)
+                        + "</ac:rich-text-body></ac:structured-macro>"
+                    )
+                    new_body = panel_xml + cleaned_body
+                    if new_body != cur_body:
+                        client.update_page(
+                            page_id=str(target_notice_page_id),
+                            space_key=cur_space,
+                            title=cur_title,
+                            body=new_body,
+                            current_version=cur_ver,
+                        )
+                        stats["notice_updated"] = True
+            except Exception as e:
+                logger.warning(f"Failed updating delta CSV notice on page {target_notice_page_id}: {e}")
+
+    return stats
+
+
 def _hyphen_uuid(nid: str) -> str:
     clean = normalize_notion_id(nid)
     if len(clean) == 32:

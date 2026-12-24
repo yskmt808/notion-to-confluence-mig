@@ -2902,6 +2902,319 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertEqual(up_kw["filename"], "HugeDB_delta_remaining_2rows.csv")
         client.delete_attachment.assert_called_once_with("att-old")
 
+    def test_cleanup_obsolete_detail_page_protects_wrapper_and_moves_child_dbs_to_target_chunk(self):
+        from src.importer import ConfluenceImporter
+
+        db_id = _mk_uuid("d")
+        child_db_id = _mk_uuid("c")
+        child_page_id = _mk_uuid("e")
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "reg.json")
+            save_registry_file(reg_path, {
+                "version": 1,
+                "nodes": {
+                    db_id: {
+                        "confluence_id": "db-old-1",
+                        "title": "Tasks",
+                        "node_type": "database",
+                        "space_key": "SP",
+                        "aggregated_detail_page_id": "agg-old-1",
+                    },
+                    f"{db_id}__details__1": {"confluence_id": "agg-old-1", "title": "Tasks - 詳細 (1/2)", "node_type": "page", "space_key": "SP"},
+                    f"{db_id}__details__2": {"confluence_id": "agg-old-2", "title": "Tasks - 詳細 (2/2)", "node_type": "page", "space_key": "SP"},
+                    child_db_id: {
+                        "confluence_id": "child-db-conf-1",
+                        "wrapper_page_id": "child-db-wrap-1",
+                        "title": "ChildDB",
+                        "node_type": "database",
+                        "space_key": "SP",
+                    },
+                    child_page_id: {
+                        "confluence_id": "child-page-2",
+                        "title": "Row2Child",
+                        "node_type": "page",
+                        "space_key": "SP",
+                    },
+                },
+            })
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=MagicMock(),
+                cancel_manager=MagicMock(),
+                telemetry=MagicMock(),
+                registry_path=reg_path,
+                skip_notion_ids={child_db_id, child_page_id},
+            )
+            imp.client = MagicMock()
+            imp.client.get_direct_child_pages.side_effect = lambda pid: {
+                "agg-old-1": ["child-db-wrap-1"],
+                "agg-old-2": ["child-page-2"],
+            }.get(str(pid), [])
+            imp.client.get_direct_child_databases.side_effect = lambda pid: {
+                "agg-old-1": ["unwrapped-db-1"],
+                "agg-old-2": [],
+            }.get(str(pid), [])
+            imp.client.get_page_by_id.side_effect = lambda pid, expand="": {
+                "id": str(pid),
+                "title": f"Title-{pid}",
+                "space": {"key": "SP"},
+                "version": {"number": 1},
+                "body": {"storage": {"value": "<p>x</p>"}},
+            }
+            imp.client.move_page_position.return_value = True
+            imp.client.delete_page.return_value = True
+
+            ext_db = imp._lookup_external_entry([db_id], allowed_types=("database",))
+            old_agg, old_sub = imp._collect_old_aggregated_entries_for_db(db_id, ext_db)
+            deleted = imp._cleanup_obsolete_aggregated_detail_pages(
+                old_agg_entries=old_agg,
+                old_sub_agg_entries=old_sub,
+                new_agg_ids={"agg-new-1", "agg-new-2"},
+                current_db_id="db-new-2",
+                wrapper_page_id=None,
+                parent_id="parent-1",
+                safe_reparent_id="agg-new-1",
+                child_target_parent_map={
+                    "child-db-wrap-1": "agg-new-2",
+                    "child-page-2": "agg-new-2",
+                    "unwrapped-db-1": "agg-new-2",
+                },
+            )
+            self.assertEqual(deleted, 2)
+            moved_pages = {c.kwargs["page_id"]: c.kwargs["parent_id"] for c in imp.client.update_page.call_args_list}
+            self.assertEqual(moved_pages, {"child-db-wrap-1": "agg-new-2", "child-page-2": "agg-new-2"})
+            imp.client.move_page_position.assert_called_once_with("unwrapped-db-1", "append", "agg-new-2")
+            del_ids = {c.args[0] for c in imp.client.delete_page.call_args_list}
+            self.assertEqual(del_ids, {"agg-old-1", "agg-old-2"})
+
+            # ラッパーなし子DBの移動に失敗した場合、親の旧詳細ページを削除せず保護する
+            imp.client.reset_mock()
+            imp.client.move_page_position.return_value = False
+            imp.client.get_direct_child_pages.side_effect = None
+            imp.client.get_direct_child_pages.return_value = []
+            imp.client.get_direct_child_databases.side_effect = None
+            imp.client.get_direct_child_databases.return_value = ["unwrapped-db-stuck"]
+            deleted_blocked = imp._cleanup_obsolete_aggregated_detail_pages(
+                old_agg_entries=[(f"{db_id}__details__1", "agg-old-stuck")],
+                old_sub_agg_entries=[],
+                new_agg_ids={"agg-new-1"},
+                current_db_id="db-new-2",
+                parent_id="parent-1",
+                safe_reparent_id="agg-new-1",
+            )
+            self.assertEqual(deleted_blocked, 0)
+            imp.client.delete_page.assert_not_called()
+
+    def test_apply_zip_db_delta_without_recreate_csv_notice_detail_and_subpage_agg(self):
+        from src.delta_planner import DeltaPlan, DatabaseRowDelta, apply_zip_db_delta_without_recreate
+        from src.importer import ConfluenceImporter
+
+        db_id = _mk_uuid("d")
+        row1_id = _mk_uuid("1")
+        row2_id = _mk_uuid("2")
+        sub1_id = _mk_uuid("a")
+
+        sub1 = _mk_page(sub1_id, "SubNote", node_type="page")
+        sub1.blocks = [{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "updated sub", "text": {"content": "updated sub"}}]}}]
+        row1 = _mk_page(row1_id, "Row1", node_type="database_row", children=[sub1])
+        row1.properties = {"Name": "Row1"}
+        row2 = _mk_page(row2_id, "Row2", node_type="database_row")
+        row2.properties = {"Name": "Row2"}
+        row2.blocks = [{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "new body", "text": {"content": "new body"}}]}}]
+        db_node = _mk_page(db_id, "Tasks", node_type="database", children=[row1, row2])
+        db_node.properties = {"schema": {"Name": {"type": "title"}}}
+
+        reg_nodes = {
+            db_id: {
+                "confluence_id": "db-keep-1",
+                "wrapper_page_id": "wrap-1",
+                "title": "Tasks (DB)",
+                "node_type": "database",
+                "aggregated_detail_page_id": "agg-1",
+                "aggregated_detail_page_title": "Tasks - 詳細ページ一覧 (1/2)",
+                "aggregated_detail_page_url": "https://example.atlassian.net/wiki/spaces/SP/pages/agg-1",
+            },
+            row1_id: {
+                "confluence_id": "agg-2",
+                "title": "Row1",
+                "node_type": "database_row",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/pages/agg-2#row1",
+                "aggregated_page_title": "Tasks - 詳細ページ一覧 (2/2)",
+            },
+            f"{row1_id}__subpages": {
+                "confluence_id": "sub-agg-1",
+                "title": "Row1 - 子ページ集約",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/pages/sub-agg-1",
+            },
+        }
+        # row1自体は未変更だが配下 sub1 が変更されたケース + row2が新規追加 + スキーマ変更
+        rd = DatabaseRowDelta(
+            db_id=db_id,
+            db_title="Tasks",
+            schema_changed=True,
+            added_row_ids=[row2_id],
+            modified_row_ids=[],
+            deleted_row_ids=["deletedrow"],
+        )
+        plan = DeltaPlan(added_ids={row2_id}, modified_ids={sub1_id})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=MagicMock(),
+                cancel_manager=MagicMock(),
+                telemetry=MagicMock(),
+                registry_path=os.path.join(tmp, "reg.json"),
+                aggregate_row_subpages=True,
+                row_subpage_max_blocks=50,
+            )
+            imp.client = MagicMock()
+            imp.client.web_url = "https://example.atlassian.net/wiki"
+            imp.client.base_url = "https://example.atlassian.net/wiki"
+            old_notice = (
+                '<ac:structured-macro ac:name="info"><ac:rich-text-body>'
+                '<p><strong>データベース「Tasks」の差分レコードCSV（DB本体は再作成していません）</strong></p>'
+                '<p><ac:link><ri:attachment ri:filename="Tasks_delta_rows_1rows.csv" /></ac:link></p>'
+                '</ac:rich-text-body></ac:structured-macro>'
+            )
+            unrelated_info = '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>残す案内</p></ac:rich-text-body></ac:structured-macro>'
+            pages = {
+                "wrap-1": {"id": "wrap-1", "title": "Tasks", "space": {"key": "SP"}, "version": {"number": 1}, "body": {"storage": {"value": old_notice + unrelated_info + "<p>embed</p>"}}},
+                "agg-1": {"id": "agg-1", "title": "Tasks - 詳細ページ一覧 (1/2)", "space": {"key": "SP"}, "version": {"number": 1}, "body": {"storage": {"value": "<ul></ul>"}}},
+                "agg-2": {"id": "agg-2", "title": "Tasks - 詳細ページ一覧 (2/2)", "space": {"key": "SP"}, "version": {"number": 2}, "body": {"storage": {"value": "<ul></ul>"}}},
+                "sub-agg-1": {"id": "sub-agg-1", "title": "Row1 - 子ページ集約", "space": {"key": "SP"}, "version": {"number": 3}, "body": {"storage": {"value": "<p>old sub</p>"}}},
+            }
+            imp.client.get_page_by_id.side_effect = lambda pid, expand="": dict(pages[str(pid)])
+
+            def _upd_page(**kw):
+                p = pages[str(kw["page_id"])]
+                p["body"]["storage"]["value"] = kw["body"]
+                p["version"]["number"] += 1
+                return {"id": kw["page_id"], "version": p["version"]}
+
+            imp.client.update_page.side_effect = _upd_page
+            imp.client.upload_attachment.return_value = {"id": "att-new"}
+            imp.client.get_page_attachments.return_value = [
+                {"id": "att-old-delta", "title": "Tasks_delta_rows_5rows.csv"},
+                {"id": "att-new", "title": "Tasks_delta_rows_1rows.csv"},
+            ]
+            imp.client.delete_attachment.return_value = True
+
+            st = apply_zip_db_delta_without_recreate(
+                client=imp.client,
+                importer=imp,
+                converter=imp.converter,
+                db_node=db_node,
+                db_conf_id="db-keep-1",
+                db_url="https://example.atlassian.net/wiki/spaces/SP/database/db-keep-1",
+                row_delta=rd,
+                plan=plan,
+                reg_nodes=reg_nodes,
+                space_key="SP",
+                target_notice_page_id="wrap-1",
+                triage_mode="aggregated",
+                prev_snapshot_rows={"deletedrow": {"title": "GoneRow"}},
+                reports_dir=tmp,
+                redo_hint_cmd="python project.py redo-subtree p g --env test --subtree-id d --apply",
+            )
+
+            # DB本体は絶対に削除/再作成しない
+            imp.client.delete_database.assert_not_called()
+            imp.client.create_database.assert_not_called()
+            # 差分CSVアップロード＋古い差分CSV削除
+            self.assertTrue(st["csv_uploaded"])
+            self.assertEqual(st["csv_rows"], 1)
+            self.assertEqual(imp.client.upload_attachment.call_args.kwargs["filename"], "Tasks_delta_rows_1rows.csv")
+            self.assertIn("file_bytes", imp.client.upload_attachment.call_args.kwargs)
+            imp.client.delete_attachment.assert_called_once_with("att-old-delta")
+            # 集約子ページ (sub-agg-1) と分割詳細ページ (agg-2 / agg-1) が更新される
+            self.assertEqual(st["subpages_updated"], 1)
+            self.assertIn("updated sub", pages["sub-agg-1"]["body"]["storage"]["value"])
+            self.assertIn("Row1", pages["agg-2"]["body"]["storage"]["value"])
+            self.assertIn("new body", pages["agg-1"]["body"]["storage"]["value"])
+            # 親ラッパーページの案内パネルが差し替わり、削除行・スキーマ変更警告が含まれ、無関係infoは保持
+            wrap_body = pages["wrap-1"]["body"]["storage"]["value"]
+            self.assertIn("残す案内", wrap_body)
+            self.assertIn("GoneRow", wrap_body)
+            self.assertIn("redo-subtree", wrap_body)
+            self.assertEqual(wrap_body.count("の差分レコードCSV"), 1)
+
+    @patch("project.subprocess.run")
+    def test_project_run_zip_delta_keeps_existing_db_in_skip_ids_by_default(self, mock_run):
+        import zipfile
+
+        mock_run.return_value = SimpleNamespace(returncode=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_dbkeep", base_dir=tmp, test_space_key="TEST", test_parent_id="999")
+            add_group(proj_dir, group_id="g1", group_name="G1", source_type="zip", pre_source_path="sources/pre/g1.zip", enrich_via_api=False)
+            paths = get_env_paths(proj_dir, "test", "g1")
+
+            db_id = _mk_uuid("d")
+            row_id = _mk_uuid("1")
+            zpath = os.path.join(proj_dir, "sources", "pre", "g1.zip")
+            os.makedirs(os.path.dirname(zpath), exist_ok=True)
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr(
+                    f"Tasks {db_id}.html",
+                    "<html><body><article><h1 class='page-title'>Tasks</h1><div class='page-body'></div></article></body></html>",
+                )
+                zf.writestr(
+                    f"Tasks {db_id}.csv",
+                    "Name\nRow1\n".encode("utf-8-sig"),
+                )
+                zf.writestr(
+                    f"Tasks/Row1 {row_id}.html",
+                    "<html><body><article><h1 class='page-title'>Row1</h1><div class='page-body'><p>changed</p></div></article></body></html>",
+                )
+
+            save_registry_file(paths["registry"], {
+                "version": 1,
+                "nodes": {
+                    db_id: {
+                        "confluence_id": "db-existing-1",
+                        "title": "Tasks",
+                        "node_type": "database",
+                        "space_key": "TEST",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/database/db-existing-1",
+                    }
+                },
+            })
+            save_snapshot(paths["snapshot"], {
+                "version": 1,
+                "nodes": {
+                    db_id: {
+                        "notion_id": db_id,
+                        "node_type": "database",
+                        "title": "Tasks",
+                        "content_hash": "old_db_hash",
+                        "schema_keys": ["Name"],
+                        "rows": {row_id: {"notion_id": row_id, "title": "Row1", "content_hash": "old_row_hash"}},
+                    }
+                },
+            })
+
+            with patch.dict(os.environ, {"CONFLUENCE_URL": "", "CONFLUENCE_USERNAME": "", "CONFLUENCE_API_TOKEN": ""}, clear=False):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = project_cli.main([
+                        "--base-dir", tmp, "run", "p_dbkeep", "g1", "--env", "test", "--phase", "pre", "--no-notion-mark", "--apply"
+                    ])
+            self.assertEqual(rc, 0)
+            called_cmd = mock_run.call_args.args[0]
+            self.assertIn("--skip-notion-ids-file", called_cmd)
+            skip_path = called_cmd[called_cmd.index("--skip-notion-ids-file") + 1]
+            with open(skip_path, "r", encoding="utf-8") as sf:
+                skip_data = json.load(sf)
+            # 変更のある既存DBであってもデフォルトでは再作成せずスキップ対象に入れる
+            self.assertIn(db_id, skip_data["unchanged_ids"])
+
 
 if __name__ == "__main__":
     unittest.main()
