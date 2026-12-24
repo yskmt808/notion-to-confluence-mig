@@ -194,8 +194,20 @@ class InPageLinkRepairer:
                     failed_count += 1
                     logger.warning(f"  ⚠️ 未解決: [{page_title}] '{link_text}' (Notion APIにアンカーURLが見つかりませんでした)")
 
-            # ページを再生成して Confluence を更新
+            # ページを再生成して Confluence を更新（メモリ解放済みや空本文でページを空白に上書きしない安全ガード付き）
             if resolved_anchors_for_page and conf_id and node:
+                if not (getattr(node, "blocks", None) or getattr(node, "properties", None)):
+                    logger.warning(
+                        f"  ⚠️ 空白上書き防止のためページ更新をスキップしました: [{page_title}] (ID: {conf_id}) - node.blocks/properties が空です"
+                    )
+                    print(
+                        f"  ⚠️ 空白上書き防止のためページ更新をスキップしました: [{page_title}] (ID: {conf_id}) - node.blocks/properties が空です"
+                    )
+                    for cand in page_candidates:
+                        if cand.get("status") == "repaired":
+                            cand["status"] = "skipped_empty_node"
+                    continue
+
                 for lt, anc in resolved_anchors_for_page.items():
                     converter.explicit_link_anchors[(p_id, lt)] = anc
                     converter.referenced_anchors.add(anc)
@@ -210,6 +222,17 @@ class InPageLinkRepairer:
                         or ""
                     )
                     new_body = converter.generate_page_content(node)
+                    if not (new_body or "").strip():
+                        logger.warning(
+                            f"  ⚠️ 空白上書き防止のためページ更新をスキップしました: [{page_title}] (ID: {conf_id}) - 生成された本文が空です"
+                        )
+                        print(
+                            f"  ⚠️ 空白上書き防止のためページ更新をスキップしました: [{page_title}] (ID: {conf_id}) - 生成された本文が空です"
+                        )
+                        for cand in page_candidates:
+                            if cand.get("status") == "repaired":
+                                cand["status"] = "skipped_empty_body"
+                        continue
                     self.client.update_page(
                         page_id=conf_id,
                         space_key=resolved_space_key,

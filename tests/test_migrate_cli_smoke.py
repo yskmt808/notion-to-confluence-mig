@@ -340,7 +340,12 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
 
     def test_api_mode_enrich_worksheet_and_repair_inpage_links(self):
         """Notion APIモード(--notion-page-id)と--enrich-via-api/--import-worksheet/--repair-inpage-links連携"""
-        root_node = PageNode(id="root-api", title="API Root", node_type="page")
+        root_node = PageNode(
+            id="root-api",
+            title="API Root",
+            node_type="page",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "hello"}]}}],
+        )
         mock_extractor = MagicMock()
         mock_extractor.extract_tree.return_value = root_node
 
@@ -370,6 +375,11 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
         env = dict(self.CONFLUENCE_ENV, NOTION_TOKEN="ntn_dummy")
         cp_path = os.path.join(self.tmpdir, "cp_api.json")
 
+        blocks_seen_by_repair = []
+
+        def _capture_repair(root_node=None, converter=None):
+            blocks_seen_by_repair.append(len(getattr(root_node, "blocks", None) or []))
+
         with patch("migrate.validate_api_credentials"), \
              patch("migrate.NotionExtractor", return_value=mock_extractor) as mock_ext_cls, \
              patch("migrate.NotionApiEnricher", return_value=mock_enricher), \
@@ -377,6 +387,7 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
              patch("migrate.ConfluenceImporter", return_value=mock_importer) as mock_imp_cls, \
              patch("src.inpage_link_repairer.InPageLinkRepairer") as mock_repair_cls, \
              patch("migrate.MigrationVerifier") as mock_ver_cls:
+            mock_repair_cls.return_value.repair_pages.side_effect = _capture_repair
             mock_ver_cls.return_value.verify_tree.return_value = []
             self._run_main(
                 [
@@ -406,6 +417,9 @@ class TestMigrateCliSmoke(MigrateCliTestBase):
             root_node=root_node,
             converter=mock_importer.converter,
         )
+        # repair_pages 実行時点では blocks が解放されておらず、その後解放されること
+        self.assertEqual(blocks_seen_by_repair, [1])
+        self.assertEqual(root_node.blocks, [])
 
     def test_large_tree_and_verification_summary_helpers(self):
         children = []

@@ -206,6 +206,51 @@ class TestInPageLinkRepairer(unittest.TestCase):
         self.assertEqual(updated_report[0]["status"], "repaired")
         self.assertEqual(updated_report[0]["resolved_anchor"], "4137be77284d80739dcaeedb54b028dd")
 
+    def test_repair_pages_skips_update_when_node_pruned_or_body_empty(self):
+        """blocks/properties が解放済み、または生成本文が空の場合は空白ページで上書きしないこと"""
+        page_id = "p-pruned"
+        pruned_node = PageNode(id=page_id, title="Pruned Page", node_type="page", blocks=[], properties={})
+        candidates = [{
+            "page_id": page_id,
+            "page_title": "Pruned Page",
+            "confluence_page_id": "conf-999",
+            "block_id": "blk-1",
+            "link_text": "詳細へ",
+            "status": "pending",
+        }]
+        os.makedirs(os.path.dirname(self.report_path), exist_ok=True)
+        with open(self.report_path, "w", encoding="utf-8") as f:
+            json.dump(candidates, f, ensure_ascii=False)
+
+        mock_client = MagicMock()
+        mock_client.get_page_by_id.return_value = {"id": "conf-999", "title": "Pruned Page", "version": {"number": 3}, "space": {"key": "SP"}}
+        conv = NotionToConfluenceConverter()
+        repairer = InPageLinkRepairer(mock_client, notion_token="secret_test", report_path=self.report_path, space_key="SP")
+
+        with patch.object(repairer, "fetch_notion_block", return_value={"id": "blk-1"}), \
+             patch.object(repairer, "extract_anchor_target_from_block", return_value="sec123"):
+            repairer.repair_pages(root_node=pruned_node, converter=conv)
+
+        mock_client.update_page.assert_not_called()
+        with open(self.report_path, "r", encoding="utf-8") as f:
+            report1 = json.load(f)
+        self.assertEqual(report1[0]["status"], "skipped_empty_node")
+
+        # blocks は存在するが生成本文が空になる場合も上書きしない
+        non_empty_node = PageNode(id=page_id, title="Empty Render", node_type="page", blocks=[{"type": "paragraph"}], properties={})
+        os.makedirs(os.path.dirname(self.report_path), exist_ok=True)
+        with open(self.report_path, "w", encoding="utf-8") as f:
+            json.dump(candidates, f, ensure_ascii=False)
+        with patch.object(repairer, "fetch_notion_block", return_value={"id": "blk-1"}), \
+             patch.object(repairer, "extract_anchor_target_from_block", return_value="sec123"), \
+             patch.object(conv, "generate_page_content", return_value="   "):
+            repairer.repair_pages(root_node=non_empty_node, converter=conv)
+
+        mock_client.update_page.assert_not_called()
+        with open(self.report_path, "r", encoding="utf-8") as f:
+            report2 = json.load(f)
+        self.assertEqual(report2[0]["status"], "skipped_empty_body")
+
 
 if __name__ == "__main__":
     unittest.main()

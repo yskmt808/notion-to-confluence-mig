@@ -3479,7 +3479,20 @@ def _main_cli():
     step2_elapsed = (step2_end - step2_start).total_seconds()
     print(f"✓ Step 2 完了: 所要時間 {step2_elapsed:.2f} 秒\n")
 
-    # Step 2 完了後は blocks / properties が不要なため即時解放してピークメモリを抑える
+    # 追加修復PASS: Notion API によるページ内アンカー欠落リンク修復（blocks/properties 解放前に実行）
+    if args.repair_inpage_links:
+        if not args.notion_token:
+            print("⚠️ 警告: --repair-inpage-links が指定されましたが、--notion-token または環境変数 NOTION_TOKEN が未設定です。修復処理をスキップします。")
+        else:
+            from src.inpage_link_repairer import InPageLinkRepairer
+            repairer = InPageLinkRepairer(
+                confluence_client=importer.client,
+                notion_token=args.notion_token,
+                space_key=conf_space or importer.space_key or "",
+            )
+            repairer.repair_pages(root_node=tree, converter=importer.converter)
+
+    # Step 2 / 修復PASS 完了後は blocks / properties が不要なため即時解放してピークメモリを抑える
     def _prune_tree_payloads(n: Optional[PageNode]) -> None:
         if n is None:
             return
@@ -3494,19 +3507,6 @@ def _main_cli():
                 stack.append(ch)
     _prune_tree_payloads(tree)
     gc.collect()
-
-    # 追加修復PASS: Notion API によるページ内アンカー欠落リンク修復
-    if args.repair_inpage_links:
-        if not args.notion_token:
-            print("⚠️ 警告: --repair-inpage-links が指定されましたが、--notion-token または環境変数 NOTION_TOKEN が未設定です。修復処理をスキップします。")
-        else:
-            from src.inpage_link_repairer import InPageLinkRepairer
-            repairer = InPageLinkRepairer(
-                confluence_client=importer.client,
-                notion_token=args.notion_token,
-                space_key=conf_space or importer.space_key or "",
-            )
-            repairer.repair_pages(root_node=tree, converter=importer.converter)
 
     # Step 3: テキストベース整合性検証
     step3_elapsed = 0.0
