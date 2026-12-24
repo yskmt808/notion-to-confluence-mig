@@ -496,6 +496,129 @@ class TestSplitExecutionCrossZipScenario(unittest.TestCase):
         self.assertIn("5999001", updated_pages[block_a_conf_id])
         self.assertNotIn("4948089", updated_pages[block_a_conf_id])
 
+    def test_external_db_views_and_failed_lookups_not_repeated_during_flag_scan(self):
+        """複数ページから同一外部DB（ビュー取得空・作成失敗）を参照しても API が1回のみ呼ばれ、検索失敗ページも再検索されないこと"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            ext_db_id = "dddd0000000000000000000000000099"
+            with open(reg_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "version": 1,
+                    "nodes": {
+                        ext_db_id: {
+                            "confluence_id": "conf-ext-db-99",
+                            "title": "ExtDB",
+                            "node_type": "database",
+                            "space_key": "SP",
+                            "url": "https://example.atlassian.net/wiki/spaces/SP/database/conf-ext-db-99",
+                            "views": {},
+                            "views_info": [],
+                        }
+                    },
+                }, f)
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=MagicMock(),
+                cancel_manager=MagicMock(),
+                telemetry=MagicMock(),
+                registry_path=reg_path,
+                page_workers=1,
+            )
+            imp.client = MagicMock()
+            imp.client.get_database_views.return_value = []
+            imp.client.create_database_view.return_value = None
+            imp.client.get_page_by_title.return_value = None
+            imp.client.had_last_lookup_error.return_value = True
+
+            def _make_ref_page(pid, title):
+                return PageNode(
+                    id=pid,
+                    title=title,
+                    node_type="page",
+                    blocks=[
+                        {
+                            "type": "child_database",
+                            "id": ext_db_id,
+                            "database_id": ext_db_id,
+                            "database_title": "ExtDB",
+                            "_is_unresolved_external_db": True,
+                            "views": [{"type": "board", "name": "ボード"}],
+                        },
+                        {
+                            "type": "child_page",
+                            "id": "eeee0000000000000000000000000011",
+                            "child_page": {"title": "MissingPage"},
+                            "_is_unresolved_external_page": True,
+                        },
+                    ],
+                )
+
+            root = PageNode(
+                id="root-0",
+                title="Root",
+                node_type="page",
+                children=[_make_ref_page("p-1", "P1"), _make_ref_page("p-2", "P2")],
+            )
+            imp._resolve_external_and_remote_references(root)
+
+            # 外部DBのビュー確認・作成は2ページ・2パス走査してもDB単位で1回のみ
+            self.assertEqual(imp.client.get_database_views.call_count, 1)
+            self.assertEqual(imp.client.create_database_view.call_count, 1)
+            # エラー終了で miss_cache に入らなかったページも、参照フラグ反映ループ内では再検索しない
+            self.assertEqual(imp.client.get_page_by_title.call_count, 1)
+
+    def test_ensure_external_db_views_skips_create_on_get_error_and_runs_dbs_in_parallel(self):
+        """get_database_views 例外時は重複作成防止で作成をスキップし、別DB同士は self._lock を塞がず並列実行されること"""
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=MagicMock(),
+                cancel_manager=MagicMock(),
+                telemetry=MagicMock(),
+                registry_path=os.path.join(tmpdir, "reg.json"),
+                page_workers=2,
+            )
+            imp.client = MagicMock()
+
+            # 1) GET 例外時は create_database_view を呼ばず、_external_db_views_fetched にも入れない
+            imp.client.get_database_views.side_effect = RuntimeError("transient 500")
+            db_err = {"confluence_id": "db-err-1", "notion_id": "n-err-1", "views": {}, "views_info": []}
+            imp._ensure_external_db_views(db_err, [{"type": "board", "name": "ボード"}])
+            imp.client.create_database_view.assert_not_called()
+            self.assertNotIn("db-err-1", imp._external_db_views_fetched)
+
+            # 2) 別DB同士は同時に get_database_views に入れる（バリアがタイムアウトしなければ並列実行確認）
+            barrier = threading.Barrier(2, timeout=2.0)
+
+            def _parallel_get(db_id):
+                barrier.wait()
+                return []
+
+            imp.client.get_database_views.side_effect = _parallel_get
+            imp.client.create_database_view.return_value = {"id": "v-new"}
+            db1 = {"confluence_id": "db-p-1", "notion_id": "n-p-1", "views": {}, "views_info": []}
+            db2 = {"confluence_id": "db-p-2", "notion_id": "n-p-2", "views": {}, "views_info": []}
+            t1 = threading.Thread(target=imp._ensure_external_db_views, args=(db1, [{"type": "board", "name": "ボード"}]))
+            t2 = threading.Thread(target=imp._ensure_external_db_views, args=(db2, [{"type": "board", "name": "ボード"}]))
+            t1.start()
+            t2.start()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(db1["views"].get("ボード"), "v-new")
+            self.assertEqual(db2["views"].get("ボード"), "v-new")
+            self.assertIn("db-p-1", imp._external_db_views_fetched)
+            self.assertIn("db-p-2", imp._external_db_views_fetched)
+
 
 if __name__ == "__main__":
     unittest.main()

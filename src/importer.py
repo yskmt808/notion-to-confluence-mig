@@ -2734,6 +2734,8 @@ class ConfluenceImporter:
         self._skipped_existing_ids: Set[str] = set()
         self.external_migration_map: Dict[str, Dict[str, Any]] = {}
         self._external_db_updates: Dict[str, Dict[str, Any]] = {}
+        self._external_db_views_fetched: Set[str] = set()
+        self._external_db_view_attempted: Set[Tuple[str, str]] = set()
         self._registry_data: Dict[str, Any] = empty_registry()
         self._raw_titles_by_id: Dict[str, str] = {}
         self._resolved_references_log: List[Dict[str, Any]] = []
@@ -2976,29 +2978,47 @@ class ConfluenceImporter:
         """過去実行で移行済みの外部DBに対し、今回要求されたビュー(Board/Gallery/Group by等)が未作成なら動的に作成する。"""
         if not db_entry or not db_entry.get("confluence_id") or not requested_views:
             return
-        with self._lock:
-            self._ensure_external_db_views_locked(db_entry, requested_views)
+        db_conf_id = str(db_entry["confluence_id"])
+        db_lock = self._get_parent_lock(f"ext_db_views:{db_conf_id}")
+        with db_lock:
+            self._ensure_external_db_views_for_db(db_entry, requested_views)
 
-    def _ensure_external_db_views_locked(
+    def _ensure_external_db_views_for_db(
         self, db_entry: Dict[str, Any], requested_views: List[Dict[str, Any]]
     ) -> None:
+        """DB単位ロック下で外部DBの不足ビュー確認・作成を行う（self._lockはメモリ状態読み書きのみに限定しDB間並列化を維持）。"""
         db_conf_id = str(db_entry["confluence_id"])
-        conf_views = db_entry.setdefault("views", {})
-        views_info = db_entry.setdefault("views_info", [])
-
-        # リモートの最新ビュー一覧を一度取得して重複作成を回避
-        if not views_info and hasattr(self.client, "get_database_views"):
-            try:
-                remote_views = self.client.get_database_views(db_conf_id) or []
-                for rv in remote_views:
-                    if isinstance(rv, dict) and rv.get("name") and rv.get("id"):
-                        conf_views[rv["name"]] = rv["id"]
-                        if rv not in views_info:
-                            views_info.append(rv)
-            except Exception as e:
-                logger.debug(f"Could not fetch remote views for external DB {db_conf_id}: {e}")
+        with self._lock:
+            conf_views = dict(db_entry.get("views") or {})
+            views_info = list(db_entry.get("views_info") or [])
+            fetched_dbs = getattr(self, "_external_db_views_fetched", None)
+            if fetched_dbs is None:
+                fetched_dbs = set()
+                self._external_db_views_fetched = fetched_dbs
+            attempted_views = getattr(self, "_external_db_view_attempted", None)
+            if attempted_views is None:
+                attempted_views = set()
+                self._external_db_view_attempted = attempted_views
+            need_fetch = (not views_info) and (db_conf_id not in fetched_dbs) and hasattr(self.client, "get_database_views")
 
         changed = False
+        # リモートの最新ビュー一覧をDB単位で取得（一時エラー時は重複作成を防ぐため作成へ進まない）
+        if need_fetch:
+            try:
+                remote_views = self.client.get_database_views(db_conf_id) or []
+            except Exception as e:
+                logger.warning(f"Could not fetch remote views for external DB {db_conf_id}; skipping view creation to avoid duplicates: {e}")
+                return
+            with self._lock:
+                self._external_db_views_fetched.add(db_conf_id)
+            for rv in remote_views:
+                if isinstance(rv, dict) and rv.get("name") and rv.get("id"):
+                    conf_views[rv["name"]] = rv["id"]
+                    if rv not in views_info:
+                        views_info.append(rv)
+                        changed = True
+
+        can_create = hasattr(self.client, "create_database_view")
         for req in requested_views:
             if not isinstance(req, dict):
                 continue
@@ -3009,58 +3029,79 @@ class ConfluenceImporter:
             prop_name = group_by.get("property_name") if isinstance(group_by, dict) else None
 
             if v_type == "board" or "ボード" in v_name:
-                has_board = any(v.get("type") == "board" for v in views_info if isinstance(v, dict)) or any(
-                    "ボード" in k or "board" in k.lower() for k in conf_views
-                )
-                if not has_board and hasattr(self.client, "create_database_view"):
-                    target_name = v_name or (f"ボード ({prop_name})" if prop_name else "ボード")
-                    created = self.client.create_database_view(
-                        db_conf_id,
-                        view_name=target_name,
-                        layout="board",
-                        return_pending_on_put_ok=True,
+                sig = (db_conf_id, "board")
+                with self._lock:
+                    if sig in self._external_db_view_attempted:
+                        continue
+                    has_board = any(v.get("type") == "board" for v in views_info if isinstance(v, dict)) or any(
+                        "ボード" in k or "board" in k.lower() for k in conf_views
                     )
-                    if created and isinstance(created, dict) and created.get("id"):
-                        conf_views[target_name] = created["id"]
-                        views_info.append({"id": created["id"], "name": target_name, "type": "board"})
-                        changed = True
+                    if has_board or not can_create:
+                        continue
+                    self._external_db_view_attempted.add(sig)
+                target_name = v_name or (f"ボード ({prop_name})" if prop_name else "ボード")
+                created = self.client.create_database_view(
+                    db_conf_id,
+                    view_name=target_name,
+                    layout="board",
+                    return_pending_on_put_ok=True,
+                )
+                if created and isinstance(created, dict) and created.get("id"):
+                    conf_views[target_name] = created["id"]
+                    views_info.append({"id": created["id"], "name": target_name, "type": "board"})
+                    changed = True
 
             elif v_type == "gallery" or "ギャラリー" in v_name:
-                has_gallery = any(v.get("type") == "gallery" for v in views_info if isinstance(v, dict)) or any(
-                    "ギャラリー" in k or "gallery" in k.lower() for k in conf_views
+                sig = (db_conf_id, "gallery")
+                with self._lock:
+                    if sig in self._external_db_view_attempted:
+                        continue
+                    has_gallery = any(v.get("type") == "gallery" for v in views_info if isinstance(v, dict)) or any(
+                        "ギャラリー" in k or "gallery" in k.lower() for k in conf_views
+                    )
+                    if has_gallery or not can_create:
+                        continue
+                    self._external_db_view_attempted.add(sig)
+                target_name = v_name or "ギャラリー"
+                created = self.client.create_database_view(
+                    db_conf_id,
+                    view_name=target_name,
+                    layout="gallery",
+                    return_pending_on_put_ok=True,
                 )
-                if not has_gallery and hasattr(self.client, "create_database_view"):
-                    target_name = v_name or "ギャラリー"
+                if created and isinstance(created, dict) and created.get("id"):
+                    conf_views[target_name] = created["id"]
+                    views_info.append({"id": created["id"], "name": target_name, "type": "gallery"})
+                    changed = True
+
+            elif prop_name:
+                sig = (db_conf_id, f"group:{prop_name}")
+                with self._lock:
+                    if sig in self._external_db_view_attempted:
+                        continue
+                    has_grouped = any(k.startswith(f"{prop_name}: ") for k in conf_views)
+                    if has_grouped or not can_create:
+                        continue
+                    self._external_db_view_attempted.add(sig)
+                for gval in ("未着手", "進行中", "完了"):
+                    g_view_name = f"{prop_name}: {gval}"
                     created = self.client.create_database_view(
                         db_conf_id,
-                        view_name=target_name,
-                        layout="gallery",
+                        view_name=g_view_name,
+                        layout="table",
                         return_pending_on_put_ok=True,
                     )
                     if created and isinstance(created, dict) and created.get("id"):
-                        conf_views[target_name] = created["id"]
-                        views_info.append({"id": created["id"], "name": target_name, "type": "gallery"})
+                        conf_views[g_view_name] = created["id"]
+                        views_info.append({"id": created["id"], "name": g_view_name, "type": "table"})
                         changed = True
 
-            elif prop_name:
-                has_grouped = any(k.startswith(f"{prop_name}: ") for k in conf_views)
-                if not has_grouped and hasattr(self.client, "create_database_view"):
-                    for gval in ("未着手", "進行中", "完了"):
-                        g_view_name = f"{prop_name}: {gval}"
-                        created = self.client.create_database_view(
-                            db_conf_id,
-                            view_name=g_view_name,
-                            layout="table",
-                            return_pending_on_put_ok=True,
-                        )
-                        if created and isinstance(created, dict) and created.get("id"):
-                            conf_views[g_view_name] = created["id"]
-                            views_info.append({"id": created["id"], "name": g_view_name, "type": "table"})
-                            changed = True
-
         if changed:
-            nid = normalize_notion_id(db_entry.get("notion_id")) or db_conf_id
-            self._external_db_updates[nid] = db_entry
+            with self._lock:
+                db_entry["views"] = conf_views
+                db_entry["views_info"] = views_info
+                nid = normalize_notion_id(db_entry.get("notion_id")) or db_conf_id
+                self._external_db_updates[nid] = db_entry
 
     def _preload_external_mapping(self, external_mapping_paths: Union[str, List[str]]) -> int:
         """先行移行の実行結果マッピングファイル (migration_result.json 等) を読み込み、初期マップへ反映する。"""
@@ -3145,6 +3186,7 @@ class ConfluenceImporter:
         candidate_ids: Optional[List[str]] = None,
         candidate_title: Optional[str] = None,
         miss_cache: Optional[Set[Tuple[str, Tuple[str, ...], str]]] = None,
+        allow_remote_api: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """未登録のデータベース参照について、Confluence API 経由で既存DB（およびそのビュー一覧）を検索・解決して migration_map に動的登録する。"""
         clean_t = (candidate_title or "").strip()
@@ -3182,6 +3224,8 @@ class ConfluenceImporter:
                 return ext_db
 
             if miss_cache is not None and miss_key in miss_cache:
+                return None
+            if not allow_remote_api:
                 return None
 
             for cid in cand_list:
@@ -3260,6 +3304,7 @@ class ConfluenceImporter:
         candidate_ids: Optional[List[str]] = None,
         candidate_title: Optional[str] = None,
         miss_cache: Optional[Set[Tuple[str, Tuple[str, ...], str]]] = None,
+        allow_remote_api: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """未登録のページ参照について、Confluence API 経由で既存ページを検索・解決して migration_map に動的登録する。"""
         clean_t = (candidate_title or "").strip()
@@ -3297,6 +3342,8 @@ class ConfluenceImporter:
                 return ext_page
 
             if miss_cache is not None and miss_key in miss_cache:
+                return None
+            if not allow_remote_api:
                 return None
 
             for cid in cand_list:
@@ -3573,6 +3620,8 @@ class ConfluenceImporter:
                             f"事前解決中: 外部参照・リモート検索 ({done_cnt}/{total_lookups} 件)"
                         )
 
+        pending_ext_db_views: Dict[str, Tuple[Dict[str, Any], List[Dict[str, Any]]]] = {}
+
         def _scan_blocks(blocks: List[Dict[str, Any]]) -> bool:
             changed = False
             for b in blocks or []:
@@ -3595,12 +3644,20 @@ class ConfluenceImporter:
                         if b.pop("_is_unresolved_external_db", None) is not None:
                             changed = True
                         continue
-                    resolved = self._resolve_remote_database(candidate_ids=c_ids, candidate_title=src_name, miss_cache=miss_cache)
+                    resolved = self._resolve_remote_database(
+                        candidate_ids=c_ids,
+                        candidate_title=src_name,
+                        miss_cache=miss_cache,
+                        allow_remote_api=False,
+                    )
                     if resolved:
                         if b.pop("_is_unresolved_external_db", None) is not None:
                             changed = True
                         if resolved.get("_is_external_registry") and b.get("views"):
-                            self._ensure_external_db_views(resolved, b.get("views", []))
+                            db_cid = str(resolved.get("confluence_id") or "")
+                            if db_cid:
+                                entry_pair = pending_ext_db_views.setdefault(db_cid, (resolved, []))
+                                entry_pair[1].extend(b.get("views", []))
 
                 elif b_type == "child_page":
                     c_title = (b.get("child_page") or {}).get("title")
@@ -3610,7 +3667,12 @@ class ConfluenceImporter:
                             b.pop("_is_unresolved_external_page", None)
                             changed = True
                             continue
-                        resolved_p = self._resolve_remote_page(candidate_ids=[c_id] if c_id else [], candidate_title=c_title, miss_cache=miss_cache)
+                        resolved_p = self._resolve_remote_page(
+                            candidate_ids=[c_id] if c_id else [],
+                            candidate_title=c_title,
+                            miss_cache=miss_cache,
+                            allow_remote_api=False,
+                        )
                         if resolved_p:
                             b.pop("_is_unresolved_external_page", None)
                             changed = True
@@ -3626,12 +3688,22 @@ class ConfluenceImporter:
                             if b.pop("_is_unresolved_external_page", None) is not None:
                                 changed = True
                             continue
-                        resolved_db = self._resolve_remote_database(candidate_ids=[t_id], candidate_title=t_title, miss_cache=miss_cache)
+                        resolved_db = self._resolve_remote_database(
+                            candidate_ids=[t_id],
+                            candidate_title=t_title,
+                            miss_cache=miss_cache,
+                            allow_remote_api=False,
+                        )
                         if resolved_db:
                             if b.pop("_is_unresolved_external_db", None) is not None:
                                 changed = True
                         else:
-                            resolved_p = self._resolve_remote_page(candidate_ids=[t_id], candidate_title=t_title, miss_cache=miss_cache)
+                            resolved_p = self._resolve_remote_page(
+                                candidate_ids=[t_id],
+                                candidate_title=t_title,
+                                miss_cache=miss_cache,
+                                allow_remote_api=False,
+                            )
                             if resolved_p:
                                 if b.pop("_is_unresolved_external_page", None) is not None:
                                     changed = True
@@ -3655,7 +3727,12 @@ class ConfluenceImporter:
                                     rt.pop("_is_unresolved_external_page", None)
                                     changed = True
                                     continue
-                                resolved_p = self._resolve_remote_page(candidate_ids=candidate_ids, candidate_title=plain, miss_cache=miss_cache)
+                                resolved_p = self._resolve_remote_page(
+                                    candidate_ids=candidate_ids,
+                                    candidate_title=plain,
+                                    miss_cache=miss_cache,
+                                    allow_remote_api=False,
+                                )
                                 if resolved_p:
                                     rt.pop("_is_unresolved_external_page", None)
                                     changed = True
@@ -3669,11 +3746,33 @@ class ConfluenceImporter:
         if self.dashboard and total_scan > 0:
             self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 (0/{total_scan} ページ)")
         for idx, n in enumerate(nodes_with_blocks, 1):
-            # 2パス走査: 1パス目で解決があった場合のみ2パス目でIDのみのlink_to_page等を再解消
+            # 2パス走査: 1パス目で解決があった場合のみ2パス目でIDのみのlink_to_page等を再解消（API呼び出しなし）
             if _scan_blocks(n.blocks):
                 _scan_blocks(n.blocks)
             if self.dashboard and (idx % 50 == 0 or idx == total_scan):
                 self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 ({idx}/{total_scan} ページ)")
+
+        # 外部レジストリ DB の不足ビュー確認・作成は、DB単位に重複排除して最後に1回ずつ（並列可）実行
+        if pending_ext_db_views:
+            ext_db_items = list(pending_ext_db_views.values())
+            total_ext_dbs = len(ext_db_items)
+            if self.dashboard:
+                self.dashboard.set_main_task(f"事前解決中: 外部DBビュー確認 (0/{total_ext_dbs} 件)")
+            ext_workers = min(max(1, getattr(self, "page_workers", 1)), total_ext_dbs)
+            if ext_workers > 1:
+                done_ext = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=ext_workers) as executor:
+                    futs = [executor.submit(self._ensure_external_db_views, ent, vlist) for ent, vlist in ext_db_items]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+                        done_ext += 1
+                        if self.dashboard and (done_ext % 5 == 0 or done_ext == total_ext_dbs):
+                            self.dashboard.set_main_task(f"事前解決中: 外部DBビュー確認 ({done_ext}/{total_ext_dbs} 件)")
+            else:
+                for done_ext, (ent, vlist) in enumerate(ext_db_items, 1):
+                    self._ensure_external_db_views(ent, vlist)
+                    if self.dashboard and (done_ext % 5 == 0 or done_ext == total_ext_dbs):
+                        self.dashboard.set_main_task(f"事前解決中: 外部DBビュー確認 ({done_ext}/{total_ext_dbs} 件)")
 
         set_rrc = getattr(self.checkpoint, "set_remote_resolution_cache", None) if self.checkpoint else None
         if callable(set_rrc):
