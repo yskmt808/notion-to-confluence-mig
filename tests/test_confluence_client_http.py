@@ -199,8 +199,9 @@ class TestPageMutations(ClientTestCase):
                 self.req.delete.return_value = R(status)
                 self.assertEqual(self.client.delete_page("1"), expected)
                 self.assertEqual(self.client.delete_database("2"), expected)
-        self.assertEqual(self.req.delete.call_args_list[-2].args[0], f"{BASE}/rest/api/content/1")
-        self.assertEqual(self.req.delete.call_args_list[-1].args[0], f"{BASE}/api/v2/databases/2")
+        called_urls = [c.args[0] for c in self.req.delete.call_args_list]
+        self.assertIn(f"{BASE}/api/v2/pages/1", called_urls)
+        self.assertEqual(called_urls[-1], f"{BASE}/api/v2/databases/2")
 
     def test_add_labels_sanitizes_names(self):
         self.req.post.return_value = R(200)

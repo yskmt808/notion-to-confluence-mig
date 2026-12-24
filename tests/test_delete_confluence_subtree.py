@@ -63,7 +63,7 @@ class TestDeleteConfluenceSubtree(unittest.TestCase):
         with patch("scripts.delete_confluence_subtree.requests.delete") as mock_del:
             mock_del.return_value = MagicMock(status_code=204)
             self.assertTrue(delete_confluence_node("https://example.atlassian.net/wiki", ("u", "t"), "p-1", "page"))
-            self.assertTrue(mock_del.call_args[0][0].endswith("/rest/api/content/p-1"))
+            self.assertTrue(mock_del.call_args[0][0].endswith("/api/v2/pages/p-1"))
 
             self.assertTrue(delete_confluence_node("https://example.atlassian.net/wiki", ("u", "t"), "d-1", "database"))
             self.assertTrue(mock_del.call_args[0][0].endswith("/api/v2/databases/d-1"))

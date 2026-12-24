@@ -1467,14 +1467,14 @@ class ConfluenceClient:
         return None
 
     def delete_page(self, page_id: str) -> bool:
-        """Confluenceページを削除する。"""
-        url = f"{self.base_url}/rest/api/content/{page_id}"
+        """Confluenceページを削除する（REST API v2; 401/403時はClassic認証へフォールバック）。"""
+        url = f"{self.base_url}/api/v2/pages/{page_id}"
         res = self._request_with_retry("delete", url, action=f"delete_page({page_id})", max_retries=6, auth=self.auth, timeout=30)
         self.last_delete_status = res.status_code
         if res.status_code in (200, 204):
             return True
         if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
-            fallback_url = f"{self._db_put_base_url}/rest/api/content/{page_id}"
+            fallback_url = f"{self._db_put_base_url}/api/v2/pages/{page_id}"
             res2 = self._request_with_retry(
                 "delete", fallback_url, action=f"delete_page_fallback({page_id})", max_retries=6, auth=self._db_put_auth, timeout=30
             )
@@ -1489,27 +1489,20 @@ class ConfluenceClient:
         return False
 
     def delete_attachment(self, attachment_id: str) -> bool:
-        """Confluence添付ファイルを削除する。"""
+        """Confluence添付ファイルを削除する（REST API v2; 401/403時はClassic認証へフォールバック）。"""
         att_id = str(attachment_id or "").strip()
         if not att_id:
             return False
-        if self._prefer_v2_content_read:
-            v2_url = f"{self.base_url}/api/v2/attachments/{att_id}"
-            res = self._request_with_retry("delete", v2_url, action=f"delete_attachment_v2({att_id})", max_retries=4, auth=self.auth, timeout=30)
-            if res.status_code in (200, 204, 404):
-                return True
-            logger.warning(f"Failed to delete attachment {att_id} (v2): HTTP {res.status_code} - {res.text[:200]}")
-            return False
-        url = f"{self.base_url}/rest/api/content/{att_id}"
-        res = self._request_with_retry("delete", url, action=f"delete_attachment({att_id})", max_retries=4, auth=self.auth, timeout=30)
+        v2_url = f"{self.base_url}/api/v2/attachments/{att_id}"
+        res = self._request_with_retry("delete", v2_url, action=f"delete_attachment({att_id})", max_retries=4, auth=self.auth, timeout=30)
         if res.status_code in (200, 204, 404):
             return True
-        if res.status_code in (401, 403):
-            v2_url = f"{self.base_url}/api/v2/attachments/{att_id}"
-            res2 = self._request_with_retry("delete", v2_url, action=f"delete_attachment_v2({att_id})", max_retries=4, auth=self.auth, timeout=30)
+        if res.status_code in (401, 403) and getattr(self, "_db_put_base_url", None) and getattr(self, "_db_put_auth", None):
+            fallback_url = f"{self._db_put_base_url}/api/v2/attachments/{att_id}"
+            res2 = self._request_with_retry("delete", fallback_url, action=f"delete_attachment_fallback({att_id})", max_retries=4, auth=self._db_put_auth, timeout=30)
             if res2.status_code in (200, 204, 404):
                 return True
-            logger.warning(f"Failed to delete attachment {att_id} (v2 fallback): HTTP {res2.status_code} - {res2.text[:200]}")
+            logger.warning(f"Failed to delete attachment {att_id} (fallback): HTTP {res2.status_code} - {res2.text[:200]}")
             return False
         logger.warning(f"Failed to delete attachment {att_id}: HTTP {res.status_code} - {res.text[:200]}")
         return False

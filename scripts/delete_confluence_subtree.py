@@ -167,7 +167,7 @@ def delete_confluence_node(
     elif node_type == "folder":
         url = f"{base_url}/api/v2/folders/{node_id}"
     else:
-        url = f"{base_url}/rest/api/content/{node_id}"
+        url = f"{base_url}/api/v2/pages/{node_id}"
 
     for attempt in range(max_retries):
         res = requests.delete(url, auth=auth, timeout=30)
