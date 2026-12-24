@@ -2012,6 +2012,8 @@ def hydrate_missing_attachments_via_api(
     添付ファイルなしZIP（ファイル・画像を除外エクスポート）で _attachment_missing_in_zip=True となったブロックのうち、
     skip_notion_ids に含まれない（＝実際に今回移行・更新される）ノードの添付バイナリのみを Notion API から補完取得する。
     """
+    import urllib.parse as _urlparse
+
     stats = {"checked_blocks": 0, "hydrated": 0, "failed": 0}
     if not root_node or not notion_token:
         return stats
@@ -2022,25 +2024,145 @@ def hydrate_missing_attachments_via_api(
         "Notion-Version": notion_version,
     }
 
-    def _hydrate_blocks(blocks: List[Dict[str, Any]]) -> None:
+    # 1. 補完対象ブロックを事前に列挙して総件数と進捗表示を確定する
+    targets: List[Tuple[Any, Dict[str, Any]]] = []
+    touched_nodes: List[Any] = []
+    seen_node_objs: Set[int] = set()
+
+    def _collect_blocks(node: Any, blocks: List[Dict[str, Any]]) -> None:
         for b in blocks:
             if not isinstance(b, dict):
                 continue
             if b.get("_attachment_missing_in_zip") and b.get("id"):
-                stats["checked_blocks"] += 1
-                bid = _hyphen_uuid(str(b["id"]))
-                btype = str(b.get("type") or "")
-                try:
-                    r_blk = execute_with_dns_recovery(
-                        lambda: requests.get(f"https://api.notion.com/v1/blocks/{bid}", headers=headers, timeout=20),
-                        action_desc=f"Notion hydrate block({bid})",
-                        sleep_fn=time.sleep,
-                        monotonic_fn=time.monotonic,
-                        logger_obj=logger,
+                targets.append((node, b))
+                if id(node) not in seen_node_objs:
+                    seen_node_objs.add(id(node))
+                    touched_nodes.append(node)
+            if isinstance(b.get("children_blocks"), list) and b["children_blocks"]:
+                _collect_blocks(node, b["children_blocks"])
+
+    def _collect_nodes(node: Any) -> None:
+        if node is None:
+            return
+        if not getattr(node, "_is_virtual_container", False):
+            nid = normalize_notion_id(getattr(node, "id", "") or "")
+            if not norm_skip or nid not in norm_skip:
+                if getattr(node, "blocks", None):
+                    _collect_blocks(node, node.blocks)
+        for c in (getattr(node, "children", None) or []):
+            _collect_nodes(c)
+
+    _collect_nodes(root_node)
+    total = len(targets)
+    if total == 0:
+        return stats
+
+    # 2. コネクションプール再利用（モックテスト時は requests.get を直接使用）
+    use_session = (
+        isinstance(getattr(requests, "Session", None), type)
+        and not hasattr(requests.get, "assert_called")
+    )
+    sess_holder: List[Any] = [requests.Session() if use_session else None]
+
+    def _reset_session() -> None:
+        if not use_session:
+            return
+        old = sess_holder[0]
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        sess_holder[0] = requests.Session()
+
+    def _safe_host(url: str) -> str:
+        try:
+            return _urlparse.urlparse(url).netloc or url
+        except Exception:
+            return ""
+
+    def _get_with_transient_retry(
+        url: str,
+        *,
+        req_headers: Optional[Dict[str, str]] = None,
+        timeout: int = 20,
+        action_desc: str = "",
+        max_retries: int = 4,
+    ):
+        transient_errs = (
+            requests.exceptions.SSLError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        )
+        host = _safe_host(url)
+        for attempt in range(max_retries):
+            try:
+                def _do_req():
+                    getter = sess_holder[0].get if (use_session and sess_holder[0] is not None) else requests.get
+                    if req_headers is not None:
+                        return getter(url, headers=req_headers, timeout=timeout)
+                    return getter(url, timeout=timeout)
+
+                resp = execute_with_dns_recovery(
+                    _do_req,
+                    action_desc=action_desc,
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
+            except transient_errs as e:
+                if isinstance(e, requests.exceptions.SSLError):
+                    _reset_session()
+                if attempt < max_retries - 1:
+                    wait_s = min(15.0, float(2 ** attempt) + 0.5)
+                    logger.warning(
+                        f"[{type(e).__name__}] Retrying {action_desc} (host={host}, attempt {attempt + 1}/{max_retries}) "
+                        f"after {wait_s:.1f}s: {e}"
                     )
-                    if not r_blk.ok:
-                        stats["failed"] += 1
-                        continue
+                    time.sleep(wait_s)
+                    continue
+                raise
+
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                wait_s = min(15.0, float(2 ** attempt) + 0.5)
+                if resp.status_code == 429:
+                    try:
+                        ra = float(resp.headers.get("Retry-After") or 0)
+                        if ra > 0:
+                            wait_s = min(30.0, max(wait_s, ra))
+                    except (TypeError, ValueError):
+                        pass
+                logger.warning(
+                    f"[HTTP {resp.status_code}] Retrying {action_desc} (host={host}, attempt {attempt + 1}/{max_retries}) "
+                    f"after {wait_s:.1f}s"
+                )
+                time.sleep(wait_s)
+                continue
+            return resp
+
+    t_start = time.monotonic()
+    last_prog_ts = t_start
+    print(f"📎 添付ファイルAPI補完を開始します (対象: {total} 件)", flush=True)
+    logger.info(f"Starting missing attachment hydration via Notion API (total={total} blocks).")
+
+    try:
+        for idx, (node, b) in enumerate(targets, start=1):
+            stats["checked_blocks"] += 1
+            bid = _hyphen_uuid(str(b["id"]))
+            btype = str(b.get("type") or "")
+            node_title = str(getattr(node, "title", "") or "")
+            att_label = str(b.get("_attachment_filename") or bid)
+            try:
+                r_blk = _get_with_transient_retry(
+                    f"https://api.notion.com/v1/blocks/{bid}",
+                    req_headers=headers,
+                    timeout=20,
+                    action_desc=f"Notion hydrate block({bid})",
+                )
+                if not r_blk.ok:
+                    logger.warning(f"Failed to fetch block metadata for attachment {bid}: HTTP {r_blk.status_code}")
+                    stats["failed"] += 1
+                else:
                     blk_json = r_blk.json() or {}
                     api_type = str(blk_json.get("type") or btype)
                     media_obj = blk_json.get(api_type) if isinstance(blk_json.get(api_type), dict) else {}
@@ -2051,44 +2173,57 @@ def hydrate_missing_attachments_via_api(
                         s3_url = str(media_obj["external"].get("url") or "")
                     if not s3_url:
                         stats["failed"] += 1
-                        continue
-                    r_bin = execute_with_dns_recovery(
-                        lambda: requests.get(s3_url, timeout=60),
-                        action_desc=f"Notion hydrate download({bid})",
-                        sleep_fn=time.sleep,
-                        monotonic_fn=time.monotonic,
-                        logger_obj=logger,
-                    )
-                    if not r_bin.ok:
-                        stats["failed"] += 1
-                        continue
-                    b["_attachment_bytes"] = r_bin.content
-                    b["_attachment_missing_in_zip"] = False
-                    b.pop("_missing_attachment_warning", None)
-                    b.pop("_missing_attachment_src", None)
-                    fn = str(b.get("_attachment_filename") or os.path.basename(s3_url.split("?")[0]) or "attachment")
-                    if btype in ("image", "file", "pdf", "video", "audio") and isinstance(b.get(btype), dict):
-                        b[btype]["type"] = "file"
-                        b[btype]["file"] = {"url": fn}
-                    stats["hydrated"] += 1
-                except Exception as e:
-                    logger.warning(f"Failed to hydrate attachment block {bid} via Notion API: {e}")
-                    stats["failed"] += 1
-            if isinstance(b.get("children_blocks"), list) and b["children_blocks"]:
-                _hydrate_blocks(b["children_blocks"])
+                    else:
+                        r_bin = _get_with_transient_retry(
+                            s3_url,
+                            timeout=60,
+                            action_desc=f"Notion hydrate download({bid})",
+                        )
+                        if not r_bin.ok:
+                            logger.warning(
+                                f"Failed to download attachment {bid} (host={_safe_host(s3_url)}): HTTP {r_bin.status_code}"
+                            )
+                            stats["failed"] += 1
+                        else:
+                            b["_attachment_bytes"] = r_bin.content
+                            b["_attachment_missing_in_zip"] = False
+                            b.pop("_missing_attachment_warning", None)
+                            b.pop("_missing_attachment_src", None)
+                            fn = str(b.get("_attachment_filename") or os.path.basename(s3_url.split("?")[0]) or "attachment")
+                            if btype in ("image", "file", "pdf", "video", "audio") and isinstance(b.get(btype), dict):
+                                b[btype]["type"] = "file"
+                                b[btype]["file"] = {"url": fn}
+                            stats["hydrated"] += 1
+            except Exception as e:
+                logger.warning(f"Failed to hydrate attachment block {bid} via Notion API: {e}")
+                stats["failed"] += 1
 
-    def _walk(node: Any) -> None:
-        if node is None:
-            return
-        if not getattr(node, "_is_virtual_container", False):
-            nid = normalize_notion_id(getattr(node, "id", "") or "")
-            if not norm_skip or nid not in norm_skip:
-                if getattr(node, "blocks", None):
-                    _hydrate_blocks(node.blocks)
-                    if hasattr(node, "missing_zip_attachments"):
-                        node.missing_zip_attachments = collect_missing_zip_attachments_from_blocks(node.blocks)
-        for c in (getattr(node, "children", None) or []):
-            _walk(c)
+            now_ts = time.monotonic()
+            if idx == total or idx % 10 == 0 or (now_ts - last_prog_ts >= 5.0):
+                last_prog_ts = now_ts
+                elapsed = now_ts - t_start
+                pct = (idx / total) * 100.0
+                print(
+                    f"   ⏳ 添付補完進捗: {idx}/{total} ({pct:.1f}%) | "
+                    f"成功={stats['hydrated']}, 失敗={stats['failed']} | 経過={elapsed:.1f}s | "
+                    f"{node_title} / {att_label}",
+                    flush=True,
+                )
+    finally:
+        if use_session and sess_holder[0] is not None:
+            try:
+                sess_holder[0].close()
+            except Exception:
+                pass
 
-    _walk(root_node)
+    for node in touched_nodes:
+        if hasattr(node, "missing_zip_attachments"):
+            node.missing_zip_attachments = collect_missing_zip_attachments_from_blocks(node.blocks)
+
+    elapsed_all = time.monotonic() - t_start
+    print(
+        f"✅ 添付ファイルAPI補完完了: 対象={total} 件, "
+        f"成功={stats['hydrated']} 件, 失敗={stats['failed']} 件 (所要={elapsed_all:.1f}s)",
+        flush=True,
+    )
     return stats

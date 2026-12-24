@@ -3215,6 +3215,47 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             # 変更のある既存DBであってもデフォルトでは再作成せずスキップ対象に入れる
             self.assertIn(db_id, skip_data["unchanged_ids"])
 
+    @patch("src.delta_planner.time.sleep")
+    @patch("src.delta_planner.requests.get")
+    def test_hydrate_missing_attachments_retries_ssl_error_and_prints_progress(self, mock_get, mock_sleep):
+        import requests as real_requests
+
+        node = _mk_page(_mk_uuid("a"), "AttPage", node_type="page")
+        node.blocks = [{
+            "id": _mk_uuid("b"),
+            "type": "image",
+            "_attachment_missing_in_zip": True,
+            "_attachment_filename": "diagram.png",
+            "image": {"type": "file", "file": {"url": "diagram.png"}},
+        }]
+
+        meta_resp = MagicMock(ok=True, status_code=200)
+        meta_resp.json.return_value = {
+            "type": "image",
+            "image": {"file": {"url": "https://prod-files-secure.s3.amazonaws.com/diagram.png?X=1"}},
+        }
+        bin_resp = MagicMock(ok=True, status_code=200, content=b"PNGDATA")
+        mock_get.side_effect = [
+            real_requests.exceptions.SSLError("EOF occurred in violation of protocol"),
+            meta_resp,
+            real_requests.exceptions.SSLError("SSL pool max retry exceeded"),
+            bin_resp,
+        ]
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            stats = hydrate_missing_attachments_via_api(node, "tok")
+
+        self.assertEqual(stats, {"checked_blocks": 1, "hydrated": 1, "failed": 0})
+        self.assertEqual(node.blocks[0]["_attachment_bytes"], b"PNGDATA")
+        self.assertFalse(node.blocks[0]["_attachment_missing_in_zip"])
+        self.assertEqual(mock_sleep.call_count, 2)
+        out = buf.getvalue()
+        self.assertIn("対象: 1 件", out)
+        self.assertIn("1/1 (100.0%)", out)
+        self.assertIn("AttPage / diagram.png", out)
+        self.assertIn("添付ファイルAPI補完完了", out)
+
 
 if __name__ == "__main__":
     unittest.main()
