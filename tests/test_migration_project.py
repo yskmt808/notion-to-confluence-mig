@@ -3566,6 +3566,84 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             rc_missing = proj_cli._run_via_api(_make_args(apply=False), tmp, {}, {"group_id": "g1"}, paths, phase="pre")
             self.assertEqual(rc_missing, 1)
 
+    def test_new_db_triage_checks_relation_rich_views_and_delta_refs(self):
+        from src.db_triage import count_db_refs_in_blocks
+        from src.delta_planner import build_new_db_triage_rows
+        from src.extractor import NotionExtractor
+
+        db_simple = _mk_uuid("1")
+        db_rel = _mk_uuid("2")
+        db_rich = _mk_uuid("3")
+        db_ref = _mk_uuid("4")
+
+        blocks = [
+            {
+                "type": "toggle",
+                "children_blocks": [
+                    {"type": "child_database", "is_linked_database": True, "database_id": db_ref},
+                    {"type": "link_to_page", "link_to_page": {"database_id": db_ref}},
+                    {"type": "child_database", "is_linked_database": False, "database_id": db_simple},
+                ],
+            }
+        ]
+        ref_counts = count_db_refs_in_blocks(blocks, {db_simple, db_rel, db_rich, db_ref})
+        self.assertEqual(ref_counts[db_ref], 2)
+        self.assertEqual(ref_counts[db_simple], 0)
+
+        def _probe(nid):
+            return {
+                "title": f"DB-{nid[:4]}",
+                "url": f"https://n/{nid}",
+                "col_count": 4,
+                "total_rows": 5,
+                "row_count_capped": False,
+                "has_relation": (nid == db_rel),
+                "has_rich_views": (nid == db_rich),
+            }
+
+        rows = build_new_db_triage_rows(
+            [
+                {"notion_id": db_simple, "title": "Simple"},
+                {"notion_id": db_rel, "title": "Rel"},
+                {"notion_id": db_rich, "title": "Rich"},
+                {"notion_id": db_ref, "title": "Ref"},
+            ],
+            probe_fn=_probe,
+            embedded_view_counts=ref_counts,
+        )
+        by_id = {r["db_id"]: r for r in rows}
+        self.assertEqual(by_id[db_simple]["migration_mode"], "static_table")
+        self.assertEqual(by_id[db_rel]["migration_mode"], "manual")
+        self.assertIn("relation列あり", by_id[db_rel]["recommendation"])
+        self.assertEqual(by_id[db_rich]["migration_mode"], "manual")
+        self.assertIn("リッチビューあり", by_id[db_rich]["recommendation"])
+        self.assertEqual(by_id[db_ref]["migration_mode"], "manual")
+        self.assertIn("差分ページ参照あり(2件)", by_id[db_ref]["recommendation"])
+
+        # probe_database_for_triage: relation 列と /v1/views (board) を検知すること
+        ext = NotionExtractor("tok")
+        ext.notion = MagicMock()
+        ext.notion.databases.retrieve.return_value = {
+            "title": [{"plain_text": "BoardRelDB"}],
+            "url": "https://n/br",
+            "properties": {
+                "Name": {"type": "title"},
+                "Link": {"type": "relation"},
+            },
+        }
+        ext.notion.request.return_value = {"results": [{"id": "r1"}], "has_more": False}
+        with patch("requests.get") as mock_get:
+            mock_get.side_effect = [
+                SimpleNamespace(status_code=200, ok=True, json=lambda: {"results": [{"id": "v1"}]}),
+                SimpleNamespace(status_code=200, ok=True, json=lambda: {"id": "v1", "type": "board"}),
+            ]
+            p_res = ext.probe_database_for_triage(db_rich, max_probe_rows=101)
+        self.assertTrue(p_res["has_relation"])
+        self.assertTrue(p_res["has_rich_views"])
+        self.assertTrue(p_res["views_checked"])
+        self.assertEqual(p_res["total_rows"], 1)
+        self.assertEqual(p_res["col_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

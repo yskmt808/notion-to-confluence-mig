@@ -1827,6 +1827,9 @@ _NEW_DB_TRIAGE_FIELDS = (
     "parent_notion_id",
     "total_rows",
     "col_count",
+    "has_relation",
+    "has_rich_views",
+    "embedded_view_count",
     "migration_mode",
     "recommendation",
     "url",
@@ -1928,6 +1931,7 @@ def build_new_db_triage_rows(
     *,
     probe_fn: Optional[Any] = None,
     existing_rows: Optional[Dict[str, Dict[str, str]]] = None,
+    embedded_view_counts: Optional[Dict[str, int]] = None,
     static_max_rows: int = 100,
     static_max_cols: int = 15,
 ) -> List[Dict[str, str]]:
@@ -1937,6 +1941,7 @@ def build_new_db_triage_rows(
     既に計測済みのDBは再プローブをスキップする。
     """
     prev_map = existing_rows or {}
+    emb_map = embedded_view_counts or {}
     out: List[Dict[str, str]] = []
     for ndb in new_databases:
         raw_id = str(ndb.get("notion_id") or "").strip()
@@ -1950,15 +1955,23 @@ def build_new_db_triage_rows(
 
         total_rows_str = str(prev.get("total_rows") or "").strip()
         col_count_str = str(prev.get("col_count") or "").strip()
+        has_rel_str = str(prev.get("has_relation") or "").strip().lower()
+        has_rich_str = str(prev.get("has_rich_views") or "").strip().lower()
+        prev_emb_str = str(prev.get("embedded_view_count") or "").strip()
         rec = str(prev.get("recommendation") or "").strip()
 
-        need_probe = probe_fn is not None and (not total_rows_str or not col_count_str)
+        has_new_emb = nid in emb_map
+        emb_cnt = int(emb_map[nid]) if has_new_emb else (int(prev_emb_str) if prev_emb_str.isdigit() else 0)
+        emb_cnt_str = str(emb_cnt) if (has_new_emb or prev_emb_str.isdigit()) else ""
+
+        need_probe = probe_fn is not None and (not total_rows_str or not col_count_str or not has_rel_str or not has_rich_str)
         if need_probe:
             try:
                 p_info = probe_fn(nid) or {}
                 r_cnt = int(p_info.get("total_rows") or 0)
                 c_cnt = int(p_info.get("col_count") or 0)
                 capped = bool(p_info.get("row_count_capped", False))
+                has_rel = bool(p_info.get("has_relation", False))
                 has_rich = bool(p_info.get("has_rich_views", False))
                 if p_info.get("title"):
                     title = str(p_info["title"]).strip()
@@ -1966,7 +1979,9 @@ def build_new_db_triage_rows(
                     url = str(p_info["url"]).strip()
                 total_rows_str = f"{r_cnt}+" if capped else str(r_cnt)
                 col_count_str = str(c_cnt)
-                if not capped and not has_rich and r_cnt <= static_max_rows and c_cnt <= static_max_cols:
+                has_rel_str = "true" if has_rel else "false"
+                has_rich_str = "true" if has_rich else "false"
+                if not capped and not has_rich and not has_rel and emb_cnt == 0 and r_cnt <= static_max_rows and c_cnt <= static_max_cols:
                     rec = f"⚡ 小規模シンプルDB (API自動作成候補: static_table推奨 / {r_cnt}行 x {c_cnt}列)"
                     default_mode = "static_table"
                 else:
@@ -1975,8 +1990,12 @@ def build_new_db_triage_rows(
                         reasons.append(f"行数超過({total_rows_str}>{static_max_rows})")
                     if c_cnt > static_max_cols:
                         reasons.append(f"列数超過({c_cnt}>{static_max_cols})")
+                    if has_rel:
+                        reasons.append("relation列あり")
                     if has_rich:
                         reasons.append("リッチビューあり")
+                    if emb_cnt > 0:
+                        reasons.append(f"差分ページ参照あり({emb_cnt}件)")
                     rec = f"⚠️ 手動再エクスポート推奨 ({', '.join(reasons) or '要確認'})"
                     default_mode = "manual"
             except Exception as e:
@@ -1984,6 +2003,8 @@ def build_new_db_triage_rows(
                 default_mode = "manual"
         else:
             default_mode = "manual"
+            if has_new_emb and emb_cnt > 0 and "差分ページ参照あり" not in rec:
+                rec = f"{rec} / 差分ページ参照あり({emb_cnt}件)" if rec else f"⚠️ 手動再エクスポート推奨 (差分ページ参照あり({emb_cnt}件))"
             if not rec:
                 rec = "⚠️ 要確認 (static_table / aggregated / individual / csv_only / skip / manual)"
 
@@ -1998,6 +2019,9 @@ def build_new_db_triage_rows(
             "parent_notion_id": parent_nid,
             "total_rows": total_rows_str,
             "col_count": col_count_str,
+            "has_relation": has_rel_str,
+            "has_rich_views": has_rich_str,
+            "embedded_view_count": emb_cnt_str,
             "migration_mode": mode,
             "recommendation": rec,
             "url": url,

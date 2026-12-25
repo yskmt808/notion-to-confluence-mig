@@ -1562,12 +1562,19 @@ class NotionExtractor:
 
     def probe_database_for_triage(self, db_id: str, max_probe_rows: int = 101) -> Dict[str, Any]:
         """
-        新規DBトリアージ用に、行本文ブロックを取得せずスキーマ列数・行数（上限打ち切り）・ビュー有無のみを軽量取得する。
+        新規DBトリアージ用に、行本文ブロックを取得せずスキーマ列数・行数（上限打ち切り）・
+        relation列有無・リッチビュー有無（/v1/views）を軽量取得する。
         """
+        from src.db_triage import views_config_has_rich_views
+
         db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
         title = self._get_db_title(db_info)
         schema = db_info.get("properties") or {}
         col_count = len(schema) if isinstance(schema, dict) else 0
+        has_relation = bool(
+            isinstance(schema, dict)
+            and any(isinstance(p, dict) and p.get("type") == "relation" for p in schema.values())
+        )
         url = str(db_info.get("url") or "")
 
         row_count = 0
@@ -1590,13 +1597,57 @@ class NotionExtractor:
                 break
             cursor = res.get("next_cursor")
 
+        # Views API (Notion-Version: 2025-09-03) でリッチビュー有無を軽量確認
+        has_rich_views = False
+        views_checked = False
+        if self.token:
+            try:
+                import requests as _req
+
+                headers_v2 = {
+                    "Authorization": f"Bearer {self.token}",
+                    "Notion-Version": "2025-09-03",
+                    "Content-Type": "application/json",
+                }
+                res_v = _req.get(
+                    f"https://api.notion.com/v1/views?database_id={db_id}",
+                    headers=headers_v2,
+                    timeout=15,
+                )
+                if getattr(res_v, "status_code", 0) == 200:
+                    raw_views = (res_v.json() or {}).get("results") or []
+                    views_checked = True
+                    # 一覧で型が分かる場合も含め、必要時のみ各ビュー詳細を取得
+                    views_cfg: List[Dict[str, Any]] = []
+                    for v in raw_views:
+                        if not isinstance(v, dict):
+                            continue
+                        if v.get("type") or v.get("filter") or v.get("quick_filters") or v.get("configuration"):
+                            views_cfg.append(v)
+                        vid = v.get("id")
+                        if vid:
+                            v_det = _req.get(
+                                f"https://api.notion.com/v1/views/{vid}",
+                                headers=headers_v2,
+                                timeout=15,
+                            )
+                            if getattr(v_det, "ok", False):
+                                vd = v_det.json() or {}
+                                if isinstance(vd, dict):
+                                    views_cfg.append(vd)
+                    has_rich_views = views_config_has_rich_views(views_cfg)
+            except Exception as e:
+                logger.debug(f"  Views API check skipped for triage DB {db_id}: {e}")
+
         return {
             "title": title,
             "url": url,
             "col_count": col_count,
             "total_rows": row_count,
             "row_count_capped": capped,
-            "has_rich_views": False,
+            "has_relation": has_relation,
+            "has_rich_views": has_rich_views,
+            "views_checked": views_checked,
         }
 
     def _parse_row_properties(self, props: Dict[str, Any]) -> Dict[str, Any]:

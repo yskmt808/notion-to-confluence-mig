@@ -46,10 +46,10 @@ def _count_db_columns(db_node: Any) -> int:
     return max(len(cols), 1 if has_title else 0)
 
 
-def _database_has_rich_views(db_node: Any) -> bool:
-    """DBが board / gallery / timeline / calendar や filter / group_by 等の高度なビュー設定を持つか判定する。"""
-    props = getattr(db_node, "properties", None) or {}
-    views_cfg = (props.get("views_config") or []) if isinstance(props, dict) else []
+def views_config_has_rich_views(views_cfg: Any) -> bool:
+    """views_config リストに board / gallery / timeline / calendar や filter / group_by 等の高度なビュー設定が含まれるか判定する。"""
+    if not isinstance(views_cfg, list):
+        return False
     for vc in views_cfg:
         if not isinstance(vc, dict):
             continue
@@ -62,6 +62,56 @@ def _database_has_rich_views(db_node: Any) -> bool:
         if isinstance(cfg, dict) and cfg.get("group_by"):
             return True
     return False
+
+
+def _database_has_rich_views(db_node: Any) -> bool:
+    """DBが board / gallery / timeline / calendar や filter / group_by 等の高度なビュー設定を持つか判定する。"""
+    props = getattr(db_node, "properties", None) or {}
+    views_cfg = (props.get("views_config") or []) if isinstance(props, dict) else []
+    return views_config_has_rich_views(views_cfg)
+
+
+def count_db_refs_in_blocks(blocks: List[Dict[str, Any]], target_db_ids: Set[str]) -> Dict[str, int]:
+    """
+    ブロック一覧（children_blocks 再帰含む）を走査し、target_db_ids（正規化ID集合）に対する
+    linked_database / link_to_page 参照回数をカウントして返す。
+    """
+    norm_targets = {normalize_notion_id(x) or str(x) for x in (target_db_ids or set()) if x}
+    counts: Dict[str, int] = {nid: 0 for nid in norm_targets}
+    if not norm_targets or not blocks:
+        return counts
+
+    def _hit(candidate_ids: List[Any]) -> Optional[str]:
+        for cid in candidate_ids:
+            if cid:
+                nid = normalize_notion_id(str(cid))
+                if nid in counts:
+                    return nid
+        return None
+
+    def _scan(blks: List[Dict[str, Any]]) -> None:
+        for b in (blks or []):
+            if not isinstance(b, dict):
+                continue
+            b_type = b.get("type", "")
+            if b_type == "child_database" and b.get("is_linked_database"):
+                c_ids: List[Any] = [b.get("database_id"), b.get("id")]
+                for ds in (b.get("data_sources") or []):
+                    if isinstance(ds, dict) and ds.get("id"):
+                        c_ids.append(ds["id"])
+                matched = _hit(c_ids)
+                if matched:
+                    counts[matched] += 1
+            elif b_type == "link_to_page":
+                lp = b.get("link_to_page") or {}
+                matched = _hit([lp.get("database_id"), lp.get("page_id")])
+                if matched:
+                    counts[matched] += 1
+            if b.get("children_blocks"):
+                _scan(b["children_blocks"])
+
+    _scan(blocks)
+    return counts
 
 
 def is_static_table_candidate(

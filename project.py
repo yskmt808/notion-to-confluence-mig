@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
-from src.db_triage import apply_db_consolidations, load_db_triage_config
+from src.db_triage import apply_db_consolidations, count_db_refs_in_blocks, load_db_triage_config
 from src.delta_planner import (
     NEW_DB_AUTO_CREATE_MODES,
     DatabaseRowDelta,
@@ -757,27 +757,71 @@ def _run_via_api_inner(
         if not _is_already_migrated_db(str(ndb.get("notion_id") or ""))
     ]
     new_db_triage_modes: Dict[str, str] = dict(existing_new_db_modes)
+    prefetched_delta_pages: Dict[str, Any] = {}
     if pending_new_dbs:
         defaults_cfg = cfg.get("defaults") or {}
         static_max_rows = int(defaults_cfg.get("static_table_max_rows") or 100)
         static_max_cols = int(defaults_cfg.get("static_table_max_cols") or 15)
         probe_extractor: Optional[Any] = None
 
-        def _probe_new_db(nid: str) -> Dict[str, Any]:
+        def _get_probe_extractor() -> Any:
             nonlocal probe_extractor
             if probe_extractor is None:
                 probe_extractor = _ProbeExtractor(notion_token)
+            return probe_extractor
+
+        def _probe_new_db(nid: str) -> Dict[str, Any]:
             db_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
-            return probe_extractor.probe_database_for_triage(db_uuid, max_probe_rows=static_max_rows + 1)
+            return _get_probe_extractor().probe_database_for_triage(db_uuid, max_probe_rows=static_max_rows + 1)
+
+        all_cached_probed = (
+            not refresh_delta
+            and used_cache
+            and all(
+                all(
+                    (existing_new_db_rows.get(normalize_notion_id(str(x.get("notion_id") or "")) or "") or {}).get(k)
+                    for k in ("total_rows", "col_count", "has_relation", "has_rich_views", "embedded_view_count")
+                )
+                for x in pending_new_dbs
+            )
+        )
+
+        # 差分ページ（更新ページ・新規ページ）のみを走査して、新規DBへの埋め込み/リンク参照を軽量チェック
+        embedded_view_counts: Dict[str, int] = {}
+        if not all_cached_probed:
+            target_new_db_ids = {
+                normalize_notion_id(str(x.get("notion_id") or "")) or str(x.get("notion_id") or "")
+                for x in pending_new_dbs
+                if x.get("notion_id")
+            }
+            embedded_view_counts = {tid: 0 for tid in target_new_db_ids}
+            delta_page_ids = list(
+                dict.fromkeys(
+                    [str(pid) for pid in api_delta.modified_page_ids if pid]
+                    + [str(a.get("notion_id") or "") for a in api_delta.added_pages if a.get("notion_id")]
+                )
+            )
+            if delta_page_ids and target_new_db_ids:
+                run_log.info(
+                    f"[Step 1/4] 差分ページ参照チェック開始: 対象 {len(delta_page_ids)} ページ -> 新規DB {len(target_new_db_ids)} 件"
+                )
+                for p_nid in delta_page_ids:
+                    norm_p = normalize_notion_id(p_nid) or p_nid
+                    p_uuid = f"{norm_p[:8]}-{norm_p[8:12]}-{norm_p[12:16]}-{norm_p[16:20]}-{norm_p[20:]}" if len(norm_p) == 32 else norm_p
+                    try:
+                        p_obj = _get_probe_extractor().extract_single_page(p_uuid)
+                        prefetched_delta_pages[norm_p] = p_obj
+                        hit_map = count_db_refs_in_blocks(getattr(p_obj, "blocks", None) or [], target_new_db_ids)
+                        for tid, cnt in hit_map.items():
+                            embedded_view_counts[tid] = embedded_view_counts.get(tid, 0) + cnt
+                    except Exception as e:
+                        run_log.warning(f"[Step 1/4] 差分ページ参照チェックをスキップ ({p_nid}): {e}")
 
         triage_rows = build_new_db_triage_rows(
             pending_new_dbs,
-            probe_fn=(None if refresh_delta is False and used_cache and all(
-                (existing_new_db_rows.get(normalize_notion_id(str(x.get("notion_id") or "")) or "") or {}).get("total_rows")
-                and (existing_new_db_rows.get(normalize_notion_id(str(x.get("notion_id") or "")) or "") or {}).get("col_count")
-                for x in pending_new_dbs
-            ) else _probe_new_db),
+            probe_fn=(None if all_cached_probed else _probe_new_db),
             existing_rows=existing_new_db_rows,
+            embedded_view_counts=(None if all_cached_probed else embedded_view_counts),
             static_max_rows=static_max_rows,
             static_max_cols=static_max_cols,
         )
@@ -1235,7 +1279,8 @@ def _run_via_api_inner(
         prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
         try:
             p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
-            p_node = extractor.extract_single_page(p_uuid)
+            norm_nid = normalize_notion_id(nid) or nid
+            p_node = prefetched_delta_pages.pop(norm_nid, None) or extractor.extract_single_page(p_uuid)
             mark_unresolved_external_references(
                 p_node,
                 extra_known_node_ids=known_node_ids,
@@ -1287,7 +1332,8 @@ def _run_via_api_inner(
         prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
         try:
             p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
-            p_node = extractor.extract_single_page(p_uuid)
+            norm_nid = normalize_notion_id(nid) or nid
+            p_node = prefetched_delta_pages.pop(norm_nid, None) or extractor.extract_single_page(p_uuid)
             mark_unresolved_external_references(
                 p_node,
                 extra_known_node_ids=known_node_ids,
