@@ -418,7 +418,7 @@ class TestDeltaPlanner(unittest.TestCase):
             )
 
         mock_post.side_effect = _post_side_effect
-        res = find_notion_api_updates_since("tok", "2026-12-01T00:00:00Z", prev_snap)
+        res = find_notion_api_updates_since("tok", "2026-12-01T00:00:00Z", prev_snap, check_all_databases=True, rate_limit_delay=0.0)
         self.assertEqual(res.search_api_calls, 1)  # Early stop prevented 2nd page despite has_more=True
         self.assertEqual(res.db_query_api_calls, 1)
         self.assertEqual(res.modified_page_ids, [known_page])
@@ -3269,6 +3269,62 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertIn("1/1 (100.0%)", out)
         self.assertIn("AttPage / diagram.png", out)
         self.assertIn("添付ファイルAPI補完完了", out)
+
+    @patch("src.delta_planner.time.sleep")
+    @patch("src.delta_planner.requests.get")
+    @patch("src.delta_planner.requests.post")
+    def test_find_notion_api_updates_skips_db_query_by_default_and_memoizes_non_anchor_with_retry(
+        self, mock_post, mock_get, mock_sleep
+    ):
+        import requests as real_requests
+
+        known_db = _mk_uuid("2")
+        unrel_parent = _mk_uuid("9")
+        sib1 = _mk_uuid("a")
+        sib2 = _mk_uuid("b")
+        prev_snap = {
+            "version": 1,
+            "nodes": {
+                known_db: {"notion_id": known_db, "node_type": "database", "title": "KnownDB", "rows": {}},
+            },
+        }
+        search_resp = SimpleNamespace(
+            ok=True,
+            status_code=200,
+            headers={},
+            json=lambda: {
+                "has_more": False,
+                "results": [
+                    {"object": "page", "id": sib1, "parent": {"type": "page_id", "page_id": unrel_parent}, "last_edited_time": "2026-12-02T10:00:00.000Z"},
+                    {"object": "page", "id": sib2, "parent": {"type": "page_id", "page_id": unrel_parent}, "last_edited_time": "2026-12-02T09:00:00.000Z"},
+                ],
+            },
+        )
+        # 初回 /v1/search で SSLError -> リトライで成功
+        mock_post.side_effect = [
+            real_requests.exceptions.SSLError("transient ssl"),
+            search_resp,
+        ]
+        # unrel_parent の親は workspace（アンカー外確定） -> sib2 では再GETしない
+        mock_get.return_value = SimpleNamespace(
+            ok=True,
+            status_code=200,
+            headers={},
+            json=lambda: {"parent": {"type": "workspace", "workspace": True}},
+        )
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            res = find_notion_api_updates_since("tok", "2026-12-01T00:00:00Z", prev_snap, rate_limit_delay=0.0)
+
+        self.assertEqual(res.search_api_calls, 1)
+        self.assertEqual(res.db_query_api_calls, 0)
+        self.assertEqual(mock_post.call_count, 2)  # SSLError 1回 + リトライ成功1回
+        self.assertEqual(mock_get.call_count, 1)   # non_anchor_cache により sib2 で再GETしない
+        self.assertEqual(mock_sleep.call_count, 1)
+        out = buf.getvalue()
+        self.assertIn("--strict-db-query", out)
+        self.assertIn("差分スキャン完了", out)
 
 
 if __name__ == "__main__":

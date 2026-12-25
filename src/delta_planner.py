@@ -1788,12 +1788,19 @@ def find_notion_api_updates_since(
     prev_snapshot: Optional[Dict[str, Any]],
     root_ids: Optional[Set[str]] = None,
     notion_version: str = "2022-06-28",
+    check_all_databases: bool = False,
+    db_query_workers: int = 3,
+    rate_limit_delay: float = 0.35,
 ) -> ApiDeltaResult:
     """
-    Notion API (`/v1/search` の last_edited_time 降順ソート + Early Stop および
-    既存 DB への `/v1/databases/{id}/query` 時刻フィルタ) を使って、
+    Notion API (`/v1/search` の last_edited_time 降順ソート + Early Stop) を使って、
     since_iso 以降に更新・追加されたページ・DB行および新規データベースを高速検出する。
+    check_all_databases=True の場合のみ、検索インデックス遅延補完のため既存 DB 全件への
+    `/v1/databases/{id}/query` 時刻フィルタを並列＋レート制御付きで追加実行する。
     """
+    import concurrent.futures
+    import threading
+
     since_dt = _parse_iso_dt(since_iso)
     if since_dt is None:
         raise ValueError(f"Invalid ISO timestamp for since_iso: {since_iso}")
@@ -1818,21 +1825,129 @@ def find_notion_api_updates_since(
         "Content-Type": "application/json",
     }
 
+    use_session = (
+        isinstance(getattr(requests, "Session", None), type)
+        and not hasattr(requests.get, "assert_called")
+        and not hasattr(requests.post, "assert_called")
+    )
+    tls = threading.local()
+    rate_lock = threading.Lock()
+    next_allowed_ts = [0.0]
+    min_interval = max(0.0, float(rate_limit_delay))
+
+    def _get_session():
+        if not use_session:
+            return None
+        sess = getattr(tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            tls.session = sess
+        return sess
+
+    def _reset_session() -> None:
+        if not use_session:
+            return
+        old = getattr(tls, "session", None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        tls.session = requests.Session()
+
+    def _pace() -> None:
+        if min_interval <= 0:
+            return
+        with rate_lock:
+            now = time.monotonic()
+            wait_s = next_allowed_ts[0] - now
+            if wait_s > 0:
+                next_allowed_ts[0] += min_interval
+            else:
+                next_allowed_ts[0] = now + min_interval
+        if wait_s > 0:
+            time.sleep(wait_s)
+
+    def _notion_req(
+        method: str,
+        url: str,
+        *,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: int = 30,
+        action_desc: str = "",
+        max_retries: int = 4,
+    ):
+        transient_errs = (
+            requests.exceptions.SSLError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        )
+        for attempt in range(max_retries):
+            _pace()
+            try:
+                def _do_call():
+                    sess = _get_session()
+                    if method == "get":
+                        fn = sess.get if sess is not None else requests.get
+                        return fn(url, headers=headers, timeout=timeout)
+                    fn = sess.post if sess is not None else requests.post
+                    return fn(url, headers=headers, json=json_body, timeout=timeout)
+
+                resp = execute_with_dns_recovery(
+                    _do_call,
+                    action_desc=action_desc,
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
+            except transient_errs as e:
+                if isinstance(e, requests.exceptions.SSLError):
+                    _reset_session()
+                if attempt < max_retries - 1:
+                    wait_s = min(15.0, float(2 ** attempt) + 0.5)
+                    logger.warning(
+                        f"[{type(e).__name__}] Retrying {action_desc} (attempt {attempt + 1}/{max_retries}) "
+                        f"after {wait_s:.1f}s: {e}"
+                    )
+                    time.sleep(wait_s)
+                    continue
+                raise
+
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                wait_s = min(15.0, float(2 ** attempt) + 0.5)
+                if resp.status_code == 429:
+                    try:
+                        ra = float(resp.headers.get("Retry-After") or 0)
+                        if ra > 0:
+                            wait_s = min(30.0, max(wait_s, ra))
+                    except (TypeError, ValueError):
+                        pass
+                logger.warning(
+                    f"[HTTP {resp.status_code}] Retrying {action_desc} (attempt {attempt + 1}/{max_retries}) "
+                    f"after {wait_s:.1f}s"
+                )
+                time.sleep(wait_s)
+                continue
+            return resp
+
+    t_scan_start = time.monotonic()
     result = ApiDeltaResult(since_iso=since_utc_iso)
     parent_cache: Dict[str, Tuple[str, str]] = {}
+    non_anchor_cache: Set[str] = set()
+    anchor_stats = {"api_calls": 0}
 
     def _get_parent_via_api(nid: str) -> Tuple[str, str]:
         if nid in parent_cache:
             return parent_cache[nid]
         u = _hyphen_uuid(nid)
         for ep in ("pages", "databases", "blocks"):
-            r = execute_with_dns_recovery(
-                lambda: requests.get(f"https://api.notion.com/v1/{ep}/{u}", headers=headers, timeout=15),
+            r = _notion_req(
+                "get",
+                f"https://api.notion.com/v1/{ep}/{u}",
+                timeout=15,
                 action_desc=f"Notion delta get({ep}/{u})",
-                sleep_fn=time.sleep,
-                monotonic_fn=time.monotonic,
-                logger_obj=logger,
             )
+            anchor_stats["api_calls"] += 1
             if r.ok:
                 pt, pid = _extract_parent_id(r.json() or {})
                 parent_cache[nid] = (pt, pid)
@@ -1844,20 +1959,31 @@ def find_notion_api_updates_since(
 
     def _resolves_to_anchor(start_parent_id: str, extra_new_db_ids: Set[str]) -> Optional[str]:
         cur = normalize_notion_id(start_parent_id)
-        visited: Set[str] = set()
+        visited: List[str] = []
+        visited_set: Set[str] = set()
         for _ in range(12):
-            if not cur or cur in visited:
-                return None
+            if not cur or cur in visited_set:
+                break
             if cur in anchor_ids or cur in extra_new_db_ids:
+                # 途中経路もアンカー到達確定として昇格メモ化（後続ノードの祖先判定をO(1)化）
+                for v in visited:
+                    anchor_ids.add(v)
                 return cur
-            visited.add(cur)
+            if cur in non_anchor_cache:
+                break
+            visited.append(cur)
+            visited_set.add(cur)
             _, nxt = _get_parent_via_api(cur)
             cur = nxt
+        for v in visited:
+            non_anchor_cache.add(v)
         return None
 
     # 1. /v1/search (last_edited_time 降順 + Early Stop)
     search_hits: List[Dict[str, Any]] = []
     start_cursor: Optional[str] = None
+    last_prog_ts = t_scan_start
+    print(f"🔎 [Step 1] Notion /v1/search 差分スキャン開始 (since={since_utc_iso})", flush=True)
     while True:
         payload: Dict[str, Any] = {
             "sort": {"direction": "descending", "timestamp": "last_edited_time"},
@@ -1865,12 +1991,12 @@ def find_notion_api_updates_since(
         }
         if start_cursor:
             payload["start_cursor"] = start_cursor
-        res = execute_with_dns_recovery(
-            lambda: requests.post("https://api.notion.com/v1/search", headers=headers, json=payload, timeout=30),
+        res = _notion_req(
+            "post",
+            "https://api.notion.com/v1/search",
+            json_body=payload,
+            timeout=30,
             action_desc="Notion delta /v1/search",
-            sleep_fn=time.sleep,
-            monotonic_fn=time.monotonic,
-            logger_obj=logger,
         )
         result.search_api_calls += 1
         if not res.ok:
@@ -1887,6 +2013,14 @@ def find_notion_api_updates_since(
             nid = normalize_notion_id(item.get("id") or "")
             if nid:
                 parent_cache[nid] = _extract_parent_id(item)
+        now_ts = time.monotonic()
+        if reached_older or not data.get("has_more") or not data.get("next_cursor") or result.search_api_calls % 3 == 0 or (now_ts - last_prog_ts >= 5.0):
+            last_prog_ts = now_ts
+            print(
+                f"   ⏳ /v1/search 進捗: {result.search_api_calls} ページ取得, "
+                f"対象ヒット={len(search_hits)} 件, 経過={now_ts - t_scan_start:.1f}s",
+                flush=True,
+            )
         if reached_older or not data.get("has_more") or not data.get("next_cursor"):
             break
         start_cursor = str(data["next_cursor"])
@@ -1898,9 +2032,14 @@ def find_notion_api_updates_since(
     mod_rows: Dict[str, Set[str]] = {}
     add_rows: Dict[str, Set[str]] = {}
 
-    for item in search_hits:
-        if item.get("object") != "database":
-            continue
+    db_candidates = [it for it in search_hits if it.get("object") == "database"]
+    page_candidates = [it for it in search_hits if it.get("object") == "page"]
+    total_classify = len(db_candidates) + len(page_candidates)
+    done_classify = 0
+    last_prog_ts = time.monotonic()
+
+    for item in db_candidates:
+        done_classify += 1
         nid = normalize_notion_id(item.get("id") or "")
         if not nid or nid in known_ids:
             continue
@@ -1915,9 +2054,8 @@ def find_notion_api_updates_since(
                 "last_edited_time": str(item.get("last_edited_time") or ""),
             })
 
-    for item in search_hits:
-        if item.get("object") != "page":
-            continue
+    for item in page_candidates:
+        done_classify += 1
         nid = normalize_notion_id(item.get("id") or "")
         if not nid:
             continue
@@ -1953,52 +2091,116 @@ def find_notion_api_updates_since(
                     "last_edited_time": str(item.get("last_edited_time") or ""),
                 })
 
-    # 2. 既存 DB に対する /v1/databases/{id}/query 時刻フィルタで検索インデックス遅延を補完
-    for db_id in sorted(known_db_ids):
-        db_uuid = _hyphen_uuid(db_id)
-        prev_db_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
-        cursor: Optional[str] = None
-        while True:
-            q_payload: Dict[str, Any] = {
-                "filter": {
-                    "timestamp": "last_edited_time",
-                    "last_edited_time": {"on_or_after": since_utc_iso},
-                },
-                "page_size": 100,
-            }
-            if cursor:
-                q_payload["start_cursor"] = cursor
-            r_q = execute_with_dns_recovery(
-                lambda: requests.post(
-                    f"https://api.notion.com/v1/databases/{db_uuid}/query",
-                    headers=headers,
-                    json=q_payload,
-                    timeout=30,
-                ),
-                action_desc=f"Notion delta query({db_uuid})",
-                sleep_fn=time.sleep,
-                monotonic_fn=time.monotonic,
-                logger_obj=logger,
+        now_ts = time.monotonic()
+        if done_classify == total_classify or (now_ts - last_prog_ts >= 5.0):
+            last_prog_ts = now_ts
+            print(
+                f"   ⏳ 差分分類・祖先判定: {done_classify}/{total_classify} 件 "
+                f"(祖先API={anchor_stats['api_calls']} 回, 経過={now_ts - t_scan_start:.1f}s)",
+                flush=True,
             )
-            result.db_query_api_calls += 1
-            if not r_q.ok:
-                logger.warning(f"Notion DB query delta check failed for {db_id}: HTTP {r_q.status_code}")
-                break
-            q_data = r_q.json() or {}
-            for row_obj in (q_data.get("results") or []):
-                rnid = normalize_notion_id(row_obj.get("id") or "")
-                if not rnid:
-                    continue
-                if rnid in prev_db_rows or rnid in known_ids:
-                    mod_rows.setdefault(db_id, set()).add(rnid)
-                else:
-                    add_rows.setdefault(db_id, set()).add(rnid)
-            if not q_data.get("has_more") or not q_data.get("next_cursor"):
-                break
-            cursor = str(q_data["next_cursor"])
+
+    # 2. 厳密オプション時のみ、既存 DB への /v1/databases/{id}/query 時刻フィルタで検索インデックス遅延を補完
+    if check_all_databases and known_db_ids:
+        sorted_dbs = sorted(known_db_ids)
+        total_dbs = len(sorted_dbs)
+        eff_workers = max(1, min(int(db_query_workers or 1), 4, total_dbs))
+        print(
+            f"🔎 [Step 1] 厳密モード: 既存 DB {total_dbs} 件の更新クエリを実行します (workers={eff_workers})",
+            flush=True,
+        )
+        data_lock = threading.Lock()
+
+        def _query_one_db(db_id: str) -> Tuple[int, int, int]:
+            db_uuid = _hyphen_uuid(db_id)
+            prev_db_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+            cursor: Optional[str] = None
+            calls = 0
+            local_mod: Set[str] = set()
+            local_add: Set[str] = set()
+            while True:
+                q_payload: Dict[str, Any] = {
+                    "filter": {
+                        "timestamp": "last_edited_time",
+                        "last_edited_time": {"on_or_after": since_utc_iso},
+                    },
+                    "page_size": 100,
+                }
+                if cursor:
+                    q_payload["start_cursor"] = cursor
+                r_q = _notion_req(
+                    "post",
+                    f"https://api.notion.com/v1/databases/{db_uuid}/query",
+                    json_body=q_payload,
+                    timeout=30,
+                    action_desc=f"Notion delta query({db_uuid})",
+                )
+                calls += 1
+                if not r_q.ok:
+                    logger.warning(f"Notion DB query delta check failed for {db_id}: HTTP {r_q.status_code}")
+                    break
+                q_data = r_q.json() or {}
+                for row_obj in (q_data.get("results") or []):
+                    rnid = normalize_notion_id(row_obj.get("id") or "")
+                    if not rnid:
+                        continue
+                    if rnid in prev_db_rows or rnid in known_ids:
+                        local_mod.add(rnid)
+                    else:
+                        local_add.add(rnid)
+                if not q_data.get("has_more") or not q_data.get("next_cursor"):
+                    break
+                cursor = str(q_data["next_cursor"])
+            with data_lock:
+                result.db_query_api_calls += calls
+                if local_mod:
+                    mod_rows.setdefault(db_id, set()).update(local_mod)
+                if local_add:
+                    add_rows.setdefault(db_id, set()).update(local_add)
+            return calls, len(local_mod), len(local_add)
+
+        done_dbs = 0
+        last_prog_ts = time.monotonic()
+        if eff_workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                futs = [executor.submit(_query_one_db, db_id) for db_id in sorted_dbs]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+                    done_dbs += 1
+                    now_ts = time.monotonic()
+                    if done_dbs == total_dbs or done_dbs % 10 == 0 or (now_ts - last_prog_ts >= 5.0):
+                        last_prog_ts = now_ts
+                        print(
+                            f"   ⏳ DBクエリ進捗: {done_dbs}/{total_dbs} ({done_dbs / total_dbs * 100:.1f}%) | "
+                            f"API={result.db_query_api_calls} 回, 経過={now_ts - t_scan_start:.1f}s",
+                            flush=True,
+                        )
+        else:
+            for db_id in sorted_dbs:
+                _query_one_db(db_id)
+                done_dbs += 1
+                now_ts = time.monotonic()
+                if done_dbs == total_dbs or done_dbs % 10 == 0 or (now_ts - last_prog_ts >= 5.0):
+                    last_prog_ts = now_ts
+                    print(
+                        f"   ⏳ DBクエリ進捗: {done_dbs}/{total_dbs} ({done_dbs / total_dbs * 100:.1f}%) | "
+                        f"API={result.db_query_api_calls} 回, 経過={now_ts - t_scan_start:.1f}s",
+                        flush=True,
+                    )
+    elif known_db_ids:
+        print(
+            f"ℹ️ 既存 DB 全件クエリをスキップしました ({len(known_db_ids)} DB)。"
+            "直前編集の検索インデックス遅延まで厳密検出する場合は --strict-db-query を指定してください。",
+            flush=True,
+        )
 
     result.modified_db_row_ids_by_db = {k: sorted(v) for k, v in mod_rows.items() if v}
     result.added_db_row_ids_by_db = {k: sorted(v) for k, v in add_rows.items() if v}
+    print(
+        f"✅ [Step 1] Notion 差分スキャン完了 (所要={time.monotonic() - t_scan_start:.1f}s, "
+        f"search={result.search_api_calls}, db_query={result.db_query_api_calls}, 祖先API={anchor_stats['api_calls']})",
+        flush=True,
+    )
     return result
 
 

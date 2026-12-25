@@ -613,6 +613,7 @@ def _run_final_via_api_inner(
         since_iso=since_iso,
         prev_snapshot=prev_snapshot,
         root_ids=root_ids or None,
+        check_all_databases=bool(getattr(args, "strict_db_query", False)),
     )
     ds = api_delta.summary_dict()
     run_log.info(
@@ -2567,6 +2568,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--via-api",
         action="store_true",
         help="最終移行時に最終ZIPを再取得せず、Notion API の更新時刻検索で差分のみ転送する（新規DBは個別対応警告として一覧表示）",
+    )
+    p_run.add_argument(
+        "--strict-db-query",
+        action="store_true",
+        help="--via-api 時に検索インデックス遅延補完のため既存DB全件へ /v1/databases/{id}/query を追加実行する（既定はスキップ）",
     )
     p_run.add_argument(
         "--since",
