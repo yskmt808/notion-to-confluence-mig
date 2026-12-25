@@ -5130,6 +5130,54 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 self.assertIn(manual_db_id, skipped)
                 self.assertNotIn(simple_db_id, skipped)
 
+    def test_resolve_redo_target_specs_supports_confluence_id_and_suffixes(self):
+        root_id = _mk_uuid("1")
+        child_page_id = _mk_uuid("2")
+        db_id = _mk_uuid("d")
+        missing_nid = _mk_uuid("9")
+        tree = _mk_page(
+            root_id,
+            "RootPage",
+            children=[
+                _mk_page(child_page_id, "ChildPage"),
+                _mk_page(db_id, "MyDB", node_type="database"),
+            ],
+        )
+        reg_nodes = {
+            root_id: {"confluence_id": "1001", "title": "RootPage", "node_type": "page"},
+            child_page_id: {"confluence_id": "2002", "title": "ChildPage", "node_type": "page"},
+            db_id: {
+                "confluence_id": "3003",
+                "title": "MyDB (DB)",
+                "node_type": "database",
+                "wrapper_page_id": "3001",
+                "aggregated_detail_page_id": "3002",
+            },
+            f"{db_id}__details": {"confluence_id": "3002", "title": "MyDB - 詳細ページ一覧", "node_type": "page"},
+            missing_nid: {"confluence_id": "9999", "title": "AddedLater", "node_type": "page"},
+        }
+
+        # 1) 通常ページの Confluence ID
+        specs1 = project_cli._resolve_redo_target_specs(tree, ["2002"], reg_nodes, "999")
+        self.assertEqual([s["target_id"] for s in specs1], [child_page_id])
+        self.assertEqual(specs1[0]["resolved_parent_id"], "1001")
+
+        # 2) DB の wrapper_page_id / aggregated_detail_page_id からベース DB を逆引き
+        specs2 = project_cli._resolve_redo_target_specs(tree, ["3001"], reg_nodes, "999")
+        self.assertEqual([s["target_id"] for s in specs2], [db_id])
+        specs3 = project_cli._resolve_redo_target_specs(tree, ["3002"], reg_nodes, "999")
+        self.assertEqual([s["target_id"] for s in specs3], [db_id])
+
+        # 3) __details サフィックス付き Notion ID からベース DB を解決
+        specs4 = project_cli._resolve_redo_target_specs(tree, [f"{db_id}__details"], reg_nodes, "999")
+        self.assertEqual([s["target_id"] for s in specs4], [db_id])
+
+        # 4) レジストリに存在するが ZIP ツリーに無い Confluence ID は分かりやすいエラーを出す
+        with self.assertRaises(ValueError) as ctx:
+            project_cli._resolve_redo_target_specs(tree, ["9999"], reg_nodes, "999")
+        self.assertIn(missing_nid, str(ctx.exception))
+        self.assertIn("--phase final", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

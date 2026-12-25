@@ -3070,17 +3070,112 @@ def _collect_subtree_descendant_ids(node: Any) -> Set[str]:
     return out
 
 
+_RE_REGISTRY_NODE_SUFFIX = re.compile(r"__(?:wrapper|details(?:__\d+)?|subpages)$")
+
+
+def _strip_registry_node_suffix(nid: str) -> str:
+    raw = str(nid or "").strip()
+    return _RE_REGISTRY_NODE_SUFFIX.sub("", raw)
+
+
+def _resolve_notion_id_from_confluence_id(
+    query: str,
+    reg_nodes: Dict[str, Any],
+) -> Optional[Tuple[str, str]]:
+    """Confluence ページ/DB ID から registry.json を逆引きし、(正規化Notion ID, タイトル) を返す。"""
+    q_s = str(query or "").strip()
+    if not q_s or not reg_nodes:
+        return None
+    direct_base: List[Tuple[str, str]] = []
+    direct_suffixed: List[Tuple[str, str]] = []
+    linked_hits: List[Tuple[str, str]] = []
+    seen_base: Set[str] = set()
+
+    for raw_k, ent in reg_nodes.items():
+        if not isinstance(ent, dict):
+            continue
+        k_s = str(raw_k or "").strip()
+        if not k_s:
+            continue
+        base_k = _strip_registry_node_suffix(k_s)
+        norm_base = normalize_notion_id(base_k) or base_k
+        is_suffixed = base_k != k_s
+        title_s = str(ent.get("title") or "").strip()
+        ent_cid = str(ent.get("confluence_id") or "").strip()
+
+        if ent_cid == q_s:
+            # 集約ページ内の複数行エントリ (aggregated_anchor あり) は DB 本体 / __details より優先度を下げる
+            is_agg_member = bool(ent.get("aggregated_anchor") or ent.get("aggregated_page_title"))
+            if not is_suffixed and not is_agg_member:
+                if norm_base not in seen_base:
+                    seen_base.add(norm_base)
+                    direct_base.append((norm_base, title_s))
+            elif is_suffixed:
+                direct_suffixed.append((norm_base, title_s))
+            continue
+
+        if (
+            str(ent.get("wrapper_page_id") or "").strip() == q_s
+            or str(ent.get("aggregated_detail_page_id") or "").strip() == q_s
+            or any(
+                isinstance(pm, dict) and str(pm.get("confluence_id") or "").strip() == q_s
+                for pm in (ent.get("aggregated_detail_pages") or [])
+            )
+        ):
+            linked_hits.append((norm_base, title_s))
+
+    for bucket in (direct_base, linked_hits, direct_suffixed):
+        if bucket:
+            return bucket[0]
+    return None
+
+
 def _resolve_redo_target_specs(
     group_tree: Any,
     queries: List[str],
     reg_nodes: Dict[str, Any],
     group_parent_id: str,
 ) -> List[Dict[str, Any]]:
-    """指定された --subtree-id クエリ群をグループツリーから解決し、親Confluence IDと重複排除済み一覧を返す。"""
+    """指定された --subtree-id クエリ群（Notion ID / Confluence ID / 一意タイトル）をグループツリーから解決し、親Confluence IDと重複排除済み一覧を返す。"""
     raw_specs: List[Dict[str, Any]] = []
     seen_root_ids: Set[str] = set()
     for q in queries:
-        target_node, parent_node = find_subtree_with_parent(group_tree, q)
+        try:
+            target_node, parent_node = find_subtree_with_parent(group_tree, q)
+        except ValueError as orig_err:
+            # 1) __wrapper / __details / __subpages 付き Notion ID ならベース ID で再検索
+            stripped_q = _strip_registry_node_suffix(q)
+            if stripped_q and stripped_q != q:
+                try:
+                    target_node, parent_node = find_subtree_with_parent(group_tree, stripped_q)
+                    print(f"ℹ️ サフィックス付きID '{q}' をベース Notion ID '{stripped_q}' として解決しました。")
+                except ValueError:
+                    target_node = None
+                    parent_node = None
+            else:
+                target_node = None
+                parent_node = None
+
+            # 2) Confluence ID として registry.json から Notion ID へ逆引き
+            if target_node is None:
+                rev_hit = _resolve_notion_id_from_confluence_id(q, reg_nodes)
+                if rev_hit is not None:
+                    rev_nid, rev_title = rev_hit
+                    try:
+                        target_node, parent_node = find_subtree_with_parent(group_tree, rev_nid)
+                        print(
+                            f"ℹ️ Confluence ID '{q}' をレジストリから Notion ID '{rev_nid}'"
+                            f"{f' [{rev_title}]' if rev_title else ''} へ逆引きしました。"
+                        )
+                    except ValueError:
+                        raise ValueError(
+                            f"Confluence ID '{q}' はレジストリ上で Notion ID '{rev_nid}'"
+                            f"{f' [{rev_title}]' if rev_title else ''} に対応していますが、"
+                            f"対象ZIPツリー内に見つかりません。"
+                            f"（pre 転送後の追加ページの場合は --phase final を指定するか、対象グループを確認してください）"
+                        )
+                else:
+                    raise orig_err
         t_nid = normalize_notion_id(getattr(target_node, "id", "")) or str(getattr(target_node, "id", "") or "")
         if t_nid in seen_root_ids:
             continue
@@ -3579,7 +3674,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="extend",
         nargs="+",
         required=True,
-        help="再移行するサブツリーの Notion ID または一意なタイトル（複数指定・カンマ区切り可）",
+        help="再移行するサブツリーの Notion ID、Confluence ページ/DB ID、または一意なタイトル（複数指定・カンマ区切り可）",
     )
     p_redo.add_argument("--phase", choices=["pre", "final"], default="pre", help="対象フェーズ (既定: pre)")
     p_redo.add_argument(
