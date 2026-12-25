@@ -4919,6 +4919,217 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             top_ids = {c.id.replace("-", "") for c in seen_vroot[0].children}
             self.assertEqual(top_ids, {parent_db_id, dup_child_db_id})
 
+    def test_hydrate_missing_attachments_429_does_not_raise_nameerror(self):
+        from src.delta_planner import hydrate_missing_attachments_via_api
+
+        blk_id = _mk_uuid("b")
+        node = _mk_page(
+            _mk_uuid("1"),
+            "AttPage",
+            blocks=[{"id": blk_id, "type": "image", "image": {"type": "file", "file": {"url": "x"}}, "_attachment_missing_in_zip": True}],
+        )
+        r429 = MagicMock(status_code=429, ok=False, headers={"Retry-After": "1"})
+        r_blk = MagicMock(
+            status_code=200,
+            ok=True,
+            headers={},
+            json=lambda: {"type": "image", "image": {"file": {"url": "https://s3.example/img.png"}}},
+        )
+        r_bin = MagicMock(status_code=200, ok=True, headers={}, content=b"PNGDATA")
+
+        with patch("src.delta_planner.requests.get", side_effect=[r429, r_blk, r_bin]), \
+             patch("src.delta_planner.time.sleep"):
+            st = hydrate_missing_attachments_via_api(node, "tok")
+        self.assertEqual(st["hydrated"], 1)
+        self.assertEqual(st["failed"], 0)
+        self.assertEqual(node.blocks[0]["_attachment_bytes"], b"PNGDATA")
+
+    def test_apply_zip_db_delta_passes_extra_anchor_marks_empty_and_skips_native_csv_for_static_table(self):
+        from src.delta_planner import DatabaseRowDelta, apply_zip_db_delta_without_recreate
+
+        db_id = _mk_uuid("d")
+        row_id = _mk_uuid("1")
+        row_node = _mk_page(
+            row_id,
+            "RenamedRow",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "BODY", "text": {"content": "BODY"}, "annotations": {}}]}}],
+        )
+        db_node = _mk_page(db_id, "MyDB", node_type="database", children=[row_node])
+        rd = DatabaseRowDelta(db_id=db_id, db_title="MyDB", modified_row_ids=[row_id])
+
+        # 1) aggregated: 新規aggページ作成時に mark_page_attachments_empty が呼ばれ、旧アンカーが渡される
+        client = MagicMock()
+        client.web_url = "https://x"
+        client.create_page.return_value = {"id": "agg-new-1", "_links": {"webui": "/spaces/SP/pages/agg-new-1"}}
+        client.get_page_by_id.return_value = {"id": "agg-new-1", "title": "MyDB - 詳細ページ一覧", "space": {"key": "SP"}, "version": {"number": 1}, "body": {"storage": {"value": ""}}}
+        conv = MagicMock()
+        conv.generate_aggregated_database_details_html.return_value = "<p>ROW</p>"
+        conv.generate_database_csv.return_value = "a,b\n1,2\n"
+        reg_nodes = {
+            db_id: {"confluence_id": "conf-db-1", "title": "MyDB", "node_type": "database"},
+            row_id: {"confluence_id": "agg-new-1", "title": "OldRowName", "aggregated_anchor": "row-old-anchor"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("src.delta_planner.upsert_aggregated_detail_page_sections", return_value=(True, {"replaced": 1, "appended": 0})) as mock_upsert:
+                # 1a: static_table ではネイティブDB向け差分CSVアップロードがスキップされる
+                st_static = apply_zip_db_delta_without_recreate(
+                    client=client,
+                    importer=MagicMock(),
+                    converter=conv,
+                    db_node=db_node,
+                    db_conf_id="page-static-1",
+                    db_url="https://x/spaces/SP/pages/page-static-1",
+                    row_delta=rd,
+                    plan=None,
+                    reg_nodes={
+                        db_id: {"confluence_id": "page-static-1", "title": "MyDB", "node_type": "page"},
+                        row_id: {"confluence_id": "agg-new-1", "title": "OldRowName", "aggregated_anchor": "row-old-anchor"},
+                    },
+                    space_key="SP",
+                    target_notice_page_id="page-static-1",
+                    triage_mode="static_table",
+                    reports_dir=tmp,
+                )
+                self.assertTrue(st_static["skipped_native_csv_for_page_db"])
+                self.assertEqual(mock_upsert.call_args.kwargs["extra_anchor_by_row_id"].get(row_id), "row-old-anchor")
+                client.upload_attachment.assert_not_called()
+
+                # 1b: 新規aggページ作成時に mark_page_attachments_empty が呼ばれる
+                apply_zip_db_delta_without_recreate(
+                    client=client,
+                    importer=MagicMock(),
+                    converter=conv,
+                    db_node=db_node,
+                    db_conf_id="conf-db-1",
+                    db_url="https://x/spaces/SP/database/conf-db-1",
+                    row_delta=rd,
+                    plan=None,
+                    reg_nodes={db_id: {"confluence_id": "conf-db-1", "title": "MyDB", "node_type": "database"}},
+                    space_key="SP",
+                    target_notice_page_id="wrap-1",
+                    triage_mode="aggregated",
+                    reports_dir=tmp,
+                )
+                client.mark_page_attachments_empty.assert_called_once_with("agg-new-1")
+
+    def test_build_merged_db_triage_csv_and_build_migrate_cli_args_override(self):
+        from src.delta_planner import build_merged_db_triage_csv
+        from src.db_triage import load_db_triage_config
+        from src.project_manager import build_migrate_cli_args
+
+        base_id = _mk_uuid("1")
+        new_static_id = _mk_uuid("2")
+        new_skip_id = _mk_uuid("3")
+        new_manual_id = _mk_uuid("4")
+        with tempfile.TemporaryDirectory() as tmp:
+            base_csv = os.path.join(tmp, "base.csv")
+            merged_csv = os.path.join(tmp, "merged.csv")
+            with open(base_csv, "w", encoding="utf-8", newline="") as f:
+                f.write("db_id,db_title,migration_mode,consolidate_target\n")
+                f.write(f"{base_id},BaseDB,aggregated,\n")
+            build_merged_db_triage_csv(
+                base_csv,
+                {new_static_id: "static_table", new_skip_id: "skip", new_manual_id: "manual"},
+                merged_csv,
+            )
+            overrides, _ = load_db_triage_config(merged_csv)
+            self.assertEqual(overrides[base_id], "aggregated")
+            self.assertEqual(overrides[new_static_id], "static_table")
+            self.assertEqual(overrides[new_skip_id], "skip")
+            self.assertNotIn(new_manual_id, overrides)
+
+            proj_dir = init_project("p_merge", base_dir=tmp, prod_space_key="PROD", prod_parent_id="999")
+            add_group(proj_dir, group_id="g1", group_name="G1", source_type="zip_file", pre_source_path=os.path.join(tmp, "a.zip"))
+            cli_args = build_migrate_cli_args(
+                project_dir=proj_dir,
+                group_id="g1",
+                env="prod",
+                phase="pre",
+                override_triage_csv=merged_csv,
+            )
+            idx = cli_args.index("--import-db-triage")
+            self.assertEqual(cli_args[idx + 1], merged_csv)
+
+    def test_zip_delta_run_generates_new_db_triage_and_merges_modes(self):
+        from src.delta_planner import load_new_db_triage_modes, save_snapshot
+        from src.db_triage import load_db_triage_config
+        from src.registry import save_registry_file
+
+        old_page_id = _mk_uuid("1")
+        simple_db_id = _mk_uuid("2")
+        manual_db_id = _mk_uuid("3")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_zip = os.path.join(tmp, "final.zip")
+            with open(fake_zip, "wb") as f:
+                f.write(b"PK")
+            proj_dir = init_project("p_zip_tr", base_dir=tmp, prod_space_key="PROD", prod_parent_id="999")
+            add_group(
+                proj_dir,
+                group_id="g1",
+                group_name="G1",
+                source_type="zip_file",
+                pre_source_path=fake_zip,
+                final_source_path=fake_zip,
+            )
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            save_registry_file(
+                paths["registry"],
+                {"version": 1, "nodes": {old_page_id: {"confluence_id": "conf-old", "title": "Old", "node_type": "page"}}},
+            )
+            save_snapshot(
+                paths["snapshot"],
+                {"version": 1, "captured_at": "2026-12-20T00:00:00Z", "nodes": {old_page_id: {"notion_id": old_page_id, "node_type": "page", "content_hash": "h1"}}},
+            )
+            simple_db = _mk_page(
+                simple_db_id,
+                "SimpleZipDB",
+                node_type="database",
+                properties={"schema": {"Title": {"type": "title"}, "Note": {"type": "rich_text"}}},
+                children=[_mk_page(_mk_uuid("a"), "R1", node_type="database_row")],
+            )
+            manual_db = _mk_page(
+                manual_db_id,
+                "RelZipDB",
+                node_type="database",
+                properties={"schema": {"Title": {"type": "title"}, "Rel": {"type": "relation"}}},
+                children=[_mk_page(_mk_uuid("b"), "R2", node_type="database_row")],
+            )
+            tree = _mk_page(old_page_id, "Old", node_type="page", children=[simple_db, manual_db])
+
+            captured_cmd = []
+
+            def _fake_run(cmd, *a, **kw):
+                captured_cmd.append(list(cmd))
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(project_cli, "_extract_group_tree", return_value=tree), \
+                 patch.object(project_cli.subprocess, "run", side_effect=_fake_run):
+                # 1) DRY-RUN: new_db_triage.csv が出力され、シンプルDBは static_table、relation持ちは manual
+                rc1 = project_cli.main(["--base-dir", tmp, "run", "p_zip_tr", "g1", "--env", "prod", "--phase", "final"])
+                self.assertEqual(rc1, 0)
+                self.assertTrue(os.path.exists(paths["new_db_triage"]))
+                modes = load_new_db_triage_modes(paths["new_db_triage"])
+                self.assertEqual(modes[simple_db_id], "static_table")
+                self.assertEqual(modes[manual_db_id], "manual")
+                self.assertEqual(captured_cmd, [])
+
+                # 2) --apply: manual DB は skip_ids.json に入り、static_table DB は merged CSV 経由で migrate.py に渡る
+                rc2 = project_cli.main(["--base-dir", tmp, "run", "p_zip_tr", "g1", "--env", "prod", "--phase", "final", "--apply"])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(len(captured_cmd), 1)
+                cmd = captured_cmd[0]
+                t_idx = cmd.index("--import-db-triage")
+                merged_csv_path = cmd[t_idx + 1]
+                merged_ov, _ = load_db_triage_config(merged_csv_path)
+                self.assertEqual(merged_ov[simple_db_id], "static_table")
+                self.assertNotIn(manual_db_id, merged_ov)
+                s_idx = cmd.index("--skip-notion-ids-file")
+                with open(cmd[s_idx + 1], "r", encoding="utf-8") as sf:
+                    skipped = set(json.load(sf)["unchanged_ids"])
+                self.assertIn(manual_db_id, skipped)
+                self.assertNotIn(simple_db_id, skipped)
+
 
 if __name__ == "__main__":
     unittest.main()

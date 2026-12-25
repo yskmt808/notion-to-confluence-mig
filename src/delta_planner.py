@@ -1916,7 +1916,11 @@ def apply_zip_db_delta_without_recreate(
     norm_mode = (triage_mode or "").strip().lower()
     is_individual_mode = norm_mode == "individual"
     is_skip_mode = norm_mode in ("skip", "consolidate")
+    is_page_backed_mode = norm_mode in ("csv_only", "static_table") or (
+        db_reg.get("node_type") == "page" and not norm_mode
+    )
     is_aggregated_mode = not is_individual_mode and not is_skip_mode
+    stats["skipped_native_csv_for_page_db"] = False
 
     added_rids = [normalize_notion_id(r) or r for r in ((row_delta.added_row_ids if row_delta else None) or [])]
     mod_rids = [normalize_notion_id(r) or r for r in ((row_delta.modified_row_ids if row_delta else None) or [])]
@@ -1998,6 +2002,7 @@ def apply_zip_db_delta_without_recreate(
 
     # 1. レコード詳細ページ（aggregated）および子ページ集約（{row_id}__subpages）の差分更新
     #    ※ 先に詳細ページURL・アンカーを確定させ、後続の差分CSVの _詳細 列へ正しいURLを入れる
+    extra_anchor_by_row_id: Dict[str, str] = {}
     if is_aggregated_mode and body_target_rid_set:
         rows_by_agg_page: Dict[str, List[Tuple[str, Any, str, str]]] = {}
         parent_for_new_agg = str(db_conf_id or target_notice_page_id or "").strip() or None
@@ -2023,6 +2028,8 @@ def apply_zip_db_delta_without_recreate(
                 )
                 new_cid = str((created_agg or {}).get("id") or "").strip()
                 if new_cid:
+                    if hasattr(client, "mark_page_attachments_empty"):
+                        client.mark_page_attachments_empty(new_cid)
                     t_agg_id = new_cid
                     t_agg_title = new_agg_title
                     webui = ((created_agg or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/pages/{new_cid}"
@@ -2130,9 +2137,12 @@ def apply_zip_db_delta_without_recreate(
                                     "aggregated_anchor": sp_anchor,
                                 }
 
+            prev_r_reg = reg_nodes.get(rnid) if isinstance(reg_nodes.get(rnid), dict) else {}
+            if isinstance(prev_r_reg, dict) and prev_r_reg.get("aggregated_anchor"):
+                extra_anchor_by_row_id[rnid] = str(prev_r_reg["aggregated_anchor"]).strip()
             rows_by_agg_page.setdefault(t_agg_id, []).append((rnid, row_c, row_anchor_url, anchor_id))
             reg_nodes[rnid] = {
-                **(reg_nodes.get(rnid) if isinstance(reg_nodes.get(rnid), dict) else {}),
+                **(prev_r_reg if isinstance(prev_r_reg, dict) else {}),
                 "confluence_id": t_agg_id,
                 "title": row_c.title,
                 "node_type": "database_row",
@@ -2154,13 +2164,20 @@ def apply_zip_db_delta_without_recreate(
                 updated_rows=updated_row_objs,
                 importer=importer,
                 parent_id=str(db_conf_id) if db_conf_id else None,
+                extra_anchor_by_row_id=extra_anchor_by_row_id,
             )
             stats["agg_replaced"] += up_st.get("replaced", 0)
             stats["agg_appended"] += up_st.get("appended", 0)
 
     # 2. 追加・変更レコードの差分CSV（手動WebUIインポート用）を生成・添付・案内パネル更新
     has_csv_changes = bool(csv_target_rid_set or del_rids or stats["schema_changed"])
-    if has_csv_changes and not is_skip_mode:
+    if has_csv_changes and is_page_backed_mode and not is_skip_mode:
+        stats["skipped_native_csv_for_page_db"] = True
+        logger.info(
+            f"Skipping native DB delta CSV upload for page-backed DB [{base_db_title}] "
+            f"(mode={norm_mode or 'page'})."
+        )
+    elif has_csv_changes and not is_skip_mode:
         subset_rows = [row_c for rnid, row_c in ordered_rows if rnid in csv_target_rid_set]
         plain_csv = ""
         csv_row_count = 0
@@ -2671,6 +2688,70 @@ def export_new_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> st
         output_path,
         buf.getvalue(),
         prefix=".new_db_triage_",
+        suffix=".tmp",
+        encoding="utf-8-sig",
+    )
+    return output_path
+
+
+def build_merged_db_triage_csv(
+    base_triage_csv: Optional[str],
+    new_db_modes: Dict[str, str],
+    output_path: str,
+) -> str:
+    """
+    既存 db_triage.csv に new_db_triage.csv の有効モード (static_table / aggregated / individual / csv_only / skip)
+    をマージした一時 CSV を出力する（元ファイルは変更しない）。
+    """
+    import io
+
+    fieldnames: List[str] = ["db_id", "migration_mode", "consolidate_target"]
+    rows_out: List[Dict[str, str]] = []
+    seen_ids: Dict[str, int] = {}
+
+    if base_triage_csv and os.path.exists(base_triage_csv):
+        with open(base_triage_csv, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames:
+                fieldnames = list(reader.fieldnames)
+                for req_col in ("db_id", "migration_mode"):
+                    if req_col not in fieldnames:
+                        fieldnames.append(req_col)
+            for row in reader:
+                row_clean = {k: str(row.get(k) or "") for k in fieldnames}
+                nid = normalize_notion_id(row_clean.get("db_id") or "")
+                if nid:
+                    seen_ids[nid] = len(rows_out)
+                rows_out.append(row_clean)
+
+    allowed_modes = (*NEW_DB_AUTO_CREATE_MODES, "skip")
+    for raw_id, raw_mode in (new_db_modes or {}).items():
+        mode = str(raw_mode or "").strip().lower()
+        if mode == "csv":
+            mode = "csv_only"
+        if mode not in allowed_modes:
+            continue
+        nid = normalize_notion_id(raw_id) or str(raw_id).strip()
+        if not nid:
+            continue
+        if nid in seen_ids:
+            rows_out[seen_ids[nid]]["migration_mode"] = mode
+        else:
+            new_row = {k: "" for k in fieldnames}
+            new_row["db_id"] = nid
+            new_row["migration_mode"] = mode
+            seen_ids[nid] = len(rows_out)
+            rows_out.append(new_row)
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for r in rows_out:
+        writer.writerow(r)
+    atomic_write_text(
+        output_path,
+        buf.getvalue(),
+        prefix=".merged_db_triage_",
         suffix=".tmp",
         encoding="utf-8-sig",
     )
@@ -3361,8 +3442,6 @@ def hydrate_missing_attachments_via_api(
                             wait_s = min(30.0, max(wait_s, ra))
                     except (TypeError, ValueError):
                         pass
-                    with rate_lock:
-                        next_allowed_ts[0] = max(next_allowed_ts[0], time.monotonic() + wait_s)
                 logger.warning(
                     f"[HTTP {resp.status_code}] Retrying {action_desc} (host={host}, attempt {attempt + 1}/{max_retries}) "
                     f"after {wait_s:.1f}s"

@@ -361,6 +361,7 @@ def build_migrate_cli_args(
     override_exclude_child_subtrees: Optional[bool] = None,
     override_parent_id: Optional[str] = None,
     override_checkpoint_path: Optional[str] = None,
+    override_triage_csv: Optional[str] = None,
 ) -> List[str]:
     """
     project.json + groups.csv + グループ別 db_triage.csv から migrate.py 用のCLI引数リストを自動構築する。
@@ -417,7 +418,11 @@ def build_migrate_cli_args(
         args.append("--exclude-child-subtrees")
 
     triage_rel = (group.get("db_triage_csv") or f"triage/{group_id}_db_triage.csv").strip()
-    triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(project_dir, triage_rel))
+    triage_abs = (
+        str(override_triage_csv).strip()
+        if override_triage_csv
+        else (triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(project_dir, triage_rel)))
+    )
     title_counts_abs = get_group_title_counts_path(project_dir, group_id)
     if triage_only:
         args.extend([

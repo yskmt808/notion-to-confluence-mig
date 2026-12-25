@@ -35,6 +35,7 @@ from src.delta_planner import (
     _db_has_changed_row_descendant,
     apply_database_row_level_delta,
     apply_zip_db_delta_without_recreate,
+    build_merged_db_triage_csv,
     build_new_db_triage_rows,
     build_tree_snapshot,
     compute_node_content_hash,
@@ -2465,6 +2466,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     parent_by_nid: Dict[str, str] = {}
     triage_mode_overrides: Dict[str, str] = {}
     delta_changed_ids: Set[str] = set()
+    zip_new_db_triage_modes: Dict[str, str] = {}
+    zip_manual_new_dbs: List[Dict[str, Any]] = []
+    zip_merged_triage_csv: Optional[str] = None
+    zip_triage_csv_path: Optional[str] = None
+    new_db_triage_path = paths.get("new_db_triage") or os.path.join(proj_dir, "triage", f"{args.group_id}_new_db_triage.csv")
 
     # 差分計画の算出: phase=final または (phase=pre で既存スナップショットがあり --full 未指定時)
     prev_snapshot = load_snapshot(paths["snapshot"])
@@ -2488,6 +2494,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"   ℹ️ Notion側で削除されたノードが {len(plan.deleted_nodes)} 件あります（自動削除は行いません）。")
 
         triage_csv_path = _resolve_group_triage_csv(proj_dir, group, args.group_id, paths=paths)
+        zip_triage_csv_path = triage_csv_path
         if triage_csv_path and os.path.exists(triage_csv_path):
             try:
                 triage_mode_overrides, _ = load_db_triage_config(triage_csv_path)
@@ -2507,16 +2514,19 @@ def cmd_run(args: argparse.Namespace) -> int:
                 _walk_parents(ch, next_p)
         _walk_parents(final_tree)
 
-        # 既定動作: 既存DBは差分転送で作り直さず維持し、差分CSV添付＋詳細ページ/子ページ集約のページ更新のみ行う
+        reg_nodes_for_delta: Dict[str, Any] = {}
         if os.path.exists(paths["registry"]):
             reg_cur = load_registry_file(paths["registry"])
-            reg_nodes = reg_cur.get("nodes") or {}
-            node_by_id = _index_nodes_by_id(final_tree)
-            prev_nodes = (prev_snapshot or {}).get("nodes") or {}
+            reg_nodes_for_delta = reg_cur.get("nodes") or {}
+        node_by_id = _index_nodes_by_id(final_tree)
+        prev_nodes = (prev_snapshot or {}).get("nodes") or {}
+
+        # 既定動作: 既存DBは差分転送で作り直さず維持し、差分CSV添付＋詳細ページ/子ページ集約のページ更新のみ行う
+        if reg_nodes_for_delta:
             for db_id, db_node in node_by_id.items():
                 if getattr(db_node, "node_type", "") != "database":
                     continue
-                reg_entry = reg_nodes.get(db_id) or {}
+                reg_entry = reg_nodes_for_delta.get(db_id) or {}
                 db_conf_id = str(reg_entry.get("confluence_id") or "").strip()
                 if not db_conf_id:
                     continue
@@ -2538,8 +2548,109 @@ def cmd_run(args: argparse.Namespace) -> int:
         if deferred_zip_db_deltas:
             print(f"   🧩 既存DB維持モード: {len(deferred_zip_db_deltas)} 件のDBを差分CSV添付＋詳細ページ更新で処理します（再作成なし）")
 
+        # 新規DBトリアージ（ZIP差分側でも --via-api と同じ new_db_triage.csv をローカル解析で出力・適用）
+        has_delta_baseline = (prev_snapshot is not None) or bool(reg_nodes_for_delta)
+        zip_new_db_entries: List[Dict[str, Any]] = []
+        zip_new_db_nodes_map: Dict[str, Any] = {}
+        if has_delta_baseline:
+            for db_id, db_node in node_by_id.items():
+                if getattr(db_node, "node_type", "") != "database":
+                    continue
+                reg_entry = reg_nodes_for_delta.get(db_id) or {}
+                if isinstance(reg_entry, dict) and str(reg_entry.get("confluence_id") or "").strip():
+                    continue
+                if db_id in prev_nodes:
+                    continue
+                zip_new_db_entries.append({
+                    "notion_id": db_id,
+                    "title": str(getattr(db_node, "title", "") or "Untitled Database").strip(),
+                    "parent_notion_id": parent_by_nid.get(db_id, ""),
+                    "url": str(getattr(db_node, "url", "") or ""),
+                })
+                zip_new_db_nodes_map[db_id] = db_node
+
+        if zip_new_db_entries:
+            from src.db_triage import (
+                _count_db_columns,
+                _count_embedded_db_views,
+                _database_has_rich_views,
+            )
+            from src.extractor import analyze_database_child_page_stats
+
+            defaults_cfg_t = cfg.get("defaults") or {}
+            static_max_rows = int(defaults_cfg_t.get("static_table_max_rows") or 100)
+            static_max_cols = int(defaults_cfg_t.get("static_table_max_cols") or 15)
+            existing_new_db_rows = load_new_db_triage_rows(new_db_triage_path)
+            try:
+                load_new_db_triage_modes(new_db_triage_path)
+            except ValueError as ve:
+                print(f"❌ エラー: {ve}")
+                return 1
+            emb_counts = _count_embedded_db_views(final_tree)
+
+            def _probe_zip_new_db(nid_p: str) -> Dict[str, Any]:
+                n_obj = zip_new_db_nodes_map[nid_p]
+                stats_p = analyze_database_child_page_stats(n_obj)
+                schema_p = (getattr(n_obj, "properties", None) or {}).get("schema") or {}
+                has_rel = bool(
+                    isinstance(schema_p, dict)
+                    and any(isinstance(p, dict) and p.get("type") == "relation" for p in schema_p.values())
+                )
+                return {
+                    "title": str(getattr(n_obj, "title", "") or ""),
+                    "url": str(getattr(n_obj, "url", "") or ""),
+                    "col_count": _count_db_columns(n_obj),
+                    "total_rows": stats_p["total_rows"],
+                    "row_count_capped": False,
+                    "has_relation": has_rel,
+                    "has_rich_views": _database_has_rich_views(n_obj),
+                }
+
+            triage_rows = build_new_db_triage_rows(
+                zip_new_db_entries,
+                probe_fn=_probe_zip_new_db,
+                existing_rows=existing_new_db_rows,
+                embedded_view_counts={
+                    str(x["notion_id"]): int(emb_counts.get(str(x["notion_id"]), 0))
+                    for x in zip_new_db_entries
+                },
+                static_max_rows=static_max_rows,
+                static_max_cols=static_max_cols,
+            )
+            export_new_db_triage_csv(triage_rows, new_db_triage_path)
+            zip_new_db_triage_modes = load_new_db_triage_modes(new_db_triage_path)
+            auto_rows = [r for r in triage_rows if r["migration_mode"] in NEW_DB_AUTO_CREATE_MODES]
+            skip_rows = [r for r in triage_rows if r["migration_mode"] == "skip"]
+            manual_rows = [r for r in triage_rows if r["migration_mode"] not in NEW_DB_AUTO_CREATE_MODES and r["migration_mode"] != "skip"]
+            print(f"📋 新規DBトリアージCSVを出力/更新しました: {new_db_triage_path}")
+            print(
+                f"   新規DB内訳: 自動移行={len(auto_rows)}件, skip={len(skip_rows)}件, "
+                f"手動確認(manual)={len(manual_rows)}件"
+            )
+            if auto_rows:
+                print("   ✅ 自動移行予定の新規DB:")
+                for r in auto_rows:
+                    print(f"      - [{r['db_title']}] mode={r['migration_mode']} ({r['total_rows']}行 x {r['col_count']}列) ID={r['db_id']}")
+            if manual_rows:
+                print("   ⚠️ [要個別確認] manual指定のため自動作成を保留する新規DB:")
+                for r in manual_rows:
+                    print(f"      - [{r['db_title']}] ({r['total_rows']}行 x {r['col_count']}列) ID={r['db_id']}")
+                print("      👉 必要に応じて CSV の migration_mode を編集後、--apply を再実行してください。")
+            for mr in manual_rows:
+                mr_nid = str(mr["db_id"])
+                if mr_nid not in triage_mode_overrides:
+                    delta_skip_ids.add(mr_nid)
+                    zip_manual_new_dbs.append({
+                        "title": str(mr["db_title"]),
+                        "notion_id": mr_nid,
+                        "parent_notion_id": str(mr.get("parent_notion_id") or ""),
+                        "url": str(mr.get("url") or ""),
+                    })
+
         if not bool(getattr(args, "apply", False)):
             print("🛑 DRY-RUN（確認のみ）のため、差分サマリ出力のみで終了します。")
+            if zip_new_db_entries:
+                print(f"💡 必要に応じて {new_db_triage_path} の migration_mode を編集後、--apply で実行してください。")
             print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
             return 0
 
@@ -2557,6 +2668,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     if use_delta_plan and os.getenv("NOTION_TOKEN", "").strip():
         extra_with_report.append("--hydrate-missing-attachments-via-api")
 
+    if use_delta_plan and zip_new_db_triage_modes:
+        if any(m in (*NEW_DB_AUTO_CREATE_MODES, "skip") for m in zip_new_db_triage_modes.values()):
+            zip_merged_triage_csv = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_merged_db_triage.csv")
+            build_merged_db_triage_csv(zip_triage_csv_path, zip_new_db_triage_modes, zip_merged_triage_csv)
+            for k_id, v_mode in zip_new_db_triage_modes.items():
+                if v_mode in (*NEW_DB_AUTO_CREATE_MODES, "skip"):
+                    triage_mode_overrides[k_id] = v_mode
+
     is_dry_run = not bool(getattr(args, "apply", False))
     cli_args = build_migrate_cli_args(
         project_dir=proj_dir,
@@ -2565,6 +2684,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         phase=phase,
         dry_run=is_dry_run,
         extra_args=extra_with_report,
+        override_triage_csv=zip_merged_triage_csv,
     )
     migrate_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.py")
     cmd = [sys.executable, migrate_script, *cli_args]
@@ -2601,6 +2721,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 node_by_id_after = _index_nodes_by_id(final_tree)
                 prev_nodes_after = (prev_snapshot or {}).get("nodes") or {}
                 defaults_cfg = cfg.get("defaults") or {}
+                zip_page_workers = max(1, int(defaults_cfg.get("page_workers") or 4))
                 agg_row_subpages = str(defaults_cfg.get("aggregate_row_subpages", True)).strip().lower() not in ("false", "0", "no")
                 row_sub_max_blocks = int(defaults_cfg.get("row_subpage_max_blocks") or 50)
                 imp_delta = ConfluenceImporter(
@@ -2615,8 +2736,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                     metadata_template="",
                     registry_path=paths["registry"],
                     api_url=conf_api_url or None,
+                    page_workers=zip_page_workers,
                     aggregate_row_subpages=agg_row_subpages,
                     row_subpage_max_blocks=row_sub_max_blocks,
+                    allow_external_download=True,
                 )
                 imp_delta.converter.migration_map = imp_delta.migration_map
                 if not getattr(imp_delta.converter, "id_to_title_map", None):
@@ -2680,7 +2803,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         f"詳細更新={st['agg_replaced']}置換/{st['agg_appended']}追記, "
                         f"子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成"
                     )
-                    if st.get("csv_rows", 0) > 0 or st.get("schema_changed"):
+                    if not st.get("skipped_native_csv_for_page_db") and (st.get("csv_rows", 0) > 0 or st.get("schema_changed")):
                         zip_manual_csv_dbs.append({
                             "title": db_node.title,
                             "notion_id": db_id,
@@ -2740,19 +2863,21 @@ def cmd_run(args: argparse.Namespace) -> int:
                 elapsed_sec=elapsed_sec,
                 delta_summary=delta_summary,
                 manual_csv_dbs=zip_manual_csv_dbs,
+                manual_new_dbs=zip_manual_new_dbs,
                 deleted_nodes=del_items,
                 auto_created_pages=[cn for cn in created_nodes if cn.get("node_type") != "database"],
                 auto_created_dbs=[cn for cn in created_nodes if cn.get("node_type") == "database"],
                 artifacts={
                     "実行マニフェスト": manifest_path,
                     "デバッグレポートディレクトリ": report_dir,
+                    "新規DBトリアージCSV": new_db_triage_path if os.path.exists(new_db_triage_path) else "",
                 },
             )
             save_delta_transfer_report(zip_report_path, rpt_md)
             print(
                 f"📋 差分転送レポートを保存しました: {zip_report_path} "
-                f"(要手動対応={len(zip_manual_csv_dbs) + len(del_items)}件: "
-                f"CSV手動インポート={len(zip_manual_csv_dbs)}, 削除検知={len(del_items)})"
+                f"(要手動対応={len(zip_manual_csv_dbs) + len(zip_manual_new_dbs) + len(del_items)}件: "
+                f"CSV手動インポート={len(zip_manual_csv_dbs)}, 新規DB手動={len(zip_manual_new_dbs)}, 削除検知={len(del_items)})"
             )
         except Exception as rpt_err:
             print(f"⚠️ 差分転送レポートの保存に失敗しました: {rpt_err}")
