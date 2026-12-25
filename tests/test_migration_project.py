@@ -1710,18 +1710,18 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             mock_imp.converter = MagicMock()
             mock_imp._prepare_row_subpage_aggregation.return_value = ([], [])
 
-            def _fake_recreate(**kwargs):
+            def _fake_csv_fallback(**kwargs):
                 merged_titles = [c.title for c in kwargs["db_node"].children]
-                self.assertEqual(kwargs["old_db_conf_id"], "conf-tgt-1")
+                self.assertEqual(kwargs["db_conf_id"], "conf-tgt-1")
                 self.assertIn("RowTarget", merged_titles)
                 self.assertIn("RowSource", merged_titles)
                 self.assertEqual(kwargs.get("triage_mode"), "aggregated")
-                return True, {
-                    "old_db_id": "conf-tgt-1",
-                    "new_db_id": "conf-tgt-99",
-                    "new_url": "https://x/database/conf-tgt-99",
-                    "title": "TargetDB",
-                    "rows": len(merged_titles),
+                self.assertEqual(set(kwargs["row_delta"].modified_row_ids), {"r-src-1"})
+                return {
+                    "csv_path": os.path.join(tmp, "delta.csv"),
+                    "csv_rows": 1,
+                    "csv_uploaded": True,
+                    "notice_updated": True,
                 }
 
             args = argparse.Namespace(
@@ -1740,7 +1740,8 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                  patch("project.NotionExtractor", return_value=mock_ext), \
                  patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
                  patch("project.update_group_fields"), \
-                 patch("project.recreate_database_for_delta", side_effect=_fake_recreate) as mock_rec:
+                 patch("project.recreate_database_for_delta") as mock_rec, \
+                 patch("project.apply_zip_db_delta_without_recreate", side_effect=_fake_csv_fallback) as mock_fb:
                 res = proj_cli._run_final_via_api_inner(
                     args=args,
                     proj_dir=tmp,
@@ -1756,10 +1757,11 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 )
 
             self.assertEqual(res, 0)
-            self.assertEqual(mock_rec.call_count, 1)
+            mock_rec.assert_not_called()
+            self.assertEqual(mock_fb.call_count, 1)
             reg_after = load_registry_file(reg_path)["nodes"]
-            self.assertEqual(reg_after[tgt_id]["confluence_id"], "conf-tgt-99")
-            self.assertEqual(reg_after[src_id]["confluence_id"], "conf-tgt-99")
+            self.assertEqual(reg_after[tgt_id]["confluence_id"], "conf-tgt-1")
+            self.assertEqual(reg_after[src_id]["confluence_id"], "conf-tgt-1")
             self.assertEqual(reg_after[skip_id]["confluence_id"], "conf-skip-1")
 
     def test_recreate_database_for_delta_relations_views_options_and_all_ref_pages(self):
@@ -3643,6 +3645,23 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertTrue(p_res["views_checked"])
         self.assertEqual(p_res["total_rows"], 1)
         self.assertEqual(p_res["col_count"], 2)
+
+    def test_project_console_noise_filter_suppresses_http_and_triage_extractor_info(self):
+        import logging
+        import project as proj_cli
+
+        flt = proj_cli._ProjectConsoleNoiseFilter()
+        self.assertFalse(flt.filter(logging.LogRecord("httpx", logging.INFO, "", 0, "HTTP Request: GET ...", (), None)))
+        self.assertFalse(flt.filter(logging.LogRecord("httpcore.http11", logging.INFO, "", 0, "send_request", (), None)))
+        self.assertFalse(flt.filter(logging.LogRecord("urllib3.connectionpool", logging.INFO, "", 0, "pool", (), None)))
+        self.assertFalse(flt.filter(logging.LogRecord("notion_client", logging.INFO, "", 0, "GET ...", (), None)))
+        self.assertTrue(flt.filter(logging.LogRecord("httpx", logging.WARNING, "", 0, "warn", (), None)))
+        self.assertTrue(flt.filter(logging.LogRecord("project.final", logging.INFO, "", 0, "summary", (), None)))
+        self.assertTrue(flt.filter(logging.LogRecord("src.extractor", logging.INFO, "", 0, "Extracting", (), None)))
+
+        flt.suppress_extractor_info = True
+        self.assertFalse(flt.filter(logging.LogRecord("src.extractor", logging.INFO, "", 0, "Extracting", (), None)))
+        self.assertTrue(flt.filter(logging.LogRecord("src.extractor", logging.WARNING, "", 0, "warn", (), None)))
 
 
 if __name__ == "__main__":

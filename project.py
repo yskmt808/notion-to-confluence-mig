@@ -511,6 +511,28 @@ def cmd_finalize_titles(args: argparse.Namespace) -> int:
     return 0
 
 
+class _ProjectConsoleNoiseFilter(logging.Filter):
+    """コンソール出力から冗長なHTTPアクセス系INFOログを抑止する（ファイルログには全件記録）。"""
+
+    _NOISY_HTTP_PREFIXES = ("httpx", "httpcore", "urllib3", "notion_client")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.suppress_extractor_info = False
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.WARNING:
+            return True
+        name = record.name or ""
+        if name == self._NOISY_HTTP_PREFIXES[0] or any(
+            name == p or name.startswith(f"{p}.") for p in self._NOISY_HTTP_PREFIXES
+        ):
+            return False
+        if self.suppress_extractor_info and (name == "src.extractor" or name.startswith("src.extractor.")):
+            return False
+        return True
+
+
 def _setup_project_run_logger(log_path: str) -> Tuple[logging.Logger, Callable[[], None]]:
     """project.py 直接実行フェーズ（--via-api や Notion マーク付与）の進捗・エラーをファイル＋コンソールへ出力する。"""
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
@@ -530,9 +552,12 @@ def _setup_project_run_logger(log_path: str) -> Tuple[logging.Logger, Callable[[
     ch = logging.StreamHandler(sys.stdout)
     ch.setLevel(logging.INFO)
     ch.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+    noise_filter = _ProjectConsoleNoiseFilter()
+    ch.addFilter(noise_filter)
     root_logger.addHandler(ch)
 
     run_logger = logging.getLogger("project.final")
+    run_logger._console_noise_filter = noise_filter  # type: ignore[attr-defined]
 
     def _cleanup() -> None:
         try:
@@ -786,45 +811,110 @@ def _run_via_api_inner(
             )
         )
 
-        # 差分ページ（更新ページ・新規ページ）のみを走査して、新規DBへの埋め込み/リンク参照を軽量チェック
-        embedded_view_counts: Dict[str, int] = {}
-        if not all_cached_probed:
-            target_new_db_ids = {
-                normalize_notion_id(str(x.get("notion_id") or "")) or str(x.get("notion_id") or "")
-                for x in pending_new_dbs
-                if x.get("notion_id")
-            }
-            embedded_view_counts = {tid: 0 for tid in target_new_db_ids}
-            delta_page_ids = list(
-                dict.fromkeys(
-                    [str(pid) for pid in api_delta.modified_page_ids if pid]
-                    + [str(a.get("notion_id") or "") for a in api_delta.added_pages if a.get("notion_id")]
+        noise_filter = getattr(run_log, "_console_noise_filter", None)
+        prev_suppress_ext = bool(getattr(noise_filter, "suppress_extractor_info", False))
+        if noise_filter is not None:
+            noise_filter.suppress_extractor_info = True
+        try:
+            # 差分ページ（更新ページ・新規ページ）のみを走査して、新規DBへの埋め込み/リンク参照を軽量チェック
+            embedded_view_counts: Dict[str, int] = {}
+            if not all_cached_probed:
+                target_new_db_ids = {
+                    normalize_notion_id(str(x.get("notion_id") or "")) or str(x.get("notion_id") or "")
+                    for x in pending_new_dbs
+                    if x.get("notion_id")
+                }
+                embedded_view_counts = {tid: 0 for tid in target_new_db_ids}
+                delta_page_ids = list(
+                    dict.fromkeys(
+                        [str(pid) for pid in api_delta.modified_page_ids if pid]
+                        + [str(a.get("notion_id") or "") for a in api_delta.added_pages if a.get("notion_id")]
+                    )
                 )
-            )
-            if delta_page_ids and target_new_db_ids:
-                run_log.info(
-                    f"[Step 1/4] 差分ページ参照チェック開始: 対象 {len(delta_page_ids)} ページ -> 新規DB {len(target_new_db_ids)} 件"
-                )
-                for p_nid in delta_page_ids:
-                    norm_p = normalize_notion_id(p_nid) or p_nid
-                    p_uuid = f"{norm_p[:8]}-{norm_p[8:12]}-{norm_p[12:16]}-{norm_p[16:20]}-{norm_p[20:]}" if len(norm_p) == 32 else norm_p
-                    try:
-                        p_obj = _get_probe_extractor().extract_single_page(p_uuid)
-                        prefetched_delta_pages[norm_p] = p_obj
-                        hit_map = count_db_refs_in_blocks(getattr(p_obj, "blocks", None) or [], target_new_db_ids)
-                        for tid, cnt in hit_map.items():
-                            embedded_view_counts[tid] = embedded_view_counts.get(tid, 0) + cnt
-                    except Exception as e:
-                        run_log.warning(f"[Step 1/4] 差分ページ参照チェックをスキップ ({p_nid}): {e}")
+                if delta_page_ids and target_new_db_ids:
+                    t_ref0 = time.monotonic()
+                    last_ref_prog = t_ref0
+                    ref_skipped = 0
+                    ref_samples: List[str] = []
+                    total_ref_pages = len(delta_page_ids)
+                    run_log.info(
+                        f"[Step 1/4] 差分ページ参照チェック開始: 対象 {total_ref_pages} ページ -> 新規DB {len(target_new_db_ids)} 件 "
+                        f"(詳細APIログはファイルへ集約: {log_path})"
+                    )
+                    for ref_idx, p_nid in enumerate(delta_page_ids, start=1):
+                        norm_p = normalize_notion_id(p_nid) or p_nid
+                        p_uuid = f"{norm_p[:8]}-{norm_p[8:12]}-{norm_p[12:16]}-{norm_p[16:20]}-{norm_p[20:]}" if len(norm_p) == 32 else norm_p
+                        try:
+                            p_obj = _get_probe_extractor().extract_single_page(p_uuid)
+                            prefetched_delta_pages[norm_p] = p_obj
+                            hit_map = count_db_refs_in_blocks(getattr(p_obj, "blocks", None) or [], target_new_db_ids)
+                            for tid, cnt in hit_map.items():
+                                embedded_view_counts[tid] = embedded_view_counts.get(tid, 0) + cnt
+                        except Exception as e:
+                            ref_skipped += 1
+                            if len(ref_samples) < 3:
+                                ref_samples.append(f"{norm_p[:8]}:{type(e).__name__}")
+                            logging.getLogger("src.extractor").debug(f"Delta ref check skipped ({p_nid}): {e}")
+                        now_ref = time.monotonic()
+                        if ref_idx % 10 == 0 or (now_ref - last_ref_prog >= 5.0 and ref_idx < total_ref_pages):
+                            last_ref_prog = now_ref
+                            run_log.info(
+                                f"[Step 1/4] 差分ページ参照チェック進捗: {ref_idx}/{total_ref_pages} "
+                                f"({ref_idx / total_ref_pages * 100:.1f}%) | 経過={now_ref - t_ref0:.1f}s"
+                            )
+                    hit_db_cnt = sum(1 for v in embedded_view_counts.values() if v > 0)
+                    skip_note = f", スキップ={ref_skipped}件 ({', '.join(ref_samples)})" if ref_skipped else ""
+                    run_log.info(
+                        f"[Step 1/4] 差分ページ参照チェック完了: 対象={total_ref_pages}ページ, "
+                        f"参照ヒット新規DB={hit_db_cnt}件{skip_note}, 経過={time.monotonic() - t_ref0:.1f}s"
+                    )
 
-        triage_rows = build_new_db_triage_rows(
-            pending_new_dbs,
-            probe_fn=(None if all_cached_probed else _probe_new_db),
-            existing_rows=existing_new_db_rows,
-            embedded_view_counts=(None if all_cached_probed else embedded_view_counts),
-            static_max_rows=static_max_rows,
-            static_max_cols=static_max_cols,
-        )
+            probe_stats = {"done": 0, "total": len(pending_new_dbs), "errors": 0, "t0": time.monotonic(), "last_prog": time.monotonic()}
+
+            def _probe_new_db_logged(nid: str) -> Dict[str, Any]:
+                try:
+                    return _probe_new_db(nid)
+                except Exception:
+                    probe_stats["errors"] += 1
+                    raise
+                finally:
+                    probe_stats["done"] += 1
+                    now_p = time.monotonic()
+                    if (
+                        probe_stats["done"] % 10 == 0
+                        or (now_p - probe_stats["last_prog"] >= 5.0 and probe_stats["done"] < probe_stats["total"])
+                    ):
+                        probe_stats["last_prog"] = now_p
+                        run_log.info(
+                            f"[Step 1/4] 新規DBメタ計測進捗: {probe_stats['done']}/{probe_stats['total']} "
+                            f"({probe_stats['done'] / probe_stats['total'] * 100:.1f}%) | 経過={now_p - probe_stats['t0']:.1f}s"
+                        )
+
+            if not all_cached_probed:
+                run_log.info(f"[Step 1/4] 新規DBメタ計測開始: 対象 {len(pending_new_dbs)} 件")
+
+            triage_rows = build_new_db_triage_rows(
+                pending_new_dbs,
+                probe_fn=(None if all_cached_probed else _probe_new_db_logged),
+                existing_rows=existing_new_db_rows,
+                embedded_view_counts=(None if all_cached_probed else embedded_view_counts),
+                static_max_rows=static_max_rows,
+                static_max_cols=static_max_cols,
+            )
+
+            if not all_cached_probed:
+                cnt_simple = sum(1 for r in triage_rows if r["migration_mode"] == "static_table")
+                cnt_rel = sum(1 for r in triage_rows if str(r.get("has_relation")).lower() == "true")
+                cnt_rich = sum(1 for r in triage_rows if str(r.get("has_rich_views")).lower() == "true")
+                cnt_ref = sum(1 for r in triage_rows if str(r.get("embedded_view_count") or "0").isdigit() and int(r.get("embedded_view_count") or "0") > 0)
+                run_log.info(
+                    f"[Step 1/4] 新規DBメタ計測完了: 対象={len(triage_rows)}件, "
+                    f"simple={cnt_simple}件, relation={cnt_rel}件, リッチビュー={cnt_rich}件, "
+                    f"参照あり={cnt_ref}件, 失敗={probe_stats['errors']}件, 経過={time.monotonic() - probe_stats['t0']:.1f}s"
+                )
+        finally:
+            if noise_filter is not None:
+                noise_filter.suppress_extractor_info = prev_suppress_ext
         export_new_db_triage_csv(triage_rows, new_db_triage_path)
         new_db_triage_modes = load_new_db_triage_modes(new_db_triage_path)
         auto_dbs = [r for r in triage_rows if r["migration_mode"] in NEW_DB_AUTO_CREATE_MODES]
@@ -1005,7 +1095,7 @@ def _run_via_api_inner(
     except Exception:
         pass
 
-    # 1. 既存DBの行追加・更新を Confluence Databases v2 PUT（または案A再作成）で反映
+    # 1. 既存DBの行追加・更新を Confluence Databases v2 PUT で反映（DB再作成はリスクが高いため行わず、失敗時は差分CSV添付＋案内へフォールバック）
     raw_row_delta_dbs = sorted(
         set(api_delta.modified_db_row_ids_by_db.keys()) | set(api_delta.added_db_row_ids_by_db.keys())
     )
@@ -1021,6 +1111,8 @@ def _run_via_api_inner(
         if eff_db_id not in row_delta_dbs:
             row_delta_dbs.append(eff_db_id)
 
+    run_ts = time.strftime("%Y%m%d_%H%M%S")
+    via_api_reports_dir = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_via_api")
     if row_delta_dbs:
         run_log.info(f"[Step 2/4] 既存DB 行差分更新開始: 対象 {len(row_delta_dbs)} DB")
     for idx, db_id in enumerate(row_delta_dbs, start=1):
@@ -1080,6 +1172,14 @@ def _run_via_api_inner(
                         f"agg_appended={body_sync_st['agg_appended']}"
                     )
 
+            prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+            rd = DatabaseRowDelta(
+                db_id=db_id,
+                db_title=db_node.title,
+                schema_changed=False,
+                added_row_ids=api_delta.added_db_row_ids_by_db.get(db_id, []),
+                modified_row_ids=api_delta.modified_db_row_ids_by_db.get(db_id, []),
+            )
             if consolidated_srcs:
                 src_nodes = [extractor.extract_database_rows_for_delta(_to_uuid(s)) for s in consolidated_srcs]
                 tmp_container = PageNode(
@@ -1089,21 +1189,25 @@ def _run_via_api_inner(
                     children=[db_node, *src_nodes],
                 )
                 apply_db_consolidations(tmp_container, {s: db_id for s in consolidated_srcs})
-                run_log.info(
-                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] consolidate統合先DB再作成中: "
-                    f"[{db_node.title}] ({db_id} <- {len(consolidated_srcs)} 統合元DB, 現ID={db_conf_id})"
-                )
-                ok, info = False, {"reason": "consolidated_merge_recreate"}
-            else:
-                run_log.info(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
+                merged_added: List[str] = []
+                merged_mod: List[str] = []
+                for src_or_tgt in [db_id, *consolidated_srcs]:
+                    merged_added.extend(api_delta.added_db_row_ids_by_db.get(src_or_tgt, []))
+                    merged_mod.extend(api_delta.modified_db_row_ids_by_db.get(src_or_tgt, []))
                 rd = DatabaseRowDelta(
                     db_id=db_id,
                     db_title=db_node.title,
                     schema_changed=False,
-                    added_row_ids=api_delta.added_db_row_ids_by_db.get(db_id, []),
-                    modified_row_ids=api_delta.modified_db_row_ids_by_db.get(db_id, []),
+                    added_row_ids=list(dict.fromkeys(merged_added)),
+                    modified_row_ids=list(dict.fromkeys(merged_mod)),
                 )
-                prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+                run_log.info(
+                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] consolidate統合先DBは自動再作成せず差分CSV案内へ切り替えます: "
+                    f"[{db_node.title}] ({db_id} <- {len(consolidated_srcs)} 統合元DB, 現ID={db_conf_id})"
+                )
+                ok, info = False, {"reason": "consolidated_merge_no_recreate"}
+            else:
+                run_log.info(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
                 ok, info = apply_database_row_level_delta(
                     client=importer.client,
                     converter=converter,
@@ -1120,144 +1224,50 @@ def _run_via_api_inner(
                     f"add={info.get('added', 0)}, update={info.get('updated', 0)}"
                 )
             else:
-                if not consolidated_srcs:
-                    run_log.warning(
-                        f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分PUT未反映のため案A(再作成)を実行します "
-                        f"[{db_node.title}] ({db_id}): {info.get('reason')}"
-                    )
-                # 既存レコード子ページ・集約詳細ページへのリンクマップを registry から構築
-                child_link_map: Dict[str, str] = {}
-                for row_c in getattr(db_node, "children", None) or []:
-                    r_id = getattr(row_c, "id", "")
-                    r_norm = normalize_notion_id(r_id) or r_id
-                    r_reg = reg_nodes.get(r_norm) or reg_nodes.get(r_id) or {}
-                    if isinstance(r_reg, dict):
-                        r_url = str(r_reg.get("url") or "").strip()
-                        if r_url:
-                            child_link_map[r_id] = r_url
-                            child_link_map[r_norm] = r_url
-                    r_title = (getattr(row_c, "title", "") or "").strip()
-                    if r_title:
-                        converter.id_to_title_map.setdefault(r_id, r_title)
-                        converter.id_to_title_map.setdefault(r_norm, r_title)
+                reason = str(info.get("reason") or "unknown")
                 db_reg_entry = reg_nodes.get(db_id) or {}
-                agg_detail_url = str(db_reg_entry.get("aggregated_detail_page_url") or "").strip()
-                if agg_detail_url:
-                    for row_c in getattr(db_node, "children", None) or []:
-                        r_id = getattr(row_c, "id", "")
-                        r_norm = normalize_notion_id(r_id) or r_id
-                        if r_id not in child_link_map and r_norm not in child_link_map:
-                            child_link_map[r_id] = agg_detail_url
-                            child_link_map[r_norm] = agg_detail_url
-
-                agg_reparent_ids: List[str] = []
                 agg_pid_str = str(db_reg_entry.get("aggregated_detail_page_id") or "").strip()
-                if agg_pid_str:
-                    agg_reparent_ids.append(agg_pid_str)
-                for agg_pm in db_reg_entry.get("aggregated_detail_pages") or []:
-                    if isinstance(agg_pm, dict):
-                        pm_cid = str(agg_pm.get("confluence_id") or "").strip()
-                        if pm_cid and pm_cid not in agg_reparent_ids:
-                            agg_reparent_ids.append(pm_cid)
-
-                rec_ok, rec_info = recreate_database_for_delta(
+                target_notice_pid = (
+                    str(db_reg_entry.get("wrapper_page_id") or "").strip()
+                    or agg_pid_str
+                    or str(default_parent_id or "").strip()
+                    or None
+                )
+                proj_id_arg = str(getattr(args, "project_id", "") or "<project_id>")
+                redo_cmd = f"python project.py redo-subtree {proj_id_arg} {args.group_id} --env {args.env} --subtree-id {db_id} --apply"
+                run_log.warning(
+                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB再作成はスキップし、既存DBを維持して差分CSV添付・案内へ切り替えます "
+                    f"[{db_node.title}] ({db_id}): {reason}"
+                )
+                fb_st = apply_zip_db_delta_without_recreate(
                     client=importer.client,
+                    importer=importer,
                     converter=converter,
                     db_node=db_node,
-                    old_db_conf_id=db_conf_id,
+                    db_conf_id=db_conf_id,
+                    db_url=cur_db_url,
+                    row_delta=rd,
+                    plan=None,
+                    reg_nodes=reg_nodes,
                     space_key=space_key,
-                    parent_id=default_parent_id or None,
-                    title_prefix=title_prefix,
-                    child_link_map=child_link_map,
+                    target_notice_page_id=target_notice_pid,
                     triage_mode=(triage_overrides.get(db_id) or ("aggregated" if agg_pid_str else None)),
-                    project_space_keys=project_space_keys,
-                    reparent_page_ids=agg_reparent_ids,
+                    prev_snapshot_rows=prev_rows,
+                    reports_dir=via_api_reports_dir,
+                    redo_hint_cmd=redo_cmd,
                 )
-                if rec_ok:
-                    updated_db_nodes_for_snap.append(db_node)
-                    new_id = rec_info["new_db_id"]
-                    new_url = rec_info["new_url"]
-                    new_views = rec_info.get("views") or {}
-                    new_views_info = rec_info.get("views_info") or []
-                    if db_id in reg_nodes and isinstance(reg_nodes[db_id], dict):
-                        reg_nodes[db_id]["confluence_id"] = new_id
-                        reg_nodes[db_id]["url"] = new_url
-                        if new_views:
-                            reg_nodes[db_id]["views"] = new_views
-                        if new_views_info:
-                            reg_nodes[db_id]["views_info"] = new_views_info
-                    else:
-                        reg_nodes[db_id] = {
-                            "confluence_id": new_id,
-                            "title": rec_info.get("title") or db_node.title,
-                            "node_type": "database",
-                            "url": new_url,
-                            **({"views": new_views} if new_views else {}),
-                            **({"views_info": new_views_info} if new_views_info else {}),
-                        }
-                    for src_nid in consolidated_srcs:
-                        src_entry = dict(reg_nodes.get(src_nid) or {})
-                        src_entry["confluence_id"] = new_id
-                        src_entry["url"] = new_url
-                        src_entry.setdefault("node_type", "database")
-                        src_entry["is_consolidated_alias"] = True
-                        src_entry["consolidated_from_id"] = src_nid
-                        if new_views:
-                            src_entry["views"] = new_views
-                        if new_views_info:
-                            src_entry["views_info"] = new_views_info
-                        reg_nodes[src_nid] = src_entry
-                        transferred_map[src_nid] = dict(src_entry)
-                        for key_cand in (src_nid, _to_uuid(src_nid)):
-                            importer.migration_map[key_cand] = dict(src_entry)
-                            if key_cand in importer.external_migration_map:
-                                importer.external_migration_map[key_cand] = {
-                                    **importer.external_migration_map[key_cand],
-                                    "confluence_id": new_id,
-                                    "url": new_url,
-                                    **({"views": new_views} if new_views else {}),
-                                    **({"views_info": new_views_info} if new_views_info else {}),
-                                }
-                    reg_data["nodes"] = reg_nodes
-                    save_registry_file(paths["registry"], reg_data)
-                    transferred_map[db_id] = dict(reg_nodes[db_id])
-                    updated_entry = dict(reg_nodes[db_id])
-                    updated_entry.setdefault("node_type", "database")
-                    for key_cand in (db_id, db_uuid):
-                        importer.migration_map[key_cand] = dict(updated_entry)
-                        if key_cand in importer.external_migration_map:
-                            importer.external_migration_map[key_cand] = {
-                                **importer.external_migration_map[key_cand],
-                                "confluence_id": new_id,
-                                "url": new_url,
-                                **({"views": new_views} if new_views else {}),
-                                **({"views_info": new_views_info} if new_views_info else {}),
-                            }
-                    if rec_info.get("shrunk_on_413") or (rec_info.get("overflow_rows") or 0) > 0:
-                        w_over = (
-                            f"Database [{db_node.title}] ({db_id} -> {new_id}) recreated with "
-                            f"{rec_info.get('rows', 0)}/{rec_info.get('total_rows', 0)} rows "
-                            f"(overflow={rec_info.get('overflow_rows', 0)}, 413_shrunk={bool(rec_info.get('shrunk_on_413'))}, "
-                            f"csv={rec_info.get('overflow_csv_path') or 'N/A'})."
-                        )
-                        warnings_list.append(w_over)
-                        run_log.warning(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {w_over}")
-                    created_nodes.append({
-                        "notion_id": db_id,
-                        "confluence_id": new_id,
-                        "title": str(rec_info.get("title") or db_node.title),
-                        "node_type": "database",
-                        "url": new_url,
-                    })
-                    run_log.info(
-                        f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB再作成完了 [{db_node.title}]: "
-                        f"{db_conf_id} -> {new_id} ({rec_info.get('rows', 0)}行, "
-                        f"参照ページ更新={len(rec_info.get('updated_ref_pages') or [])}件)"
-                    )
-                else:
-                    w = f"DB recreate fallback failed [{db_node.title}] ({db_id}): {rec_info.get('reason')}"
-                    warnings_list.append(w)
-                    run_log.error(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {w}")
+                reg_data["nodes"] = reg_nodes
+                save_registry_file(paths["registry"], reg_data)
+                w = (
+                    f"DB [{db_node.title}] ({db_id}) kept without recreate (reason={reason}); "
+                    f"delta CSV rows={fb_st.get('csv_rows', 0)}, uploaded={fb_st.get('csv_uploaded', False)}. "
+                    f"Recreate manually if needed: {redo_cmd}"
+                )
+                warnings_list.append(w)
+                run_log.info(
+                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] 既存DB維持・差分CSV出力完了 [{db_node.title}]: "
+                    f"CSV={fb_st.get('csv_rows', 0)}行 (添付={'OK' if fb_st.get('csv_uploaded') else 'スキップ/未添付'})"
+                )
         except Exception as e:
             errors_count += 1
             err_msg = f"Failed API DB row delta for {db_id}: {e}"
