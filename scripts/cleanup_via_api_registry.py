@@ -26,6 +26,7 @@ if _REPO_ROOT not in sys.path:
 from src.atomic_io import atomic_write_text
 from src.delta_planner import load_snapshot, save_snapshot
 from src.extractor import normalize_notion_id
+from src.importer import ConfluenceClient
 from src.project_manager import get_env_paths, list_group_manifests, resolve_project_dir
 from src.registry import load_registry_file, save_registry_file
 
@@ -235,6 +236,151 @@ def cleanup_via_api_targets(
     return result
 
 
+def _build_delete_client_from_env() -> ConfluenceClient:
+    """Confluence 削除用に Classic 認証情報 (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) で ConfluenceClient を構築する。"""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        pass
+    conf_url = os.getenv("CONFLUENCE_URL", "").strip()
+    conf_api_url = os.getenv("CONFLUENCE_API_URL", "").strip()
+    user = os.getenv("CONFLUENCE_USERNAME", "").strip()
+    token = os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+    base_url = conf_url or conf_api_url
+    if not base_url or not user or not token:
+        raise RuntimeError(
+            "Confluence 削除には Classic 認証情報 (CONFLUENCE_USERNAME / CONFLUENCE_API_TOKEN) と "
+            "CONFLUENCE_URL が .env に必要です。"
+        )
+    return ConfluenceClient(base_url, user, token, web_url=base_url)
+
+
+def collect_confluence_delete_targets(
+    selected: List[Dict[str, str]],
+    registry_path: str,
+) -> List[Dict[str, str]]:
+    """
+    selected と registry.json から Confluence 削除対象 (confluence_id 重複排除済み) を構築する。
+    static_table / csv_only 作成DB は実体が Confluence page のため node_type を registry 優先で判定し、
+    紐づく __wrapper / __details キーの Confluence ID も含める（子ページ・詳細ページ → 本体の順）。
+    """
+    reg_nodes: Dict[str, Any] = {}
+    if registry_path and os.path.isfile(registry_path):
+        reg_nodes = load_registry_file(registry_path).get("nodes") or {}
+
+    target_nids = {info["notion_id"] for info in selected if info.get("notion_id")}
+    selected_by_nid = {info["notion_id"]: info for info in selected if info.get("notion_id")}
+
+    seen_cids: Set[str] = set()
+    aux_targets: List[Dict[str, str]] = []
+    main_targets: List[Dict[str, str]] = []
+
+    def _add(cid: str, ntype: str, title: str, nid: str, is_aux: bool) -> None:
+        cid_s = str(cid or "").strip()
+        if not cid_s or cid_s in seen_cids:
+            return
+        seen_cids.add(cid_s)
+        item = {
+            "notion_id": nid,
+            "confluence_id": cid_s,
+            "node_type": ntype,
+            "title": title,
+        }
+        if is_aux:
+            aux_targets.append(item)
+        else:
+            main_targets.append(item)
+
+    # 1) registry.json 上の対象キーおよび __wrapper / __details 付随ページを先に収集
+    for k, ent in reg_nodes.items():
+        if not isinstance(ent, dict):
+            continue
+        ks = str(k)
+        if not _matches_target_key(ks, target_nids, include_suffixes=True):
+            continue
+        is_aux = "__" in ks
+        base = ks.split("__", 1)[0] if is_aux else ks
+        norm_base = normalize_notion_id(base) or base
+        sel = selected_by_nid.get(norm_base) or {}
+        mode_l = (sel.get("mode") or "").strip().lower()
+        ent_type = str(ent.get("node_type") or "").strip().lower()
+        if not ent_type:
+            if is_aux or mode_l in ("static_table", "csv_only"):
+                ent_type = "page"
+            else:
+                ent_type = (sel.get("node_type") or "page").strip().lower()
+        _add(
+            cid=str(ent.get("confluence_id") or ""),
+            ntype=("database" if ent_type == "database" else "page"),
+            title=str(ent.get("title") or sel.get("title") or ks),
+            nid=norm_base,
+            is_aux=is_aux,
+        )
+
+    # 2) registry.json に未掲載だがログ/マニフェストにある confluence_id を補完
+    for info in selected:
+        cid = str(info.get("confluence_id") or "").strip()
+        if not cid:
+            continue
+        mode_l = (info.get("mode") or "").strip().lower()
+        ntype = "page" if mode_l in ("static_table", "csv_only") else (info.get("node_type") or "page").lower()
+        _add(
+            cid=cid,
+            ntype=("database" if ntype == "database" else "page"),
+            title=str(info.get("title") or ""),
+            nid=info["notion_id"],
+            is_aux=False,
+        )
+
+    # 付随ページ（__wrapper / __details）→ 本体の順に削除
+    return aux_targets + main_targets
+
+
+def delete_confluence_targets(
+    delete_client: Any,
+    targets: List[Dict[str, str]],
+) -> Dict[str, Any]:
+    """Confluence API v2 で対象ページ/DBを順次削除する（404は既削除として成功扱い）。"""
+    deleted = 0
+    already_deleted = 0
+    failed = 0
+    failed_nids: Set[str] = set()
+    total = len(targets)
+
+    for idx, t in enumerate(targets, start=1):
+        cid = t["confluence_id"]
+        ntype = t["node_type"]
+        title = t.get("title") or ""
+        try:
+            ok = delete_client.delete_database(cid) if ntype == "database" else delete_client.delete_page(cid)
+            status = getattr(delete_client, "last_delete_status", None)
+            if ok:
+                deleted += 1
+                print(f"  [{idx}/{total}] ✅ 削除完了 [{ntype}] {title} (ID={cid})")
+            elif status == 404:
+                already_deleted += 1
+                print(f"  [{idx}/{total}] ℹ️ 既削除(404) [{ntype}] {title} (ID={cid})")
+            else:
+                failed += 1
+                if t.get("notion_id"):
+                    failed_nids.add(t["notion_id"])
+                print(f"  [{idx}/{total}] ❌ 削除失敗 [{ntype}] {title} (ID={cid}, HTTP={status})")
+        except Exception as e:
+            failed += 1
+            if t.get("notion_id"):
+                failed_nids.add(t["notion_id"])
+            print(f"  [{idx}/{total}] ❌ 削除エラー [{ntype}] {title} (ID={cid}): {e}")
+
+    return {
+        "total": total,
+        "deleted": deleted,
+        "already_deleted": already_deleted,
+        "failed": failed,
+        "failed_nids": failed_nids,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="指定グループの最新 --via-api 実行ログ（または run_manifest.json）から新規作成IDを抽出し、レジストリ等から削除する。"
@@ -261,6 +407,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="対象とする Notion ID を絞り込む（複数指定可）",
+    )
+    p.add_argument(
+        "--delete-confluence",
+        action="store_true",
+        help="Confluence 側の対象ページ/DB（__wrapper / __details 含む）も API v2 で削除する（--apply 併用時のみ実行）",
     )
     p.add_argument("--no-checkpoint", action="store_true", help="checkpoint.json からの削除を行わない")
     p.add_argument("--no-snapshot", action="store_true", help="pre_snapshot.json からの削除を行わない")
@@ -343,6 +494,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     target_nids = {info["notion_id"] for info in selected}
+    delete_targets: List[Dict[str, str]] = []
+    if args.delete_confluence:
+        delete_targets = collect_confluence_delete_targets(selected, paths["registry"])
+        print(f"\n🗑️ Confluence 削除対象 ({mode_label}): {len(delete_targets)} 件")
+        for idx, dt in enumerate(delete_targets, start=1):
+            print(f"  {idx:2d}. [{dt['node_type']}] {dt['title'] or '(無題)'} (Confluence ID={dt['confluence_id']})")
+        if args.apply and delete_targets:
+            try:
+                delete_client = _build_delete_client_from_env()
+            except RuntimeError as e:
+                print(f"❌ {e}", file=sys.stderr)
+                return 1
+            del_res = delete_confluence_targets(delete_client, delete_targets)
+            print(
+                f"📊 Confluence 削除結果: 対象={del_res['total']}, 削除={del_res['deleted']}, "
+                f"既削除(404)={del_res['already_deleted']}, 失敗={del_res['failed']}"
+            )
+            if del_res["failed_nids"]:
+                target_nids -= del_res["failed_nids"]
+                print(
+                    f"⚠️ 削除失敗した Notion ID {len(del_res['failed_nids'])} 件は "
+                    f"registry/checkpoint/snapshot から除外せずに保持します。"
+                )
+
     res = cleanup_via_api_targets(
         registry_path=paths["registry"],
         target_nids=target_nids,
@@ -364,11 +539,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             for bp in res["backups"]:
                 print(f"  - {bp}")
         print("\n✅ レジストリ等の削除が完了しました。")
-        print(
-            f"👉 Confluence UI 上で上記の Confluence ID を削除したあと、再実行してください:\n"
-            f"   python project.py run {args.project_id} {args.group_id} "
+        rerun_cmd = (
+            f"python project.py run {args.project_id} {args.group_id} "
             f"--env {args.env} --phase {args.phase if args.phase != 'all' else 'final'} --via-api --apply"
         )
+        if args.delete_confluence:
+            print(f"👉 続けて再実行できます:\n   {rerun_cmd}")
+        else:
+            print(f"👉 Confluence UI 上で上記の Confluence ID を削除したあと、再実行してください:\n   {rerun_cmd}")
     else:
         print("\n💡 上記の内容で削除を実行するには --apply を付けて再実行してください。")
     return 0
