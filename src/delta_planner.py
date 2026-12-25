@@ -341,9 +341,10 @@ def apply_database_row_level_delta(
     except Exception as e:
         return False, {"reason": f"get_database_error: {e}"}
 
-    # 既存エントリ一覧を取得し、行タイトル -> entry_index (0-based) マップを作成
+    # 既存エントリ一覧を取得し、行タイトル -> entry_index (0-based) マップを作成（重複行タイトルを検知）
     entries = client.get_database_entries(db_conf_id, expected_count=0, timeout_sec=5) or []
     title_to_entry_idx: Dict[str, int] = {}
+    duplicate_titles: Set[str] = set()
     for idx, ent in enumerate(entries):
         vals = ent.get("values") if isinstance(ent, dict) else None
         if not isinstance(vals, dict):
@@ -355,8 +356,11 @@ def apply_database_row_level_delta(
                 txt = v.strip()
             else:
                 txt = ""
-            if txt and txt not in title_to_entry_idx:
-                title_to_entry_idx[txt] = idx
+            if txt:
+                if txt in title_to_entry_idx:
+                    duplicate_titles.add(txt)
+                else:
+                    title_to_entry_idx[txt] = idx
                 break
 
     # Confluence 側の実フィールド定義に合わせて use_text_title / add_hidden_link_col を自動補正
@@ -423,9 +427,10 @@ def apply_database_row_level_delta(
             continue
         rtitle, csv_line = row_csv_by_id[rid]
         prev_title = ((prev_snapshot_rows or {}).get(rid) or {}).get("title", "").strip()
-        e_idx = title_to_entry_idx.get(rtitle)
-        if e_idx is None and prev_title:
-            e_idx = title_to_entry_idx.get(prev_title)
+        matched_title = rtitle if rtitle in title_to_entry_idx else (prev_title if prev_title in title_to_entry_idx else "")
+        if matched_title and matched_title in duplicate_titles:
+            return False, {"reason": f"duplicate_row_title_ambiguous:{matched_title}"}
+        e_idx = title_to_entry_idx.get(matched_title) if matched_title else None
         if e_idx is None:
             return False, {"reason": f"entry_index_not_found_for_update:{rtitle}"}
         ops_lines.append(f"update,{e_idx},{csv_line}")
@@ -435,6 +440,8 @@ def apply_database_row_level_delta(
     del_indices: List[int] = []
     for rid in row_delta.deleted_row_ids:
         prev_title = ((prev_snapshot_rows or {}).get(rid) or {}).get("title", "").strip()
+        if prev_title and prev_title in duplicate_titles:
+            return False, {"reason": f"duplicate_row_title_ambiguous:{prev_title}"}
         e_idx = title_to_entry_idx.get(prev_title) if prev_title else None
         if e_idx is None:
             return False, {"reason": f"entry_index_not_found_for_delete:{prev_title or rid}"}
@@ -969,6 +976,72 @@ def _collect_child_page_ids_from_blocks(blocks: List[Dict[str, Any]]) -> List[st
     return ids
 
 
+def update_existing_page_in_place(
+    *,
+    importer: Any,
+    converter: Any,
+    page_node: Any,
+    existing_cid: str,
+    space_key: str,
+    reg_entry: Optional[Dict[str, Any]] = None,
+    conf_url: str = "",
+) -> Tuple[bool, Dict[str, Any]]:
+    """
+    レジストリ上の既存 Confluence ページ ID をタイトル検索なしに直接 get_page_by_id -> update_page で更新する。
+    既存の Confluence タイトル（IDサフィックス等含む）および親ページ（ancestors[-1]）を維持し、
+    別名での新規重複作成（Title (2)）を防止する。
+    """
+    cid_s = str(existing_cid or "").strip()
+    client = getattr(importer, "client", None)
+    if not cid_s or client is None or not hasattr(client, "get_page_by_id") or not hasattr(client, "update_page"):
+        return False, {}
+    remote_p = client.get_page_by_id(cid_s, expand="space,version,title,ancestors")
+    if not isinstance(remote_p, dict) or not remote_p.get("id"):
+        return False, {}
+    cur_ver = int(((remote_p.get("version") or {}).get("number")) or 1)
+    cur_space = str(((remote_p.get("space") or {}).get("key")) or space_key).strip() or space_key
+    cur_title = str(remote_p.get("title") or (reg_entry or {}).get("title") or getattr(page_node, "title", "") or "")
+    ancestors = remote_p.get("ancestors") or []
+    cur_parent = (
+        str(ancestors[-1].get("id") or "").strip()
+        if (isinstance(ancestors, list) and ancestors and isinstance(ancestors[-1], dict))
+        else ""
+    ) or None
+
+    if hasattr(importer, "_process_attachments"):
+        importer._process_attachments(getattr(page_node, "blocks", None) or [], cid_s)
+    if getattr(page_node, "cover", None) and hasattr(importer, "_process_cover"):
+        try:
+            importer._process_cover(page_node, cid_s)
+        except Exception as cov_err:
+            logger.warning(f"Cover update skipped for page {cid_s}: {cov_err}")
+
+    converter.current_node_id = getattr(page_node, "id", None)
+    converter.current_page_title = cur_title
+    new_body = converter.blocks_to_storage_format(getattr(page_node, "blocks", None) or [])
+    upd_kwargs: Dict[str, Any] = {
+        "page_id": cid_s,
+        "space_key": cur_space,
+        "title": cur_title,
+        "body": new_body,
+        "current_version": cur_ver,
+    }
+    if cur_parent:
+        upd_kwargs["parent_id"] = cur_parent
+    client.update_page(**upd_kwargs)
+
+    web_base = str(getattr(client, "web_url", None) or conf_url or getattr(client, "base_url", "")).rstrip("/")
+    page_url = str((reg_entry or {}).get("url") or f"{web_base}/spaces/{cur_space}/pages/{cid_s}")
+    minfo: Dict[str, Any] = {
+        **(reg_entry if isinstance(reg_entry, dict) else {}),
+        "confluence_id": cid_s,
+        "title": cur_title,
+        "node_type": str((reg_entry or {}).get("node_type") or getattr(page_node, "node_type", None) or "page"),
+        "url": page_url,
+    }
+    return True, minfo
+
+
 def sync_db_row_bodies_for_delta(
     extractor: Any,
     importer: Any,
@@ -1089,27 +1162,74 @@ def sync_db_row_bodies_for_delta(
 
         if is_individual_mode or has_individual_page:
             if has_body or has_individual_page or getattr(row_page, "children", None):
-                cid = importer._import_node_recursive(
-                    row_page,
-                    parent_id=parent_for_child,
-                    overwrite=True,
-                    allow_sub_parallel=False,
-                )
-                if cid:
+                updated_in_place = False
+                in_place_info: Dict[str, Any] = {}
+                if has_individual_page and row_cid:
+                    try:
+                        updated_in_place, in_place_info = update_existing_page_in_place(
+                            importer=importer,
+                            converter=converter,
+                            page_node=row_page,
+                            existing_cid=row_cid,
+                            space_key=space_key,
+                            reg_entry=(row_reg if isinstance(row_reg, dict) else None),
+                        )
+                    except Exception as ip_err:
+                        logger.warning(f"In-place update failed for DB row {norm_rid} ({row_cid}), falling back: {ip_err}")
+                if updated_in_place:
                     individual_synced += 1
-                    web_base = getattr(importer.client, "web_url", None) or getattr(importer.client, "base_url", "")
-                    row_url = f"{str(web_base).rstrip('/')}/spaces/{space_key}/pages/{cid}"
-                    if hasattr(importer, "checkpoint") and importer.checkpoint:
-                        cinfo = importer.checkpoint.get_node_info(row_page.id)
-                        if isinstance(cinfo, dict) and cinfo.get("url"):
-                            row_url = str(cinfo["url"])
                     reg_nodes[norm_rid] = {
                         **(row_reg if isinstance(row_reg, dict) else {}),
-                        "confluence_id": str(cid),
-                        "title": row_page.title,
+                        **in_place_info,
                         "node_type": "database_row",
-                        "url": row_url,
                     }
+                    # 配下子ページがある場合は通常再帰で個別同期（既存子ページは既存ID優先）
+                    if getattr(row_page, "children", None):
+                        for ch_node in row_page.children:
+                            ch_nid = normalize_notion_id(getattr(ch_node, "id", "") or "") or str(getattr(ch_node, "id", "") or "")
+                            ch_reg = reg_nodes.get(ch_nid) or reg_nodes.get(getattr(ch_node, "id", "")) or {}
+                            ch_cid = str(ch_reg.get("confluence_id") or "").strip() if isinstance(ch_reg, dict) else ""
+                            ch_is_agg = isinstance(ch_reg, dict) and bool(ch_reg.get("aggregated_anchor") or ch_reg.get("aggregated_page_title"))
+                            ch_is_page = isinstance(ch_reg, dict) and ch_reg.get("node_type") in ("page", "database_row")
+                            ch_ok = False
+                            if ch_cid and ch_is_page and not ch_is_agg and getattr(ch_node, "node_type", "") != "database":
+                                ch_ok, _ = update_existing_page_in_place(
+                                    importer=importer,
+                                    converter=converter,
+                                    page_node=ch_node,
+                                    existing_cid=ch_cid,
+                                    space_key=space_key,
+                                    reg_entry=ch_reg,
+                                )
+                            if not ch_ok:
+                                importer._import_node_recursive(
+                                    ch_node,
+                                    parent_id=row_cid,
+                                    overwrite=True,
+                                    allow_sub_parallel=False,
+                                )
+                else:
+                    cid = importer._import_node_recursive(
+                        row_page,
+                        parent_id=parent_for_child,
+                        overwrite=True,
+                        allow_sub_parallel=False,
+                    )
+                    if cid:
+                        individual_synced += 1
+                        web_base = getattr(importer.client, "web_url", None) or getattr(importer.client, "base_url", "")
+                        row_url = f"{str(web_base).rstrip('/')}/spaces/{space_key}/pages/{cid}"
+                        if hasattr(importer, "checkpoint") and importer.checkpoint:
+                            cinfo = importer.checkpoint.get_node_info(row_page.id)
+                            if isinstance(cinfo, dict) and cinfo.get("url"):
+                                row_url = str(cinfo["url"])
+                        reg_nodes[norm_rid] = {
+                            **(row_reg if isinstance(row_reg, dict) else {}),
+                            "confluence_id": str(cid),
+                            "title": row_page.title,
+                            "node_type": "database_row",
+                            "url": row_url,
+                        }
         elif is_aggregated_mode:
             agg_subs: List[Any] = []
             rem_subs: List[Any] = []
@@ -1343,7 +1463,26 @@ def sync_db_row_bodies_for_delta(
         for _r_node, rem_list in rem_subpages_by_row:
             for rem_sub in rem_list:
                 try:
-                    importer._import_node_recursive(rem_sub, parent_id=rem_parent, overwrite=True, allow_sub_parallel=False)
+                    rem_raw_id = str(getattr(rem_sub, "id", "") or "")
+                    rem_nid = normalize_notion_id(rem_raw_id) or rem_raw_id
+                    rem_reg = reg_nodes.get(rem_nid) or reg_nodes.get(rem_raw_id) or {}
+                    rem_cid = str(rem_reg.get("confluence_id") or "").strip() if isinstance(rem_reg, dict) else ""
+                    rem_is_agg = isinstance(rem_reg, dict) and bool(rem_reg.get("aggregated_anchor") or rem_reg.get("aggregated_page_title"))
+                    rem_is_page = isinstance(rem_reg, dict) and rem_reg.get("node_type") in ("page", "database_row")
+                    rem_ok = False
+                    if rem_cid and rem_is_page and not rem_is_agg and getattr(rem_sub, "node_type", "") != "database":
+                        rem_ok, rem_info = update_existing_page_in_place(
+                            importer=importer,
+                            converter=converter,
+                            page_node=rem_sub,
+                            existing_cid=rem_cid,
+                            space_key=space_key,
+                            reg_entry=rem_reg,
+                        )
+                        if rem_ok:
+                            reg_nodes[rem_nid] = {**rem_reg, **rem_info}
+                    if not rem_ok:
+                        importer._import_node_recursive(rem_sub, parent_id=rem_parent, overwrite=True, allow_sub_parallel=False)
                 except Exception as e:
                     logger.warning(f"Failed importing non-aggregated row child [{getattr(rem_sub, 'title', '')}]: {e}")
 

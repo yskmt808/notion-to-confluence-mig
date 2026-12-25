@@ -50,6 +50,7 @@ from src.delta_planner import (
     save_api_delta_cache,
     save_snapshot,
     sync_db_row_bodies_for_delta,
+    update_existing_page_in_place,
     validate_since_timestamp,
 )
 from src.extractor import (
@@ -1311,6 +1312,45 @@ def _run_via_api_inner(
                 extra_known_db_ids=known_db_ids,
                 extra_known_db_titles=known_db_titles,
             )
+
+            # レジストリに既存 confluence_id がある単独ページは、タイトル検索や checkpoint ミスで
+            # 別名新規作成 (Title (2)) しないよう、既存IDを直接更新し親ページ・タイトルを維持する。
+            reg_ent = reg_nodes.get(norm_nid) or reg_nodes.get(nid) or reg_nodes.get(p_uuid)
+            existing_cid = ""
+            is_agg_member = False
+            if isinstance(reg_ent, dict):
+                existing_cid = str(reg_ent.get("confluence_id") or "").strip()
+                is_agg_member = bool(reg_ent.get("aggregated_anchor") or reg_ent.get("aggregated_page_title"))
+                if reg_ent.get("node_type") == "database":
+                    run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新スキップ (databaseノード): [{p_node.title}] ({nid})")
+                    continue
+
+            if existing_cid and is_agg_member:
+                run_log.info(
+                    f"[Step 3/4] [{page_seq}/{total_pages}] 更新スキップ (集約ページ内メンバー: Step 2 側で処理): "
+                    f"[{p_node.title}] ({nid} -> {existing_cid})"
+                )
+                continue
+
+            if existing_cid:
+                upd_ok, minfo = update_existing_page_in_place(
+                    importer=importer,
+                    converter=converter,
+                    page_node=p_node,
+                    existing_cid=existing_cid,
+                    space_key=space_key,
+                    reg_entry=(reg_ent if isinstance(reg_ent, dict) else None),
+                    conf_url=conf_url,
+                )
+                if upd_ok:
+                    updated_page_nodes_for_snap.append(p_node)
+                    transferred_map[nid] = minfo
+                    created_conf_by_nid[nid] = existing_cid
+                    run_log.info(
+                        f"[Step 3/4] [{page_seq}/{total_pages}] 更新完了: [{minfo['title']}] ({nid} -> {existing_cid})"
+                    )
+                    continue
+
             run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新ページ転送中: [{p_node.title}] ({nid})")
             cid = importer._import_node_recursive(p_node, parent_id=default_parent_id or None, overwrite=True, allow_sub_parallel=False)
             if cid:

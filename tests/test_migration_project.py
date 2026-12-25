@@ -4011,6 +4011,183 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(mock_imp._import_node_recursive.call_args.kwargs["parent_id"], "conf-owner-77")
 
+    def test_via_api_modified_page_updates_existing_registry_id_in_place_without_creating_duplicate(self):
+        import argparse
+        import project as proj_cli
+        from src.delta_planner import ApiDeltaResult, save_snapshot
+        from src.registry import save_registry_file
+
+        mod_id = _mk_uuid("a")
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = os.path.join(tmp, "runs")
+            os.makedirs(runs_dir, exist_ok=True)
+            reg_path = os.path.join(tmp, "registry.json")
+            snap_path = os.path.join(tmp, "snapshot.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "version": 1,
+                    "nodes": {
+                        mod_id: {
+                            "confluence_id": "conf-existing-55",
+                            "title": "ExistingPage [aaaaaaaa]",
+                            "node_type": "page",
+                            "url": "https://x/spaces/SP/pages/conf-existing-55",
+                        }
+                    },
+                },
+            )
+            save_snapshot(
+                snap_path,
+                {"version": 1, "captured_at": "2026-12-20T00:00:00+00:00", "nodes": {mod_id: {"notion_id": mod_id, "node_type": "page"}}},
+            )
+            paths = {
+                "registry": reg_path,
+                "checkpoint": os.path.join(tmp, "cp.json"),  # checkpoint には未登録（別バッチ移行済想定）
+                "snapshot": snap_path,
+                "notion_marked": os.path.join(tmp, "marked.json"),
+                "runs_dir": runs_dir,
+                "api_delta_cache": os.path.join(runs_dir, "cache.json"),
+                "new_db_triage": os.path.join(tmp, "triage", "g1_new_db_triage.csv"),
+            }
+            api_delta = ApiDeltaResult(
+                since_iso="2026-12-19T00:00:00.000Z",
+                modified_page_ids=[mod_id],
+            )
+            p_node = _mk_page(
+                mod_id,
+                "ExistingPage",
+                blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "UPDATED TEXT", "annotations": {}}]}}],
+            )
+            mock_ext = MagicMock()
+            mock_ext.extract_single_page.return_value = p_node
+            mock_imp = MagicMock()
+            mock_imp.migration_map = {}
+            mock_imp.external_migration_map = {}
+            mock_imp.converter = MagicMock()
+            mock_imp.converter.blocks_to_storage_format.return_value = "<p>UPDATED TEXT</p>"
+            mock_imp.client.web_url = "https://x"
+            mock_imp.client.get_page_by_id.return_value = {
+                "id": "conf-existing-55",
+                "title": "ExistingPage [aaaaaaaa]",
+                "space": {"key": "SP"},
+                "version": {"number": 4},
+                "ancestors": [{"id": "conf-parent-10"}],
+            }
+
+            args = argparse.Namespace(
+                project_id="p1",
+                group_id="g1",
+                env="prod",
+                phase="final",
+                apply=True,
+                refresh_delta=True,
+                no_notion_mark=True,
+                strict_db_query=False,
+                since="2026-12-19T00:00:00+00:00",
+                allow_old_since=True,
+            )
+            with patch.dict(os.environ, {"NOTION_TOKEN": "tok", "CONFLUENCE_URL": "https://x"}, clear=False), \
+                 patch.object(proj_cli, "find_notion_api_updates_since", return_value=api_delta), \
+                 patch.object(proj_cli, "NotionExtractor", return_value=mock_ext), \
+                 patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
+                 patch.object(proj_cli, "update_group_fields"), \
+                 patch.object(proj_cli, "_resolve_env_space_and_parent", return_value=("SP", "conf-root", "")):
+                rc = proj_cli._run_via_api(args, tmp, {}, {"group_id": "g1", "phase_status": ""}, paths, phase="final")
+
+            self.assertEqual(rc, 0)
+            mock_imp._import_node_recursive.assert_not_called()
+            mock_imp._process_attachments.assert_called_once_with(p_node.blocks, "conf-existing-55")
+            mock_imp.client.update_page.assert_called_once_with(
+                page_id="conf-existing-55",
+                space_key="SP",
+                title="ExistingPage [aaaaaaaa]",
+                body="<p>UPDATED TEXT</p>",
+                current_version=4,
+                parent_id="conf-parent-10",
+            )
+
+    def test_sync_db_row_bodies_updates_individual_and_rem_sub_in_place(self):
+        from src.delta_planner import sync_db_row_bodies_for_delta
+
+        db_id = _mk_uuid("d")
+        row_id = _mk_uuid("2")
+        rem_id = _mk_uuid("6")
+        db_node = _mk_page(db_id, "IndDB", node_type="database")
+        rem_page = _mk_page(rem_id, "ChildPage", node_type="page", blocks=[{"type": "paragraph"}])
+        row_page = _mk_page(row_id, "RowA", node_type="database_row", blocks=[{"type": "paragraph"}])
+        row_page.blocks.append({"type": "child_page", "id": rem_id, "child_page": {"title": "ChildPage"}})
+
+        reg_nodes = {
+            db_id: {"confluence_id": "conf-db", "title": "IndDB", "node_type": "database"},
+            row_id: {"confluence_id": "conf-row-22", "title": "RowA [22222222]", "node_type": "database_row", "url": "https://x/spaces/SP/pages/conf-row-22"},
+            rem_id: {"confluence_id": "conf-rem-66", "title": "ChildPage [66666666]", "node_type": "page", "url": "https://x/spaces/SP/pages/conf-rem-66"},
+        }
+        ext = MagicMock()
+        ext.extract_single_page.return_value = row_page
+        ext.extract_tree.return_value = rem_page
+        imp = MagicMock()
+        imp.client = MagicMock()
+        imp.client.web_url = "https://x"
+        imp.client.get_page_by_id.side_effect = lambda pid, expand="": {
+            "id": pid,
+            "title": "RowA [22222222]" if pid == "conf-row-22" else "ChildPage [66666666]",
+            "space": {"key": "SP"},
+            "version": {"number": 2},
+            "ancestors": [{"id": "conf-par"}],
+        }
+        conv = MagicMock()
+        conv.blocks_to_storage_format.return_value = "<p>updated</p>"
+
+        st = sync_db_row_bodies_for_delta(
+            extractor=ext,
+            importer=imp,
+            converter=conv,
+            db_id=db_id,
+            db_node=db_node,
+            changed_row_ids=[row_id],
+            reg_nodes=reg_nodes,
+            space_key="SP",
+            db_conf_id="conf-db",
+            db_url="https://x/db",
+            triage_mode="individual",
+        )
+        self.assertEqual(st["individual_synced"], 1)
+        imp._import_node_recursive.assert_not_called()
+        updated_ids = [c.kwargs["page_id"] for c in imp.client.update_page.call_args_list]
+        self.assertEqual(updated_ids, ["conf-row-22", "conf-rem-66"])
+
+    @patch("src.delta_planner.requests.put")
+    @patch("src.delta_planner.requests.get")
+    def test_apply_database_row_level_delta_rejects_duplicate_row_title(self, mock_get, mock_put):
+        from src.converter import NotionToConfluenceConverter
+        from src.delta_planner import DatabaseRowDelta
+
+        r1_id = _mk_uuid("1")
+        db_node = _mk_page(
+            _mk_uuid("d"),
+            "DupTitleDB",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}}},
+            children=[_mk_page(r1_id, "SameName", node_type="database_row", properties={"Name": {"type": "title", "value": "SameName"}})],
+        )
+        client = MagicMock()
+        client._database_put_unsupported = False
+        client._db_put_base_url = "https://example.atlassian.net/wiki"
+        client._db_put_auth = ("u", "t")
+        client.get_database_fields.return_value = [{"name": "Name", "type": "text"}]
+        client.get_database_entries.return_value = [
+            {"values": {"Name": {"plain": "SameName"}}},
+            {"values": {"Name": {"plain": "SameName"}}},
+        ]
+        mock_get.return_value = SimpleNamespace(ok=True, status_code=200, json=lambda: {"version": {"number": 1}})
+        rd = DatabaseRowDelta(db_id=_mk_uuid("d"), db_title="DupTitleDB", modified_row_ids=[r1_id])
+
+        ok, info = apply_database_row_level_delta(client, NotionToConfluenceConverter(), db_node, "db-1", rd)
+        self.assertFalse(ok)
+        self.assertIn("duplicate_row_title_ambiguous:SameName", info["reason"])
+        mock_put.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
