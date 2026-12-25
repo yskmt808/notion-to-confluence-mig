@@ -1276,6 +1276,7 @@ def sync_db_row_bodies_for_delta(
     known_node_titles: Optional[Set[str]] = None,
     known_db_ids: Optional[Set[str]] = None,
     known_db_titles: Optional[Set[str]] = None,
+    manual_skip_db_ids: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """
     --via-api 差分転送で変更・追加された DB 行の本文ブロック（および配下子ページ）を取得し、
@@ -1317,8 +1318,63 @@ def sync_db_row_bodies_for_delta(
                 pass
 
     individual_synced = 0
+    nested_registered = 0
     agg_rows: List[Tuple[str, Any, List[Any]]] = []
     rem_subpages_by_row: List[Tuple[Any, List[Any]]] = []
+    _manual_skip_norm: Set[str] = {
+        normalize_notion_id(x) or str(x) for x in (manual_skip_db_ids or ()) if str(x or "").strip()
+    }
+
+    def _should_skip_nested_db(cand_node: Any, cand_nid: str, cand_reg: Any) -> bool:
+        if getattr(cand_node, "node_type", "") != "database":
+            return False
+        if isinstance(cand_reg, dict) and str(cand_reg.get("confluence_id") or "").strip():
+            logger.info(
+                f"Skipping already-registered nested DB [{getattr(cand_node, 'title', '')}] "
+                f"({cand_nid} -> {cand_reg.get('confluence_id')})"
+            )
+            return True
+        if cand_nid and cand_nid in _manual_skip_norm:
+            logger.info(
+                f"Skipping manual-triage nested DB [{getattr(cand_node, 'title', '')}] ({cand_nid}) "
+                "to avoid implicit native DB creation."
+            )
+            return True
+        return False
+
+    def _prune_nested_dbs(node_obj: Any) -> None:
+        cur_ch = getattr(node_obj, "children", None)
+        if not cur_ch:
+            return
+        kept: List[Any] = []
+        for sub in cur_ch:
+            sub_raw = str(getattr(sub, "id", "") or "")
+            sub_nid = normalize_notion_id(sub_raw) or sub_raw
+            sub_reg = reg_nodes.get(sub_nid) or reg_nodes.get(sub_raw) or {}
+            if _should_skip_nested_db(sub, sub_nid, sub_reg):
+                continue
+            _prune_nested_dbs(sub)
+            kept.append(sub)
+        node_obj.children = kept
+
+    def _sync_imported_map_into_reg(before_keys: Set[str]) -> None:
+        nonlocal nested_registered
+        cur_map = getattr(importer, "migration_map", None)
+        if not isinstance(cur_map, dict):
+            return
+        for m_key, m_info in list(cur_map.items()):
+            if m_key in before_keys:
+                continue
+            if not (isinstance(m_info, dict) and str(m_info.get("confluence_id") or "").strip()):
+                continue
+            norm_mk = normalize_notion_id(str(m_key)) or str(m_key)
+            prev_ent = reg_nodes.get(norm_mk) if isinstance(reg_nodes.get(norm_mk), dict) else {}
+            reg_nodes[norm_mk] = {
+                **(prev_ent if isinstance(prev_ent, dict) else {}),
+                **dict(m_info),
+                "space_key": str(m_info.get("space_key") or prev_ent.get("space_key") or space_key),
+            }
+            nested_registered += 1
     parent_for_child = str(
         db_reg.get("wrapper_page_id")
         or db_reg.get("parent_id")
@@ -1418,13 +1474,16 @@ def sync_db_row_bodies_for_delta(
                                     space_key=space_key,
                                     reg_entry=ch_reg,
                                 )
-                            if not ch_ok:
+                            if not ch_ok and not _should_skip_nested_db(ch_node, ch_nid, ch_reg):
+                                _prune_nested_dbs(ch_node)
+                                before_keys = set((getattr(importer, "migration_map", None) or {}).keys())
                                 importer._import_node_recursive(
                                     ch_node,
                                     parent_id=row_cid,
                                     overwrite=True,
                                     allow_sub_parallel=False,
                                 )
+                                _sync_imported_map_into_reg(before_keys)
                 else:
                     cid = importer._import_node_recursive(
                         row_page,
@@ -1698,8 +1757,11 @@ def sync_db_row_bodies_for_delta(
                         )
                         if rem_ok:
                             reg_nodes[rem_nid] = {**rem_reg, **rem_info}
-                    if not rem_ok:
+                    if not rem_ok and not _should_skip_nested_db(rem_sub, rem_nid, rem_reg):
+                        _prune_nested_dbs(rem_sub)
+                        before_keys = set((getattr(importer, "migration_map", None) or {}).keys())
                         importer._import_node_recursive(rem_sub, parent_id=rem_parent, overwrite=True, allow_sub_parallel=False)
+                        _sync_imported_map_into_reg(before_keys)
                 except Exception as e:
                     logger.warning(f"Failed importing non-aggregated row child [{getattr(rem_sub, 'title', '')}]: {e}")
 
@@ -1710,6 +1772,7 @@ def sync_db_row_bodies_for_delta(
         "agg_created": agg_created,
         "subpages_created": subpages_created,
         "subpages_updated": subpages_updated,
+        "nested_registered": nested_registered,
     }
 
 

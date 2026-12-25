@@ -1206,6 +1206,7 @@ def _run_via_api_inner(
 
     # 抽出タスクの構築
     extract_tasks: List[Dict[str, Any]] = []
+    manual_new_db_nids: Set[str] = set()
     for raw_nid in api_delta.modified_page_ids:
         norm_nid = normalize_notion_id(raw_nid) or raw_nid
         p_uuid = _to_uuid(norm_nid)
@@ -1269,6 +1270,7 @@ def _run_via_api_inner(
             run_log.info(f"[Step 2/4] 新規DBスキップ (triage=skip): [{db_title_hint}] ({norm_nid})")
             continue
         if eff_mode not in NEW_DB_AUTO_CREATE_MODES:
+            manual_new_db_nids.add(norm_nid)
             warnings_list.append(f"New database requires manual post-export migration: [{db_title_hint}] ({norm_nid})")
             rpt_manual_new_dbs.append({
                 "title": db_title_hint,
@@ -1388,6 +1390,32 @@ def _run_via_api_inner(
         run_log.info(f"[Step 2/4] 差分ノード抽出完了: 成功={len(extracted_meta_by_nid)}/{len(extract_tasks)} 件, 経過={time.monotonic() - t_ext0:.1f}s")
 
     # 抽出済みノードで virtual_root を構築（親子ネストにより import_tree() の並列スケジューラと親子順を両立）
+    # ※ 別DB行配下に再帰抽出された重複/既存/manual DB を除去し、二重作成や暗黙ネイティブ作成を防止
+    def _prune_nested_duplicate_or_manual_dbs(root_obj: Any, owner_nid: str) -> None:
+        cur_children = getattr(root_obj, "children", None)
+        if not cur_children:
+            return
+        kept: List[Any] = []
+        for ch in cur_children:
+            ch_nid = normalize_notion_id(getattr(ch, "id", "") or "") or str(getattr(ch, "id", "") or "")
+            if getattr(ch, "node_type", "") == "database" and ch_nid:
+                if ch_nid in extracted_meta_by_nid and ch_nid != owner_nid:
+                    run_log.info(f"[Step 2/4] 親ノード配下の重複新規DBを除外 (独立タスク側で処理): [{getattr(ch, 'title', '')}] ({ch_nid})")
+                    continue
+                if ch_nid in manual_new_db_nids:
+                    run_log.info(f"[Step 2/4] 親ノード配下の manual 指定新規DBを除外 (暗黙ネイティブ作成防止): [{getattr(ch, 'title', '')}] ({ch_nid})")
+                    continue
+                reg_ch = reg_nodes.get(ch_nid) or reg_nodes.get(_to_uuid(ch_nid))
+                if isinstance(reg_ch, dict) and str(reg_ch.get("confluence_id") or "").strip():
+                    run_log.info(f"[Step 2/4] 親ノード配下の登録済みDBを除外: [{getattr(ch, 'title', '')}] ({ch_nid} -> {reg_ch.get('confluence_id')})")
+                    continue
+            _prune_nested_duplicate_or_manual_dbs(ch, owner_nid)
+            kept.append(ch)
+        root_obj.children = kept
+
+    for nid_k, (_t, node_obj) in extracted_meta_by_nid.items():
+        _prune_nested_duplicate_or_manual_dbs(node_obj, nid_k)
+
     top_sub_roots: List[Any] = []
     node_objs_by_nid: Dict[str, Any] = {nid_k: pair[1] for nid_k, pair in extracted_meta_by_nid.items()}
     top_level_flagged_nids: Set[str] = set()
@@ -1647,6 +1675,7 @@ def _run_via_api_inner(
                     known_node_titles=known_node_titles,
                     known_db_ids=known_db_ids,
                     known_db_titles=known_db_titles,
+                    manual_skip_db_ids=manual_new_db_nids,
                 )
                 if any(body_sync_st.values()):
                     reg_data["nodes"] = reg_nodes

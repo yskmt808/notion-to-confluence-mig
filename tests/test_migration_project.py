@@ -2023,6 +2023,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 "agg_created": False,
                 "subpages_created": 0,
                 "subpages_updated": 0,
+                "nested_registered": 0,
             },
         )
         updated_body = imp.client.update_page.call_args.kwargs["body"]
@@ -4704,6 +4705,219 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertTrue(created_sessions)
         self.assertTrue(all(s.closed for s in created_sessions))
         self.assertTrue(mock_sleep.called)
+
+    def test_sync_db_row_bodies_registers_nested_db_and_skips_manual_or_existing_db(self):
+        from src.delta_planner import sync_db_row_bodies_for_delta
+
+        db_id = _mk_uuid("d")
+        row_id = _mk_uuid("1")
+        new_child_db_id = _mk_uuid("2")
+        manual_db_id = _mk_uuid("3")
+        existing_db_id = _mk_uuid("4")
+        wrapper_child_id = _mk_uuid("5")
+
+        new_child_db = _mk_page(new_child_db_id, "AutoNestedDB", node_type="database")
+        manual_db = _mk_page(manual_db_id, "ManualNestedDB", node_type="database")
+        existing_db = _mk_page(existing_db_id, "ExistingNestedDB", node_type="database")
+        wrapper_child = _mk_page(
+            wrapper_child_id,
+            "RowChildPage",
+            node_type="page",
+            blocks=[{"type": "paragraph"}],
+            children=[new_child_db, manual_db, existing_db],
+        )
+        row_page = _mk_page(
+            row_id,
+            "RowWithDBs",
+            node_type="database_row",
+            blocks=[
+                {"type": "paragraph"},
+                {"type": "child_page", "id": wrapper_child_id, "child_page": {"title": "RowChildPage"}},
+            ],
+        )
+        db_node = _mk_page(db_id, "ParentDB", node_type="database")
+
+        reg_nodes = {
+            db_id: {"confluence_id": "conf-parent-db", "node_type": "database"},
+            row_id: {"confluence_id": "conf-row-1", "title": "RowWithDBs", "node_type": "database_row"},
+            existing_db_id: {"confluence_id": "conf-existing-db", "title": "ExistingNestedDB", "node_type": "database"},
+        }
+
+        mock_ext = MagicMock()
+        mock_ext.extract_single_page.return_value = row_page
+        mock_ext.extract_tree.return_value = wrapper_child
+
+        mock_imp = MagicMock()
+        mock_imp.migration_map = {}
+        mock_imp.client.web_url = "https://example.atlassian.net/wiki"
+        mock_imp.client.get_page_by_id.return_value = {
+            "id": "conf-row-1",
+            "title": "RowWithDBs",
+            "space": {"key": "SP"},
+            "version": {"number": 2},
+            "ancestors": [{"id": "conf-parent-db"}],
+        }
+        mock_imp.converter.blocks_to_storage_format.return_value = "<p>ROW</p>"
+
+        def _fake_imp_rec(node, **kw):
+            # manual DB と既存 DB はすでに剪定されていること
+            child_ids = {c.id for c in (getattr(node, "children", None) or [])}
+            self.assertIn(new_child_db_id, child_ids)
+            self.assertNotIn(manual_db_id, child_ids)
+            self.assertNotIn(existing_db_id, child_ids)
+            mock_imp.migration_map[node.id] = {
+                "confluence_id": "conf-wrap-5",
+                "title": node.title,
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/pages/conf-wrap-5",
+            }
+            mock_imp.migration_map[new_child_db_id] = {
+                "confluence_id": "conf-new-nested-db",
+                "title": "AutoNestedDB",
+                "node_type": "database",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/database/conf-new-nested-db",
+            }
+            return "conf-wrap-5"
+
+        mock_imp._import_node_recursive.side_effect = _fake_imp_rec
+
+        st = sync_db_row_bodies_for_delta(
+            extractor=mock_ext,
+            importer=mock_imp,
+            converter=mock_imp.converter,
+            db_id=db_id,
+            db_node=db_node,
+            changed_row_ids=[row_id],
+            reg_nodes=reg_nodes,
+            space_key="SP",
+            db_conf_id="conf-parent-db",
+            db_url="https://example.atlassian.net/wiki/spaces/SP/database/conf-parent-db",
+            triage_mode="individual",
+            manual_skip_db_ids={manual_db_id},
+        )
+
+        self.assertGreaterEqual(st["nested_registered"], 2)
+        self.assertEqual(reg_nodes[new_child_db_id]["confluence_id"], "conf-new-nested-db")
+        self.assertEqual(reg_nodes[wrapper_child_id]["confluence_id"], "conf-wrap-5")
+        self.assertNotIn(manual_db_id, reg_nodes)
+        self.assertEqual(reg_nodes[existing_db_id]["confluence_id"], "conf-existing-db")
+
+    def test_via_api_prunes_nested_duplicate_manual_and_registered_dbs_before_import_tree(self):
+        import argparse
+        import project as proj_cli
+        from src.delta_planner import ApiDeltaResult, save_snapshot
+        from src.registry import save_registry_file
+
+        parent_id = _mk_uuid("1")
+        parent_db_id = _mk_uuid("a")
+        dup_child_db_id = _mk_uuid("b")
+        manual_child_db_id = _mk_uuid("c")
+        reg_child_db_id = _mk_uuid("e")
+        row_id = _mk_uuid("2")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = os.path.join(tmp, "runs")
+            triage_dir = os.path.join(tmp, "triage")
+            os.makedirs(runs_dir, exist_ok=True)
+            os.makedirs(triage_dir, exist_ok=True)
+            reg_path = os.path.join(tmp, "registry.json")
+            snap_path = os.path.join(tmp, "snapshot.json")
+            save_registry_file(
+                reg_path,
+                {
+                    "version": 1,
+                    "nodes": {
+                        parent_id: {"confluence_id": "conf-parent", "title": "Parent", "node_type": "page", "url": "https://x/p"},
+                        reg_child_db_id: {"confluence_id": "conf-reg-db", "title": "RegDB", "node_type": "database", "url": "https://x/d"},
+                    },
+                },
+            )
+            save_snapshot(snap_path, {"version": 1, "captured_at": "2026-12-20T00:00:00+00:00", "nodes": {parent_id: {"notion_id": parent_id, "node_type": "page"}}})
+            new_triage = os.path.join(triage_dir, "g1_new_db_triage.csv")
+            with open(new_triage, "w", encoding="utf-8", newline="") as f:
+                f.write("db_id,db_title,parent_notion_id,total_rows,col_count,has_relation,has_rich_views,embedded_view_count,migration_mode,recommendation,url\n")
+                f.write(f"{parent_db_id},ParentDB,{parent_id},1,2,false,false,0,static_table,,\n")
+                f.write(f"{dup_child_db_id},DupChildDB,{parent_id},1,2,false,false,0,static_table,,\n")
+                f.write(f"{manual_child_db_id},ManualChildDB,{parent_id},101,5,true,false,0,manual,,\n")
+            paths = {
+                "registry": reg_path,
+                "checkpoint": os.path.join(tmp, "cp.json"),
+                "snapshot": snap_path,
+                "notion_marked": os.path.join(tmp, "marked.json"),
+                "runs_dir": runs_dir,
+                "api_delta_cache": os.path.join(runs_dir, "cache.json"),
+                "new_db_triage": new_triage,
+            }
+            api_delta = ApiDeltaResult(
+                since_iso="2026-12-19T00:00:00.000Z",
+                new_databases=[
+                    {"notion_id": parent_db_id, "title": "ParentDB", "parent_notion_id": parent_id, "url": "https://n/pa"},
+                    {"notion_id": dup_child_db_id, "title": "DupChildDB", "parent_notion_id": parent_id, "url": "https://n/dup"},
+                    {"notion_id": manual_child_db_id, "title": "ManualChildDB", "parent_notion_id": parent_id, "url": "https://n/man"},
+                ],
+            )
+            nested_row = _mk_page(
+                row_id,
+                "Row1",
+                node_type="database_row",
+                children=[
+                    _mk_page(dup_child_db_id, "DupChildDB", node_type="database"),
+                    _mk_page(manual_child_db_id, "ManualChildDB", node_type="database"),
+                    _mk_page(reg_child_db_id, "RegDB", node_type="database"),
+                ],
+            )
+            parent_db_node = _mk_page(parent_db_id, "ParentDB", node_type="database", children=[nested_row])
+            dup_db_node = _mk_page(dup_child_db_id, "DupChildDB", node_type="database")
+
+            mock_ext = MagicMock()
+            mock_ext._extract_database.side_effect = (
+                lambda uid: parent_db_node if uid.replace("-", "") == parent_db_id else dup_db_node
+            )
+            mock_imp = MagicMock()
+            mock_imp.migration_map = {}
+            mock_imp.external_migration_map = {}
+            mock_imp.db_mode_overrides = {}
+            mock_imp.pass1_errors = []
+            mock_imp.pass2_errors = []
+            seen_vroot = []
+
+            def _fake_import_tree(vroot, parent_id=None, overwrite=False):
+                seen_vroot.append(vroot)
+                for sr in vroot.children:
+                    mock_imp.migration_map[sr.id] = {
+                        "confluence_id": f"conf-{sr.title}",
+                        "title": sr.title,
+                        "node_type": "page",
+                        "url": f"https://x/spaces/SP/pages/conf-{sr.title}",
+                    }
+                return mock_imp.migration_map
+
+            mock_imp.import_tree.side_effect = _fake_import_tree
+            args = argparse.Namespace(
+                project_id="p1",
+                group_id="g1",
+                env="prod",
+                phase="pre",
+                apply=True,
+                refresh_delta=True,
+                no_notion_mark=True,
+                strict_db_query=False,
+                since="2026-12-19T00:00:00+00:00",
+                allow_old_since=True,
+            )
+            with patch.dict(os.environ, {"NOTION_TOKEN": "tok", "CONFLUENCE_URL": "https://x"}, clear=False), \
+                 patch.object(proj_cli, "find_notion_api_updates_since", return_value=api_delta), \
+                 patch.object(proj_cli, "NotionExtractor", return_value=mock_ext), \
+                 patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
+                 patch.object(proj_cli, "update_group_fields"), \
+                 patch.object(proj_cli, "_resolve_env_space_and_parent", return_value=("SP", "conf-root", "")):
+                rc = proj_cli._run_via_api(args, tmp, {}, {"group_id": "g1", "phase_status": ""}, paths, phase="pre")
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_vroot), 1)
+            self.assertEqual([c.id for c in nested_row.children], [])
+            top_ids = {c.id.replace("-", "") for c in seen_vroot[0].children}
+            self.assertEqual(top_ids, {parent_db_id, dup_child_db_id})
 
 
 if __name__ == "__main__":
