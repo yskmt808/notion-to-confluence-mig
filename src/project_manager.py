@@ -344,6 +344,8 @@ def get_env_paths(project_dir: str, env: str, group_id: str) -> Dict[str, str]:
         "snapshot": os.path.join(env_dir, "snapshots", f"{group_id}_pre_snapshot.json"),
         "notion_marked": os.path.join(env_dir, "notion_marked.json"),
         "runs_dir": os.path.join(env_dir, "runs"),
+        "api_delta_cache": os.path.join(env_dir, "runs", f"{group_id}_via_api_delta_cache.json"),
+        "new_db_triage": os.path.join(project_dir, "triage", f"{group_id}_new_db_triage.csv"),
     }
 
 

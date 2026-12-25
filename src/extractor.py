@@ -1560,6 +1560,45 @@ class NotionExtractor:
         logger.info(f"  Extracted database [{title}] metadata/rows for delta ({len(db_node.children)} rows, 0 row-block calls).")
         return db_node
 
+    def probe_database_for_triage(self, db_id: str, max_probe_rows: int = 101) -> Dict[str, Any]:
+        """
+        新規DBトリアージ用に、行本文ブロックを取得せずスキーマ列数・行数（上限打ち切り）・ビュー有無のみを軽量取得する。
+        """
+        db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
+        title = self._get_db_title(db_info)
+        schema = db_info.get("properties") or {}
+        col_count = len(schema) if isinstance(schema, dict) else 0
+        url = str(db_info.get("url") or "")
+
+        row_count = 0
+        capped = False
+        cursor = None
+        while True:
+            page_size = min(100, max(1, max_probe_rows - row_count))
+            query_kwargs: Dict[str, Any] = {"page_size": page_size}
+            if cursor:
+                query_kwargs["start_cursor"] = cursor
+            res = _retry_notion_call(
+                lambda: self.notion.request(path=f"databases/{db_id}/query", method="POST", body=query_kwargs)
+            )
+            results = res.get("results") or []
+            row_count += len(results)
+            if row_count >= max_probe_rows:
+                capped = True
+                break
+            if not res.get("has_more") or not res.get("next_cursor"):
+                break
+            cursor = res.get("next_cursor")
+
+        return {
+            "title": title,
+            "url": url,
+            "col_count": col_count,
+            "total_rows": row_count,
+            "row_count_capped": capped,
+            "has_rich_views": False,
+        }
+
     def _parse_row_properties(self, props: Dict[str, Any]) -> Dict[str, Any]:
         """Notionレコードのプロパティを型情報や色情報を含めた辞書形式に整理する。"""
         parsed = {}

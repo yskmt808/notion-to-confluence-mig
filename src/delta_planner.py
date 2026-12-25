@@ -1781,6 +1781,362 @@ class ApiDeltaResult:
             "db_query_api_calls": self.db_query_api_calls,
         }
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "since_iso": self.since_iso,
+            "modified_page_ids": list(self.modified_page_ids),
+            "added_pages": list(self.added_pages),
+            "modified_db_row_ids_by_db": {k: list(v) for k, v in self.modified_db_row_ids_by_db.items()},
+            "added_db_row_ids_by_db": {k: list(v) for k, v in self.added_db_row_ids_by_db.items()},
+            "deleted_db_row_ids_by_db": {k: list(v) for k, v in self.deleted_db_row_ids_by_db.items()},
+            "new_databases": list(self.new_databases),
+            "search_api_calls": int(self.search_api_calls),
+            "db_query_api_calls": int(self.db_query_api_calls),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ApiDeltaResult":
+        return cls(
+            since_iso=str(data.get("since_iso") or ""),
+            modified_page_ids=[str(x) for x in (data.get("modified_page_ids") or [])],
+            added_pages=[dict(x) for x in (data.get("added_pages") or []) if isinstance(x, dict)],
+            modified_db_row_ids_by_db={
+                str(k): [str(x) for x in (v or [])]
+                for k, v in (data.get("modified_db_row_ids_by_db") or {}).items()
+            },
+            added_db_row_ids_by_db={
+                str(k): [str(x) for x in (v or [])]
+                for k, v in (data.get("added_db_row_ids_by_db") or {}).items()
+            },
+            deleted_db_row_ids_by_db={
+                str(k): [str(x) for x in (v or [])]
+                for k, v in (data.get("deleted_db_row_ids_by_db") or {}).items()
+            },
+            new_databases=[dict(x) for x in (data.get("new_databases") or []) if isinstance(x, dict)],
+            search_api_calls=int(data.get("search_api_calls") or 0),
+            db_query_api_calls=int(data.get("db_query_api_calls") or 0),
+        )
+
+
+API_DELTA_CACHE_VERSION = 1
+NEW_DB_AUTO_CREATE_MODES = ("static_table", "aggregated", "individual", "csv_only")
+NEW_DB_TRIAGE_VALID_MODES = (*NEW_DB_AUTO_CREATE_MODES, "skip", "manual")
+_NEW_DB_TRIAGE_FIELDS = (
+    "db_id",
+    "db_title",
+    "parent_notion_id",
+    "total_rows",
+    "col_count",
+    "migration_mode",
+    "recommendation",
+    "url",
+)
+
+
+def save_api_delta_cache(
+    path: str,
+    api_delta: ApiDeltaResult,
+    *,
+    group_id: str = "",
+    env: str = "",
+    phase: str = "",
+    cached_at: Optional[str] = None,
+    applied_at: str = "",
+    had_errors: bool = False,
+    applied_new_db_ids: Optional[List[str]] = None,
+) -> str:
+    """--via-api のスキャン結果をアトミック保存する。"""
+    payload = {
+        "version": API_DELTA_CACHE_VERSION,
+        "group_id": group_id,
+        "env": env,
+        "phase": phase,
+        "cached_at": cached_at or datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "since_iso": api_delta.since_iso,
+        "applied_at": applied_at,
+        "had_errors": bool(had_errors),
+        "applied_new_db_ids": list(applied_new_db_ids or []),
+        "delta": api_delta.to_dict(),
+    }
+    atomic_write_text(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        prefix=".api_delta_",
+        suffix=".tmp",
+        encoding="utf-8",
+        chmod_mode=0o600,
+    )
+    return path
+
+
+def load_api_delta_cache(path: str) -> Optional[Tuple[ApiDeltaResult, Dict[str, Any]]]:
+    """保存済み --via-api 差分キャッシュを読み込む。存在しない/破損時は None を返す。"""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("delta"), dict):
+        return None
+    delta = ApiDeltaResult.from_dict(data["delta"])
+    if not delta.since_iso and data.get("since_iso"):
+        delta.since_iso = str(data["since_iso"])
+    meta = {k: v for k, v in data.items() if k != "delta"}
+    return delta, meta
+
+
+def load_new_db_triage_rows(csv_path: str) -> Dict[str, Dict[str, str]]:
+    """新規DBトリアージCSVを正規化 db_id -> 行辞書 で読み込む。存在しない場合は空辞書。"""
+    if not csv_path or not os.path.exists(csv_path):
+        return {}
+    rows: Dict[str, Dict[str, str]] = {}
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            raw_id = str(row.get("db_id") or "").strip()
+            nid = normalize_notion_id(raw_id) or raw_id
+            if not nid:
+                continue
+            rows[nid] = {k: str(row.get(k) or "").strip() for k in _NEW_DB_TRIAGE_FIELDS}
+            rows[nid]["db_id"] = nid
+    return rows
+
+
+def load_new_db_triage_modes(csv_path: str) -> Dict[str, str]:
+    """新規DBトリアージCSVから正規化 db_id -> migration_mode を読み込む（不正値チェック付き）。"""
+    rows = load_new_db_triage_rows(csv_path)
+    modes: Dict[str, str] = {}
+    for nid, row in rows.items():
+        raw_mode = (row.get("migration_mode") or "").strip().lower()
+        if not raw_mode:
+            continue
+        if raw_mode == "csv":
+            raw_mode = "csv_only"
+        if raw_mode not in NEW_DB_TRIAGE_VALID_MODES:
+            raise ValueError(
+                f"新規DBトリアージCSVの migration_mode '{raw_mode}' は不正です (db_id={nid}, "
+                f"指定可能: {', '.join(NEW_DB_TRIAGE_VALID_MODES)})"
+            )
+        modes[nid] = raw_mode
+    return modes
+
+
+def build_new_db_triage_rows(
+    new_databases: List[Dict[str, Any]],
+    *,
+    probe_fn: Optional[Any] = None,
+    existing_rows: Optional[Dict[str, Dict[str, str]]] = None,
+    static_max_rows: int = 100,
+    static_max_cols: int = 15,
+) -> List[Dict[str, str]]:
+    """
+    検出された新規DB一覧をトリアージCSV行リストへ変換する。
+    既存の CSV 行がある場合は、ユーザーが編集した migration_mode を保持し、
+    既に計測済みのDBは再プローブをスキップする。
+    """
+    prev_map = existing_rows or {}
+    out: List[Dict[str, str]] = []
+    for ndb in new_databases:
+        raw_id = str(ndb.get("notion_id") or "").strip()
+        nid = normalize_notion_id(raw_id) or raw_id
+        if not nid:
+            continue
+        prev = prev_map.get(nid) or {}
+        title = str(ndb.get("title") or prev.get("db_title") or "Untitled Database").strip()
+        parent_nid = str(ndb.get("parent_notion_id") or prev.get("parent_notion_id") or "").strip()
+        url = str(ndb.get("url") or prev.get("url") or "").strip()
+
+        total_rows_str = str(prev.get("total_rows") or "").strip()
+        col_count_str = str(prev.get("col_count") or "").strip()
+        rec = str(prev.get("recommendation") or "").strip()
+
+        need_probe = probe_fn is not None and (not total_rows_str or not col_count_str)
+        if need_probe:
+            try:
+                p_info = probe_fn(nid) or {}
+                r_cnt = int(p_info.get("total_rows") or 0)
+                c_cnt = int(p_info.get("col_count") or 0)
+                capped = bool(p_info.get("row_count_capped", False))
+                has_rich = bool(p_info.get("has_rich_views", False))
+                if p_info.get("title"):
+                    title = str(p_info["title"]).strip()
+                if p_info.get("url"):
+                    url = str(p_info["url"]).strip()
+                total_rows_str = f"{r_cnt}+" if capped else str(r_cnt)
+                col_count_str = str(c_cnt)
+                if not capped and not has_rich and r_cnt <= static_max_rows and c_cnt <= static_max_cols:
+                    rec = f"⚡ 小規模シンプルDB (API自動作成候補: static_table推奨 / {r_cnt}行 x {c_cnt}列)"
+                    default_mode = "static_table"
+                else:
+                    reasons: List[str] = []
+                    if capped or r_cnt > static_max_rows:
+                        reasons.append(f"行数超過({total_rows_str}>{static_max_rows})")
+                    if c_cnt > static_max_cols:
+                        reasons.append(f"列数超過({c_cnt}>{static_max_cols})")
+                    if has_rich:
+                        reasons.append("リッチビューあり")
+                    rec = f"⚠️ 手動再エクスポート推奨 ({', '.join(reasons) or '要確認'})"
+                    default_mode = "manual"
+            except Exception as e:
+                rec = f"⚠️ メタ取得失敗 ({type(e).__name__}: {e}) — 要確認"
+                default_mode = "manual"
+        else:
+            default_mode = "manual"
+            if not rec:
+                rec = "⚠️ 要確認 (static_table / aggregated / individual / csv_only / skip / manual)"
+
+        saved_mode = str(prev.get("migration_mode") or "").strip().lower()
+        if saved_mode == "csv":
+            saved_mode = "csv_only"
+        mode = saved_mode if saved_mode in NEW_DB_TRIAGE_VALID_MODES else default_mode
+
+        out.append({
+            "db_id": nid,
+            "db_title": title,
+            "parent_notion_id": parent_nid,
+            "total_rows": total_rows_str,
+            "col_count": col_count_str,
+            "migration_mode": mode,
+            "recommendation": rec,
+            "url": url,
+        })
+    return out
+
+
+def export_new_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> str:
+    """新規DBトリアージ行を UTF-8-BOM 付き CSV としてアトミック保存する。"""
+    import io
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(_NEW_DB_TRIAGE_FIELDS))
+    writer.writeheader()
+    for r in rows:
+        writer.writerow({k: r.get(k, "") for k in _NEW_DB_TRIAGE_FIELDS})
+    atomic_write_text(
+        output_path,
+        buf.getvalue(),
+        prefix=".new_db_triage_",
+        suffix=".tmp",
+        encoding="utf-8-sig",
+    )
+    return output_path
+
+
+def merge_via_api_updates_into_snapshot(
+    prev_snapshot: Optional[Dict[str, Any]],
+    *,
+    updated_page_nodes: Optional[List[Any]] = None,
+    created_db_nodes: Optional[List[Any]] = None,
+    updated_db_nodes: Optional[List[Any]] = None,
+    registry_nodes: Optional[Dict[str, Any]] = None,
+    group_id: str = "",
+    sync_at_iso: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    --via-api で反映したページ・新規DB・既存DB行差分を既存スナップショットへマージして返す。
+    元の captured_at は基準エクスポート時刻の検証用に保持し、last_via_api_sync_at を更新する。
+    """
+    base = dict(prev_snapshot) if isinstance(prev_snapshot, dict) else {
+        "version": SNAPSHOT_VERSION,
+        "group_id": group_id,
+        "captured_at": "",
+        "nodes": {},
+    }
+    nodes: Dict[str, Dict[str, Any]] = {
+        str(k): (dict(v) if isinstance(v, dict) else {})
+        for k, v in (base.get("nodes") or {}).items()
+    }
+    reg = registry_nodes or {}
+
+    def _conf_id_for(nid: str) -> str:
+        entry = reg.get(nid) or {}
+        if isinstance(entry, dict):
+            return str(entry.get("confluence_id") or "")
+        return ""
+
+    for p_node in (updated_page_nodes or []):
+        raw_id = getattr(p_node, "id", "") or ""
+        nid = normalize_notion_id(raw_id) or str(raw_id)
+        if not nid:
+            continue
+        prev_e = dict(nodes.get(nid) or {})
+        cid = _conf_id_for(nid) or str(prev_e.get("confluence_id") or "")
+        prev_e.update({
+            "notion_id": nid,
+            "title": getattr(p_node, "title", "") or prev_e.get("title") or "",
+            "node_type": getattr(p_node, "node_type", "") or "page",
+            "content_hash": compute_node_content_hash(p_node),
+            "last_edited_time": getattr(p_node, "last_edited_time", None) or "",
+        })
+        if cid:
+            prev_e["confluence_id"] = cid
+        nodes[nid] = prev_e
+
+    for db_node in (created_db_nodes or []):
+        raw_id = getattr(db_node, "id", "") or ""
+        nid = normalize_notion_id(raw_id) or str(raw_id)
+        if not nid:
+            continue
+        rows_snap: Dict[str, Dict[str, Any]] = {}
+        for row_c in (getattr(db_node, "children", None) or []):
+            if getattr(row_c, "node_type", "") == "database_row" and not is_empty_database_row(row_c):
+                r_nid = normalize_notion_id(getattr(row_c, "id", "") or "") or str(getattr(row_c, "id", ""))
+                rows_snap[r_nid] = {
+                    "notion_id": r_nid,
+                    "title": getattr(row_c, "title", "") or "",
+                    "content_hash": compute_node_content_hash(row_c),
+                    "last_edited_time": getattr(row_c, "last_edited_time", None) or "",
+                }
+        entry: Dict[str, Any] = {
+            "notion_id": nid,
+            "title": getattr(db_node, "title", "") or "",
+            "node_type": "database",
+            "content_hash": compute_node_content_hash(db_node),
+            "last_edited_time": getattr(db_node, "last_edited_time", None) or "",
+            "schema_keys": _extract_db_schema_keys(db_node),
+            "rows": rows_snap,
+        }
+        cid = _conf_id_for(nid)
+        if cid:
+            entry["confluence_id"] = cid
+        nodes[nid] = entry
+
+    for db_node in (updated_db_nodes or []):
+        raw_id = getattr(db_node, "id", "") or ""
+        nid = normalize_notion_id(raw_id) or str(raw_id)
+        if not nid:
+            continue
+        prev_e = dict(nodes.get(nid) or {})
+        prev_rows = dict(prev_e.get("rows") or {}) if isinstance(prev_e.get("rows"), dict) else {}
+        for row_c in (getattr(db_node, "children", None) or []):
+            if getattr(row_c, "node_type", "") == "database_row" and not is_empty_database_row(row_c):
+                r_nid = normalize_notion_id(getattr(row_c, "id", "") or "") or str(getattr(row_c, "id", ""))
+                prev_rows[r_nid] = {
+                    "notion_id": r_nid,
+                    "title": getattr(row_c, "title", "") or "",
+                    "content_hash": compute_node_content_hash(row_c),
+                    "last_edited_time": getattr(row_c, "last_edited_time", None) or "",
+                }
+        prev_e.update({
+            "notion_id": nid,
+            "title": getattr(db_node, "title", "") or prev_e.get("title") or "",
+            "node_type": "database",
+            "schema_keys": _extract_db_schema_keys(db_node),
+            "rows": prev_rows,
+        })
+        cid = _conf_id_for(nid) or str(prev_e.get("confluence_id") or "")
+        if cid:
+            prev_e["confluence_id"] = cid
+        nodes[nid] = prev_e
+
+    base["nodes"] = nodes
+    base["last_via_api_sync_at"] = sync_at_iso or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    if group_id and not base.get("group_id"):
+        base["group_id"] = group_id
+    return base
+
 
 def find_notion_api_updates_since(
     notion_token: str,

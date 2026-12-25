@@ -30,16 +30,24 @@ from dotenv import load_dotenv
 
 from src.db_triage import apply_db_consolidations, load_db_triage_config
 from src.delta_planner import (
+    NEW_DB_AUTO_CREATE_MODES,
     DatabaseRowDelta,
     _db_has_changed_row_descendant,
     apply_database_row_level_delta,
     apply_zip_db_delta_without_recreate,
+    build_new_db_triage_rows,
     build_tree_snapshot,
     compute_node_content_hash,
     compute_tree_delta,
+    export_new_db_triage_csv,
     find_notion_api_updates_since,
+    load_api_delta_cache,
+    load_new_db_triage_modes,
+    load_new_db_triage_rows,
     load_snapshot,
+    merge_via_api_updates_into_snapshot,
     recreate_database_for_delta,
+    save_api_delta_cache,
     save_snapshot,
     sync_db_row_bodies_for_delta,
     validate_since_timestamp,
@@ -550,6 +558,20 @@ def _resolve_env_space_and_parent(cfg: Dict[str, Any], group: Dict[str, str], en
     return space_key, parent_id, title_prefix
 
 
+def _resolve_group_triage_csv(
+    proj_dir: str,
+    group: Dict[str, str],
+    group_id: str,
+    paths: Optional[Dict[str, str]] = None,
+) -> str:
+    """グループの db_triage.csv の絶対パスを解決する（paths['db_triage'] の明示指定にも対応）。"""
+    explicit = str((paths or {}).get("db_triage") or "").strip()
+    if explicit:
+        return explicit if os.path.isabs(explicit) else os.path.abspath(os.path.join(proj_dir, explicit))
+    triage_rel = (group.get("db_triage_csv") or f"triage/{group_id}_db_triage.csv").strip()
+    return triage_rel if os.path.isabs(triage_rel) else os.path.abspath(os.path.join(proj_dir, triage_rel))
+
+
 def _run_final_via_api(
     args: argparse.Namespace,
     proj_dir: str,
@@ -557,11 +579,25 @@ def _run_final_via_api(
     group: Dict[str, str],
     paths: Dict[str, str],
 ) -> int:
+    """後方互換ラッパー: 最終差分移行 (--phase final --via-api)。"""
+    return _run_via_api(args, proj_dir, cfg, group, paths, phase="final")
+
+
+def _run_via_api(
+    args: argparse.Namespace,
+    proj_dir: str,
+    cfg: Dict[str, Any],
+    group: Dict[str, str],
+    paths: Dict[str, str],
+    phase: str = "final",
+) -> int:
     """
-    最終差分移行 (--phase final --via-api):
-    最終エクスポートZIPを取り直さず、Notion API (/v1/search 降順 + /v1/databases/{id}/query) で
-    事前スナップショット以降の更新・追加のみを検出して転送する。
-    新規作成されたデータベースは個別対応対象として警告一覧に出力し、事後再エクスポートを案内する。
+    API差分移行 (--via-api):
+    エクスポートZIPを取り直さず、Notion API (/v1/search 降順 + 必要時の /v1/databases/{id}/query) で
+    基準スナップショット以降の更新・追加のみを検出して転送する。
+    差分結果をキャッシュし、新規DBは軽量トリアージCSV経由で
+    シンプルなDB (static_table / aggregated / individual / csv_only) を自動作成、
+    不要DBは skip、大規模・複雑DBは manual（事後再エクスポート案内）として繰り返し実行できる。
     """
     notion_token = os.getenv("NOTION_TOKEN", "").strip()
     if not notion_token:
@@ -569,6 +605,13 @@ def _run_final_via_api(
         return 1
 
     prev_snapshot = load_snapshot(paths["snapshot"])
+    if phase == "pre" and prev_snapshot is None:
+        print(
+            f"❌ エラー: 事前転送スナップショットが見つかりません ({paths['snapshot']})。\n"
+            "   初回の --phase pre はエクスポートZIP等でフル転送してベースラインを作成してください。"
+        )
+        return 1
+
     since_iso = (getattr(args, "since", "") or "").strip() or str(group.get("pre_exported_at") or "").strip()
     try:
         since_dt = validate_since_timestamp(
@@ -585,10 +628,12 @@ def _run_final_via_api(
     root_ids: Set[str] = {normalize_notion_id(s.strip()) for s in subtree_raw.split(",") if s.strip() and normalize_notion_id(s.strip())}
 
     run_ts = time.strftime("%Y%m%d_%H%M%S")
-    log_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_final_via_api.log")
+    log_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_via_api.log")
     run_log, cleanup_log = _setup_project_run_logger(log_path)
     try:
-        return _run_final_via_api_inner(args, proj_dir, cfg, group, paths, notion_token, since_iso, root_ids, prev_snapshot, log_path, run_log)
+        return _run_via_api_inner(
+            args, proj_dir, cfg, group, paths, notion_token, since_iso, root_ids, prev_snapshot, log_path, run_log, phase=phase
+        )
     finally:
         cleanup_log()
 
@@ -606,30 +651,164 @@ def _run_final_via_api_inner(
     log_path: str,
     run_log: logging.Logger,
 ) -> int:
-    t0 = time.time()
-    run_log.info(f"[Step 1/4] Notion API 差分スキャン開始 (group={args.group_id}, since={since_iso})")
-    api_delta = find_notion_api_updates_since(
-        notion_token=notion_token,
-        since_iso=since_iso,
-        prev_snapshot=prev_snapshot,
-        root_ids=root_ids or None,
-        check_all_databases=bool(getattr(args, "strict_db_query", False)),
+    """後方互換ラッパー。"""
+    return _run_via_api_inner(
+        args, proj_dir, cfg, group, paths, notion_token, since_iso, root_ids, prev_snapshot, log_path, run_log, phase="final"
     )
+
+
+def _run_via_api_inner(
+    args: argparse.Namespace,
+    proj_dir: str,
+    cfg: Dict[str, Any],
+    group: Dict[str, str],
+    paths: Dict[str, str],
+    notion_token: str,
+    since_iso: str,
+    root_ids: Set[str],
+    prev_snapshot: Optional[Dict[str, Any]],
+    log_path: str,
+    run_log: logging.Logger,
+    phase: str = "final",
+) -> int:
+    t0 = time.time()
+    from src.extractor import NotionExtractor as _ProbeExtractor
+
+    apply_mode = bool(getattr(args, "apply", False))
+    refresh_delta = bool(getattr(args, "refresh_delta", False))
+    cache_path = paths.get("api_delta_cache") or os.path.join(paths["runs_dir"], f"{args.group_id}_via_api_delta_cache.json")
+    new_db_triage_path = paths.get("new_db_triage") or os.path.join(proj_dir, "triage", f"{args.group_id}_new_db_triage.csv")
+    reg_preview_data = load_registry_file(paths["registry"]) if os.path.exists(paths["registry"]) else {"version": 1, "nodes": {}}
+    reg_preview_nodes = reg_preview_data.get("nodes") or {}
+
+    def _is_already_migrated_db(nid: str) -> bool:
+        norm = normalize_notion_id(nid) or nid
+        uuid_form = f"{norm[:8]}-{norm[8:12]}-{norm[12:16]}-{norm[16:20]}-{norm[20:]}" if len(norm) == 32 else norm
+        for key_c in (norm, nid, uuid_form):
+            ent = reg_preview_nodes.get(key_c)
+            if isinstance(ent, dict) and str(ent.get("confluence_id") or "").strip():
+                return True
+        return False
+
+    # 既存の新規DBトリアージCSVを読み込み（不正値があれば早期エラー）
+    existing_new_db_rows = load_new_db_triage_rows(new_db_triage_path)
+    try:
+        existing_new_db_modes = load_new_db_triage_modes(new_db_triage_path)
+    except ValueError as e:
+        print(f"❌ エラー: {e}")
+        return 1
+
+    # 差分キャッシュ再利用判定
+    api_delta = None
+    cache_meta: Dict[str, Any] = {}
+    used_cache = False
+    if not refresh_delta:
+        cached = load_api_delta_cache(cache_path)
+        if cached is not None:
+            c_delta, c_meta = cached
+            if c_meta.get("since_iso") == since_iso:
+                applied_at = str(c_meta.get("applied_at") or "").strip()
+                had_errors = bool(c_meta.get("had_errors", False))
+                has_pending_auto_db = any(
+                    not _is_already_migrated_db(str(ndb.get("notion_id") or ""))
+                    and existing_new_db_modes.get(normalize_notion_id(str(ndb.get("notion_id") or "")) or "") in NEW_DB_AUTO_CREATE_MODES
+                    for ndb in c_delta.new_databases
+                )
+                if not applied_at:
+                    api_delta, cache_meta, used_cache = c_delta, c_meta, True
+                elif apply_mode and (had_errors or has_pending_auto_db):
+                    api_delta, cache_meta, used_cache = c_delta, c_meta, True
+                else:
+                    run_log.info(f"[Step 1/4] 前回の差分キャッシュは適用済みのため、新規スキャンを実行します ({cache_path})")
+
+    if used_cache and api_delta is not None:
+        run_log.info(
+            f"[Step 1/4] 差分キャッシュを再利用しました: {cache_path} "
+            f"(cached_at={cache_meta.get('cached_at', '')}, since={since_iso})"
+        )
+    else:
+        run_log.info(f"[Step 1/4] Notion API 差分スキャン開始 (group={args.group_id}, phase={phase}, since={since_iso})")
+        api_delta = find_notion_api_updates_since(
+            notion_token=notion_token,
+            since_iso=since_iso,
+            prev_snapshot=prev_snapshot,
+            root_ids=root_ids or None,
+            check_all_databases=bool(getattr(args, "strict_db_query", False)),
+        )
+        save_api_delta_cache(
+            cache_path,
+            api_delta,
+            group_id=args.group_id,
+            env=args.env,
+            phase=phase,
+        )
+        run_log.info(f"[Step 1/4] 差分キャッシュを保存しました: {cache_path}")
+
     ds = api_delta.summary_dict()
     run_log.info(
-        f"[Step 1/4] 差分スキャン完了: 更新ページ={ds['modified_pages']}, 新規ページ={ds['added_pages']}, "
-        f"行差分DB={ds['databases_with_row_changes']}, 新規DB(個別対応)={ds['new_databases']} "
-        f"(search={ds['search_api_calls']}, db_query={ds['db_query_api_calls']})"
+        f"[Step 1/4] 差分スキャン結果: 更新ページ={ds['modified_pages']}, 新規ページ={ds['added_pages']}, "
+        f"行差分DB={ds['databases_with_row_changes']}, 新規DB={ds['new_databases']} "
+        f"(search={ds['search_api_calls']}, db_query={ds['db_query_api_calls']}, cache={'HIT' if used_cache else 'MISS'})"
     )
-    if api_delta.new_databases:
-        print("⚠️ [要個別対応] 事前転送後に新規作成されたデータベースが検出されました（自動作成はスキップします）:")
-        for ndb in api_delta.new_databases:
-            print(f"   - [{ndb['title']}] Notion ID={ndb['notion_id']} (parent={ndb['parent_notion_id']}) {ndb['url']}")
-        print("   👉 該当DBを含むサブツリーを事後的に再エクスポートし、個別移行（--only-unmigrated 等）を実施してください。")
 
-    if not bool(getattr(args, "apply", False)):
-        print("🛑 DRY-RUN（確認のみ）のため、API差分サマリ出力のみで終了します。")
-        print("💡 実際に移行を実行するには --apply を付けて再実行してください。")
+    # 未移行の新規DBについて軽量トリアージCSVを作成・更新（ユーザーの既存編集内容は保持）
+    pending_new_dbs = [
+        ndb for ndb in api_delta.new_databases
+        if not _is_already_migrated_db(str(ndb.get("notion_id") or ""))
+    ]
+    new_db_triage_modes: Dict[str, str] = dict(existing_new_db_modes)
+    if pending_new_dbs:
+        defaults_cfg = cfg.get("defaults") or {}
+        static_max_rows = int(defaults_cfg.get("static_table_max_rows") or 100)
+        static_max_cols = int(defaults_cfg.get("static_table_max_cols") or 15)
+        probe_extractor: Optional[Any] = None
+
+        def _probe_new_db(nid: str) -> Dict[str, Any]:
+            nonlocal probe_extractor
+            if probe_extractor is None:
+                probe_extractor = _ProbeExtractor(notion_token)
+            db_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
+            return probe_extractor.probe_database_for_triage(db_uuid, max_probe_rows=static_max_rows + 1)
+
+        triage_rows = build_new_db_triage_rows(
+            pending_new_dbs,
+            probe_fn=(None if refresh_delta is False and used_cache and all(
+                (existing_new_db_rows.get(normalize_notion_id(str(x.get("notion_id") or "")) or "") or {}).get("total_rows")
+                and (existing_new_db_rows.get(normalize_notion_id(str(x.get("notion_id") or "")) or "") or {}).get("col_count")
+                for x in pending_new_dbs
+            ) else _probe_new_db),
+            existing_rows=existing_new_db_rows,
+            static_max_rows=static_max_rows,
+            static_max_cols=static_max_cols,
+        )
+        export_new_db_triage_csv(triage_rows, new_db_triage_path)
+        new_db_triage_modes = load_new_db_triage_modes(new_db_triage_path)
+        auto_dbs = [r for r in triage_rows if r["migration_mode"] in NEW_DB_AUTO_CREATE_MODES]
+        skip_dbs = [r for r in triage_rows if r["migration_mode"] == "skip"]
+        manual_dbs = [r for r in triage_rows if r["migration_mode"] not in (*NEW_DB_AUTO_CREATE_MODES, "skip")]
+        print(f"📋 新規DBトリアージCSVを出力/更新しました: {new_db_triage_path}")
+        print(
+            f"   新規DB内訳: 自動作成={len(auto_dbs)}件, skip={len(skip_dbs)}件, "
+            f"個別対応(manual)={len(manual_dbs)}件"
+        )
+        if auto_dbs:
+            print("   ✅ API自動作成予定の新規DB:")
+            for r in auto_dbs:
+                print(f"      - [{r['db_title']}] mode={r['migration_mode']} ({r['total_rows']}行 x {r['col_count']}列) ID={r['db_id']}")
+        if manual_dbs:
+            print("   ⚠️ [要個別対応] 手動再エクスポート対象の新規DB:")
+            for r in manual_dbs:
+                print(f"      - [{r['db_title']}] ({r['total_rows']}行 x {r['col_count']}列) ID={r['db_id']} {r['url']}")
+            print("      👉 該当DBを含むサブツリーを再エクスポートして個別移行するか、CSVの migration_mode を編集してください。")
+    elif api_delta.new_databases:
+        print(f"ℹ️ 検出された新規DB {len(api_delta.new_databases)} 件は既にレジストリ登録済みのためスキップします。")
+
+    if not apply_mode:
+        print("🛑 DRY-RUN（確認のみ）のため、API差分サマリ・キャッシュ・新規DBトリアージ出力で終了します。")
+        print(f"💡 差分キャッシュ: {cache_path}")
+        if pending_new_dbs:
+            print(f"💡 必要に応じて {new_db_triage_path} の migration_mode を編集後、--apply で実行してください。")
+        print("💡 実際に移行を実行するには --apply を付けて再実行してください（再取得したい場合は --refresh-delta）。")
         return 0
 
     from src.cancellation import CancellationManager
@@ -740,15 +919,14 @@ def _run_final_via_api_inner(
     errors_count = 0
     created_nodes: List[Dict[str, Any]] = []
     transferred_map: Dict[str, Dict[str, Any]] = {}
-
-    for ndb in api_delta.new_databases:
-        warnings_list.append(
-            f"New database requires manual post-export migration: [{ndb['title']}] ({ndb['notion_id']})"
-        )
+    updated_page_nodes_for_snap: List[Any] = []
+    created_db_nodes_for_snap: List[Any] = []
+    updated_db_nodes_for_snap: List[Any] = []
+    applied_new_db_ids: List[str] = list(cache_meta.get("applied_new_db_ids") or [])
 
     triage_overrides: Dict[str, str] = {}
     triage_consolidations: Dict[str, str] = {}
-    triage_path = paths.get("db_triage")
+    triage_path = _resolve_group_triage_csv(proj_dir, group, args.group_id, paths=paths)
     if triage_path and os.path.exists(triage_path):
         try:
             triage_overrides, triage_consolidations = load_db_triage_config(triage_path)
@@ -892,6 +1070,7 @@ def _run_final_via_api_inner(
                 )
 
             if ok:
+                updated_db_nodes_for_snap.append(db_node)
                 run_log.info(
                     f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新完了 [{db_node.title}]: "
                     f"add={info.get('added', 0)}, update={info.get('updated', 0)}"
@@ -951,6 +1130,7 @@ def _run_final_via_api_inner(
                     reparent_page_ids=agg_reparent_ids,
                 )
                 if rec_ok:
+                    updated_db_nodes_for_snap.append(db_node)
                     new_id = rec_info["new_db_id"]
                     new_url = rec_info["new_url"]
                     new_views = rec_info.get("views") or {}
@@ -1066,6 +1246,7 @@ def _run_final_via_api_inner(
             run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新ページ転送中: [{p_node.title}] ({nid})")
             cid = importer._import_node_recursive(p_node, parent_id=default_parent_id or None, overwrite=True, allow_sub_parallel=False)
             if cid:
+                updated_page_nodes_for_snap.append(p_node)
                 minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
                 transferred_map[nid] = minfo
                 created_conf_by_nid[nid] = str(cid)
@@ -1117,6 +1298,7 @@ def _run_final_via_api_inner(
             run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 新規ページ作成中: [{p_node.title}] ({nid}, parent={target_parent})")
             cid = importer._import_node_recursive(p_node, parent_id=target_parent, overwrite=True, allow_sub_parallel=False)
             if cid:
+                updated_page_nodes_for_snap.append(p_node)
                 minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
                 transferred_map[nid] = minfo
                 created_conf_by_nid[nid] = str(cid)
@@ -1146,12 +1328,155 @@ def _run_final_via_api_inner(
                 warnings_list.append(msg)
                 run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Warning: {msg}")
 
+    # 2b. 新規DBのトリアージ結果に基づく処理（自動作成 / skip / 個別対応警告）
+    if api_delta.new_databases:
+        for ndb_idx, ndb in enumerate(api_delta.new_databases, start=1):
+            raw_nid = str(ndb.get("notion_id") or "").strip()
+            nid = normalize_notion_id(raw_nid) or raw_nid
+            db_title_hint = str(ndb.get("title") or "Untitled Database").strip()
+            if not nid:
+                continue
+            if _is_already_migrated_db(nid) or str((reg_nodes.get(nid) or {}).get("confluence_id") or "").strip():
+                run_log.info(f"[Step 3/4] 新規DBスキップ (既にレジストリ登録済み): [{db_title_hint}] ({nid})")
+                continue
+            eff_mode = (new_db_triage_modes.get(nid) or triage_overrides.get(nid) or "manual").strip().lower()
+            if eff_mode == "skip":
+                run_log.info(f"[Step 3/4] 新規DBスキップ (triage=skip): [{db_title_hint}] ({nid})")
+                continue
+            if eff_mode not in NEW_DB_AUTO_CREATE_MODES:
+                warnings_list.append(
+                    f"New database requires manual post-export migration: [{db_title_hint}] ({nid})"
+                )
+                continue
+
+            pid = str(ndb.get("parent_notion_id") or "").strip()
+            norm_pid = normalize_notion_id(pid) or pid
+            target_parent = (
+                created_conf_by_nid.get(norm_pid)
+                or created_conf_by_nid.get(pid)
+                or str((reg_nodes.get(norm_pid) or reg_nodes.get(pid) or {}).get("confluence_id") or "").strip()
+                or default_parent_id
+                or None
+            )
+            p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
+            prev_err_n = len(getattr(telemetry, "errors", []) or [])
+            prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
+            try:
+                run_log.info(
+                    f"[Step 3/4] [{ndb_idx}/{len(api_delta.new_databases)}] 新規DB抽出・作成開始: "
+                    f"[{db_title_hint}] ({nid}, mode={eff_mode}, parent={target_parent})"
+                )
+                db_node = extractor._extract_database(p_uuid)
+                mark_unresolved_external_references(
+                    db_node,
+                    extra_known_node_ids=known_node_ids,
+                    extra_known_node_titles=known_node_titles,
+                    extra_known_db_ids=known_db_ids,
+                    extra_known_db_titles=known_db_titles,
+                )
+                importer.db_mode_overrides[nid] = eff_mode
+                importer.db_mode_overrides[p_uuid] = eff_mode
+                cid = importer._import_node_recursive(
+                    db_node,
+                    parent_id=target_parent,
+                    overwrite=True,
+                    allow_sub_parallel=False,
+                )
+                if cid:
+                    minfo = checkpoint.get_node_info(db_node.id) or {
+                        "confluence_id": str(cid),
+                        "title": db_node.title,
+                        "node_type": "database",
+                        "url": "",
+                    }
+                    reg_nodes[nid] = dict(minfo)
+                    reg_data["nodes"] = reg_nodes
+                    save_registry_file(paths["registry"], reg_data)
+                    transferred_map[nid] = dict(minfo)
+                    created_conf_by_nid[nid] = str(cid)
+                    created_db_nodes_for_snap.append(db_node)
+                    if nid not in applied_new_db_ids:
+                        applied_new_db_ids.append(nid)
+                    known_db_ids.add(nid)
+                    known_node_ids.add(nid)
+                    if db_node.title:
+                        known_db_titles.add(db_node.title)
+                        known_node_titles.add(db_node.title)
+                    created_nodes.append({
+                        "notion_id": nid,
+                        "confluence_id": str(cid),
+                        "title": str(minfo.get("title") or db_node.title),
+                        "node_type": str(minfo.get("node_type") or "database"),
+                        "url": str(minfo.get("url") or ""),
+                    })
+                    run_log.info(
+                        f"[Step 3/4] [{ndb_idx}/{len(api_delta.new_databases)}] 新規DB作成完了: "
+                        f"[{db_node.title}] ({nid} -> {cid}, mode={eff_mode})"
+                    )
+                else:
+                    w = f"Create returned empty confluence_id for new database [{db_node.title}] ({nid})"
+                    warnings_list.append(w)
+                    run_log.warning(f"[Step 3/4] {w}")
+            except Exception as e:
+                errors_count += 1
+                err_msg = f"Failed API create for new database {nid} ({db_title_hint}): {e}"
+                warnings_list.append(err_msg)
+                run_log.error(f"[Step 3/4] {err_msg}")
+            finally:
+                cur_errs = (getattr(telemetry, "errors", []) or [])[prev_err_n:]
+                cur_warns = (getattr(telemetry, "warnings", []) or [])[prev_warn_n:]
+                for te in cur_errs:
+                    errors_count += 1
+                    msg = f"[{nid}] {te}"
+                    warnings_list.append(msg)
+                    run_log.error(f"[Step 3/4] Telemetry Error: {msg}")
+                for tw in cur_warns:
+                    msg = f"[{nid}] {tw}"
+                    warnings_list.append(msg)
+                    run_log.warning(f"[Step 3/4] Telemetry Warning: {msg}")
+
+    # スナップショットへ今回反映分をマージ保存（繰り返し実行・phase pre -> final 連携用）
+    if updated_page_nodes_for_snap or created_db_nodes_for_snap or updated_db_nodes_for_snap:
+        try:
+            merged_snap = merge_via_api_updates_into_snapshot(
+                prev_snapshot,
+                updated_page_nodes=updated_page_nodes_for_snap,
+                created_db_nodes=created_db_nodes_for_snap,
+                updated_db_nodes=updated_db_nodes_for_snap,
+                registry_nodes=reg_nodes,
+                group_id=args.group_id,
+            )
+            save_snapshot(paths["snapshot"], merged_snap)
+            run_log.info(
+                f"📸 スナップショットを更新しました: {paths['snapshot']} "
+                f"(ページ={len(updated_page_nodes_for_snap)}, 新規DB={len(created_db_nodes_for_snap)}, "
+                f"更新DB={len(updated_db_nodes_for_snap)})"
+            )
+        except Exception as e:
+            run_log.warning(f"スナップショット更新に失敗しました: {e}")
+
+    # 差分キャッシュへ適用状況を保存
+    try:
+        save_api_delta_cache(
+            cache_path,
+            api_delta,
+            group_id=args.group_id,
+            env=args.env,
+            phase=phase,
+            cached_at=str(cache_meta.get("cached_at") or "") or None,
+            applied_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            had_errors=(errors_count > 0),
+            applied_new_db_ids=applied_new_db_ids,
+        )
+    except Exception as e:
+        run_log.warning(f"差分キャッシュの適用ステータス更新に失敗しました: {e}")
+
     elapsed_sec = time.time() - t0
     manifest_path = save_run_manifest(
         project_dir=proj_dir,
         env=args.env,
         group_id=args.group_id,
-        phase="final",
+        phase=phase,
         created_nodes=created_nodes,
         elapsed_sec=elapsed_sec,
         errors_count=errors_count,
@@ -1161,9 +1486,9 @@ def _run_final_via_api_inner(
     )
     print(f"📝 API差分実行マニフェストを保存しました: {manifest_path} (新規作成={len(created_nodes)}件, 所要={elapsed_sec:.1f}s)")
 
-    # 3. Notion 移行済みコールアウト付与（--no-notion-mark 時はスキップ）
+    # 3. Notion 移行済みコールアウト付与（phase=final かつ --no-notion-mark 未指定時のみ）
     nm_cfg = cfg.get("notion_mark") or {}
-    if bool(nm_cfg.get("enabled_on_final", True)) and not bool(args.no_notion_mark):
+    if phase == "final" and bool(nm_cfg.get("enabled_on_final", True)) and not bool(args.no_notion_mark):
         mark_targets: List[Dict[str, str]] = []
         seen_mark: Set[str] = set()
         for nid, pinfo in prev_nodes.items():
@@ -1209,7 +1534,10 @@ def _run_final_via_api_inner(
         f"完了: エラー={errors_count}件, 警告={len(warnings_list)}件, 詳細ログ={log_path}"
     )
     if args.env == "prod":
-        update_group_fields(proj_dir, args.group_id, {"phase_status": "finalized"})
+        if phase == "final":
+            update_group_fields(proj_dir, args.group_id, {"phase_status": "finalized"})
+        elif phase == "pre" and str(group.get("phase_status") or "").strip() != "finalized":
+            update_group_fields(proj_dir, args.group_id, {"phase_status": "pre_transferred"})
     return 0 if errors_count == 0 else 1
 
 
@@ -1672,8 +2000,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     paths = get_env_paths(proj_dir, args.env, args.group_id)
 
     phase = args.phase or ("pre" if args.env == "test" else "pre")
-    if phase == "final" and getattr(args, "via_api", False):
-        return _run_final_via_api(args, proj_dir, cfg, group, paths)
+    if getattr(args, "via_api", False):
+        return _run_via_api(args, proj_dir, cfg, group, paths, phase=phase)
     ensure_project_title_rules_up_to_date(proj_dir, env=args.env, phase=phase)
     extra_args = _collect_migrate_extra_args(args)
 
@@ -1726,7 +2054,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if plan.deleted_nodes:
             print(f"   ℹ️ Notion側で削除されたノードが {len(plan.deleted_nodes)} 件あります（自動削除は行いません）。")
 
-        triage_csv_path = paths.get("db_triage") or ""
+        triage_csv_path = _resolve_group_triage_csv(proj_dir, group, args.group_id, paths=paths)
         if triage_csv_path and os.path.exists(triage_csv_path):
             try:
                 triage_mode_overrides, _ = load_db_triage_config(triage_csv_path)
@@ -2567,7 +2895,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--via-api",
         action="store_true",
-        help="最終移行時に最終ZIPを再取得せず、Notion API の更新時刻検索で差分のみ転送する（新規DBは個別対応警告として一覧表示）",
+        help="ZIPを再取得せず、Notion API の更新時刻検索で差分のみ転送する（phase=pre 2回目以降・phase=final 対応。差分キャッシュ＋新規DBトリアージCSV連携）",
+    )
+    p_run.add_argument(
+        "--refresh-delta",
+        action="store_true",
+        help="--via-api 時に保存済み差分キャッシュを破棄して Notion API から再スキャンする",
     )
     p_run.add_argument(
         "--strict-db-query",

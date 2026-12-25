@@ -3326,6 +3326,246 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertIn("--strict-db-query", out)
         self.assertIn("差分スキャン完了", out)
 
+    def test_api_delta_cache_and_new_db_triage_csv_roundtrip(self):
+        from src.delta_planner import (
+            ApiDeltaResult,
+            build_new_db_triage_rows,
+            export_new_db_triage_csv,
+            load_api_delta_cache,
+            load_new_db_triage_modes,
+            load_new_db_triage_rows,
+            merge_via_api_updates_into_snapshot,
+            save_api_delta_cache,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            small_db = _mk_uuid("a")
+            big_db = _mk_uuid("b")
+            delta = ApiDeltaResult(
+                since_iso="2026-12-01T00:00:00.000Z",
+                modified_page_ids=[_mk_uuid("1")],
+                added_pages=[{"notion_id": _mk_uuid("2"), "title": "NewPage", "parent_notion_id": _mk_uuid("1"), "url": "https://n/p2"}],
+                new_databases=[
+                    {"notion_id": small_db, "title": "SmallDB", "parent_notion_id": _mk_uuid("1"), "url": "https://n/small"},
+                    {"notion_id": big_db, "title": "BigDB", "parent_notion_id": _mk_uuid("1"), "url": "https://n/big"},
+                ],
+                search_api_calls=2,
+            )
+            cache_path = os.path.join(tmp, "delta_cache.json")
+            save_api_delta_cache(cache_path, delta, group_id="g1", env="prod", phase="pre")
+            loaded = load_api_delta_cache(cache_path)
+            self.assertIsNotNone(loaded)
+            l_delta, l_meta = loaded
+            self.assertEqual(l_delta.modified_page_ids, delta.modified_page_ids)
+            self.assertEqual(len(l_delta.new_databases), 2)
+            self.assertEqual(l_meta["since_iso"], "2026-12-01T00:00:00.000Z")
+
+            probe_calls = []
+
+            def _probe(nid):
+                probe_calls.append(nid)
+                if nid == small_db:
+                    return {"title": "SmallDB", "url": "https://n/small", "col_count": 4, "total_rows": 12, "row_count_capped": False}
+                return {"title": "BigDB", "url": "https://n/big", "col_count": 6, "total_rows": 101, "row_count_capped": True}
+
+            csv_path = os.path.join(tmp, "new_db_triage.csv")
+            rows1 = build_new_db_triage_rows(delta.new_databases, probe_fn=_probe, static_max_rows=100, static_max_cols=15)
+            export_new_db_triage_csv(rows1, csv_path)
+            modes1 = load_new_db_triage_modes(csv_path)
+            self.assertEqual(modes1[small_db], "static_table")
+            self.assertEqual(modes1[big_db], "manual")
+            self.assertEqual(len(probe_calls), 2)
+
+            # ユーザーが big_db を skip に編集した状態で再出力しても、編集値が保持され再プローブされないこと
+            rows1[1]["migration_mode"] = "skip"
+            export_new_db_triage_csv(rows1, csv_path)
+            existing = load_new_db_triage_rows(csv_path)
+            rows2 = build_new_db_triage_rows(delta.new_databases, probe_fn=_probe, existing_rows=existing)
+            export_new_db_triage_csv(rows2, csv_path)
+            modes2 = load_new_db_triage_modes(csv_path)
+            self.assertEqual(modes2[small_db], "static_table")
+            self.assertEqual(modes2[big_db], "skip")
+            self.assertEqual(len(probe_calls), 2)
+
+            # スナップショットマージ: captured_at は保持され、last_via_api_sync_at が設定される
+            prev_snap = {
+                "version": 1,
+                "group_id": "g1",
+                "captured_at": "2026-12-01T00:00:00+00:00",
+                "nodes": {},
+            }
+            p_node = _mk_page(_mk_uuid("2"), "NewPage")
+            db_row = _mk_page(_mk_uuid("f"), "Row1", node_type="database_row")
+            db_node = _mk_page(small_db, "SmallDB", node_type="database", children=[db_row])
+            merged = merge_via_api_updates_into_snapshot(
+                prev_snap,
+                updated_page_nodes=[p_node],
+                created_db_nodes=[db_node],
+                registry_nodes={_mk_uuid("2"): {"confluence_id": "c-p2"}, small_db: {"confluence_id": "c-db1"}},
+                group_id="g1",
+            )
+            self.assertEqual(merged["captured_at"], "2026-12-01T00:00:00+00:00")
+            self.assertTrue(bool(merged.get("last_via_api_sync_at")))
+            self.assertEqual(merged["nodes"][_mk_uuid("2")]["confluence_id"], "c-p2")
+            self.assertEqual(merged["nodes"][small_db]["node_type"], "database")
+            self.assertIn(_mk_uuid("f"), merged["nodes"][small_db]["rows"])
+
+    def test_via_api_pre_phase_repeatable_with_cache_and_new_db_triage(self):
+        import argparse
+        import project as proj_cli
+        from src.delta_planner import ApiDeltaResult, load_new_db_triage_rows, export_new_db_triage_csv, load_snapshot, save_snapshot
+        from src.registry import load_registry_file, save_registry_file
+
+        parent_id = _mk_uuid("1")
+        small_db_id = _mk_uuid("a")
+        manual_db_id = _mk_uuid("b")
+        skip_db_id = _mk_uuid("c")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = os.path.join(tmp, "runs")
+            os.makedirs(runs_dir, exist_ok=True)
+            reg_path = os.path.join(tmp, "registry.json")
+            snap_path = os.path.join(tmp, "snapshot.json")
+            cache_path = os.path.join(runs_dir, "g1_via_api_delta_cache.json")
+            new_triage_path = os.path.join(tmp, "triage", "g1_new_db_triage.csv")
+
+            save_registry_file(
+                reg_path,
+                {
+                    "version": 1,
+                    "nodes": {
+                        parent_id: {"confluence_id": "conf-parent", "title": "Parent", "node_type": "page", "url": "https://x/p"},
+                    },
+                },
+            )
+            save_snapshot(
+                snap_path,
+                {
+                    "version": 1,
+                    "group_id": "g1",
+                    "captured_at": "2026-12-20T00:00:00+00:00",
+                    "nodes": {
+                        parent_id: {"notion_id": parent_id, "title": "Parent", "node_type": "page", "confluence_id": "conf-parent"},
+                    },
+                },
+            )
+            paths = {
+                "registry": reg_path,
+                "checkpoint": os.path.join(tmp, "cp.json"),
+                "snapshot": snap_path,
+                "notion_marked": os.path.join(tmp, "marked.json"),
+                "runs_dir": runs_dir,
+                "api_delta_cache": cache_path,
+                "new_db_triage": new_triage_path,
+            }
+            api_delta = ApiDeltaResult(
+                since_iso="2026-12-19T00:00:00.000Z",
+                new_databases=[
+                    {"notion_id": small_db_id, "title": "SmallDB", "parent_notion_id": parent_id, "url": "https://n/s"},
+                    {"notion_id": manual_db_id, "title": "ManualDB", "parent_notion_id": parent_id, "url": "https://n/m"},
+                    {"notion_id": skip_db_id, "title": "SkipDB", "parent_notion_id": parent_id, "url": "https://n/k"},
+                ],
+                search_api_calls=1,
+            )
+
+            small_db_node = _mk_page(small_db_id, "SmallDB", node_type="database", children=[_mk_page(_mk_uuid("d"), "Row1", node_type="database_row")])
+            manual_db_node = _mk_page(manual_db_id, "ManualDB", node_type="database", children=[_mk_page(_mk_uuid("e"), "RowM", node_type="database_row")])
+
+            mock_ext = MagicMock()
+            mock_ext.probe_database_for_triage.side_effect = lambda uid, max_probe_rows=101: (
+                {"title": "SmallDB", "url": "https://n/s", "col_count": 3, "total_rows": 5, "row_count_capped": False}
+                if uid.replace("-", "") == small_db_id
+                else (
+                    {"title": "ManualDB", "url": "https://n/m", "col_count": 3, "total_rows": 101, "row_count_capped": True}
+                    if uid.replace("-", "") == manual_db_id
+                    else {"title": "SkipDB", "url": "https://n/k", "col_count": 2, "total_rows": 2, "row_count_capped": False}
+                )
+            )
+            mock_ext._extract_database.side_effect = (
+                lambda uid: small_db_node if uid.replace("-", "") == small_db_id else manual_db_node
+            )
+
+            mock_imp = MagicMock()
+            mock_imp.migration_map = {}
+            mock_imp.external_migration_map = {}
+            mock_imp.db_mode_overrides = {}
+            mock_imp.converter = MagicMock()
+            created_calls = []
+
+            def _fake_import(node, parent_id=None, overwrite=True, allow_sub_parallel=False):
+                created_calls.append((node.id.replace("-", ""), parent_id, mock_imp.db_mode_overrides.get(node.id.replace("-", ""))))
+                return f"conf-new-{node.id[:4]}"
+
+            mock_imp._import_node_recursive.side_effect = _fake_import
+
+            def _make_args(apply=False, refresh_delta=False):
+                return argparse.Namespace(
+                    group_id="g1",
+                    env="prod",
+                    phase="pre",
+                    apply=apply,
+                    refresh_delta=refresh_delta,
+                    no_notion_mark=False,
+                    strict_db_query=False,
+                    since="2026-12-19T00:00:00+00:00",
+                    allow_old_since=True,
+                )
+
+            with patch.dict(os.environ, {"NOTION_TOKEN": "tok", "CONFLUENCE_URL": "https://x"}, clear=False), \
+                 patch.object(proj_cli, "find_notion_api_updates_since", return_value=api_delta) as mock_scan, \
+                 patch.object(proj_cli, "NotionExtractor", return_value=mock_ext), \
+                 patch("src.extractor.NotionExtractor", return_value=mock_ext), \
+                 patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
+                 patch.object(proj_cli, "NotionMigrationMarker") as mock_marker, \
+                 patch.object(proj_cli, "update_group_fields") as mock_update_grp, \
+                 patch.object(proj_cli, "_resolve_env_space_and_parent", return_value=("SP", "conf-root", "")):
+                # 1) phase=pre DRY-RUN: キャッシュ作成＋新規DBトリアージCSV作成
+                rc1 = proj_cli._run_via_api(_make_args(apply=False), tmp, {"notion_mark": {"enabled_on_final": True}}, {"group_id": "g1", "phase_status": ""}, paths, phase="pre")
+                self.assertEqual(rc1, 0)
+                self.assertEqual(mock_scan.call_count, 1)
+                self.assertTrue(os.path.exists(cache_path))
+                self.assertTrue(os.path.exists(new_triage_path))
+
+                # ユーザーが SkipDB を skip に編集
+                t_rows = load_new_db_triage_rows(new_triage_path)
+                t_rows[skip_db_id]["migration_mode"] = "skip"
+                export_new_db_triage_csv(list(t_rows.values()), new_triage_path)
+
+                # 2) phase=pre --apply: キャッシュ再利用 (再スキャンしない), SmallDBのみ作成, markしない, status=pre_transferred
+                rc2 = proj_cli._run_via_api(_make_args(apply=True), tmp, {"notion_mark": {"enabled_on_final": True}}, {"group_id": "g1", "phase_status": ""}, paths, phase="pre")
+                self.assertEqual(rc2, 0)
+                self.assertEqual(mock_scan.call_count, 1)
+                self.assertEqual(created_calls, [(small_db_id, "conf-parent", "static_table")])
+                mock_marker.assert_not_called()
+                mock_update_grp.assert_called_with(tmp, "g1", {"phase_status": "pre_transferred"})
+                self.assertIn(small_db_id, load_registry_file(reg_path)["nodes"])
+                self.assertIn(small_db_id, load_snapshot(snap_path)["nodes"])
+
+                # 3) ManualDB を aggregated に変更して再 --apply: キャッシュ再利用, SmallDBは重複作成せずManualDBのみ作成
+                t_rows2 = load_new_db_triage_rows(new_triage_path)
+                t_rows2[manual_db_id]["migration_mode"] = "aggregated"
+                export_new_db_triage_csv(list(t_rows2.values()), new_triage_path)
+                rc3 = proj_cli._run_via_api(_make_args(apply=True), tmp, {"notion_mark": {"enabled_on_final": True}}, {"group_id": "g1", "phase_status": "pre_transferred"}, paths, phase="pre")
+                self.assertEqual(rc3, 0)
+                self.assertEqual(mock_scan.call_count, 1)
+                self.assertEqual(
+                    created_calls,
+                    [
+                        (small_db_id, "conf-parent", "static_table"),
+                        (manual_db_id, "conf-parent", "aggregated"),
+                    ],
+                )
+
+                # 4) --refresh-delta 指定時はキャッシュを無視して再スキャン
+                rc4 = proj_cli._run_via_api(_make_args(apply=False, refresh_delta=True), tmp, {}, {"group_id": "g1"}, paths, phase="pre")
+                self.assertEqual(rc4, 0)
+                self.assertEqual(mock_scan.call_count, 2)
+
+            # 5) phase=pre でベースラインスナップショットが無い場合はエラー終了
+            os.remove(snap_path)
+            rc_missing = proj_cli._run_via_api(_make_args(apply=False), tmp, {}, {"group_id": "g1"}, paths, phase="pre")
+            self.assertEqual(rc_missing, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
