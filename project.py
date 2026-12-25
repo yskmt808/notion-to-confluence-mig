@@ -3271,6 +3271,9 @@ def cmd_redo_subtree(args: argparse.Namespace) -> int:
         if spec["parent_warning"]:
             print(f"    ⚠️ {spec['parent_warning']}")
 
+    # Step 1 のロールバック前に旧レジストリ状態を控え、再移行後の旧ID→新ID参照張り替えに使う
+    pre_redo_reg_nodes: Dict[str, Any] = dict(reg_nodes)
+
     run_ts = time.strftime("%Y%m%d_%H%M%S")
     total_reverted_refs = 0
     total_revert_pages = 0
@@ -3428,6 +3431,76 @@ def cmd_redo_subtree(args: argparse.Namespace) -> int:
             f"ℹ️ ロールバック時に他ページ上の参照 {total_reverted_refs} 件 ({total_revert_pages} ページ) を未展開ブロックへ差し戻しています。\n"
             f"   必要に応じて次回の差分移行 (phase final) または `python migrate.py --fix-unresolved-refs --registry {paths['registry']}` 等で再解決してください。"
         )
+
+    # Step 4: resolved_references に履歴が無い通常リンク/埋め込みビューも含め、
+    #         ツリー blocks 走査 + CQL 全文検索で旧 Confluence ID -> 新 Confluence ID を張り替える（DB/ページ共通）
+    recreated_id_map: Dict[str, Tuple[str, str]] = {}
+    recreated_nids: Set[str] = set()
+    recreated_new_cids: Set[str] = set()
+    for raw_nid, old_ent in pre_redo_reg_nodes.items():
+        if not isinstance(old_ent, dict):
+            continue
+        old_cid = str(old_ent.get("confluence_id") or "").strip()
+        if not old_cid:
+            continue
+        nk = normalize_notion_id(raw_nid) or str(raw_nid)
+        new_ent = merged_after.get(nk) or merged_after.get(raw_nid)
+        if not isinstance(new_ent, dict):
+            continue
+        new_cid = str(new_ent.get("confluence_id") or "").strip()
+        new_url = str(new_ent.get("url") or "").strip()
+        if new_cid and new_cid != old_cid:
+            recreated_id_map[old_cid] = (new_cid, new_url)
+            recreated_nids.add(nk)
+            recreated_new_cids.add(new_cid)
+        for aux_key in ("wrapper_page_id", "aggregated_detail_page_id"):
+            old_aux = str(old_ent.get(aux_key) or "").strip()
+            new_aux = str(new_ent.get(aux_key) or "").strip()
+            if old_aux and new_aux and old_aux != new_aux:
+                aux_url = str(new_ent.get("aggregated_detail_page_url") or "") if aux_key == "aggregated_detail_page_id" else ""
+                recreated_id_map[old_aux] = (new_aux, aux_url)
+                recreated_new_cids.add(new_aux)
+
+    if recreated_id_map:
+        conf_url = os.getenv("CONFLUENCE_URL", "").strip()
+        conf_api_url = os.getenv("CONFLUENCE_API_URL", "").strip()
+        scoped_user = os.getenv("CONFLUENCE_SCOPED_USERNAME", "").strip()
+        scoped_token = os.getenv("CONFLUENCE_SCOPED_API_TOKEN", "").strip()
+        conf_user = scoped_user or os.getenv("CONFLUENCE_USERNAME", "").strip()
+        conf_token = scoped_token or os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+        if conf_url and conf_user and conf_token:
+            try:
+                import threading as _th
+                from src.importer import ConfluenceImporter
+
+                if delete_client is not None:
+                    imp_ref = ConfluenceImporter.__new__(ConfluenceImporter)
+                    imp_ref.client = delete_client
+                    imp_ref.space_key = group_space
+                    imp_ref._lock = _th.RLock()
+                    imp_ref.migration_map = {}
+                else:
+                    imp_ref = ConfluenceImporter(
+                        url=conf_url,
+                        username=conf_user,
+                        token=conf_token,
+                        space_key=group_space,
+                        metadata_template="",
+                        api_url=conf_api_url or None,
+                    )
+                imp_ref.external_migration_map = merged_after
+                imp_ref._recreated_db_id_map = recreated_id_map
+                imp_ref._recreated_db_notion_ids = recreated_nids
+                ref_upd_cnt = imp_ref._refresh_recreated_db_references_on_skipped_pages(
+                    updated_in_pass2_cids=recreated_new_cids,
+                    root_node=group_tree,
+                )
+                print(
+                    f"🔗 旧ID→新ID の参照張り替え完了: {ref_upd_cnt} ページ更新 "
+                    f"(対象ノードID={len(recreated_id_map)}件, DB/ページ共通)"
+                )
+            except Exception as ref_err:
+                print(f"⚠️ 旧ID→新ID の参照張り替えをスキップしました: {ref_err}")
     return 0
 
 

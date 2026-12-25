@@ -5178,6 +5178,116 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertIn(missing_nid, str(ctx.exception))
         self.assertIn("--phase final", str(ctx.exception))
 
+    def test_redo_subtree_refreshes_old_to_new_ids_for_both_page_and_db_without_resolved_history(self):
+        from src.registry import save_registry_file
+
+        root_id = _mk_uuid("1")
+        page_id = _mk_uuid("2")
+        db_id = _mk_uuid("d")
+        linker_id = _mk_uuid("5")
+
+        linker_page = _mk_page(
+            linker_id,
+            "LinkerPage",
+            blocks=[
+                {"type": "link_to_page", "link_to_page": {"type": "page_id", "page_id": page_id}},
+                {"type": "child_database", "id": db_id, "is_linked_database": True},
+            ],
+        )
+        target_page = _mk_page(page_id, "TargetPage")
+        target_db = _mk_page(db_id, "TargetDB", node_type="database")
+        tree = _mk_page(root_id, "Root", children=[linker_page, target_page, target_db])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_zip = os.path.join(tmp, "pre.zip")
+            with open(fake_zip, "wb") as f:
+                f.write(b"PK")
+            proj_dir = init_project("p_redo_ref", base_dir=tmp, prod_space_key="PROD", prod_parent_id="999")
+            add_group(
+                proj_dir,
+                group_id="g1",
+                group_name="G1",
+                source_type="zip_file",
+                pre_source_path=fake_zip,
+            )
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            save_registry_file(
+                paths["registry"],
+                {
+                    "version": 1,
+                    "nodes": {
+                        root_id: {"confluence_id": "100001", "title": "Root", "node_type": "page", "url": "https://x/spaces/PROD/pages/100001"},
+                        linker_id: {"confluence_id": "200002", "title": "LinkerPage", "node_type": "page", "url": "https://x/spaces/PROD/pages/200002"},
+                        page_id: {"confluence_id": "300003", "title": "TargetPage", "node_type": "page", "url": "https://x/spaces/PROD/pages/300003"},
+                        db_id: {"confluence_id": "400004", "title": "TargetDB", "node_type": "database", "url": "https://x/spaces/PROD/database/400004"},
+                    },
+                },
+            )
+
+            def _fake_subprocess(cmd, *a, **kw):
+                # 再移行後のレジストリに新 ID が書き込まれた状態をシミュレート
+                save_registry_file(
+                    paths["registry"],
+                    {
+                        "version": 1,
+                        "nodes": {
+                            root_id: {"confluence_id": "100001", "title": "Root", "node_type": "page", "url": "https://x/spaces/PROD/pages/100001"},
+                            linker_id: {"confluence_id": "200002", "title": "LinkerPage", "node_type": "page", "url": "https://x/spaces/PROD/pages/200002"},
+                            page_id: {"confluence_id": "800008", "title": "TargetPage", "node_type": "page", "url": "https://x/spaces/PROD/pages/800008"},
+                            db_id: {"confluence_id": "900009", "title": "TargetDB", "node_type": "database", "url": "https://x/spaces/PROD/database/900009"},
+                        },
+                    },
+                )
+                return SimpleNamespace(returncode=0)
+
+            page_state = {
+                "version": 5,
+                "body": (
+                    '<p><a href="https://x/spaces/PROD/pages/300003">TargetPage</a></p>'
+                    '<p><a href="https://x/spaces/PROD/database/400004">TargetDB</a></p>'
+                ),
+            }
+            mock_client = MagicMock()
+            mock_client.search_pages_containing_text.return_value = ["200002"]
+            mock_client.get_page_by_id.side_effect = lambda pid, expand="": {
+                "id": "200002",
+                "title": "LinkerPage",
+                "space": {"key": "PROD"},
+                "version": {"number": page_state["version"]},
+                "body": {"storage": {"value": page_state["body"]}},
+            }
+
+            def _fake_update_page(page_id, space_key, title, body, current_version):
+                page_state["body"] = body
+                page_state["version"] = current_version + 1
+
+            mock_client.update_page.side_effect = _fake_update_page
+
+            env_vars = {
+                "CONFLUENCE_URL": "https://x",
+                "CONFLUENCE_USERNAME": "u",
+                "CONFLUENCE_API_TOKEN": "t",
+            }
+            with patch.dict(os.environ, env_vars), \
+                 patch.object(project_cli, "_extract_group_tree", return_value=tree), \
+                 patch.object(project_cli, "rollback_subtree_migration", return_value={"delete_targets": [], "deleted_count": 0, "failed_deletes": [], "revert_pages_count": 0, "reverted_refs_count": 0, "cleaned_checkpoints": []}), \
+                 patch.object(project_cli, "_build_nonscope_confluence_client_from_env", return_value=mock_client), \
+                 patch.object(project_cli.subprocess, "run", side_effect=_fake_subprocess):
+                rc = project_cli.main([
+                    "--base-dir", tmp,
+                    "redo-subtree", "p_redo_ref", "g1",
+                    "--env", "prod",
+                    "--subtree-id", page_id, db_id,
+                    "--apply",
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_client.update_page.call_count, 2)
+            self.assertIn("/pages/800008", page_state["body"])
+            self.assertIn("/database/900009", page_state["body"])
+            self.assertNotIn("300003", page_state["body"])
+            self.assertNotIn("400004", page_state["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

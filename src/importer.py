@@ -7074,6 +7074,8 @@ class ConfluenceImporter:
                     new_body = p_body
                     if "/pages/" in (new_db_url or ""):
                         new_body = new_body.replace(f"/database/{old_db_id}", f"/pages/{new_db_id}")
+                    elif "/database/" in (new_db_url or ""):
+                        new_body = new_body.replace(f"/pages/{old_db_id}", f"/database/{new_db_id}")
                     if old_id_pat is not None:
                         new_body = old_id_pat.sub(new_db_id, new_body)
                     else:
