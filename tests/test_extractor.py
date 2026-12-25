@@ -503,6 +503,43 @@ class TestNotionExtractor(unittest.TestCase):
         self.assertIn("https://example.atlassian.net/wiki/spaces/S/database/999?savedViewId=view-all", html_out)
         self.assertIn('<a href="https://example.atlassian.net/wiki/spaces/S/pages/888" data-card-appearance="inline">', html_out)
 
+    def test_retry_notion_call_does_not_retry_validation_error_and_single_page_handles_chart_view(self):
+        from notion_client.errors import APIErrorCode
+        from src.extractor import _retry_notion_call
+
+        class _FakeValidationErr(Exception):
+            code = APIErrorCode.ValidationError
+            status = 400
+
+        calls = {"n": 0}
+
+        def _boom():
+            calls["n"] += 1
+            raise _FakeValidationErr("Provided ID is a chart view, not a database")
+
+        with self.assertRaises(_FakeValidationErr):
+            _retry_notion_call(_boom, max_retries=4, base_delay=0.0)
+        self.assertEqual(calls["n"], 1)
+
+        ext, notion = self._make_extractor()
+        notion.pages.retrieve.return_value = {
+            "id": "p-chart",
+            "properties": {"title": {"type": "title", "title": _rt("Chart Host")}},
+        }
+        notion.comments.list.return_value = {"results": []}
+        notion.blocks.children.list.return_value = {
+            "results": [{"id": "chart-1", "type": "child_database"}],
+            "has_more": False,
+        }
+        notion.databases.retrieve.side_effect = _FakeValidationErr("Chart view not supported")
+        meta_fail = MagicMock(ok=False, status_code=400)
+        with patch("src.extractor.requests.get", return_value=meta_fail) as mock_get:
+            node = ext.extract_single_page("p-chart")
+
+        self.assertEqual(notion.databases.retrieve.call_count, 1)
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertEqual(len(node.blocks), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

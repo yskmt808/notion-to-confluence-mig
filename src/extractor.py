@@ -489,6 +489,32 @@ def normalize_notion_block(block: Dict[str, Any]) -> Dict[str, Any]:
     return block
 
 
+_NON_RETRYABLE_NOTION_ERROR_CODES = frozenset({
+    "validation_error",
+    "invalid_request",
+    "invalid_request_url",
+    "invalid_json",
+    "object_not_found",
+    "unauthorized",
+    "restricted_resource",
+})
+
+
+def _is_non_retryable_notion_error(exc: Exception) -> bool:
+    """ValidationError や 400/401/403/404 などリトライしても回復しない Notion API エラーか判定する。"""
+    err_str = str(exc).lower()
+    if "linked database" in err_str:
+        return True
+    code = getattr(exc, "code", None)
+    code_val = str(getattr(code, "value", code) or "").strip().lower()
+    if code_val in _NON_RETRYABLE_NOTION_ERROR_CODES:
+        return True
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and status in (400, 401, 403, 404):
+        return True
+    return False
+
+
 def _retry_notion_call(fn, max_retries: int = 4, base_delay: float = 1.0):
     """Notion API呼び出しの一時的接続断やレートリミットを指数バックオフ（DNSエラー時は回復待ち継続）で再試行する。"""
     for attempt in range(max_retries):
@@ -501,8 +527,7 @@ def _retry_notion_call(fn, max_retries: int = 4, base_delay: float = 1.0):
                 logger_obj=logger,
             )
         except Exception as e:
-            err_str = str(e).lower()
-            if "linked database" in err_str:
+            if _is_non_retryable_notion_error(e):
                 raise
             if attempt == max_retries - 1:
                 raise
@@ -1387,8 +1412,13 @@ class NotionExtractor:
                             db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
                             b["database_title"] = self._get_db_title(db_info)
                         except Exception as e:
-                            if "linked database" in str(e).lower():
+                            err_l = str(e).lower()
+                            code_val = str(getattr(getattr(e, "code", None), "value", getattr(e, "code", "")) or "").strip().lower()
+                            if "linked database" in err_l:
                                 logger.info(f"  Detected linked database view (single-page): ({db_id})")
+                                self._populate_linked_database_block(b, db_id)
+                            elif code_val == "validation_error" or "validation_error" in err_l or "chart" in err_l:
+                                logger.info(f"  Skipping non-retrievable child_database/view block (single-page): ({db_id}) - {e}")
                                 self._populate_linked_database_block(b, db_id)
                             else:
                                 logger.warning(f"Error retrieving database metadata {db_id}: {e}")
@@ -1406,6 +1436,10 @@ class NotionExtractor:
                         err_str = str(e)
                         if "linked database" in err_str.lower():
                             logger.info(f"  Detected linked database view: ({db_id})")
+                            if self._populate_linked_database_block(b, db_id):
+                                blocks.append(b)
+                        elif _is_non_retryable_notion_error(e) and ("validation" in err_str.lower() or "chart" in err_str.lower() or str(getattr(getattr(e, "code", None), "value", getattr(e, "code", "")) or "").strip().lower() == "validation_error"):
+                            logger.info(f"  Detected non-retrievable child_database/view block: ({db_id}) - {e}")
                             if self._populate_linked_database_block(b, db_id):
                                 blocks.append(b)
                         else:
