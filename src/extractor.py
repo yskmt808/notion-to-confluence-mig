@@ -6,6 +6,7 @@ import logging
 import math
 import posixpath
 import re
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -515,9 +516,60 @@ def _is_non_retryable_notion_error(exc: Exception) -> bool:
     return False
 
 
-def _retry_notion_call(fn, max_retries: int = 4, base_delay: float = 1.0):
+class NotionRateLimiter:
+    """Notion API 向けスレッド間共有レートリミッタ（リクエスト間隔制御 + HTTP 429 共有クールダウン）。"""
+
+    def __init__(self, min_interval: float = 0.34):
+        self._lock = threading.Lock()
+        self.min_interval = max(0.0, float(min_interval))
+        self._next_allowed_ts = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            wait_s = self._next_allowed_ts - now
+            if wait_s > 0:
+                self._next_allowed_ts += self.min_interval
+            else:
+                self._next_allowed_ts = now + self.min_interval
+        if wait_s > 0:
+            time.sleep(wait_s)
+
+    def record_rate_limit(self, wait_sec: float) -> None:
+        delay = max(0.0, float(wait_sec))
+        if delay <= 0:
+            return
+        target = time.monotonic() + delay
+        with self._lock:
+            if target > self._next_allowed_ts:
+                self._next_allowed_ts = target
+
+
+def _extract_retry_after_seconds(exc_or_resp: Any, default_wait: float, max_wait: float = 30.0) -> float:
+    wait_sec = float(default_wait)
+    headers = getattr(exc_or_resp, "headers", None)
+    if headers is None:
+        resp = getattr(exc_or_resp, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+    raw_ra = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if isinstance(raw_ra, (int, float, str)):
+        try:
+            wait_sec = max(wait_sec, float(str(raw_ra).strip()))
+        except (TypeError, ValueError):
+            pass
+    return min(float(max_wait), max(0.0, wait_sec))
+
+
+def _retry_notion_call(
+    fn,
+    max_retries: int = 4,
+    base_delay: float = 1.0,
+    rate_limiter: Optional[NotionRateLimiter] = None,
+):
     """Notion API呼び出しの一時的接続断やレートリミットを指数バックオフ（DNSエラー時は回復待ち継続）で再試行する。"""
     for attempt in range(max_retries):
+        if rate_limiter is not None:
+            rate_limiter.wait()
         try:
             return execute_with_dns_recovery(
                 fn,
@@ -531,7 +583,12 @@ def _retry_notion_call(fn, max_retries: int = 4, base_delay: float = 1.0):
                 raise
             if attempt == max_retries - 1:
                 raise
-            delay = base_delay * (2 ** attempt)
+            default_delay = base_delay * (2 ** attempt)
+            status = getattr(e, "status", None)
+            is_429 = status == 429 or "429" in str(e) or "rate_limited" in str(e).lower()
+            delay = _extract_retry_after_seconds(e, default_delay) if is_429 else default_delay
+            if is_429 and rate_limiter is not None:
+                rate_limiter.record_rate_limit(delay)
             logger.warning(f"Notion API error ({e}), retrying in {delay:.1f}s (attempt {attempt + 1}/{max_retries})...")
             time.sleep(delay)
 
@@ -1250,14 +1307,110 @@ def get_node_unresolved_external_dbs(node: Any) -> List[Dict[str, Any]]:
 
 
 class NotionExtractor:
-    def __init__(self, token: str):
+    def __init__(self, token: str, rate_limiter: Optional[NotionRateLimiter] = None):
         self.token = token
+        self.rate_limiter = rate_limiter
+        self._views_session: Optional[requests.Session] = None
         self.notion = Client(auth=token, notion_version="2022-06-28")
+
+    def close(self) -> None:
+        """内部 HTTP クライアント（httpx / requests.Session）を安全にクローズする。"""
+        notion_cli = getattr(self, "notion", None)
+        if notion_cli is not None:
+            for attr in ("close",):
+                fn = getattr(notion_cli, attr, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+            inner = getattr(notion_cli, "client", None)
+            if inner is not None and callable(getattr(inner, "close", None)):
+                try:
+                    inner.close()
+                except Exception:
+                    pass
+        if self._views_session is not None:
+            try:
+                self._views_session.close()
+            except Exception:
+                pass
+            self._views_session = None
+
+    def _call(self, fn, max_retries: int = 4, base_delay: float = 1.0):
+        return _retry_notion_call(
+            fn,
+            max_retries=max_retries,
+            base_delay=base_delay,
+            rate_limiter=getattr(self, "rate_limiter", None),
+        )
+
+    def _views_get(self, url: str, headers: Dict[str, str], timeout: int = 15, action_desc: str = "", max_retries: int = 4):
+        """Views API 向け GET（共有レートリミット・429 Retry-After・5xx/一時例外リトライ・Session 再利用）。"""
+        use_session = (
+            isinstance(getattr(requests, "Session", None), type)
+            and not hasattr(requests.get, "assert_called")
+        )
+        transient_errs = (
+            requests.exceptions.SSLError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        )
+        rl = getattr(self, "rate_limiter", None)
+        for attempt in range(max_retries):
+            if rl is not None:
+                rl.wait()
+            try:
+                def _do_get():
+                    if use_session:
+                        if self._views_session is None:
+                            self._views_session = requests.Session()
+                        return self._views_session.get(url, headers=headers, timeout=timeout)
+                    return requests.get(url, headers=headers, timeout=timeout)
+
+                resp = execute_with_dns_recovery(
+                    _do_get,
+                    action_desc=action_desc or f"Notion views GET {url}",
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                    logger_obj=logger,
+                )
+            except transient_errs as e:
+                if isinstance(e, requests.exceptions.SSLError) and self._views_session is not None:
+                    try:
+                        self._views_session.close()
+                    except Exception:
+                        pass
+                    self._views_session = None
+                if attempt < max_retries - 1:
+                    wait_s = min(15.0, float(2 ** attempt) + 0.5)
+                    logger.warning(
+                        f"[{type(e).__name__}] Retrying {action_desc or url} (attempt {attempt + 1}/{max_retries}) "
+                        f"after {wait_s:.1f}s: {e}"
+                    )
+                    time.sleep(wait_s)
+                    continue
+                raise
+
+            status = getattr(resp, "status_code", 0)
+            if status in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                default_wait = min(15.0, float(2 ** attempt) + 0.5)
+                is_429 = status == 429
+                wait_s = _extract_retry_after_seconds(resp, default_wait) if is_429 else default_wait
+                if is_429 and rl is not None:
+                    rl.record_rate_limit(wait_s)
+                logger.warning(
+                    f"[HTTP {status}] Retrying {action_desc or url} (attempt {attempt + 1}/{max_retries}) "
+                    f"after {wait_s:.1f}s"
+                )
+                time.sleep(wait_s)
+                continue
+            return resp
 
     def extract_tree(self, root_page_id: str, recursive_children: bool = True) -> PageNode:
         """指定されたルートページから配下の全ページ・ブロック・DBを再帰的に抽出する。"""
         logger.info(f"Extracting Notion page: {root_page_id}")
-        page_info = _retry_notion_call(lambda: self.notion.pages.retrieve(page_id=root_page_id))
+        page_info = self._call(lambda: self.notion.pages.retrieve(page_id=root_page_id))
         title = self._get_page_title(page_info)
         url = page_info.get("url")
 
@@ -1284,7 +1437,7 @@ class NotionExtractor:
 
         # ページ最上位コメントの抽出
         try:
-            c_res = _retry_notion_call(lambda: self.notion.comments.list(block_id=root_page_id))
+            c_res = self._call(lambda: self.notion.comments.list(block_id=root_page_id))
             root_node.comments = c_res.get("results", [])
             if root_node.comments:
                 logger.info(f"  Extracted {len(root_node.comments)} top-level comments for page [{title}]")
@@ -1325,33 +1478,30 @@ class NotionExtractor:
                 "Notion-Version": "2025-09-03",
                 "Content-Type": "application/json",
             }
-            db_meta_res = execute_with_dns_recovery(
-                lambda: requests.get(f"https://api.notion.com/v1/databases/{db_id}", headers=headers_v2, timeout=15),
+            db_meta_res = self._views_get(
+                f"https://api.notion.com/v1/databases/{db_id}",
+                headers=headers_v2,
+                timeout=15,
                 action_desc=f"Notion database meta({db_id})",
-                sleep_fn=time.sleep,
-                monotonic_fn=time.monotonic,
-                logger_obj=logger,
             )
             if db_meta_res.ok:
                 db_meta = db_meta_res.json()
                 data_sources = db_meta.get("data_sources", [])
                 views_info = []
-                v_res = execute_with_dns_recovery(
-                    lambda: requests.get(f"https://api.notion.com/v1/views?database_id={db_id}", headers=headers_v2, timeout=15),
+                v_res = self._views_get(
+                    f"https://api.notion.com/v1/views?database_id={db_id}",
+                    headers=headers_v2,
+                    timeout=15,
                     action_desc=f"Notion views list({db_id})",
-                    sleep_fn=time.sleep,
-                    monotonic_fn=time.monotonic,
-                    logger_obj=logger,
                 )
                 if v_res.ok:
                     for v in v_res.json().get("results", []):
                         vid = v["id"]
-                        v_detail = execute_with_dns_recovery(
-                            lambda: requests.get(f"https://api.notion.com/v1/views/{vid}", headers=headers_v2, timeout=15),
+                        v_detail = self._views_get(
+                            f"https://api.notion.com/v1/views/{vid}",
+                            headers=headers_v2,
+                            timeout=15,
                             action_desc=f"Notion view detail({vid})",
-                            sleep_fn=time.sleep,
-                            monotonic_fn=time.monotonic,
-                            logger_obj=logger,
                         )
                         if v_detail.ok:
                             vd = v_detail.json()
@@ -1386,7 +1536,7 @@ class NotionExtractor:
 
         cursor = None
         while True:
-            res = _retry_notion_call(lambda: self.notion.blocks.children.list(block_id=block_id, start_cursor=cursor, page_size=100))
+            res = self._call(lambda: self.notion.blocks.children.list(block_id=block_id, start_cursor=cursor, page_size=100))
             results = res.get("results", [])
 
             for b in results:
@@ -1409,7 +1559,7 @@ class NotionExtractor:
                         # extract_single_page 等の単一ページ抽出でも、通常DBのタイトル補完および
                         # リンクドDBの Views API 情報取得は行う（行レコードの再帰抽出のみスキップ）
                         try:
-                            db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
+                            db_info = self._call(lambda: self.notion.databases.retrieve(database_id=db_id))
                             b["database_title"] = self._get_db_title(db_info)
                         except Exception as e:
                             err_l = str(e).lower()
@@ -1484,7 +1634,7 @@ class NotionExtractor:
 
     def _extract_database(self, db_id: str) -> PageNode:
         """データベースのメタデータと全レコード（各レコードのプロパティおよび本文）を抽出する。"""
-        db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
+        db_info = self._call(lambda: self.notion.databases.retrieve(database_id=db_id))
         title = self._get_db_title(db_info)
         schema = db_info.get("properties", {})
 
@@ -1512,7 +1662,7 @@ class NotionExtractor:
             query_kwargs = {"page_size": 100}
             if cursor:
                 query_kwargs["start_cursor"] = cursor
-            res = _retry_notion_call(lambda: self.notion.request(path=f"databases/{db_id}/query", method="POST", body=query_kwargs))
+            res = self._call(lambda: self.notion.request(path=f"databases/{db_id}/query", method="POST", body=query_kwargs))
             results = res.get("results", [])
 
             for row in results:
@@ -1554,7 +1704,7 @@ class NotionExtractor:
         DB差分更新用に、データベースのスキーマと全行プロパティのみを高速抽出する。
         各行の本文ブロック (/v1/blocks/{row_id}/children) は一切取得しないため、API呼び出し数を大幅に削減する。
         """
-        db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
+        db_info = self._call(lambda: self.notion.databases.retrieve(database_id=db_id))
         title = self._get_db_title(db_info)
         schema = db_info.get("properties", {})
 
@@ -1572,7 +1722,7 @@ class NotionExtractor:
             query_kwargs: Dict[str, Any] = {"page_size": 100}
             if cursor:
                 query_kwargs["start_cursor"] = cursor
-            res = _retry_notion_call(lambda: self.notion.request(path=f"databases/{db_id}/query", method="POST", body=query_kwargs))
+            res = self._call(lambda: self.notion.request(path=f"databases/{db_id}/query", method="POST", body=query_kwargs))
             for row in res.get("results", []):
                 row_id = row["id"]
                 row_title = self._get_page_title(row)
@@ -1601,7 +1751,7 @@ class NotionExtractor:
         """
         from src.db_triage import views_config_has_rich_views
 
-        db_info = _retry_notion_call(lambda: self.notion.databases.retrieve(database_id=db_id))
+        db_info = self._call(lambda: self.notion.databases.retrieve(database_id=db_id))
         title = self._get_db_title(db_info)
         schema = db_info.get("properties") or {}
         col_count = len(schema) if isinstance(schema, dict) else 0
@@ -1619,7 +1769,7 @@ class NotionExtractor:
             query_kwargs: Dict[str, Any] = {"page_size": page_size}
             if cursor:
                 query_kwargs["start_cursor"] = cursor
-            res = _retry_notion_call(
+            res = self._call(
                 lambda: self.notion.request(path=f"databases/{db_id}/query", method="POST", body=query_kwargs)
             )
             results = res.get("results") or []
@@ -1636,17 +1786,16 @@ class NotionExtractor:
         views_checked = False
         if self.token:
             try:
-                import requests as _req
-
                 headers_v2 = {
                     "Authorization": f"Bearer {self.token}",
                     "Notion-Version": "2025-09-03",
                     "Content-Type": "application/json",
                 }
-                res_v = _req.get(
+                res_v = self._views_get(
                     f"https://api.notion.com/v1/views?database_id={db_id}",
                     headers=headers_v2,
                     timeout=15,
+                    action_desc=f"Notion triage views list({db_id})",
                 )
                 if getattr(res_v, "status_code", 0) == 200:
                     raw_views = (res_v.json() or {}).get("results") or []
@@ -1660,10 +1809,11 @@ class NotionExtractor:
                             views_cfg.append(v)
                         vid = v.get("id")
                         if vid:
-                            v_det = _req.get(
+                            v_det = self._views_get(
                                 f"https://api.notion.com/v1/views/{vid}",
                                 headers=headers_v2,
                                 timeout=15,
+                                action_desc=f"Notion triage view detail({vid})",
                             )
                             if getattr(v_det, "ok", False):
                                 vd = v_det.json() or {}

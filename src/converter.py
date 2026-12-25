@@ -321,6 +321,14 @@ class NotionToConfluenceConverter:
     def referenced_anchors(self, value: Set[str]) -> None:
         self._tls.referenced_anchors = value
 
+    @property
+    def _unresolved_seq(self) -> int:
+        return int(getattr(self._tls, "unresolved_seq", 0))
+
+    @_unresolved_seq.setter
+    def _unresolved_seq(self, value: int) -> None:
+        self._tls.unresolved_seq = int(value)
+
     def _lookup_migration_entry(self, node_id: Optional[str]) -> Optional[Dict[str, Any]]:
         """現在の migration_map および external_migration_map からノード情報を検索する。"""
         if not node_id:

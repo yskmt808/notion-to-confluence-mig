@@ -1375,7 +1375,21 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             )
             mock_ext_cls.return_value.extract_single_page.return_value = _mk_page(mod_id, "UpdatedPage")
             mock_imp_inst = mock_imp_cls.return_value
-            mock_imp_inst._import_node_recursive.return_value = "conf-123"
+            mock_imp_inst.migration_map = {}
+            mock_imp_inst.pass1_errors = []
+            mock_imp_inst.pass2_errors = []
+
+            def _fake_import_tree(vroot, parent_id=None, overwrite=False):
+                for sr in vroot.children:
+                    mock_imp_inst.migration_map[sr.id] = {
+                        "confluence_id": "conf-123",
+                        "title": sr.title,
+                        "node_type": sr.node_type,
+                        "url": "https://example.atlassian.net/wiki/spaces/PROD/pages/conf-123",
+                    }
+                return mock_imp_inst.migration_map
+
+            mock_imp_inst.import_tree.side_effect = _fake_import_tree
             mock_imp_inst.client = MagicMock()
 
             env_vars = {
@@ -1393,7 +1407,8 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             out = buf.getvalue()
             self.assertIn("[Step 1/4]", out)
-            self.assertIn("[Step 3/4] [1/1] 更新ページ転送中: [UpdatedPage]", out)
+            self.assertIn("[Step 2/4] import_tree() 統一並列転送開始:", out)
+            self.assertIn("[Step 2/4] 更新完了: [UpdatedPage]", out)
             log_files = [fn for fn in os.listdir(paths["runs_dir"]) if fn.endswith("_final_via_api.log")]
             self.assertEqual(len(log_files), 1)
             with open(os.path.join(paths["runs_dir"], log_files[0]), "r", encoding="utf-8") as lf:
@@ -3501,14 +3516,28 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             mock_imp.migration_map = {}
             mock_imp.external_migration_map = {}
             mock_imp.db_mode_overrides = {}
+            mock_imp.pass1_errors = []
+            mock_imp.pass2_errors = []
             mock_imp.converter = MagicMock()
             created_calls = []
 
-            def _fake_import(node, parent_id=None, overwrite=True, allow_sub_parallel=False):
-                created_calls.append((node.id.replace("-", ""), parent_id, mock_imp.db_mode_overrides.get(node.id.replace("-", ""))))
-                return f"conf-new-{node.id[:4]}"
+            def _fake_import_tree(vroot, parent_id=None, overwrite=False):
+                self.assertTrue(getattr(vroot, "_is_virtual_container", False))
+                self.assertTrue(getattr(vroot, "_parallel_sub_roots", False))
+                self.assertTrue(getattr(vroot, "_continue_on_sub_root_error", False))
+                for node in vroot.children:
+                    nid_norm = node.id.replace("-", "")
+                    resolved_pid = getattr(node, "_resolved_parent_id", None) or parent_id
+                    created_calls.append((nid_norm, resolved_pid, mock_imp.db_mode_overrides.get(nid_norm)))
+                    mock_imp.migration_map[node.id] = {
+                        "confluence_id": f"conf-new-{node.id[:4]}",
+                        "title": node.title,
+                        "node_type": node.node_type,
+                        "url": f"https://x/spaces/SP/pages/conf-new-{node.id[:4]}",
+                    }
+                return mock_imp.migration_map
 
-            mock_imp._import_node_recursive.side_effect = _fake_import
+            mock_imp.import_tree.side_effect = _fake_import_tree
 
             def _make_args(apply=False, refresh_delta=False):
                 return argparse.Namespace(
@@ -3903,10 +3932,25 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             mock_imp.migration_map = {}
             mock_imp.external_migration_map = {}
             mock_imp.db_mode_overrides = {}
+            mock_imp.pass1_errors = []
+            mock_imp.pass2_errors = []
             mock_imp.converter = MagicMock()
             mock_imp.client.get_page_by_title.side_effect = lambda space_key, title: {"id": "ex-1"} if title in ("ExistingPage", "ExistingDB") else None
             mock_imp.client.get_database_by_title.return_value = None
-            mock_imp._import_node_recursive.side_effect = lambda n, **kw: f"conf-{n.title}"
+            captured_roots = []
+
+            def _fake_import_tree(vroot, parent_id=None, overwrite=False):
+                captured_roots.append((vroot, overwrite))
+                for n in vroot.children:
+                    mock_imp.migration_map[n.id] = {
+                        "confluence_id": f"conf-{n.title}",
+                        "title": n.title,
+                        "node_type": n.node_type,
+                        "url": f"https://x/spaces/SP/pages/conf-{n.title}",
+                    }
+                return mock_imp.migration_map
+
+            mock_imp.import_tree.side_effect = _fake_import_tree
 
             args = argparse.Namespace(
                 project_id="p1",
@@ -3931,10 +3975,15 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(mock_imp_cls.call_args.kwargs.get("allow_external_download"))
             self.assertEqual(mock_imp_cls.call_args.kwargs["db_mode_overrides"][static_db_id], "static_table")
-            # 同名既存ページ/DBがあってもスキップせず、overwrite=False（別名採番で新規作成）で全3件呼ばれる
-            self.assertEqual(mock_imp._import_node_recursive.call_count, 3)
-            for c in mock_imp._import_node_recursive.call_args_list:
-                self.assertFalse(c.kwargs["overwrite"])
+            # 同名既存ページ/DBがあってもスキップせず、overwrite=False（別名採番で新規作成）で全3件が virtual_root に入る
+            self.assertEqual(len(captured_roots), 1)
+            vroot, v_overwrite = captured_roots[0]
+            self.assertFalse(v_overwrite)
+            self.assertTrue(getattr(vroot, "_is_virtual_container", False))
+            self.assertTrue(getattr(vroot, "_parallel_sub_roots", False))
+            self.assertEqual(len(vroot.children), 3)
+            for c_node in vroot.children:
+                self.assertFalse(getattr(c_node, "_overwrite_override", True))
             self.assertEqual(mock_imp.db_mode_overrides[static_db_id], "static_table")
 
     def test_via_api_resolves_block_id_parent_for_new_database(self):
@@ -3985,8 +4034,23 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             mock_imp.migration_map = {}
             mock_imp.external_migration_map = {}
             mock_imp.db_mode_overrides = {}
+            mock_imp.pass1_errors = []
+            mock_imp.pass2_errors = []
             mock_imp.converter = MagicMock()
-            mock_imp._import_node_recursive.return_value = "conf-new-db"
+            captured_parent_ids = []
+
+            def _fake_import_tree(vroot, parent_id=None, overwrite=False):
+                for n in vroot.children:
+                    captured_parent_ids.append(getattr(n, "_resolved_parent_id", None) or parent_id)
+                    mock_imp.migration_map[n.id] = {
+                        "confluence_id": "conf-new-db",
+                        "title": n.title,
+                        "node_type": n.node_type,
+                        "url": "https://x/spaces/SP/pages/conf-new-db",
+                    }
+                return mock_imp.migration_map
+
+            mock_imp.import_tree.side_effect = _fake_import_tree
 
             args = argparse.Namespace(
                 project_id="p1",
@@ -4009,7 +4073,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 rc = proj_cli._run_via_api(args, tmp, {}, {"group_id": "g1", "phase_status": ""}, paths, phase="pre")
 
             self.assertEqual(rc, 0)
-            self.assertEqual(mock_imp._import_node_recursive.call_args.kwargs["parent_id"], "conf-owner-77")
+            self.assertEqual(captured_parent_ids, ["conf-owner-77"])
 
     def test_via_api_modified_page_updates_existing_registry_id_in_place_without_creating_duplicate(self):
         import argparse
@@ -4061,19 +4125,28 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             )
             mock_ext = MagicMock()
             mock_ext.extract_single_page.return_value = p_node
-            mock_imp = MagicMock()
-            mock_imp.migration_map = {}
-            mock_imp.external_migration_map = {}
-            mock_imp.converter = MagicMock()
-            mock_imp.converter.blocks_to_storage_format.return_value = "<p>UPDATED TEXT</p>"
-            mock_imp.client.web_url = "https://x"
-            mock_imp.client.get_page_by_id.return_value = {
+            from src.importer import ConfluenceImporter
+
+            real_imp = ConfluenceImporter(
+                url="https://x",
+                username="u",
+                token="t",
+                space_key="SP",
+                page_workers=2,
+            )
+            real_imp.client = MagicMock()
+            real_imp.client.web_url = "https://x"
+            real_imp.client.get_page_by_id.return_value = {
                 "id": "conf-existing-55",
                 "title": "ExistingPage [aaaaaaaa]",
                 "space": {"key": "SP"},
                 "version": {"number": 4},
                 "ancestors": [{"id": "conf-parent-10"}],
             }
+            real_imp._process_attachments = MagicMock()
+            real_imp._import_node_recursive = MagicMock()
+            real_imp._resolve_and_update_page_links = MagicMock()
+            real_imp.save_inpage_repair_candidates = MagicMock()
 
             args = argparse.Namespace(
                 project_id="p1",
@@ -4090,15 +4163,15 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             with patch.dict(os.environ, {"NOTION_TOKEN": "tok", "CONFLUENCE_URL": "https://x"}, clear=False), \
                  patch.object(proj_cli, "find_notion_api_updates_since", return_value=api_delta), \
                  patch.object(proj_cli, "NotionExtractor", return_value=mock_ext), \
-                 patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
+                 patch("src.importer.ConfluenceImporter", return_value=real_imp), \
                  patch.object(proj_cli, "update_group_fields"), \
                  patch.object(proj_cli, "_resolve_env_space_and_parent", return_value=("SP", "conf-root", "")):
                 rc = proj_cli._run_via_api(args, tmp, {}, {"group_id": "g1", "phase_status": ""}, paths, phase="final")
 
             self.assertEqual(rc, 0)
-            mock_imp._import_node_recursive.assert_not_called()
-            mock_imp._process_attachments.assert_called_once_with(p_node.blocks, "conf-existing-55")
-            mock_imp.client.update_page.assert_called_once_with(
+            real_imp._import_node_recursive.assert_not_called()
+            real_imp._process_attachments.assert_called_once_with(p_node.blocks, "conf-existing-55")
+            real_imp.client.update_page.assert_called_once_with(
                 page_id="conf-existing-55",
                 space_key="SP",
                 title="ExistingPage [aaaaaaaa]",
@@ -4187,6 +4260,450 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("duplicate_row_title_ambiguous:SameName", info["reason"])
         mock_put.assert_not_called()
+
+    def test_generate_delta_transfer_report_markdown_prioritizes_manual_actions(self):
+        from src.delta_planner import generate_delta_transfer_report_markdown, save_delta_transfer_report
+
+        md_zero = generate_delta_transfer_report_markdown(
+            project_id="p1",
+            group_id="g1",
+            env="prod",
+            phase="final",
+            mode="via-api",
+        )
+        self.assertIn("手動操作が必要な項目はありません", md_zero)
+        self.assertIn("**0 件**", md_zero)
+
+        md = generate_delta_transfer_report_markdown(
+            project_id="p1",
+            group_id="g1",
+            env="prod",
+            phase="final",
+            mode="via-api",
+            since_iso="2026-12-20T00:00:00.000Z",
+            elapsed_sec=12.3,
+            manual_csv_dbs=[{
+                "title": "SalesDB",
+                "notion_id": _mk_uuid("1"),
+                "db_url": "https://x/spaces/SP/database/111",
+                "reason": "duplicate_row_title_ambiguous:RowX",
+                "csv_rows": 3,
+                "csv_path": "/tmp/sales_delta.csv",
+                "csv_uploaded": True,
+                "notice_page_id": "wrap-1",
+                "redo_cmd": "python project.py redo-subtree p1 g1 --env prod --subtree-id abc --apply",
+            }],
+            manual_new_dbs=[{
+                "title": "HugeNewDB",
+                "notion_id": _mk_uuid("2"),
+                "url": "https://notion.so/huge",
+            }],
+            top_level_items=[{
+                "node_type": "page",
+                "title": "OrphanPage",
+                "notion_id": _mk_uuid("3"),
+                "confluence_id": "999",
+                "parent_notion_id": "",
+            }],
+            failed_items=[{"kind": "update_page", "title": "Broken", "notion_id": _mk_uuid("4"), "error": "HTTP 500"}],
+            auto_applied_db_puts=[{"title": "SmallDB", "notion_id": _mk_uuid("5"), "confluence_id": "222", "added": 1, "updated": 2}],
+            auto_applied_pages=[{"title": "UpdPage", "notion_id": _mk_uuid("6"), "confluence_id": "333"}],
+            artifacts={"詳細ログ": "/tmp/run.log"},
+        )
+        # 手動対応セクションが自動反映セクションより前に配置されていること
+        self.assertLess(md.index("## 手動操作が必要な項目"), md.index("## 自動反映済み一覧"))
+        self.assertIn("**4 件**", md)
+        self.assertIn("SalesDB", md)
+        self.assertIn("/tmp/sales_delta.csv", md)
+        self.assertIn("HugeNewDB", md)
+        self.assertIn("OrphanPage", md)
+        self.assertIn("HTTP 500", md)
+        self.assertIn("SmallDB", md)
+        self.assertIn("UpdPage", md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = os.path.join(tmp, "report.md")
+            save_delta_transfer_report(rp, md)
+            with open(rp, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), md)
+
+    def test_static_table_pass2_agg_detail_uses_page_url_and_writes_row_body(self):
+        from src.importer import ConfluenceImporter
+
+        db_id = _mk_uuid("d")
+        row_id = _mk_uuid("1")
+        row_node = _mk_page(
+            row_id,
+            "DetailRow",
+            node_type="database_row",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "ROW DETAIL BODY", "text": {"content": "ROW DETAIL BODY"}, "annotations": {}}]}}],
+        )
+        db_node = _mk_page(db_id, "StaticWithDetails", node_type="database", children=[row_node])
+        db_node._aggregated_detail_pages = [
+            {"node_id": f"{db_id}__details", "confluence_id": "agg-77", "title": "StaticWithDetails - 詳細ページ一覧", "row_ids": [row_id]}
+        ]
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="SP",
+        )
+        imp.client = MagicMock()
+        imp.client.web_url = "https://example.atlassian.net/wiki"
+        imp.client.get_page_by_id.return_value = {"id": "agg-77", "version": {"number": 1}}
+        imp.migration_map[db_id] = {
+            "confluence_id": "page-static-10",
+            "node_type": "page",
+            "url": "https://example.atlassian.net/wiki/spaces/SP/pages/page-static-10",
+            "aggregated_detail_pages": db_node._aggregated_detail_pages,
+        }
+
+        imp._update_aggregated_detail_page_pass2(db_node)
+
+        imp.client.get_database_entries.assert_not_called()
+        imp.client.update_page.assert_called_once()
+        body = imp.client.update_page.call_args.kwargs["body"]
+        self.assertIn("ROW DETAIL BODY", body)
+        self.assertIn("/spaces/SP/pages/page-static-10", body)
+        self.assertNotIn("/database/page-static-10", body)
+
+    def test_import_tree_parallel_sub_roots_continue_on_error_and_in_place_update(self):
+        import threading
+        import time
+        from src.importer import ConfluenceImporter
+
+        upd_id = _mk_uuid("1")
+        new_id = _mk_uuid("2")
+        child_id = _mk_uuid("3")
+        fail_id = _mk_uuid("4")
+
+        upd_node = _mk_page(upd_id, "UpdPage")
+        upd_node._existing_confluence_id = "conf-upd-1"
+        upd_node._existing_reg_entry = {"confluence_id": "conf-upd-1", "title": "UpdPage [11111111]", "node_type": "page"}
+        upd_node._overwrite_override = True
+
+        child_node = _mk_page(child_id, "NestedChild")
+        new_node = _mk_page(new_id, "NewRoot", children=[child_node])
+        new_node._overwrite_override = False
+        new_node._resolved_parent_id = "conf-parent-x"
+
+        fail_node = _mk_page(fail_id, "BoomPage")
+        fail_node._overwrite_override = False
+
+        vroot = _mk_page("__via_api_delta__", "__via_api_delta__", children=[upd_node, new_node, fail_node])
+        vroot._is_virtual_container = True
+        vroot._parallel_sub_roots = True
+        vroot._continue_on_sub_root_error = True
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="SP",
+            page_workers=3,
+        )
+        imp.client = MagicMock()
+        imp.client.web_url = "https://example.atlassian.net/wiki"
+        imp.client.get_page_by_id.return_value = {
+            "id": "conf-upd-1",
+            "title": "UpdPage [11111111]",
+            "space": {"key": "SP"},
+            "version": {"number": 2},
+            "ancestors": [{"id": "conf-parent-u"}],
+        }
+        imp.converter = MagicMock()
+        imp.converter.blocks_to_storage_format.return_value = "<p>OK</p>"
+        imp._resolve_external_and_remote_references = MagicMock()
+        imp._resolve_and_update_page_links = MagicMock()
+        imp._flush_pending_database_views = MagicMock(return_value=set())
+        imp.resolve_pending_database_row_views = MagicMock()
+        imp.resolve_pending_external_references = MagicMock()
+        imp._build_incoming_links_map = MagicMock(return_value={})
+        imp.save_inpage_repair_candidates = MagicMock()
+        imp.save_registry = MagicMock()
+
+        active_threads = set()
+        t_lock = threading.Lock()
+        seen_new_calls = []
+
+        def _fake_import_rec(node, parent_id=None, overwrite=True, allow_sub_parallel=False, depth=0):
+            with t_lock:
+                active_threads.add(threading.get_ident())
+            if node.id == fail_id:
+                raise RuntimeError("simulated sub-root failure")
+            time.sleep(0.03)
+            with t_lock:
+                seen_new_calls.append((node.id, parent_id, overwrite))
+            imp.migration_map[node.id] = {
+                "confluence_id": f"conf-{node.title}",
+                "title": node.title,
+                "node_type": node.node_type,
+                "url": f"https://example.atlassian.net/wiki/spaces/SP/pages/conf-{node.title}",
+            }
+            return f"conf-{node.title}"
+
+        imp._import_node_recursive = MagicMock(side_effect=_fake_import_rec)
+
+        result = imp.import_tree(vroot, parent_id="conf-default", overwrite=False)
+
+        self.assertIn(upd_id, result)
+        self.assertEqual(result[upd_id]["confluence_id"], "conf-upd-1")
+        self.assertIn(new_id, result)
+        self.assertEqual(seen_new_calls, [(new_id, "conf-parent-x", False)])
+        self.assertEqual(len(imp.pass1_errors), 1)
+        self.assertEqual(imp.pass1_errors[0]["node_id"], fail_id)
+        self.assertIn("simulated sub-root failure", imp.pass1_errors[0]["error"])
+        imp.client.update_page.assert_called_once_with(
+            page_id="conf-upd-1",
+            space_key="SP",
+            title="UpdPage [11111111]",
+            body="<p>OK</p>",
+            current_version=2,
+            parent_id="conf-parent-u",
+        )
+        imp._resolve_and_update_page_links.assert_called_once()
+        imp.save_registry.assert_called_once()
+
+    def test_continue_on_sub_root_error_contains_nested_child_failure_without_halting(self):
+        import time
+        from src.cancellation import CancellationManager
+        from src.importer import ConfluenceImporter
+        from src.telemetry import SanitizedTelemetry
+
+        parent_a_id = _mk_uuid("a")
+        child_fail_id = _mk_uuid("b")
+        ok_b_id = _mk_uuid("c")
+
+        child_fail = _mk_page(child_fail_id, "FailingChild")
+        parent_a = _mk_page(parent_a_id, "ParentA", children=[child_fail])
+        parent_a._existing_confluence_id = "conf-pa"
+        parent_a._existing_reg_entry = {"confluence_id": "conf-pa", "title": "ParentA", "node_type": "page"}
+        ok_b = _mk_page(ok_b_id, "SiblingOK")
+
+        vroot = _mk_page("__via_api_delta__", "__via_api_delta__", children=[parent_a, ok_b])
+        vroot._is_virtual_container = True
+        vroot._parallel_sub_roots = True
+        vroot._continue_on_sub_root_error = True
+
+        cm = CancellationManager()
+        tel = SanitizedTelemetry()
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="SP",
+            cancel_manager=cm,
+            telemetry=tel,
+            page_workers=3,
+        )
+        imp.client = MagicMock()
+        imp.client.web_url = "https://example.atlassian.net/wiki"
+        imp.client.get_page_by_id.return_value = {
+            "id": "conf-pa",
+            "title": "ParentA",
+            "space": {"key": "SP"},
+            "version": {"number": 1},
+            "ancestors": [{"id": "conf-root"}],
+        }
+        imp._resolve_external_and_remote_references = MagicMock()
+        imp._resolve_and_update_page_links = MagicMock()
+        imp._flush_pending_database_views = MagicMock(return_value=set())
+        imp.resolve_pending_database_row_views = MagicMock()
+        imp.resolve_pending_external_references = MagicMock()
+        imp._build_incoming_links_map = MagicMock(return_value={})
+        imp.save_inpage_repair_candidates = MagicMock()
+        imp.save_registry = MagicMock()
+
+        def _fake_rec(node, parent_id=None, overwrite=True, allow_sub_parallel=False, depth=0):
+            if node.id == child_fail_id:
+                raise RuntimeError("nested child boom")
+            time.sleep(0.03)
+            imp.migration_map[node.id] = {
+                "confluence_id": "conf-ok-b",
+                "title": node.title,
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/pages/conf-ok-b",
+            }
+            return "conf-ok-b"
+
+        imp._import_node_recursive = MagicMock(side_effect=_fake_rec)
+
+        result = imp.import_tree(vroot, parent_id="conf-root", overwrite=False)
+
+        self.assertFalse(cm.is_cancelled)
+        self.assertIn(ok_b_id, result)
+        self.assertEqual(len(imp.pass1_errors), 1)
+        self.assertEqual(imp.pass1_errors[0]["node_id"], child_fail_id)
+        self.assertIn("nested child boom", imp.pass1_errors[0]["error"])
+        self.assertTrue(tel.errors)
+        self.assertNotEqual(tel.errors[0]["error_type"], "str")
+        self.assertEqual(tel.errors[0]["error_type"], "RuntimeError")
+        imp._resolve_and_update_page_links.assert_called_once()
+
+    def test_import_or_update_sub_root_resets_converter_tls_and_records_pass1_hash(self):
+        from src.importer import ConfluenceImporter
+
+        nid = _mk_uuid("5")
+        heading_bid = _mk_uuid("9")
+        sub_root = _mk_page(
+            nid,
+            "FreshPage",
+            blocks=[
+                {
+                    "id": heading_bid,
+                    "type": "heading_2",
+                    "heading_2": {"rich_text": [{"type": "text", "plain_text": "ActualHeading", "text": {"content": "ActualHeading"}, "annotations": {}}]},
+                },
+                {
+                    "id": _mk_uuid("8"),
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "text",
+                                "plain_text": "Jump",
+                                "text": {"content": "Jump", "link": {"url": f"#{heading_bid}"}},
+                                "href": f"#{heading_bid}",
+                                "annotations": {},
+                            }
+                        ]
+                    },
+                },
+            ],
+        )
+        sub_root._existing_confluence_id = "conf-fresh-5"
+        sub_root._existing_reg_entry = {"confluence_id": "conf-fresh-5", "title": "FreshPage", "node_type": "page"}
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="SP",
+        )
+        imp.client = MagicMock()
+        imp.client.web_url = "https://example.atlassian.net/wiki"
+        imp.client.get_page_by_id.return_value = {
+            "id": "conf-fresh-5",
+            "title": "FreshPage",
+            "space": {"key": "OTHER_SP"},
+            "version": {"number": 3},
+            "ancestors": [{"id": "conf-parent-5"}],
+        }
+        # 前ページ処理の残留 TLS 状態を意図的に注入
+        imp.converter.current_page_headings = {"StaleHeading"}
+        imp.converter.current_page_block_anchors = {"stale-bid": "StaleHeading"}
+        imp.converter.referenced_anchors = {"StaleHeading"}
+        imp.converter._unresolved_seq = 99
+
+        cid = imp._import_or_update_sub_root(sub_root, parent_id="conf-root", overwrite=True)
+
+        self.assertEqual(cid, "conf-fresh-5")
+        self.assertNotIn("StaleHeading", imp.converter.current_page_headings)
+        self.assertIn("ActualHeading", imp.converter.current_page_headings)
+        self.assertIn(nid, imp._pass1_body_hashes)
+        self.assertEqual(imp.migration_map[nid]["space_key"], "OTHER_SP")
+        self.assertEqual(imp.converter._unresolved_seq, 0)
+        imp.client.update_page.assert_called_once()
+        self.assertEqual(imp.client.update_page.call_args.kwargs["space_key"], "OTHER_SP")
+
+    def test_converter_unresolved_seq_is_thread_local(self):
+        import threading
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        conv.emit_unresolved_markers = True
+        barrier = threading.Barrier(2)
+        results = {}
+        err_box = []
+
+        def _worker(tag: str, page_id: str):
+            try:
+                conv.current_node_id = page_id
+                conv.current_page_title = f"Page-{tag}"
+                conv._unresolved_seq = 0
+                barrier.wait(timeout=2.0)
+                ids = []
+                for idx in range(5):
+                    conv._unresolved_seq += 0  # property access smoke check
+                    mid = conv._make_unresolved_marker_id("page", f"target-{idx}")
+                    ids.append(mid)
+                    if idx == 1:
+                        barrier.wait(timeout=2.0)
+                results[tag] = ids
+            except Exception as e:
+                err_box.append(e)
+
+        t1 = threading.Thread(target=_worker, args=("A", _mk_uuid("1")))
+        t2 = threading.Thread(target=_worker, args=("B", _mk_uuid("2")))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertEqual(err_box, [])
+        all_ids = results["A"] + results["B"]
+        self.assertEqual(len(all_ids), 10)
+        self.assertEqual(len(set(all_ids)), 10)
+
+    def test_notion_rate_limiter_cooldown_and_extractor_close_and_delta_session_cleanup(self):
+        from src.extractor import NotionExtractor, NotionRateLimiter
+        from src.delta_planner import find_notion_api_updates_since
+
+        rl = NotionRateLimiter(min_interval=0.05)
+        with patch("src.extractor.time.monotonic", return_value=100.0):
+            rl.record_rate_limit(5.0)
+            self.assertGreaterEqual(rl._next_allowed_ts, 105.0)
+
+        ext = NotionExtractor("tok", rate_limiter=rl)
+        ext.notion = MagicMock()
+        ext._views_session = MagicMock()
+        vs = ext._views_session
+        ext.close()
+        ext.notion.close.assert_called_once()
+        vs.close.assert_called_once()
+        self.assertIsNone(ext._views_session)
+
+        # delta_planner: セッションが finally でクローズされ、429 時に共有クールダウンされること
+        created_sessions = []
+
+        class _FakeResp:
+            def __init__(self, status_code, payload, headers=None):
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self._payload = payload
+                self.headers = headers or {}
+                self.text = ""
+
+            def json(self):
+                return self._payload
+
+        class _FakeSession:
+            def __init__(self):
+                self.closed = False
+                self.calls = 0
+                created_sessions.append(self)
+
+            def post(self, url, headers=None, json=None, timeout=30):
+                self.calls += 1
+                if self.calls == 1:
+                    return _FakeResp(429, {}, headers={"Retry-After": "2"})
+                return _FakeResp(200, {"results": [], "has_more": False})
+
+            def close(self):
+                self.closed = True
+
+        with patch("src.delta_planner.requests.Session", _FakeSession), \
+             patch("src.delta_planner.time.sleep") as mock_sleep:
+            find_notion_api_updates_since(
+                "tok",
+                since_iso="2026-12-01T00:00:00Z",
+                prev_snapshot={"nodes": {}},
+                rate_limit_delay=0.05,
+            )
+        self.assertTrue(created_sessions)
+        self.assertTrue(all(s.closed for s in created_sessions))
+        self.assertTrue(mock_sleep.called)
 
 
 if __name__ == "__main__":

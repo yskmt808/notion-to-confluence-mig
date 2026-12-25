@@ -41,6 +41,7 @@ from src.delta_planner import (
     compute_tree_delta,
     export_new_db_triage_csv,
     find_notion_api_updates_since,
+    generate_delta_transfer_report_markdown,
     load_api_delta_cache,
     load_new_db_triage_modes,
     load_new_db_triage_rows,
@@ -48,6 +49,7 @@ from src.delta_planner import (
     merge_via_api_updates_into_snapshot,
     recreate_database_for_delta,
     save_api_delta_cache,
+    save_delta_transfer_report,
     save_snapshot,
     sync_db_row_bodies_for_delta,
     update_existing_page_in_place,
@@ -996,6 +998,11 @@ def _run_via_api_inner(
             nk = normalize_notion_id(k_id) or k_id
             merged_db_mode_overrides[nk] = v_mode
 
+    defaults_cfg_imp = cfg.get("defaults") or {}
+    via_api_page_workers = max(1, int(defaults_cfg_imp.get("page_workers") or 4))
+    via_api_agg_row_subpages = str(defaults_cfg_imp.get("aggregate_row_subpages", True)).strip().lower() not in ("false", "0", "no")
+    via_api_row_sub_max_blocks = int(defaults_cfg_imp.get("row_subpage_max_blocks") or 50)
+
     importer = ConfluenceImporter(
         url=conf_url,
         username=conf_user,
@@ -1010,6 +1017,9 @@ def _run_via_api_inner(
         metadata_template="",
         registry_path=paths["registry"],
         api_url=conf_api_url or None,
+        page_workers=via_api_page_workers,
+        aggregate_row_subpages=via_api_agg_row_subpages,
+        row_subpage_max_blocks=via_api_row_sub_max_blocks,
         db_mode_overrides=merged_db_mode_overrides,
         allow_external_download=True,
         **({"db_put_url": conf_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token and conf_url) else {}),
@@ -1079,6 +1089,15 @@ def _run_via_api_inner(
     created_db_nodes_for_snap: List[Any] = []
     updated_db_nodes_for_snap: List[Any] = []
     applied_new_db_ids: List[str] = list(cache_meta.get("applied_new_db_ids") or [])
+    rpt_manual_csv_dbs: List[Dict[str, Any]] = []
+    rpt_manual_new_dbs: List[Dict[str, Any]] = []
+    rpt_top_level_items: List[Dict[str, Any]] = []
+    rpt_failed_items: List[Dict[str, Any]] = []
+    rpt_unregistered_dbs: List[Dict[str, Any]] = []
+    rpt_auto_db_puts: List[Dict[str, Any]] = []
+    rpt_auto_updated_pages: List[Dict[str, Any]] = []
+    rpt_auto_created_pages: List[Dict[str, Any]] = []
+    rpt_auto_created_dbs: List[Dict[str, Any]] = []
 
     def _resolve_consolidation_root(nid: str) -> str:
         cur = nid
@@ -1108,18 +1127,481 @@ def _run_via_api_inner(
     except Exception:
         pass
 
-    # 1. 既存DBの行追加・更新を Confluence Databases v2 PUT で反映（DB再作成はリスクが高いため行わず、失敗時は差分CSV添付＋案内へフォールバック）
+    # 1. 変更ページ・新規ページ・新規DBを並列抽出し、import_tree() の統一並列パイプライン (Pass 1 + View解析 + Pass 2) で処理
+    #    ※ 既存DB本体（row_delta_dbs）は再作成回避のため import_tree() には入れず、後続ステップで PUT / 差分CSV 処理する。
+    import concurrent.futures as _cf
+    import threading as _th
+
+    created_conf_by_nid: Dict[str, str] = {}
+    notion_parent_cache: Dict[str, str] = {}
+    notion_parent_lock = _th.Lock()
+
+    def _lookup_conf_id_local(cand_id: str) -> str:
+        raw_c = str(cand_id or "").strip()
+        if not raw_c:
+            return ""
+        norm_c = normalize_notion_id(raw_c) or raw_c
+        uuid_c = _to_uuid(norm_c)
+        for k in (norm_c, raw_c, uuid_c):
+            if k in created_conf_by_nid and created_conf_by_nid[k]:
+                return str(created_conf_by_nid[k]).strip()
+        for k in (norm_c, raw_c, uuid_c):
+            ent = reg_nodes.get(k)
+            if isinstance(ent, dict):
+                cid_v = str(ent.get("confluence_id") or "").strip()
+                if cid_v:
+                    return cid_v
+        return ""
+
+    def _fetch_notion_parent_id(cand_id: str) -> str:
+        norm_c = normalize_notion_id(cand_id) or str(cand_id or "").strip()
+        if not norm_c:
+            return ""
+        with notion_parent_lock:
+            if norm_c in notion_parent_cache:
+                return notion_parent_cache[norm_c]
+        uuid_c = _to_uuid(norm_c)
+        found_pid = ""
+        notion_cli = getattr(extractor, "notion", None)
+        if notion_cli is not None:
+            for getter in (
+                lambda: notion_cli.blocks.retrieve(block_id=uuid_c),
+                lambda: notion_cli.pages.retrieve(page_id=uuid_c),
+                lambda: notion_cli.databases.retrieve(database_id=uuid_c),
+            ):
+                try:
+                    obj = getter() or {}
+                    p_obj = obj.get("parent") if isinstance(obj, dict) else None
+                    if isinstance(p_obj, dict):
+                        p_type = str(p_obj.get("type") or "")
+                        raw_p = str(p_obj.get(p_type) or "").strip() if p_type in ("page_id", "database_id", "block_id") else ""
+                        if raw_p:
+                            found_pid = normalize_notion_id(raw_p) or raw_p
+                            break
+                except Exception:
+                    continue
+        with notion_parent_lock:
+            notion_parent_cache[norm_c] = found_pid
+        return found_pid
+
+    def _resolve_parent_confluence_id(raw_pid: str, fallback_node_id: str = "") -> Optional[str]:
+        """Notion の親ID (block_id / page_id / database_id) から Confluence 親IDを解決する。"""
+        start_id = str(raw_pid or "").strip() or str(fallback_node_id or "").strip()
+        cur = start_id
+        visited: Set[str] = set()
+        for _ in range(10):
+            if not cur:
+                break
+            norm_cur = normalize_notion_id(cur) or cur
+            if norm_cur in visited:
+                break
+            visited.add(norm_cur)
+            if cur != fallback_node_id or not raw_pid:
+                if norm_cur != (normalize_notion_id(fallback_node_id) or fallback_node_id):
+                    hit = _lookup_conf_id_local(norm_cur)
+                    if hit:
+                        return hit
+            cur = _fetch_notion_parent_id(norm_cur)
+        return default_parent_id or None
+
+    # 抽出タスクの構築
+    extract_tasks: List[Dict[str, Any]] = []
+    for raw_nid in api_delta.modified_page_ids:
+        norm_nid = normalize_notion_id(raw_nid) or raw_nid
+        p_uuid = _to_uuid(norm_nid)
+        reg_ent = reg_nodes.get(norm_nid) or reg_nodes.get(raw_nid) or reg_nodes.get(p_uuid)
+        if isinstance(reg_ent, dict):
+            if reg_ent.get("node_type") == "database":
+                run_log.info(f"[Step 2/4] 更新スキップ (databaseノード): {norm_nid}")
+                continue
+            if reg_ent.get("confluence_id") and (reg_ent.get("aggregated_anchor") or reg_ent.get("aggregated_page_title")):
+                run_log.info(f"[Step 2/4] 更新スキップ (集約ページ内メンバー: 後続DB行同期で処理): {norm_nid}")
+                continue
+        extract_tasks.append({
+            "kind": "modified_page",
+            "nid": norm_nid,
+            "uuid": p_uuid,
+            "parent_notion_id": "",
+            "title_hint": "",
+            "reg_ent": reg_ent if isinstance(reg_ent, dict) else None,
+        })
+
+    for added in api_delta.added_pages:
+        raw_nid = str(added.get("notion_id") or "").strip()
+        norm_nid = normalize_notion_id(raw_nid) or raw_nid
+        if not norm_nid:
+            continue
+        extract_tasks.append({
+            "kind": "added_page",
+            "nid": norm_nid,
+            "uuid": _to_uuid(norm_nid),
+            "parent_notion_id": str(added.get("parent_notion_id") or "").strip(),
+            "title_hint": str(added.get("title") or "").strip(),
+            "reg_ent": None,
+        })
+
+    for ndb in api_delta.new_databases:
+        raw_nid = str(ndb.get("notion_id") or "").strip()
+        norm_nid = normalize_notion_id(raw_nid) or raw_nid
+        db_title_hint = str(ndb.get("title") or "Untitled Database").strip()
+        if not norm_nid:
+            continue
+        p_uuid = _to_uuid(norm_nid)
+        already_cp_info = None
+        if hasattr(checkpoint, "is_pass1_done"):
+            for cand_k in (norm_nid, p_uuid):
+                if checkpoint.is_pass1_done(cand_k):
+                    already_cp_info = checkpoint.get_node_info(cand_k) or {}
+                    break
+        if (
+            _is_already_migrated_db(norm_nid)
+            or str((reg_nodes.get(norm_nid) or {}).get("confluence_id") or "").strip()
+            or (isinstance(already_cp_info, dict) and str(already_cp_info.get("confluence_id") or "").strip())
+        ):
+            run_log.info(f"[Step 2/4] 新規DBスキップ (既に登録/作成済み): [{db_title_hint}] ({norm_nid})")
+            continue
+        raw_triage_mode = new_db_triage_modes.get(norm_nid)
+        if raw_triage_mode in NEW_DB_AUTO_CREATE_MODES or raw_triage_mode == "skip":
+            eff_mode = raw_triage_mode
+        else:
+            eff_mode = (triage_overrides.get(norm_nid) or raw_triage_mode or "manual").strip().lower()
+        if eff_mode == "skip":
+            run_log.info(f"[Step 2/4] 新規DBスキップ (triage=skip): [{db_title_hint}] ({norm_nid})")
+            continue
+        if eff_mode not in NEW_DB_AUTO_CREATE_MODES:
+            warnings_list.append(f"New database requires manual post-export migration: [{db_title_hint}] ({norm_nid})")
+            rpt_manual_new_dbs.append({
+                "title": db_title_hint,
+                "notion_id": norm_nid,
+                "parent_notion_id": str(ndb.get("parent_notion_id") or ""),
+                "url": str(ndb.get("url") or ""),
+            })
+            continue
+        importer.db_mode_overrides[norm_nid] = eff_mode
+        importer.db_mode_overrides[p_uuid] = eff_mode
+        extract_tasks.append({
+            "kind": "new_db",
+            "nid": norm_nid,
+            "uuid": p_uuid,
+            "parent_notion_id": str(ndb.get("parent_notion_id") or "").strip(),
+            "title_hint": db_title_hint,
+            "mode": eff_mode,
+            "reg_ent": None,
+        })
+
+    # Notion API から並列抽出（共有レートリミッタ 0.35s 間隔 + 429 共有クールダウン + クライアント確実クローズ）
+    extracted_meta_by_nid: Dict[str, Tuple[Dict[str, Any], Any]] = {}
+    if extract_tasks:
+        from src.extractor import NotionRateLimiter
+
+        extract_workers = min(4, via_api_page_workers, len(extract_tasks))
+        run_log.info(
+            f"[Step 2/4] 差分ノード並列抽出開始: 合計 {len(extract_tasks)} 件 "
+            f"(workers={extract_workers}, page_workers={via_api_page_workers})"
+        )
+        shared_notion_limiter = NotionRateLimiter(min_interval=0.35) if extract_workers > 1 else None
+        ext_list_lock = _th.Lock()
+        created_worker_exts: List[Any] = []
+        ext_tls = _th.local()
+
+        def _get_worker_ext():
+            if extract_workers <= 1:
+                return extractor
+            w_ext = getattr(ext_tls, "ext", None)
+            if w_ext is None:
+                try:
+                    w_ext = NotionExtractor(notion_token, rate_limiter=shared_notion_limiter)
+                except TypeError:
+                    w_ext = NotionExtractor(notion_token)
+                ext_tls.ext = w_ext
+                with ext_list_lock:
+                    created_worker_exts.append(w_ext)
+            return w_ext
+
+        def _extract_one(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Any], Optional[Exception]]:
+            nid_t = task["nid"]
+            try:
+                prefetched = prefetched_delta_pages.pop(nid_t, None)
+                if prefetched is not None and task["kind"] in ("modified_page", "added_page"):
+                    node_obj = prefetched
+                else:
+                    w_ext = _get_worker_ext()
+                    if shared_notion_limiter is not None and getattr(w_ext, "rate_limiter", None) is None:
+                        shared_notion_limiter.wait()
+                    if task["kind"] == "new_db":
+                        node_obj = w_ext._extract_database(task["uuid"])
+                    else:
+                        node_obj = w_ext.extract_single_page(task["uuid"])
+                mark_unresolved_external_references(
+                    node_obj,
+                    extra_known_node_ids=known_node_ids,
+                    extra_known_node_titles=known_node_titles,
+                    extra_known_db_ids=known_db_ids,
+                    extra_known_db_titles=known_db_titles,
+                )
+                return task, node_obj, None
+            except Exception as exc:
+                return task, None, exc
+
+        def _record_extract_result(task: Dict[str, Any], node_obj: Optional[Any], exc: Optional[Exception]) -> None:
+            nonlocal errors_count
+            if exc is not None or node_obj is None:
+                errors_count += 1
+                kind_lbl = {"modified_page": "update_page", "added_page": "create_page", "new_db": "create_db"}[task["kind"]]
+                err_msg = f"Failed API extract for {task['kind']} {task['nid']} ({task['title_hint']}): {exc}"
+                warnings_list.append(err_msg)
+                rpt_failed_items.append({"kind": kind_lbl, "title": task["title_hint"], "notion_id": task["nid"], "error": str(exc)})
+                run_log.error(f"[Step 2/4] {err_msg}")
+                return
+            extracted_meta_by_nid[task["nid"]] = (task, node_obj)
+
+        t_ext0 = time.monotonic()
+        done_ext = 0
+        last_ext_prog = t_ext0
+        try:
+            if extract_workers > 1:
+                with _cf.ThreadPoolExecutor(max_workers=extract_workers) as pool:
+                    futs = [pool.submit(_extract_one, t) for t in extract_tasks]
+                    for fut in _cf.as_completed(futs):
+                        t_item, n_obj, err_obj = fut.result()
+                        _record_extract_result(t_item, n_obj, err_obj)
+                        done_ext += 1
+                        now_e = time.monotonic()
+                        if done_ext % 10 == 0 or (now_e - last_ext_prog >= 5.0 and done_ext < len(extract_tasks)):
+                            last_ext_prog = now_e
+                            run_log.info(f"[Step 2/4] 抽出進捗: {done_ext}/{len(extract_tasks)} ({done_ext / len(extract_tasks) * 100:.1f}%) | 経過={now_e - t_ext0:.1f}s")
+            else:
+                for t in extract_tasks:
+                    t_item, n_obj, err_obj = _extract_one(t)
+                    _record_extract_result(t_item, n_obj, err_obj)
+        finally:
+            with ext_list_lock:
+                to_close_exts = list(created_worker_exts)
+                created_worker_exts.clear()
+            for w_ext in to_close_exts:
+                close_fn = getattr(w_ext, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+        run_log.info(f"[Step 2/4] 差分ノード抽出完了: 成功={len(extracted_meta_by_nid)}/{len(extract_tasks)} 件, 経過={time.monotonic() - t_ext0:.1f}s")
+
+    # 抽出済みノードで virtual_root を構築（親子ネストにより import_tree() の並列スケジューラと親子順を両立）
+    top_sub_roots: List[Any] = []
+    node_objs_by_nid: Dict[str, Any] = {nid_k: pair[1] for nid_k, pair in extracted_meta_by_nid.items()}
+    top_level_flagged_nids: Set[str] = set()
+
+    for nid_k, (task, node_obj) in extracted_meta_by_nid.items():
+        if task["kind"] == "modified_page":
+            reg_ent = task["reg_ent"]
+            existing_cid = str((reg_ent or {}).get("confluence_id") or "").strip() if isinstance(reg_ent, dict) else ""
+            if existing_cid:
+                node_obj._existing_confluence_id = existing_cid
+                node_obj._existing_reg_entry = reg_ent
+            node_obj._overwrite_override = True
+            node_obj._resolved_parent_id = default_parent_id or None
+            top_sub_roots.append(node_obj)
+        else:
+            node_obj._overwrite_override = False
+            raw_pid = task["parent_notion_id"]
+            norm_pid = normalize_notion_id(raw_pid) or raw_pid
+            if norm_pid and norm_pid in node_objs_by_nid and norm_pid != nid_k:
+                parent_obj = node_objs_by_nid[norm_pid]
+                # 循環参照および database ノード直下への非行ノード誤ネストを防止
+                _has_cycle = False
+                _cur_anc = norm_pid
+                _seen_anc: Set[str] = {nid_k}
+                while _cur_anc in node_objs_by_nid:
+                    if _cur_anc in _seen_anc:
+                        _has_cycle = True
+                        break
+                    _seen_anc.add(_cur_anc)
+                    _anc_task = extracted_meta_by_nid[_cur_anc][0]
+                    _cur_anc = normalize_notion_id(_anc_task.get("parent_notion_id") or "") or ""
+                if not _has_cycle and getattr(parent_obj, "node_type", "") != "database":
+                    # 同一バッチで作成される親ノード配下にネスト（親枠作成→子作成を保証）
+                    cur_children = list(getattr(parent_obj, "children", None) or [])
+                    if not any((normalize_notion_id(getattr(c, "id", "")) or "") == nid_k for c in cur_children):
+                        cur_children.append(node_obj)
+                        parent_obj.children = cur_children
+                    continue
+            target_parent = _resolve_parent_confluence_id(raw_pid, fallback_node_id=nid_k)
+            node_obj._resolved_parent_id = target_parent
+            if not target_parent:
+                top_level_flagged_nids.add(nid_k)
+                run_log.warning(
+                    f"[Step 2/4] 新規{task['kind']} [{node_obj.title}] ({nid_k}) の親ページを特定できないためスペース最上位に配置します (parent_notion_id={raw_pid or '空'})"
+                )
+            top_sub_roots.append(node_obj)
+
+    if top_sub_roots:
+        virtual_root = PageNode(
+            id="__via_api_delta__",
+            title="__via_api_delta__",
+            node_type="page",
+            children=top_sub_roots,
+        )
+        virtual_root._is_virtual_container = True
+        virtual_root._parallel_sub_roots = True
+        virtual_root._continue_on_sub_root_error = True
+
+        run_log.info(
+            f"[Step 2/4] import_tree() 統一並列転送開始: ルート={len(top_sub_roots)} 件 "
+            f"(全抽出={len(extracted_meta_by_nid)} 件, page_workers={via_api_page_workers}, Pass 1 + View解析 + Pass 2)"
+        )
+        prev_err_n = len(getattr(telemetry, "errors", []) or [])
+        prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
+        try:
+            importer.import_tree(virtual_root, parent_id=default_parent_id or None, overwrite=False)
+        except Exception as tree_err:
+            errors_count += 1
+            err_msg = f"import_tree() failed during --via-api: {tree_err}"
+            warnings_list.append(err_msg)
+            rpt_failed_items.append({"kind": "import_tree", "notion_id": "__via_api_delta__", "error": str(tree_err)})
+            run_log.error(f"[Step 2/4] {err_msg}")
+        finally:
+            cur_errs = (getattr(telemetry, "errors", []) or [])[prev_err_n:]
+            cur_warns = (getattr(telemetry, "warnings", []) or [])[prev_warn_n:]
+            for te in cur_errs:
+                warnings_list.append(str(te))
+                run_log.error(f"[Step 2/4] Telemetry Error: {te}")
+            for tw in cur_warns:
+                warnings_list.append(str(tw))
+                run_log.warning(f"[Step 2/4] Telemetry Warning: {tw}")
+
+        for p1_err in (getattr(importer, "pass1_errors", None) or []):
+            errors_count += 1
+            rpt_failed_items.append({
+                "kind": "pass1",
+                "title": str(p1_err.get("title") or ""),
+                "notion_id": str(p1_err.get("node_id") or ""),
+                "error": str(p1_err.get("error") or ""),
+            })
+        for p2_err in (getattr(importer, "pass2_errors", None) or []):
+            errors_count += 1
+            rpt_failed_items.append({
+                "kind": "pass2",
+                "title": str(p2_err.get("title") or ""),
+                "notion_id": str(p2_err.get("node_id") or ""),
+                "error": str(p2_err.get("error") or ""),
+            })
+
+        # import_tree() 内の save_registry() が書いた unresolved_references / 子ノード等を取り込むため再ロードしてマージ
+        if paths.get("registry") and os.path.exists(paths["registry"]):
+            try:
+                disk_reg = load_registry_file(paths["registry"])
+                if isinstance(disk_reg, dict):
+                    disk_nodes = disk_reg.get("nodes") or {}
+                    merged_nodes = dict(reg_nodes)
+                    merged_nodes.update(disk_nodes)
+                    reg_data = disk_reg
+                    reg_nodes = merged_nodes
+            except Exception:
+                pass
+
+        # 結果を reg_nodes / created_nodes / レポート / スナップショット用に集計
+        mig_map_after = getattr(importer, "migration_map", None) or {}
+        for nid_k, (task, node_obj) in extracted_meta_by_nid.items():
+            minfo = mig_map_after.get(node_obj.id) or mig_map_after.get(nid_k) or mig_map_after.get(task["uuid"])
+            if not (isinstance(minfo, dict) and str(minfo.get("confluence_id") or "").strip()):
+                continue
+            cid_s = str(minfo["confluence_id"]).strip()
+            reg_nodes[nid_k] = dict(minfo)
+            transferred_map[nid_k] = dict(minfo)
+            created_conf_by_nid[nid_k] = cid_s
+            if task["kind"] == "modified_page":
+                updated_page_nodes_for_snap.append(node_obj)
+                u_title = str(minfo.get("title") or node_obj.title)
+                rpt_auto_updated_pages.append({
+                    "title": u_title,
+                    "notion_id": nid_k,
+                    "confluence_id": cid_s,
+                    "url": str(minfo.get("url") or ""),
+                })
+                run_log.info(f"[Step 2/4] 更新完了: [{u_title}] ({nid_k} -> {cid_s})")
+            elif task["kind"] == "added_page":
+                updated_page_nodes_for_snap.append(node_obj)
+                a_title = str(minfo.get("title") or node_obj.title)
+                created_nodes.append({
+                    "notion_id": nid_k,
+                    "confluence_id": cid_s,
+                    "title": a_title,
+                    "node_type": str(minfo.get("node_type") or "page"),
+                    "url": str(minfo.get("url") or ""),
+                })
+                rpt_auto_created_pages.append({
+                    "title": a_title,
+                    "notion_id": nid_k,
+                    "confluence_id": cid_s,
+                    "parent_id": str(getattr(node_obj, "_resolved_parent_id", "") or ""),
+                    "url": str(minfo.get("url") or ""),
+                })
+                run_log.info(f"[Step 2/4] 新規ページ作成完了: [{a_title}] ({nid_k} -> {cid_s})")
+                if nid_k in top_level_flagged_nids:
+                    rpt_top_level_items.append({
+                        "node_type": "page",
+                        "title": a_title,
+                        "notion_id": nid_k,
+                        "confluence_id": cid_s,
+                        "parent_notion_id": task["parent_notion_id"],
+                        "url": str(minfo.get("url") or ""),
+                    })
+            elif task["kind"] == "new_db":
+                created_db_nodes_for_snap.append(node_obj)
+                if nid_k not in applied_new_db_ids:
+                    applied_new_db_ids.append(nid_k)
+                known_db_ids.add(nid_k)
+                known_node_ids.add(nid_k)
+                if node_obj.title:
+                    known_db_titles.add(node_obj.title)
+                    known_node_titles.add(node_obj.title)
+                d_title = str(minfo.get("title") or node_obj.title)
+                created_nodes.append({
+                    "notion_id": nid_k,
+                    "confluence_id": cid_s,
+                    "title": d_title,
+                    "node_type": str(minfo.get("node_type") or "database"),
+                    "url": str(minfo.get("url") or ""),
+                })
+                rpt_auto_created_dbs.append({
+                    "title": d_title,
+                    "notion_id": nid_k,
+                    "confluence_id": cid_s,
+                    "mode": str(task.get("mode") or ""),
+                    "parent_id": str(getattr(node_obj, "_resolved_parent_id", "") or ""),
+                    "url": str(minfo.get("url") or ""),
+                })
+                run_log.info(f"[Step 2/4] 新規DB作成完了: [{d_title}] ({nid_k} -> {cid_s}, mode={task.get('mode') or ''})")
+                if nid_k in top_level_flagged_nids:
+                    rpt_top_level_items.append({
+                        "node_type": str(minfo.get("node_type") or "database"),
+                        "title": str(minfo.get("title") or node_obj.title),
+                        "notion_id": nid_k,
+                        "confluence_id": cid_s,
+                        "parent_notion_id": task["parent_notion_id"],
+                        "url": str(minfo.get("url") or ""),
+                    })
+        reg_data["nodes"] = reg_nodes
+        save_registry_file(paths["registry"], reg_data)
+        run_log.info(
+            f"[Step 2/4] import_tree() 統一並列転送完了: "
+            f"更新ページ={len(rpt_auto_updated_pages)}, 新規ページ={len(rpt_auto_created_pages)}, "
+            f"新規DB={len(rpt_auto_created_dbs)}"
+        )
+
+    # 2. 既存DBの行追加・更新を Confluence Databases v2 PUT で反映（DB再作成はリスクが高いため行わず、失敗時は差分CSV添付＋案内へフォールバック）
     raw_row_delta_dbs = sorted(
         set(api_delta.modified_db_row_ids_by_db.keys()) | set(api_delta.added_db_row_ids_by_db.keys())
     )
     row_delta_dbs: List[str] = []
     for raw_db_id in raw_row_delta_dbs:
         if triage_overrides.get(raw_db_id) == "skip":
-            run_log.info(f"[Step 2/4] スキップ (db_triage=skip): {raw_db_id}")
+            run_log.info(f"[Step 3/4] スキップ (db_triage=skip): {raw_db_id}")
             continue
         eff_db_id = _resolve_consolidation_root(raw_db_id)
         if triage_overrides.get(eff_db_id) == "skip":
-            run_log.info(f"[Step 2/4] スキップ (統合先 db_triage=skip): {raw_db_id} -> {eff_db_id}")
+            run_log.info(f"[Step 3/4] スキップ (統合先 db_triage=skip): {raw_db_id} -> {eff_db_id}")
             continue
         if eff_db_id not in row_delta_dbs:
             row_delta_dbs.append(eff_db_id)
@@ -1127,14 +1609,16 @@ def _run_via_api_inner(
     run_ts = time.strftime("%Y%m%d_%H%M%S")
     via_api_reports_dir = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_via_api")
     if row_delta_dbs:
-        run_log.info(f"[Step 2/4] 既存DB 行差分更新開始: 対象 {len(row_delta_dbs)} DB")
+        run_log.info(f"[Step 3/4] 既存DB 行差分更新開始: 対象 {len(row_delta_dbs)} DB")
     for idx, db_id in enumerate(row_delta_dbs, start=1):
         db_conf_id = str((reg_nodes.get(db_id) or {}).get("confluence_id") or "").strip()
         if not db_conf_id:
             w = f"Database [{db_id}] has row changes but no confluence_id in registry."
             warnings_list.append(w)
-            run_log.warning(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] スキップ: {w}")
+            rpt_unregistered_dbs.append({"notion_id": db_id, "reason": "registry.json に confluence_id 未登録"})
+            run_log.warning(f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] スキップ: {w}")
             continue
+        agg_summary_txt = ""
         try:
             db_uuid = _to_uuid(db_id)
             consolidated_srcs = target_to_sources.get(db_id, [])
@@ -1178,12 +1662,13 @@ def _run_via_api_inner(
                                 "node_type": "page",
                                 "url": str(db_reg_now.get("aggregated_detail_page_url") or ""),
                             })
-                    run_log.info(
-                        f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行本文同期 [{db_node.title}]: "
+                    agg_summary_txt = (
                         f"individual={body_sync_st['individual_synced']}, "
-                        f"agg_replaced={body_sync_st['agg_replaced']}, "
-                        f"agg_appended={body_sync_st['agg_appended']}, "
+                        f"agg={body_sync_st['agg_replaced']}置換/{body_sync_st['agg_appended']}追記, "
                         f"subpages={body_sync_st.get('subpages_updated', 0)}更新/{body_sync_st.get('subpages_created', 0)}作成"
+                    )
+                    run_log.info(
+                        f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] DB行本文同期 [{db_node.title}]: {agg_summary_txt}"
                     )
 
             prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
@@ -1216,12 +1701,12 @@ def _run_via_api_inner(
                     modified_row_ids=list(dict.fromkeys(merged_mod)),
                 )
                 run_log.info(
-                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] consolidate統合先DBは自動再作成せず差分CSV案内へ切り替えます: "
+                    f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] consolidate統合先DBは自動再作成せず差分CSV案内へ切り替えます: "
                     f"[{db_node.title}] ({db_id} <- {len(consolidated_srcs)} 統合元DB, 現ID={db_conf_id})"
                 )
                 ok, info = False, {"reason": "consolidated_merge_no_recreate"}
             else:
-                run_log.info(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
+                run_log.info(f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新中: [{db_node.title}] ({db_id} -> {db_conf_id})")
                 ok, info = apply_database_row_level_delta(
                     client=importer.client,
                     converter=converter,
@@ -1233,8 +1718,16 @@ def _run_via_api_inner(
 
             if ok:
                 updated_db_nodes_for_snap.append(db_node)
+                rpt_auto_db_puts.append({
+                    "title": db_node.title,
+                    "notion_id": db_id,
+                    "confluence_id": db_conf_id,
+                    "added": info.get("added", 0),
+                    "updated": info.get("updated", 0),
+                    "agg_summary": agg_summary_txt,
+                })
                 run_log.info(
-                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新完了 [{db_node.title}]: "
+                    f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] DB行差分更新完了 [{db_node.title}]: "
                     f"add={info.get('added', 0)}, update={info.get('updated', 0)}"
                 )
             else:
@@ -1250,7 +1743,7 @@ def _run_via_api_inner(
                 proj_id_arg = str(getattr(args, "project_id", "") or "<project_id>")
                 redo_cmd = f"python project.py redo-subtree {proj_id_arg} {args.group_id} --env {args.env} --subtree-id {db_id} --apply"
                 run_log.warning(
-                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB再作成はスキップし、既存DBを維持して差分CSV添付・案内へ切り替えます "
+                    f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] DB再作成はスキップし、既存DBを維持して差分CSV添付・案内へ切り替えます "
                     f"[{db_node.title}] ({db_id}): {reason}"
                 )
                 fb_st = apply_zip_db_delta_without_recreate(
@@ -1278,368 +1771,28 @@ def _run_via_api_inner(
                     f"Recreate manually if needed: {redo_cmd}"
                 )
                 warnings_list.append(w)
+                rpt_manual_csv_dbs.append({
+                    "title": db_node.title,
+                    "notion_id": db_id,
+                    "db_url": cur_db_url,
+                    "reason": reason,
+                    "csv_rows": fb_st.get("csv_rows", 0),
+                    "csv_path": fb_st.get("csv_path", ""),
+                    "csv_uploaded": bool(fb_st.get("csv_uploaded", False)),
+                    "notice_page_id": target_notice_pid or "",
+                    "agg_summary": agg_summary_txt,
+                    "redo_cmd": redo_cmd,
+                })
                 run_log.info(
-                    f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] 既存DB維持・差分CSV出力完了 [{db_node.title}]: "
+                    f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] 既存DB維持・差分CSV出力完了 [{db_node.title}]: "
                     f"CSV={fb_st.get('csv_rows', 0)}行 (添付={'OK' if fb_st.get('csv_uploaded') else 'スキップ/未添付'})"
                 )
         except Exception as e:
             errors_count += 1
             err_msg = f"Failed API DB row delta for {db_id}: {e}"
             warnings_list.append(err_msg)
-            run_log.error(f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] {err_msg}")
-
-    # 2. 更新ページ + 新規ページの転送
-    created_conf_by_nid: Dict[str, str] = {}
-    total_pages = len(api_delta.modified_page_ids) + len(api_delta.added_pages)
-    if total_pages:
-        run_log.info(
-            f"[Step 3/4] ページ差分転送開始: 合計 {total_pages} 件 "
-            f"(更新={len(api_delta.modified_page_ids)}, 新規={len(api_delta.added_pages)})"
-        )
-    page_seq = 0
-    for nid in api_delta.modified_page_ids:
-        page_seq += 1
-        prev_err_n = len(getattr(telemetry, "errors", []) or [])
-        prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
-        try:
-            p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
-            norm_nid = normalize_notion_id(nid) or nid
-            p_node = prefetched_delta_pages.pop(norm_nid, None) or extractor.extract_single_page(p_uuid)
-            mark_unresolved_external_references(
-                p_node,
-                extra_known_node_ids=known_node_ids,
-                extra_known_node_titles=known_node_titles,
-                extra_known_db_ids=known_db_ids,
-                extra_known_db_titles=known_db_titles,
-            )
-
-            # レジストリに既存 confluence_id がある単独ページは、タイトル検索や checkpoint ミスで
-            # 別名新規作成 (Title (2)) しないよう、既存IDを直接更新し親ページ・タイトルを維持する。
-            reg_ent = reg_nodes.get(norm_nid) or reg_nodes.get(nid) or reg_nodes.get(p_uuid)
-            existing_cid = ""
-            is_agg_member = False
-            if isinstance(reg_ent, dict):
-                existing_cid = str(reg_ent.get("confluence_id") or "").strip()
-                is_agg_member = bool(reg_ent.get("aggregated_anchor") or reg_ent.get("aggregated_page_title"))
-                if reg_ent.get("node_type") == "database":
-                    run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新スキップ (databaseノード): [{p_node.title}] ({nid})")
-                    continue
-
-            if existing_cid and is_agg_member:
-                run_log.info(
-                    f"[Step 3/4] [{page_seq}/{total_pages}] 更新スキップ (集約ページ内メンバー: Step 2 側で処理): "
-                    f"[{p_node.title}] ({nid} -> {existing_cid})"
-                )
-                continue
-
-            if existing_cid:
-                upd_ok, minfo = update_existing_page_in_place(
-                    importer=importer,
-                    converter=converter,
-                    page_node=p_node,
-                    existing_cid=existing_cid,
-                    space_key=space_key,
-                    reg_entry=(reg_ent if isinstance(reg_ent, dict) else None),
-                    conf_url=conf_url,
-                )
-                if upd_ok:
-                    updated_page_nodes_for_snap.append(p_node)
-                    transferred_map[nid] = minfo
-                    created_conf_by_nid[nid] = existing_cid
-                    run_log.info(
-                        f"[Step 3/4] [{page_seq}/{total_pages}] 更新完了: [{minfo['title']}] ({nid} -> {existing_cid})"
-                    )
-                    continue
-
-            run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新ページ転送中: [{p_node.title}] ({nid})")
-            cid = importer._import_node_recursive(p_node, parent_id=default_parent_id or None, overwrite=True, allow_sub_parallel=False)
-            if cid:
-                updated_page_nodes_for_snap.append(p_node)
-                minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
-                transferred_map[nid] = minfo
-                created_conf_by_nid[nid] = str(cid)
-                run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 更新完了: [{p_node.title}] ({nid} -> {cid})")
-            else:
-                w = f"Update returned empty confluence_id for [{p_node.title}] ({nid})"
-                warnings_list.append(w)
-                run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] {w}")
-        except Exception as e:
-            errors_count += 1
-            err_msg = f"Failed API update for page {nid}: {e}"
-            warnings_list.append(err_msg)
-            run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] {err_msg}")
-        finally:
-            cur_errs = (getattr(telemetry, "errors", []) or [])[prev_err_n:]
-            cur_warns = (getattr(telemetry, "warnings", []) or [])[prev_warn_n:]
-            for te in cur_errs:
-                errors_count += 1
-                msg = f"[{nid}] {te}"
-                warnings_list.append(msg)
-                run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Error: {msg}")
-            for tw in cur_warns:
-                msg = f"[{nid}] {tw}"
-                warnings_list.append(msg)
-                run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Warning: {msg}")
-
-    notion_parent_cache: Dict[str, str] = {}
-
-    def _lookup_conf_id_local(cand_id: str) -> str:
-        raw_c = str(cand_id or "").strip()
-        if not raw_c:
-            return ""
-        norm_c = normalize_notion_id(raw_c) or raw_c
-        uuid_c = _to_uuid(norm_c)
-        for k in (norm_c, raw_c, uuid_c):
-            if k in created_conf_by_nid and created_conf_by_nid[k]:
-                return str(created_conf_by_nid[k]).strip()
-        for k in (norm_c, raw_c, uuid_c):
-            ent = reg_nodes.get(k)
-            if isinstance(ent, dict):
-                cid_v = str(ent.get("confluence_id") or "").strip()
-                if cid_v:
-                    return cid_v
-        return ""
-
-    def _fetch_notion_parent_id(cand_id: str) -> str:
-        norm_c = normalize_notion_id(cand_id) or str(cand_id or "").strip()
-        if not norm_c:
-            return ""
-        if norm_c in notion_parent_cache:
-            return notion_parent_cache[norm_c]
-        uuid_c = _to_uuid(norm_c)
-        found_pid = ""
-        notion_cli = getattr(extractor, "notion", None)
-        if notion_cli is not None:
-            for getter in (
-                lambda: notion_cli.blocks.retrieve(block_id=uuid_c),
-                lambda: notion_cli.pages.retrieve(page_id=uuid_c),
-                lambda: notion_cli.databases.retrieve(database_id=uuid_c),
-            ):
-                try:
-                    obj = getter() or {}
-                    p_obj = obj.get("parent") if isinstance(obj, dict) else None
-                    if isinstance(p_obj, dict):
-                        p_type = str(p_obj.get("type") or "")
-                        raw_p = str(p_obj.get(p_type) or "").strip() if p_type in ("page_id", "database_id", "block_id") else ""
-                        if raw_p:
-                            found_pid = normalize_notion_id(raw_p) or raw_p
-                            break
-                except Exception:
-                    continue
-        notion_parent_cache[norm_c] = found_pid
-        return found_pid
-
-    def _resolve_parent_confluence_id(raw_pid: str, fallback_node_id: str = "") -> Optional[str]:
-        """
-        Notion の親ID (block_id / page_id / database_id) から Confluence 親IDを解決する。
-        block_id（カラム・トグル等）や未登録中間ノードの場合は Notion API で祖先を遡る。
-        """
-        start_id = str(raw_pid or "").strip() or str(fallback_node_id or "").strip()
-        cur = start_id
-        visited: Set[str] = set()
-        for _ in range(10):
-            if not cur:
-                break
-            norm_cur = normalize_notion_id(cur) or cur
-            if norm_cur in visited:
-                break
-            visited.add(norm_cur)
-            if cur != fallback_node_id or not raw_pid:
-                # fallback_node_id 自身から開始した場合は 1 回目だけスキップせず親を辿る
-                if norm_cur != (normalize_notion_id(fallback_node_id) or fallback_node_id):
-                    hit = _lookup_conf_id_local(norm_cur)
-                    if hit:
-                        return hit
-            cur = _fetch_notion_parent_id(norm_cur)
-        return default_parent_id or None
-
-    for added in api_delta.added_pages:
-        page_seq += 1
-        nid = added["notion_id"]
-        pid = added.get("parent_notion_id") or ""
-        target_parent = _resolve_parent_confluence_id(pid, fallback_node_id=nid)
-        if not target_parent:
-            run_log.warning(
-                f"[Step 3/4] [{page_seq}/{total_pages}] 新規ページ [{added.get('title')}] ({nid}) の親ページを特定できないためスペース最上位に配置します (parent_notion_id={pid or '空'})"
-            )
-        prev_err_n = len(getattr(telemetry, "errors", []) or [])
-        prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
-        try:
-            p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
-            norm_nid = normalize_notion_id(nid) or nid
-            p_node = prefetched_delta_pages.pop(norm_nid, None) or extractor.extract_single_page(p_uuid)
-            mark_unresolved_external_references(
-                p_node,
-                extra_known_node_ids=known_node_ids,
-                extra_known_node_titles=known_node_titles,
-                extra_known_db_ids=known_db_ids,
-                extra_known_db_titles=known_db_titles,
-            )
-            run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 新規ページ作成中: [{p_node.title}] ({nid}, parent={target_parent})")
-            cid = importer._import_node_recursive(p_node, parent_id=target_parent, overwrite=False, allow_sub_parallel=False)
-            if cid:
-                updated_page_nodes_for_snap.append(p_node)
-                minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
-                transferred_map[nid] = minfo
-                created_conf_by_nid[nid] = str(cid)
-                created_nodes.append({
-                    "notion_id": nid,
-                    "confluence_id": str(cid),
-                    "title": str(minfo.get("title") or p_node.title),
-                    "node_type": str(minfo.get("node_type") or p_node.node_type),
-                    "url": str(minfo.get("url") or ""),
-                })
-                run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 新規作成完了: [{p_node.title}] ({nid} -> {cid})")
-        except Exception as e:
-            errors_count += 1
-            err_msg = f"Failed API create for page {nid} ({added.get('title')}): {e}"
-            warnings_list.append(err_msg)
-            run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] {err_msg}")
-        finally:
-            cur_errs = (getattr(telemetry, "errors", []) or [])[prev_err_n:]
-            cur_warns = (getattr(telemetry, "warnings", []) or [])[prev_warn_n:]
-            for te in cur_errs:
-                errors_count += 1
-                msg = f"[{nid}] {te}"
-                warnings_list.append(msg)
-                run_log.error(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Error: {msg}")
-            for tw in cur_warns:
-                msg = f"[{nid}] {tw}"
-                warnings_list.append(msg)
-                run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Warning: {msg}")
-
-    # 2b. 新規DBのトリアージ結果に基づく処理（自動作成 / skip / 個別対応警告）
-    if api_delta.new_databases:
-        for ndb_idx, ndb in enumerate(api_delta.new_databases, start=1):
-            raw_nid = str(ndb.get("notion_id") or "").strip()
-            nid = normalize_notion_id(raw_nid) or raw_nid
-            db_title_hint = str(ndb.get("title") or "Untitled Database").strip()
-            if not nid:
-                continue
-            p_uuid = _to_uuid(nid)
-            already_cp_info = None
-            if hasattr(checkpoint, "is_pass1_done"):
-                for cand_k in (nid, p_uuid):
-                    if checkpoint.is_pass1_done(cand_k):
-                        already_cp_info = checkpoint.get_node_info(cand_k) or {}
-                        break
-            already_map_info = None
-            for cand_k in (nid, p_uuid):
-                ent_m = (getattr(importer, "migration_map", None) or {}).get(cand_k)
-                if isinstance(ent_m, dict) and str(ent_m.get("confluence_id") or "").strip():
-                    already_map_info = ent_m
-                    break
-            if (
-                _is_already_migrated_db(nid)
-                or str((reg_nodes.get(nid) or {}).get("confluence_id") or "").strip()
-                or already_map_info is not None
-                or (isinstance(already_cp_info, dict) and str(already_cp_info.get("confluence_id") or "").strip())
-            ):
-                if not str((reg_nodes.get(nid) or {}).get("confluence_id") or "").strip():
-                    sync_info = already_map_info or already_cp_info
-                    if isinstance(sync_info, dict) and str(sync_info.get("confluence_id") or "").strip():
-                        reg_nodes[nid] = dict(sync_info)
-                        reg_data["nodes"] = reg_nodes
-                        save_registry_file(paths["registry"], reg_data)
-                run_log.info(f"[Step 3/4] 新規DBスキップ (既に登録/作成済み): [{db_title_hint}] ({nid})")
-                continue
-            raw_triage_mode = new_db_triage_modes.get(nid)
-            if raw_triage_mode in NEW_DB_AUTO_CREATE_MODES or raw_triage_mode == "skip":
-                eff_mode = raw_triage_mode
-            else:
-                eff_mode = (triage_overrides.get(nid) or raw_triage_mode or "manual").strip().lower()
-            if eff_mode == "skip":
-                run_log.info(f"[Step 3/4] 新規DBスキップ (triage=skip): [{db_title_hint}] ({nid})")
-                continue
-            if eff_mode not in NEW_DB_AUTO_CREATE_MODES:
-                warnings_list.append(
-                    f"New database requires manual post-export migration: [{db_title_hint}] ({nid})"
-                )
-                continue
-
-            pid = str(ndb.get("parent_notion_id") or "").strip()
-            target_parent = _resolve_parent_confluence_id(pid, fallback_node_id=nid)
-            if not target_parent:
-                run_log.warning(
-                    f"[Step 3/4] [{ndb_idx}/{len(api_delta.new_databases)}] 新規DB [{db_title_hint}] ({nid}) の親ページを特定できないためスペース最上位に配置します (parent_notion_id={pid or '空'})"
-                )
-            p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
-            prev_err_n = len(getattr(telemetry, "errors", []) or [])
-            prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
-            try:
-                is_page_mode = eff_mode in ("static_table", "csv_only")
-                run_log.info(
-                    f"[Step 3/4] [{ndb_idx}/{len(api_delta.new_databases)}] 新規DB抽出・作成開始: "
-                    f"[{db_title_hint}] ({nid}, mode={eff_mode}{' (通常ページ)' if is_page_mode else ''}, parent={target_parent})"
-                )
-                db_node = extractor._extract_database(p_uuid)
-                mark_unresolved_external_references(
-                    db_node,
-                    extra_known_node_ids=known_node_ids,
-                    extra_known_node_titles=known_node_titles,
-                    extra_known_db_ids=known_db_ids,
-                    extra_known_db_titles=known_db_titles,
-                )
-                importer.db_mode_overrides[nid] = eff_mode
-                importer.db_mode_overrides[p_uuid] = eff_mode
-                cid = importer._import_node_recursive(
-                    db_node,
-                    parent_id=target_parent,
-                    overwrite=False,
-                    allow_sub_parallel=False,
-                )
-                if cid:
-                    minfo = checkpoint.get_node_info(db_node.id) or {
-                        "confluence_id": str(cid),
-                        "title": db_node.title,
-                        "node_type": "database",
-                        "url": "",
-                    }
-                    reg_nodes[nid] = dict(minfo)
-                    reg_data["nodes"] = reg_nodes
-                    save_registry_file(paths["registry"], reg_data)
-                    transferred_map[nid] = dict(minfo)
-                    created_conf_by_nid[nid] = str(cid)
-                    created_db_nodes_for_snap.append(db_node)
-                    if nid not in applied_new_db_ids:
-                        applied_new_db_ids.append(nid)
-                    known_db_ids.add(nid)
-                    known_node_ids.add(nid)
-                    if db_node.title:
-                        known_db_titles.add(db_node.title)
-                        known_node_titles.add(db_node.title)
-                    created_nodes.append({
-                        "notion_id": nid,
-                        "confluence_id": str(cid),
-                        "title": str(minfo.get("title") or db_node.title),
-                        "node_type": str(minfo.get("node_type") or "database"),
-                        "url": str(minfo.get("url") or ""),
-                    })
-                    run_log.info(
-                        f"[Step 3/4] [{ndb_idx}/{len(api_delta.new_databases)}] 新規DB作成完了: "
-                        f"[{db_node.title}] ({nid} -> {cid}, mode={eff_mode})"
-                    )
-                else:
-                    w = f"Create returned empty confluence_id for new database [{db_node.title}] ({nid})"
-                    warnings_list.append(w)
-                    run_log.warning(f"[Step 3/4] {w}")
-            except Exception as e:
-                errors_count += 1
-                err_msg = f"Failed API create for new database {nid} ({db_title_hint}): {e}"
-                warnings_list.append(err_msg)
-                run_log.error(f"[Step 3/4] {err_msg}")
-            finally:
-                cur_errs = (getattr(telemetry, "errors", []) or [])[prev_err_n:]
-                cur_warns = (getattr(telemetry, "warnings", []) or [])[prev_warn_n:]
-                for te in cur_errs:
-                    errors_count += 1
-                    msg = f"[{nid}] {te}"
-                    warnings_list.append(msg)
-                    run_log.error(f"[Step 3/4] Telemetry Error: {msg}")
-                for tw in cur_warns:
-                    msg = f"[{nid}] {tw}"
-                    warnings_list.append(msg)
-                    run_log.warning(f"[Step 3/4] Telemetry Warning: {msg}")
+            rpt_failed_items.append({"kind": "db_row_delta", "notion_id": db_id, "error": str(e)})
+            run_log.error(f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] {err_msg}")
 
     # スナップショットへ今回反映分をマージ保存（繰り返し実行・phase pre -> final 連携用）
     if updated_page_nodes_for_snap or created_db_nodes_for_snap or updated_db_nodes_for_snap:
@@ -1691,6 +1844,51 @@ def _run_via_api_inner(
         delta_summary=ds,
     )
     print(f"📝 API差分実行マニフェストを保存しました: {manifest_path} (新規作成={len(created_nodes)}件, 所要={elapsed_sec:.1f}s)")
+
+    # 差分転送レポート（手動操作が必要な項目を最上部に集約）
+    report_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_via_api_report.md")
+    try:
+        rpt_md = generate_delta_transfer_report_markdown(
+            project_id=str(getattr(args, "project_id", "") or os.path.basename(proj_dir)),
+            group_id=args.group_id,
+            env=args.env,
+            phase=phase,
+            mode="via-api",
+            since_iso=since_iso,
+            elapsed_sec=elapsed_sec,
+            delta_summary=ds,
+            manual_csv_dbs=rpt_manual_csv_dbs,
+            manual_new_dbs=rpt_manual_new_dbs,
+            top_level_items=rpt_top_level_items,
+            failed_items=rpt_failed_items,
+            unregistered_dbs=rpt_unregistered_dbs,
+            auto_applied_db_puts=rpt_auto_db_puts,
+            auto_applied_pages=rpt_auto_updated_pages,
+            auto_created_pages=rpt_auto_created_pages,
+            auto_created_dbs=rpt_auto_created_dbs,
+            artifacts={
+                "詳細ログ": log_path,
+                "実行マニフェスト": manifest_path,
+                "差分キャッシュ": cache_path,
+                "新規DBトリアージCSV": new_db_triage_path if os.path.exists(new_db_triage_path) else "",
+            },
+        )
+        save_delta_transfer_report(report_path, rpt_md)
+        manual_tot = (
+            len(rpt_manual_csv_dbs)
+            + len(rpt_manual_new_dbs)
+            + len(rpt_top_level_items)
+            + len(rpt_failed_items)
+            + len(rpt_unregistered_dbs)
+        )
+        print(
+            f"📋 差分転送レポートを保存しました: {report_path} "
+            f"(要手動対応={manual_tot}件: CSV手動インポート={len(rpt_manual_csv_dbs)}, "
+            f"新規DB手動={len(rpt_manual_new_dbs)}, 最上位配置={len(rpt_top_level_items)}, "
+            f"エラー={len(rpt_failed_items)}, 未登録DB={len(rpt_unregistered_dbs)})"
+        )
+    except Exception as rpt_err:
+        run_log.warning(f"差分転送レポートの保存に失敗しました: {rpt_err}")
 
     # 3. Notion 移行済みコールアウト付与（phase=final かつ --no-notion-mark 未指定時のみ）
     nm_cfg = cfg.get("notion_mark") or {}
@@ -2355,6 +2553,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 0
 
     # 既存DB維持モードの後処理: migrate.py 完了後に差分CSV添付＋詳細ページ/子ページ集約のページ更新を適用
+    zip_manual_csv_dbs: List[Dict[str, Any]] = []
     if use_delta_plan and deferred_zip_db_deltas and os.path.exists(paths["registry"]):
         try:
             from src.cancellation import CancellationManager
@@ -2452,6 +2651,19 @@ def cmd_run(args: argparse.Namespace) -> int:
                         f"詳細更新={st['agg_replaced']}置換/{st['agg_appended']}追記, "
                         f"子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成"
                     )
+                    if st.get("csv_rows", 0) > 0 or st.get("schema_changed"):
+                        zip_manual_csv_dbs.append({
+                            "title": db_node.title,
+                            "notion_id": db_id,
+                            "db_url": db_url,
+                            "reason": "schema_changed" if st.get("schema_changed") else "zip_delta_no_recreate",
+                            "csv_rows": st.get("csv_rows", 0),
+                            "csv_path": st.get("csv_path", ""),
+                            "csv_uploaded": bool(st.get("csv_uploaded", False)),
+                            "notice_page_id": target_notice_pid or "",
+                            "agg_summary": f"詳細={st['agg_replaced']}置換/{st['agg_appended']}追記, 子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成",
+                            "redo_cmd": redo_cmd,
+                        })
                 reg_after["nodes"] = reg_after_nodes
                 save_registry_file(paths["registry"], reg_after)
             else:
@@ -2477,6 +2689,44 @@ def cmd_run(args: argparse.Namespace) -> int:
         delta_summary=delta_summary,
     )
     print(f"📝 実行マニフェストを保存しました: {manifest_path} (新規作成ノード: {len(created_nodes)}件)")
+
+    if use_delta_plan:
+        zip_report_path = os.path.join(paths["runs_dir"], f"{run_ts}_{args.group_id}_{phase}_delta_report.md")
+        try:
+            del_items = [
+                {
+                    "title": str((dn or {}).get("title") or ""),
+                    "notion_id": str((dn or {}).get("notion_id") or ""),
+                    "confluence_id": str((dn or {}).get("confluence_id") or ""),
+                    "node_type": str((dn or {}).get("node_type") or ""),
+                }
+                for dn in (plan.deleted_nodes if "plan" in locals() and plan is not None else [])
+            ]
+            rpt_md = generate_delta_transfer_report_markdown(
+                project_id=str(getattr(args, "project_id", "") or os.path.basename(proj_dir)),
+                group_id=args.group_id,
+                env=args.env,
+                phase=phase,
+                mode="zip-delta",
+                elapsed_sec=elapsed_sec,
+                delta_summary=delta_summary,
+                manual_csv_dbs=zip_manual_csv_dbs,
+                deleted_nodes=del_items,
+                auto_created_pages=[cn for cn in created_nodes if cn.get("node_type") != "database"],
+                auto_created_dbs=[cn for cn in created_nodes if cn.get("node_type") == "database"],
+                artifacts={
+                    "実行マニフェスト": manifest_path,
+                    "デバッグレポートディレクトリ": report_dir,
+                },
+            )
+            save_delta_transfer_report(zip_report_path, rpt_md)
+            print(
+                f"📋 差分転送レポートを保存しました: {zip_report_path} "
+                f"(要手動対応={len(zip_manual_csv_dbs) + len(del_items)}件: "
+                f"CSV手動インポート={len(zip_manual_csv_dbs)}, 削除検知={len(del_items)})"
+            )
+        except Exception as rpt_err:
+            print(f"⚠️ 差分転送レポートの保存に失敗しました: {rpt_err}")
 
     # スナップショット保存 (pre / final)
     snap_tree = None

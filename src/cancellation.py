@@ -7,6 +7,7 @@ SIGINT (Ctrl+C) および SIGTERM を捕捉し、進行中の単一リクエス�
 import signal
 import sys
 import logging
+import threading
 from typing import Optional, Callable
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ class CancellationManager:
     """SIGINT/SIGTERM シグナルを捕捉し、安全な中断を協調制御するマネージャー。"""
 
     def __init__(self, on_cancel_callback: Optional[Callable[[], None]] = None):
+        self._lock = threading.Lock()
         self._cancel_requested = False
         self.is_error_halt = False
         self.halt_reason = ""
@@ -31,21 +33,24 @@ class CancellationManager:
 
     def trigger_error_halt(self, error_message: str):
         """致命的エラー（ERRORレベル事象・リトライ上限超過等）発生時に後続処理および並行キューを即座に安全停止する。"""
-        if not self._cancel_requested:
+        with self._lock:
+            if self._cancel_requested:
+                return
             self._cancel_requested = True
             self.is_error_halt = True
             self.halt_reason = error_message
-            logger.error(f"🛑 [FATAL ERROR HALT] 後続処理・並行キューの安全停止を要求しました: {error_message}")
-            print("\n" + "=" * 60)
-            print(f"🛑 [ERROR] 致命的エラーを検知したため、後続処理を安全停止（Fail-Fast）します。")
-            print(f"理由: {error_message}")
-            print("進行中の単一APIリクエスト完了後、チェックポイントを安全に保存してプロセスを終了します。")
-            print("=" * 60 + "\n")
-            if self._on_cancel_callback:
-                try:
-                    self._on_cancel_callback()
-                except Exception as e:
-                    logger.error(f"Error in cancel callback during error halt: {e}")
+            callback = self._on_cancel_callback
+        logger.error(f"🛑 [FATAL ERROR HALT] 後続処理・並行キューの安全停止を要求しました: {error_message}")
+        print("\n" + "=" * 60)
+        print(f"🛑 [ERROR] 致命的エラーを検知したため、後続処理を安全停止（Fail-Fast）します。")
+        print(f"理由: {error_message}")
+        print("進行中の単一APIリクエスト完了後、チェックポイントを安全に保存してプロセスを終了します。")
+        print("=" * 60 + "\n")
+        if callback:
+            try:
+                callback()
+            except Exception as e:
+                logger.error(f"Error in cancel callback during error halt: {e}")
 
     def install(self):
         """シグナルハンドラーを登録する。"""

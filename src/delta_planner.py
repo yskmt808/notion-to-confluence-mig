@@ -33,6 +33,223 @@ logger = logging.getLogger(__name__)
 SNAPSHOT_VERSION = 1
 
 
+def generate_delta_transfer_report_markdown(
+    *,
+    project_id: str,
+    group_id: str,
+    env: str,
+    phase: str,
+    mode: str,
+    executed_at: str = "",
+    since_iso: str = "",
+    elapsed_sec: float = 0.0,
+    delta_summary: Optional[Dict[str, Any]] = None,
+    manual_csv_dbs: Optional[List[Dict[str, Any]]] = None,
+    manual_new_dbs: Optional[List[Dict[str, Any]]] = None,
+    top_level_items: Optional[List[Dict[str, Any]]] = None,
+    failed_items: Optional[List[Dict[str, Any]]] = None,
+    unregistered_dbs: Optional[List[Dict[str, Any]]] = None,
+    deleted_nodes: Optional[List[Dict[str, Any]]] = None,
+    auto_applied_db_puts: Optional[List[Dict[str, Any]]] = None,
+    auto_applied_pages: Optional[List[Dict[str, Any]]] = None,
+    auto_created_pages: Optional[List[Dict[str, Any]]] = None,
+    auto_created_dbs: Optional[List[Dict[str, Any]]] = None,
+    artifacts: Optional[Dict[str, str]] = None,
+) -> str:
+    """差分転送レポート（手動操作が必要な項目を最上部に集約した Markdown）を生成する。"""
+    csv_dbs = list(manual_csv_dbs or [])
+    new_dbs = list(manual_new_dbs or [])
+    top_items = list(top_level_items or [])
+    fails = list(failed_items or [])
+    unreg_dbs = list(unregistered_dbs or [])
+    dels = list(deleted_nodes or [])
+
+    db_puts = list(auto_applied_db_puts or [])
+    upd_pages = list(auto_applied_pages or [])
+    new_pages = list(auto_created_pages or [])
+    new_auto_dbs = list(auto_created_dbs or [])
+
+    total_manual = len(csv_dbs) + len(new_dbs) + len(top_items) + len(fails) + len(unreg_dbs) + len(dels)
+    exec_ts = executed_at or datetime.datetime.now(datetime.timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    lines: List[str] = [
+        f"# 差分転送レポート ({project_id} / {group_id})",
+        "",
+        "## 実行サマリ",
+        "",
+        "| 項目 | 内容 |",
+        "| --- | --- |",
+        f"| 環境 / フェーズ / 方式 | `{env}` / `{phase}` / `{mode}` |",
+        f"| 実行時刻 | {exec_ts} |",
+    ]
+    if since_iso:
+        lines.append(f"| 差分基準時刻 (`since`) | `{since_iso}` |")
+    lines.extend([
+        f"| 所要時間 | {elapsed_sec:.1f} 秒 |",
+        f"| **要手動対応（合計）** | **{total_manual} 件** |",
+        f"| 自動反映（DB PUT / 更新ページ / 新規ページ / 新規DB） | {len(db_puts)} / {len(upd_pages)} / {len(new_pages)} / {len(new_auto_dbs)} |",
+    ])
+    if delta_summary:
+        lines.append(f"| 差分スキャン内訳 | `{json.dumps(delta_summary, ensure_ascii=False)}` |")
+    lines.append("")
+
+    # --- 最重要: 手動操作が必要な項目 ---
+    lines.append("## 手動操作が必要な項目（要対応）")
+    lines.append("")
+    if total_manual == 0:
+        lines.append("✅ 手動操作が必要な項目はありません。")
+        lines.append("")
+    else:
+        if csv_dbs:
+            lines.append(f"### 1. 差分CSVの手動インポートが必要なDB ({len(csv_dbs)} 件)")
+            lines.append("")
+            lines.append("既存DB本体は作り直さずに維持しています。以下の手順で Web UI から CSV インポートするか、スキーマ変更等があれば `redo-subtree` を実行してください。")
+            lines.append("")
+            for item in csv_dbs:
+                title = item.get("title") or "(無題)"
+                nid = item.get("notion_id") or ""
+                db_url = item.get("db_url") or ""
+                reason = item.get("reason") or "-"
+                csv_rows = item.get("csv_rows", 0)
+                csv_path = item.get("csv_path") or "-"
+                uploaded = "添付済み" if item.get("csv_uploaded") else "未添付（ローカルCSV参照）"
+                notice_pid = item.get("notice_page_id") or "-"
+                redo_cmd = item.get("redo_cmd") or ""
+                lines.append(f"- [ ] **{title}** (`{nid}`)")
+                if db_url:
+                    lines.append(f"  - Confluence DB: {db_url}")
+                lines.append(f"  - 理由: `{reason}`")
+                lines.append(f"  - 差分CSV: `{csv_path}`（{csv_rows} 行 / {uploaded} / 案内先ページID: `{notice_pid}`）")
+                if item.get("agg_summary"):
+                    lines.append(f"  - 詳細/子ページ自動更新: {item['agg_summary']}")
+                if redo_cmd:
+                    lines.append(f"  - DB作り直しが必要な場合: `{redo_cmd}`")
+            lines.append("")
+
+        if new_dbs:
+            lines.append(f"### 2. 再エクスポート・個別移行が必要な新規DB ({len(new_dbs)} 件)")
+            lines.append("")
+            lines.append("トリアージ設定が `manual`（大規模・リレーション・リッチビュー・参照あり等）のため自動作成をスキップしています。対象サブツリーを再エクスポートして個別移行するか、`new_db_triage.csv` の `migration_mode` を変更して再実行してください。")
+            lines.append("")
+            for item in new_dbs:
+                title = item.get("title") or "(無題)"
+                nid = item.get("notion_id") or ""
+                url = item.get("url") or ""
+                lines.append(f"- [ ] **{title}** (`{nid}`)")
+                if url:
+                    lines.append(f"  - Notion URL: {url}")
+                if item.get("parent_notion_id"):
+                    lines.append(f"  - 親Notion ID: `{item['parent_notion_id']}`")
+            lines.append("")
+
+        if top_items:
+            lines.append(f"### 3. 親ページ未特定のためスペース最上位に配置された要素 ({len(top_items)} 件)")
+            lines.append("")
+            lines.append("Confluence UI 上で正しい親ページ配下へ移動してください。")
+            lines.append("")
+            for item in top_items:
+                title = item.get("title") or "(無題)"
+                ntype = item.get("node_type") or "?"
+                nid = item.get("notion_id") or ""
+                cid = item.get("confluence_id") or ""
+                url = item.get("url") or ""
+                pid = item.get("parent_notion_id") or "空"
+                lines.append(f"- [ ] [{ntype}] **{title}** (Notion: `{nid}` / Confluence: `{cid}` / 元親ID: `{pid}`)")
+                if url:
+                    lines.append(f"  - URL: {url}")
+            lines.append("")
+
+        if fails:
+            lines.append(f"### 4. 取得・作成・更新に失敗した項目 ({len(fails)} 件)")
+            lines.append("")
+            lines.append("エラー内容を確認し、解消後に再実行してください。")
+            lines.append("")
+            for item in fails:
+                kind = item.get("kind") or "error"
+                title = item.get("title") or ""
+                nid = item.get("notion_id") or ""
+                err = item.get("error") or ""
+                label = f"**{title}** (`{nid}`)" if title else f"`{nid}`"
+                lines.append(f"- [ ] [{kind}] {label}: {err}")
+            lines.append("")
+
+        if unreg_dbs:
+            lines.append(f"### 5. レジストリ未登録（`confluence_id` 欠損）の既存DB ({len(unreg_dbs)} 件)")
+            lines.append("")
+            for item in unreg_dbs:
+                lines.append(f"- [ ] `{item.get('notion_id') or ''}`: {item.get('reason') or 'confluence_id 未登録'}")
+            lines.append("")
+
+        if dels:
+            lines.append(f"### 6. Notion 側で削除が検知されたノード ({len(dels)} 件)")
+            lines.append("")
+            lines.append("誤削除防止のため自動削除は行っていません。必要に応じて Confluence 上で手動整理してください。")
+            lines.append("")
+            for item in dels:
+                title = item.get("title") or "(無題)"
+                nid = item.get("notion_id") or ""
+                cid = item.get("confluence_id") or "-"
+                lines.append(f"- [ ] [{item.get('node_type') or '?'}] **{title}** (Notion: `{nid}` / Confluence: `{cid}`)")
+            lines.append("")
+
+    # --- 自動反映済み一覧 ---
+    lines.append("## 自動反映済み一覧")
+    lines.append("")
+    if not (db_puts or upd_pages or new_pages or new_auto_dbs):
+        lines.append("- 自動反映された項目はありません。")
+        lines.append("")
+    else:
+        if db_puts:
+            lines.append(f"### 既存DB（API PUT 反映成功: {len(db_puts)} 件）")
+            for item in db_puts:
+                lines.append(
+                    f"- **{item.get('title') or ''}** (`{item.get('notion_id') or ''}` -> `{item.get('confluence_id') or ''}`): "
+                    f"add={item.get('added', 0)}, update={item.get('updated', 0)}"
+                    + (f" / {item['agg_summary']}" if item.get("agg_summary") else "")
+                )
+            lines.append("")
+        if upd_pages:
+            lines.append(f"### 更新ページ ({len(upd_pages)} 件)")
+            for item in upd_pages:
+                u = f" ({item['url']})" if item.get("url") else ""
+                lines.append(f"- **{item.get('title') or ''}** (`{item.get('notion_id') or ''}` -> `{item.get('confluence_id') or ''}`){u}")
+            lines.append("")
+        if new_pages:
+            lines.append(f"### 新規作成ページ ({len(new_pages)} 件)")
+            for item in new_pages:
+                u = f" ({item['url']})" if item.get("url") else ""
+                lines.append(f"- **{item.get('title') or ''}** (`{item.get('notion_id') or ''}` -> `{item.get('confluence_id') or ''}`, parent=`{item.get('parent_id') or '最上位'}`){u}")
+            lines.append("")
+        if new_auto_dbs:
+            lines.append(f"### 新規作成DB ({len(new_auto_dbs)} 件)")
+            for item in new_auto_dbs:
+                u = f" ({item['url']})" if item.get("url") else ""
+                lines.append(f"- **{item.get('title') or ''}** (`{item.get('notion_id') or ''}` -> `{item.get('confluence_id') or ''}`, mode=`{item.get('mode') or ''}`, parent=`{item.get('parent_id') or '最上位'}`){u}")
+            lines.append("")
+
+    if artifacts:
+        lines.append("## 関連ファイル")
+        lines.append("")
+        for label, p_val in artifacts.items():
+            if p_val:
+                lines.append(f"- {label}: `{p_val}`")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def save_delta_transfer_report(path: str, markdown_text: str) -> str:
+    """差分転送レポート Markdown をアトミック保存する。"""
+    atomic_write_text(
+        path,
+        markdown_text,
+        prefix=".delta_report_",
+        suffix=".tmp",
+        encoding="utf-8",
+    )
+    return path
+
+
 def _strip_ephemeral_for_hash(obj: Any) -> Any:
     """ハッシュ計算用に一時バイナリ・ランタイム専用キー・添付ファイル欠損メタデータを除外した正規化構造を返す。"""
     if isinstance(obj, dict):
@@ -2561,6 +2778,7 @@ def find_notion_api_updates_since(
     )
     tls = threading.local()
     rate_lock = threading.Lock()
+    created_sessions: List[requests.Session] = []
     next_allowed_ts = [0.0]
     min_interval = max(0.0, float(rate_limit_delay))
 
@@ -2571,6 +2789,8 @@ def find_notion_api_updates_since(
         if sess is None:
             sess = requests.Session()
             tls.session = sess
+            with rate_lock:
+                created_sessions.append(sess)
         return sess
 
     def _reset_session() -> None:
@@ -2582,7 +2802,10 @@ def find_notion_api_updates_since(
                 old.close()
             except Exception:
                 pass
-        tls.session = requests.Session()
+        new_sess = requests.Session()
+        tls.session = new_sess
+        with rate_lock:
+            created_sessions.append(new_sess)
 
     def _pace() -> None:
         if min_interval <= 0:
@@ -2651,6 +2874,8 @@ def find_notion_api_updates_since(
                             wait_s = min(30.0, max(wait_s, ra))
                     except (TypeError, ValueError):
                         pass
+                    with rate_lock:
+                        next_allowed_ts[0] = max(next_allowed_ts[0], time.monotonic() + wait_s)
                 logger.warning(
                     f"[HTTP {resp.status_code}] Retrying {action_desc} (attempt {attempt + 1}/{max_retries}) "
                     f"after {wait_s:.1f}s"
@@ -2708,193 +2933,206 @@ def find_notion_api_updates_since(
             non_anchor_cache.add(v)
         return None
 
-    # 1. /v1/search (last_edited_time 降順 + Early Stop)
-    search_hits: List[Dict[str, Any]] = []
-    start_cursor: Optional[str] = None
-    last_prog_ts = t_scan_start
-    print(f"🔎 [Step 1] Notion /v1/search 差分スキャン開始 (since={since_utc_iso})", flush=True)
-    while True:
-        payload: Dict[str, Any] = {
-            "sort": {"direction": "descending", "timestamp": "last_edited_time"},
-            "page_size": 100,
-        }
-        if start_cursor:
-            payload["start_cursor"] = start_cursor
-        res = _notion_req(
-            "post",
-            "https://api.notion.com/v1/search",
-            json_body=payload,
-            timeout=30,
-            action_desc="Notion delta /v1/search",
-        )
-        result.search_api_calls += 1
-        if not res.ok:
-            raise RuntimeError(f"Notion /v1/search failed: HTTP {res.status_code} - {res.text[:200]}")
-        data = res.json() or {}
-        items = data.get("results") or []
-        reached_older = False
-        for item in items:
-            edited_dt = _parse_iso_dt(item.get("last_edited_time") or "")
-            if edited_dt is not None and edited_dt < since_dt:
-                reached_older = True
-                break
-            search_hits.append(item)
-            nid = normalize_notion_id(item.get("id") or "")
-            if nid:
-                parent_cache[nid] = _extract_parent_id(item)
-        now_ts = time.monotonic()
-        if reached_older or not data.get("has_more") or not data.get("next_cursor") or result.search_api_calls % 3 == 0 or (now_ts - last_prog_ts >= 5.0):
-            last_prog_ts = now_ts
-            print(
-                f"   ⏳ /v1/search 進捗: {result.search_api_calls} ページ取得, "
-                f"対象ヒット={len(search_hits)} 件, 経過={now_ts - t_scan_start:.1f}s",
-                flush=True,
+    try:
+        # 1. /v1/search (last_edited_time 降順 + Early Stop)
+        search_hits: List[Dict[str, Any]] = []
+        start_cursor: Optional[str] = None
+        last_prog_ts = t_scan_start
+        print(f"🔎 [Step 1] Notion /v1/search 差分スキャン開始 (since={since_utc_iso})", flush=True)
+        while True:
+            payload: Dict[str, Any] = {
+                "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+                "page_size": 100,
+            }
+            if start_cursor:
+                payload["start_cursor"] = start_cursor
+            res = _notion_req(
+                "post",
+                "https://api.notion.com/v1/search",
+                json_body=payload,
+                timeout=30,
+                action_desc="Notion delta /v1/search",
             )
-        if reached_older or not data.get("has_more") or not data.get("next_cursor"):
-            break
-        start_cursor = str(data["next_cursor"])
+            result.search_api_calls += 1
+            if not res.ok:
+                raise RuntimeError(f"Notion /v1/search failed: HTTP {res.status_code} - {res.text[:200]}")
+            data = res.json() or {}
+            items = data.get("results") or []
+            reached_older = False
+            for item in items:
+                edited_dt = _parse_iso_dt(item.get("last_edited_time") or "")
+                if edited_dt is not None and edited_dt < since_dt:
+                    reached_older = True
+                    break
+                search_hits.append(item)
+                nid = normalize_notion_id(item.get("id") or "")
+                if nid:
+                    parent_cache[nid] = _extract_parent_id(item)
+            now_ts = time.monotonic()
+            if reached_older or not data.get("has_more") or not data.get("next_cursor") or result.search_api_calls % 3 == 0 or (now_ts - last_prog_ts >= 5.0):
+                last_prog_ts = now_ts
+                print(
+                    f"   ⏳ /v1/search 進捗: {result.search_api_calls} ページ取得, "
+                    f"対象ヒット={len(search_hits)} 件, 経過={now_ts - t_scan_start:.1f}s",
+                    flush=True,
+                )
+            if reached_older or not data.get("has_more") or not data.get("next_cursor"):
+                break
+            start_cursor = str(data["next_cursor"])
 
-    # 新規DBを先に収集し、その配下レコードを自動作成から除外できるようにする
-    new_db_ids: Set[str] = set()
-    mod_page_seen: Set[str] = set()
-    added_page_seen: Set[str] = set()
-    mod_rows: Dict[str, Set[str]] = {}
-    add_rows: Dict[str, Set[str]] = {}
+        # 新規DBを先に収集し、その配下レコードを自動作成から除外できるようにする
+        new_db_ids: Set[str] = set()
+        mod_page_seen: Set[str] = set()
+        added_page_seen: Set[str] = set()
+        mod_rows: Dict[str, Set[str]] = {}
+        add_rows: Dict[str, Set[str]] = {}
 
-    db_candidates = [it for it in search_hits if it.get("object") == "database"]
-    page_candidates = [it for it in search_hits if it.get("object") == "page"]
-    total_classify = len(db_candidates) + len(page_candidates)
-    done_classify = 0
-    last_prog_ts = time.monotonic()
+        db_candidates = [it for it in search_hits if it.get("object") == "database"]
+        page_candidates = [it for it in search_hits if it.get("object") == "page"]
+        total_classify = len(db_candidates) + len(page_candidates)
+        done_classify = 0
+        last_prog_ts = time.monotonic()
 
-    for item in db_candidates:
-        done_classify += 1
-        nid = normalize_notion_id(item.get("id") or "")
-        if not nid or nid in known_ids:
-            continue
-        _, pid = _extract_parent_id(item)
-        if _resolves_to_anchor(pid, new_db_ids):
-            new_db_ids.add(nid)
-            result.new_databases.append({
-                "notion_id": nid,
-                "title": _extract_obj_title(item),
-                "parent_notion_id": pid,
-                "url": str(item.get("url") or ""),
-                "last_edited_time": str(item.get("last_edited_time") or ""),
-            })
-
-    for item in page_candidates:
-        done_classify += 1
-        nid = normalize_notion_id(item.get("id") or "")
-        if not nid:
-            continue
-        ptype, pid = _extract_parent_id(item)
-
-        # 新規DB配下のレコードは新規DBの個別対応時にまとめて移行するためスキップ
-        if ptype == "database" and pid in new_db_ids:
-            continue
-
-        if ptype == "database" and pid in known_db_ids:
-            prev_db_rows = (prev_nodes.get(pid) or {}).get("rows") or {}
-            if nid in prev_db_rows or nid in known_ids:
-                mod_rows.setdefault(pid, set()).add(nid)
-            else:
-                add_rows.setdefault(pid, set()).add(nid)
-            continue
-
-        if nid in known_ids:
-            prev_type = (prev_nodes.get(nid) or {}).get("node_type")
-            if prev_type != "database" and nid not in mod_page_seen:
-                mod_page_seen.add(nid)
-                result.modified_page_ids.append(nid)
-            continue
-
-        if _resolves_to_anchor(pid, new_db_ids) and nid not in added_page_seen:
-            # 祖先が新規DB配下でないか確認
-            if pid not in new_db_ids:
-                added_page_seen.add(nid)
-                result.added_pages.append({
+        for item in db_candidates:
+            done_classify += 1
+            nid = normalize_notion_id(item.get("id") or "")
+            if not nid or nid in known_ids:
+                continue
+            _, pid = _extract_parent_id(item)
+            if _resolves_to_anchor(pid, new_db_ids):
+                new_db_ids.add(nid)
+                result.new_databases.append({
                     "notion_id": nid,
-                    "parent_notion_id": pid,
                     "title": _extract_obj_title(item),
+                    "parent_notion_id": pid,
+                    "url": str(item.get("url") or ""),
                     "last_edited_time": str(item.get("last_edited_time") or ""),
                 })
 
-        now_ts = time.monotonic()
-        if done_classify == total_classify or (now_ts - last_prog_ts >= 5.0):
-            last_prog_ts = now_ts
+        for item in page_candidates:
+            done_classify += 1
+            nid = normalize_notion_id(item.get("id") or "")
+            if not nid:
+                continue
+            ptype, pid = _extract_parent_id(item)
+
+            # 新規DB配下のレコードは新規DBの個別対応時にまとめて移行するためスキップ
+            if ptype == "database" and pid in new_db_ids:
+                continue
+
+            if ptype == "database" and pid in known_db_ids:
+                prev_db_rows = (prev_nodes.get(pid) or {}).get("rows") or {}
+                if nid in prev_db_rows or nid in known_ids:
+                    mod_rows.setdefault(pid, set()).add(nid)
+                else:
+                    add_rows.setdefault(pid, set()).add(nid)
+                continue
+
+            if nid in known_ids:
+                prev_type = (prev_nodes.get(nid) or {}).get("node_type")
+                if prev_type != "database" and nid not in mod_page_seen:
+                    mod_page_seen.add(nid)
+                    result.modified_page_ids.append(nid)
+                continue
+
+            if _resolves_to_anchor(pid, new_db_ids) and nid not in added_page_seen:
+                # 祖先が新規DB配下でないか確認
+                if pid not in new_db_ids:
+                    added_page_seen.add(nid)
+                    result.added_pages.append({
+                        "notion_id": nid,
+                        "parent_notion_id": pid,
+                        "title": _extract_obj_title(item),
+                        "last_edited_time": str(item.get("last_edited_time") or ""),
+                    })
+
+            now_ts = time.monotonic()
+            if done_classify == total_classify or (now_ts - last_prog_ts >= 5.0):
+                last_prog_ts = now_ts
+                print(
+                    f"   ⏳ 差分分類・祖先判定: {done_classify}/{total_classify} 件 "
+                    f"(祖先API={anchor_stats['api_calls']} 回, 経過={now_ts - t_scan_start:.1f}s)",
+                    flush=True,
+                )
+
+        # 2. 厳密オプション時のみ、既存 DB への /v1/databases/{id}/query 時刻フィルタで検索インデックス遅延を補完
+        if check_all_databases and known_db_ids:
+            sorted_dbs = sorted(known_db_ids)
+            total_dbs = len(sorted_dbs)
+            eff_workers = max(1, min(int(db_query_workers or 1), 4, total_dbs))
             print(
-                f"   ⏳ 差分分類・祖先判定: {done_classify}/{total_classify} 件 "
-                f"(祖先API={anchor_stats['api_calls']} 回, 経過={now_ts - t_scan_start:.1f}s)",
+                f"🔎 [Step 1] 厳密モード: 既存 DB {total_dbs} 件の更新クエリを実行します (workers={eff_workers})",
                 flush=True,
             )
+            data_lock = threading.Lock()
 
-    # 2. 厳密オプション時のみ、既存 DB への /v1/databases/{id}/query 時刻フィルタで検索インデックス遅延を補完
-    if check_all_databases and known_db_ids:
-        sorted_dbs = sorted(known_db_ids)
-        total_dbs = len(sorted_dbs)
-        eff_workers = max(1, min(int(db_query_workers or 1), 4, total_dbs))
-        print(
-            f"🔎 [Step 1] 厳密モード: 既存 DB {total_dbs} 件の更新クエリを実行します (workers={eff_workers})",
-            flush=True,
-        )
-        data_lock = threading.Lock()
+            def _query_one_db(db_id: str) -> Tuple[int, int, int]:
+                db_uuid = _hyphen_uuid(db_id)
+                prev_db_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
+                cursor: Optional[str] = None
+                calls = 0
+                local_mod: Set[str] = set()
+                local_add: Set[str] = set()
+                while True:
+                    q_payload: Dict[str, Any] = {
+                        "filter": {
+                            "timestamp": "last_edited_time",
+                            "last_edited_time": {"on_or_after": since_utc_iso},
+                        },
+                        "page_size": 100,
+                    }
+                    if cursor:
+                        q_payload["start_cursor"] = cursor
+                    r_q = _notion_req(
+                        "post",
+                        f"https://api.notion.com/v1/databases/{db_uuid}/query",
+                        json_body=q_payload,
+                        timeout=30,
+                        action_desc=f"Notion delta query({db_uuid})",
+                    )
+                    calls += 1
+                    if not r_q.ok:
+                        logger.warning(f"Notion DB query delta check failed for {db_id}: HTTP {r_q.status_code}")
+                        break
+                    q_data = r_q.json() or {}
+                    for row_obj in (q_data.get("results") or []):
+                        rnid = normalize_notion_id(row_obj.get("id") or "")
+                        if not rnid:
+                            continue
+                        if rnid in prev_db_rows or rnid in known_ids:
+                            local_mod.add(rnid)
+                        else:
+                            local_add.add(rnid)
+                    if not q_data.get("has_more") or not q_data.get("next_cursor"):
+                        break
+                    cursor = str(q_data["next_cursor"])
+                with data_lock:
+                    result.db_query_api_calls += calls
+                    if local_mod:
+                        mod_rows.setdefault(db_id, set()).update(local_mod)
+                    if local_add:
+                        add_rows.setdefault(db_id, set()).update(local_add)
+                return calls, len(local_mod), len(local_add)
 
-        def _query_one_db(db_id: str) -> Tuple[int, int, int]:
-            db_uuid = _hyphen_uuid(db_id)
-            prev_db_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
-            cursor: Optional[str] = None
-            calls = 0
-            local_mod: Set[str] = set()
-            local_add: Set[str] = set()
-            while True:
-                q_payload: Dict[str, Any] = {
-                    "filter": {
-                        "timestamp": "last_edited_time",
-                        "last_edited_time": {"on_or_after": since_utc_iso},
-                    },
-                    "page_size": 100,
-                }
-                if cursor:
-                    q_payload["start_cursor"] = cursor
-                r_q = _notion_req(
-                    "post",
-                    f"https://api.notion.com/v1/databases/{db_uuid}/query",
-                    json_body=q_payload,
-                    timeout=30,
-                    action_desc=f"Notion delta query({db_uuid})",
-                )
-                calls += 1
-                if not r_q.ok:
-                    logger.warning(f"Notion DB query delta check failed for {db_id}: HTTP {r_q.status_code}")
-                    break
-                q_data = r_q.json() or {}
-                for row_obj in (q_data.get("results") or []):
-                    rnid = normalize_notion_id(row_obj.get("id") or "")
-                    if not rnid:
-                        continue
-                    if rnid in prev_db_rows or rnid in known_ids:
-                        local_mod.add(rnid)
-                    else:
-                        local_add.add(rnid)
-                if not q_data.get("has_more") or not q_data.get("next_cursor"):
-                    break
-                cursor = str(q_data["next_cursor"])
-            with data_lock:
-                result.db_query_api_calls += calls
-                if local_mod:
-                    mod_rows.setdefault(db_id, set()).update(local_mod)
-                if local_add:
-                    add_rows.setdefault(db_id, set()).update(local_add)
-            return calls, len(local_mod), len(local_add)
-
-        done_dbs = 0
-        last_prog_ts = time.monotonic()
-        if eff_workers > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as executor:
-                futs = [executor.submit(_query_one_db, db_id) for db_id in sorted_dbs]
-                for fut in concurrent.futures.as_completed(futs):
-                    fut.result()
+            done_dbs = 0
+            last_prog_ts = time.monotonic()
+            if eff_workers > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                    futs = [executor.submit(_query_one_db, db_id) for db_id in sorted_dbs]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+                        done_dbs += 1
+                        now_ts = time.monotonic()
+                        if done_dbs == total_dbs or done_dbs % 10 == 0 or (now_ts - last_prog_ts >= 5.0):
+                            last_prog_ts = now_ts
+                            print(
+                                f"   ⏳ DBクエリ進捗: {done_dbs}/{total_dbs} ({done_dbs / total_dbs * 100:.1f}%) | "
+                                f"API={result.db_query_api_calls} 回, 経過={now_ts - t_scan_start:.1f}s",
+                                flush=True,
+                            )
+            else:
+                for db_id in sorted_dbs:
+                    _query_one_db(db_id)
                     done_dbs += 1
                     now_ts = time.monotonic()
                     if done_dbs == total_dbs or done_dbs % 10 == 0 or (now_ts - last_prog_ts >= 5.0):
@@ -2904,33 +3142,30 @@ def find_notion_api_updates_since(
                             f"API={result.db_query_api_calls} 回, 経過={now_ts - t_scan_start:.1f}s",
                             flush=True,
                         )
-        else:
-            for db_id in sorted_dbs:
-                _query_one_db(db_id)
-                done_dbs += 1
-                now_ts = time.monotonic()
-                if done_dbs == total_dbs or done_dbs % 10 == 0 or (now_ts - last_prog_ts >= 5.0):
-                    last_prog_ts = now_ts
-                    print(
-                        f"   ⏳ DBクエリ進捗: {done_dbs}/{total_dbs} ({done_dbs / total_dbs * 100:.1f}%) | "
-                        f"API={result.db_query_api_calls} 回, 経過={now_ts - t_scan_start:.1f}s",
-                        flush=True,
-                    )
-    elif known_db_ids:
+        elif known_db_ids:
+            print(
+                f"ℹ️ 既存 DB 全件クエリをスキップしました ({len(known_db_ids)} DB)。"
+                "直前編集の検索インデックス遅延まで厳密検出する場合は --strict-db-query を指定してください。",
+                flush=True,
+            )
+
+        result.modified_db_row_ids_by_db = {k: sorted(v) for k, v in mod_rows.items() if v}
+        result.added_db_row_ids_by_db = {k: sorted(v) for k, v in add_rows.items() if v}
         print(
-            f"ℹ️ 既存 DB 全件クエリをスキップしました ({len(known_db_ids)} DB)。"
-            "直前編集の検索インデックス遅延まで厳密検出する場合は --strict-db-query を指定してください。",
+            f"✅ [Step 1] Notion 差分スキャン完了 (所要={time.monotonic() - t_scan_start:.1f}s, "
+            f"search={result.search_api_calls}, db_query={result.db_query_api_calls}, 祖先API={anchor_stats['api_calls']})",
             flush=True,
         )
-
-    result.modified_db_row_ids_by_db = {k: sorted(v) for k, v in mod_rows.items() if v}
-    result.added_db_row_ids_by_db = {k: sorted(v) for k, v in add_rows.items() if v}
-    print(
-        f"✅ [Step 1] Notion 差分スキャン完了 (所要={time.monotonic() - t_scan_start:.1f}s, "
-        f"search={result.search_api_calls}, db_query={result.db_query_api_calls}, 祖先API={anchor_stats['api_calls']})",
-        flush=True,
-    )
-    return result
+        return result
+    finally:
+        with rate_lock:
+            to_close = list(created_sessions)
+            created_sessions.clear()
+        for sess_obj in to_close:
+            try:
+                sess_obj.close()
+            except Exception:
+                pass
 
 
 def hydrate_missing_attachments_via_api(
@@ -3063,6 +3298,8 @@ def hydrate_missing_attachments_via_api(
                             wait_s = min(30.0, max(wait_s, ra))
                     except (TypeError, ValueError):
                         pass
+                    with rate_lock:
+                        next_allowed_ts[0] = max(next_allowed_ts[0], time.monotonic() + wait_s)
                 logger.warning(
                     f"[HTTP {resp.status_code}] Retrying {action_desc} (host={host}, attempt {attempt + 1}/{max_retries}) "
                     f"after {wait_s:.1f}s"
