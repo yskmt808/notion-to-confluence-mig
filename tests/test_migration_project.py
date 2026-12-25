@@ -1999,7 +1999,17 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             db_url="https://x/spaces/SP/database/conf-db",
             triage_mode="aggregated",
         )
-        self.assertEqual(st, {"individual_synced": 0, "agg_replaced": 1, "agg_appended": 1, "agg_created": False})
+        self.assertEqual(
+            st,
+            {
+                "individual_synced": 0,
+                "agg_replaced": 1,
+                "agg_appended": 1,
+                "agg_created": False,
+                "subpages_created": 0,
+                "subpages_updated": 0,
+            },
+        )
         updated_body = imp.client.update_page.call_args.kwargs["body"]
         self.assertNotIn("OLD BODY", updated_body)
         self.assertIn("NEW BODY", updated_body)
@@ -3662,6 +3672,344 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         flt.suppress_extractor_info = True
         self.assertFalse(flt.filter(logging.LogRecord("src.extractor", logging.INFO, "", 0, "Extracting", (), None)))
         self.assertTrue(flt.filter(logging.LogRecord("src.extractor", logging.WARNING, "", 0, "warn", (), None)))
+
+    def test_importer_base64_data_uri_and_external_download(self):
+        import base64
+        from src.converter import NotionToConfluenceConverter
+        from src.importer import ConfluenceImporter, _decode_data_uri
+
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+        uri = f"data:image/png;base64,{b64}"
+        decoded = _decode_data_uri(uri)
+        self.assertIsNotNone(decoded)
+        self.assertEqual(decoded[0], png_bytes)
+        self.assertEqual(decoded[1], "image/png")
+        self.assertEqual(decoded[2], ".png")
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="SP",
+            allow_external_download=False,
+        )
+        imp.client = MagicMock()
+        imp.client.upload_attachment.return_value = {"results": [{"title": "image_abcd1234.png"}]}
+        imp.converter = NotionToConfluenceConverter()
+
+        blk = {
+            "id": "abcd1234-0000-0000-0000-000000000000",
+            "type": "image",
+            "image": {"external": {"url": uri}},
+        }
+        imp._process_attachments([blk], "page-1")
+        self.assertTrue(blk.get("_attachment_uploaded"))
+        self.assertEqual(blk.get("_attachment_filename"), "image_abcd1234.png")
+        imp.client.upload_attachment.assert_called_once()
+        self.assertEqual(imp.client.upload_attachment.call_args.kwargs["file_bytes"], png_bytes)
+
+    def test_upsert_agg_section_handles_roundtripped_attrs_legacy_anchor_and_no_trailing_hr(self):
+        from src.converter import NotionToConfluenceConverter
+        from src.delta_planner import upsert_aggregated_detail_page_sections
+
+        r1_id = _mk_uuid("1")
+        r2_id = _mk_uuid("2")
+        db_node = _mk_page(_mk_uuid("d"), "MyDB", node_type="database")
+        r1 = _mk_page(r1_id, "Alpha", node_type="database_row", blocks=[
+            {"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "NEW ALPHA", "annotations": {}}]}}
+        ])
+        r2 = _mk_page(r2_id, "Beta", node_type="database_row", blocks=[
+            {"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "NEW BETA", "annotations": {}}]}}
+        ])
+        cur_html = (
+            '<ul><li><ac:link ac:anchor="legacy-alpha"><ac:link-body>Alpha</ac:link-body></ac:link></li></ul>'
+            '<hr />'
+            '<h2 local-id="x1"><ac:structured-macro ac:macro-id="m1" ac:name="anchor">'
+            '<ac:parameter ac:name="">legacy-alpha</ac:parameter></ac:structured-macro>Alpha</h2>'
+            '<p>OLD ALPHA</p><hr />'
+            f'<h2><ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">row-{r2_id}</ac:parameter></ac:structured-macro>Beta</h2>'
+            '<p>OLD BETA</p>'  # 末尾に <hr /> が無いケース
+        )
+        client = MagicMock()
+        client.get_page_by_id.return_value = {
+            "id": "agg-1",
+            "title": "MyDB - 詳細ページ一覧",
+            "space": {"key": "SP"},
+            "version": {"number": 3},
+            "body": {"storage": {"value": cur_html}},
+        }
+        conv = NotionToConfluenceConverter()
+        ok, st = upsert_aggregated_detail_page_sections(
+            client=client,
+            converter=conv,
+            db_node=db_node,
+            db_web_url="https://x/db/1",
+            agg_page_id="agg-1",
+            space_key="SP",
+            updated_rows=[r1, r2],
+            extra_anchor_by_row_id={r1_id: "legacy-alpha"},
+        )
+        self.assertTrue(ok)
+        self.assertEqual(st["replaced"], 2)
+        self.assertEqual(st["appended"], 0)
+        new_body = client.update_page.call_args.kwargs["body"]
+        self.assertIn("NEW ALPHA", new_body)
+        self.assertNotIn("OLD ALPHA", new_body)
+        self.assertIn("NEW BETA", new_body)
+        self.assertNotIn("OLD BETA", new_body)
+
+    def test_sync_db_row_bodies_routes_split_agg_page_and_updates_subpages_agg(self):
+        from src.converter import NotionToConfluenceConverter
+        from src.delta_planner import sync_db_row_bodies_for_delta
+
+        db_id = _mk_uuid("d")
+        row2_id = _mk_uuid("2")
+        sub_id = _mk_uuid("5")
+        db_node = _mk_page(db_id, "SplitDB", node_type="database")
+        sub_page = _mk_page(sub_id, "ChildNote", blocks=[
+            {"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "SUB BODY", "annotations": {}}]}}
+        ])
+        row2_page = _mk_page(row2_id, "RowOnPage2", node_type="database_row", blocks=[
+            {"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "UPDATED ROW2", "annotations": {}}]}}
+        ])
+        row2_page.blocks.append({"type": "child_page", "id": sub_id, "child_page": {"title": "ChildNote"}})
+
+        reg_nodes = {
+            db_id: {
+                "confluence_id": "conf-db",
+                "title": "SplitDB",
+                "node_type": "database",
+                "aggregated_detail_page_id": "agg-page-1",
+                "aggregated_detail_page_title": "SplitDB - 詳細ページ一覧 (1)",
+                "aggregated_detail_page_url": "https://x/spaces/SP/pages/agg-page-1",
+                "aggregated_detail_pages": [
+                    {"confluence_id": "agg-page-1", "title": "SplitDB - 詳細ページ一覧 (1)", "url": "https://x/spaces/SP/pages/agg-page-1", "row_ids": [_mk_uuid("1")]},
+                    {"confluence_id": "agg-page-2", "title": "SplitDB - 詳細ページ一覧 (2)", "url": "https://x/spaces/SP/pages/agg-page-2", "row_ids": [row2_id]},
+                ],
+            },
+            f"{row2_id}__subpages": {
+                "confluence_id": "sub-agg-99",
+                "title": "RowOnPage2 - 子ページ集約",
+                "node_type": "page",
+                "url": "https://x/spaces/SP/pages/sub-agg-99",
+            },
+        }
+        ext = MagicMock()
+        ext.extract_single_page.return_value = row2_page
+        ext.extract_tree.return_value = sub_page
+
+        imp = MagicMock()
+        imp._prepare_row_subpage_aggregation.return_value = ([sub_page], [])
+        imp._iter_aggregated_subpage_descendants.return_value = [sub_page]
+        imp.client = MagicMock()
+        imp.client.web_url = "https://x"
+        imp.client.base_url = "https://x/wiki"
+        page_bodies = {
+            "agg-page-2": f'<ul></ul><hr /><h2><ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">row-{row2_id}</ac:parameter></ac:structured-macro>RowOnPage2</h2><p>OLD ROW2</p><hr />',
+            "sub-agg-99": "<p>old sub</p>",
+        }
+        imp.client.get_page_by_id.side_effect = lambda pid, expand="": {
+            "id": pid,
+            "title": "Title",
+            "space": {"key": "SP"},
+            "version": {"number": 2},
+            "body": {"storage": {"value": page_bodies[pid]}},
+        }
+        conv = NotionToConfluenceConverter()
+
+        st = sync_db_row_bodies_for_delta(
+            extractor=ext,
+            importer=imp,
+            converter=conv,
+            db_id=db_id,
+            db_node=db_node,
+            changed_row_ids=[row2_id],
+            reg_nodes=reg_nodes,
+            space_key="SP",
+            db_conf_id="conf-db",
+            db_url="https://x/spaces/SP/database/conf-db",
+            triage_mode="aggregated",
+        )
+        self.assertEqual(st["agg_replaced"], 1)
+        self.assertEqual(st["subpages_updated"], 1)
+        updated_pids = [c.kwargs["page_id"] for c in imp.client.update_page.call_args_list]
+        self.assertIn("sub-agg-99", updated_pids)
+        self.assertIn("agg-page-2", updated_pids)
+        self.assertNotIn("agg-page-1", updated_pids)
+        self.assertIn(sub_id, reg_nodes)
+        self.assertEqual(reg_nodes[sub_id]["confluence_id"], "sub-agg-99")
+
+    def test_via_api_creates_new_with_overwrite_false_and_enables_external_download_and_merges_overrides(self):
+        import argparse
+        import csv
+        import project as proj_cli
+        from src.delta_planner import ApiDeltaResult, save_snapshot
+        from src.registry import save_registry_file
+
+        parent_id = _mk_uuid("1")
+        dup_page_id = _mk_uuid("2")
+        dup_db_id = _mk_uuid("3")
+        static_db_id = _mk_uuid("4")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = os.path.join(tmp, "runs")
+            os.makedirs(runs_dir, exist_ok=True)
+            triage_dir = os.path.join(tmp, "triage")
+            os.makedirs(triage_dir, exist_ok=True)
+            db_triage_csv = os.path.join(triage_dir, "g1_db_triage.csv")
+            with open(db_triage_csv, "w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["db_id", "db_title", "migration_mode", "consolidate_target"])
+                w.writeheader()
+                w.writerow({"db_id": static_db_id, "db_title": "StaticDB", "migration_mode": "static_table", "consolidate_target": ""})
+            new_db_triage_csv = os.path.join(triage_dir, "g1_new_db_triage.csv")
+            with open(new_db_triage_csv, "w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["db_id", "db_title", "parent_notion_id", "total_rows", "col_count", "has_relation", "has_rich_views", "embedded_view_count", "migration_mode", "recommendation", "url"])
+                w.writeheader()
+                w.writerow({"db_id": static_db_id, "db_title": "StaticDB", "parent_notion_id": parent_id, "total_rows": "3", "col_count": "2", "has_relation": "false", "has_rich_views": "false", "embedded_view_count": "0", "migration_mode": "manual", "recommendation": "", "url": ""})
+                w.writerow({"db_id": dup_db_id, "db_title": "ExistingDB", "parent_notion_id": parent_id, "total_rows": "2", "col_count": "2", "has_relation": "false", "has_rich_views": "false", "embedded_view_count": "0", "migration_mode": "static_table", "recommendation": "", "url": ""})
+
+            reg_path = os.path.join(tmp, "registry.json")
+            save_registry_file(reg_path, {"version": 1, "nodes": {parent_id: {"confluence_id": "conf-parent", "title": "Parent", "node_type": "page", "url": "https://x/p"}}})
+            snap_path = os.path.join(tmp, "snapshot.json")
+            save_snapshot(snap_path, {"version": 1, "captured_at": "2026-12-20T00:00:00+00:00", "nodes": {parent_id: {"notion_id": parent_id, "title": "Parent", "node_type": "page"}}})
+            paths = {
+                "registry": reg_path,
+                "checkpoint": os.path.join(tmp, "cp.json"),
+                "snapshot": snap_path,
+                "notion_marked": os.path.join(tmp, "marked.json"),
+                "runs_dir": runs_dir,
+                "api_delta_cache": os.path.join(runs_dir, "cache.json"),
+                "new_db_triage": new_db_triage_csv,
+                "db_triage": db_triage_csv,
+            }
+            api_delta = ApiDeltaResult(
+                since_iso="2026-12-19T00:00:00.000Z",
+                added_pages=[{"notion_id": dup_page_id, "title": "ExistingPage", "parent_notion_id": parent_id, "url": "https://n/p"}],
+                new_databases=[
+                    {"notion_id": dup_db_id, "title": "ExistingDB", "parent_notion_id": parent_id, "url": "https://n/d1"},
+                    {"notion_id": static_db_id, "title": "StaticDB", "parent_notion_id": parent_id, "url": "https://n/d2"},
+                ],
+            )
+            mock_ext = MagicMock()
+            mock_ext.extract_single_page.return_value = _mk_page(dup_page_id, "ExistingPage")
+            mock_ext._extract_database.side_effect = (
+                lambda uid: _mk_page(dup_db_id, "ExistingDB", node_type="database")
+                if uid.replace("-", "") == dup_db_id
+                else _mk_page(static_db_id, "StaticDB", node_type="database")
+            )
+
+            mock_imp = MagicMock()
+            mock_imp.migration_map = {}
+            mock_imp.external_migration_map = {}
+            mock_imp.db_mode_overrides = {}
+            mock_imp.converter = MagicMock()
+            mock_imp.client.get_page_by_title.side_effect = lambda space_key, title: {"id": "ex-1"} if title in ("ExistingPage", "ExistingDB") else None
+            mock_imp.client.get_database_by_title.return_value = None
+            mock_imp._import_node_recursive.side_effect = lambda n, **kw: f"conf-{n.title}"
+
+            args = argparse.Namespace(
+                project_id="p1",
+                group_id="g1",
+                env="prod",
+                phase="pre",
+                apply=True,
+                refresh_delta=True,
+                no_notion_mark=True,
+                strict_db_query=False,
+                since="2026-12-19T00:00:00+00:00",
+                allow_old_since=True,
+            )
+            with patch.dict(os.environ, {"NOTION_TOKEN": "tok", "CONFLUENCE_URL": "https://x"}, clear=False), \
+                 patch.object(proj_cli, "find_notion_api_updates_since", return_value=api_delta), \
+                 patch.object(proj_cli, "NotionExtractor", return_value=mock_ext), \
+                 patch("src.importer.ConfluenceImporter", return_value=mock_imp) as mock_imp_cls, \
+                 patch.object(proj_cli, "update_group_fields"), \
+                 patch.object(proj_cli, "_resolve_env_space_and_parent", return_value=("SP", "conf-root", "")):
+                rc = proj_cli._run_via_api(args, tmp, {}, {"group_id": "g1", "phase_status": ""}, paths, phase="pre")
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(mock_imp_cls.call_args.kwargs.get("allow_external_download"))
+            self.assertEqual(mock_imp_cls.call_args.kwargs["db_mode_overrides"][static_db_id], "static_table")
+            # 同名既存ページ/DBがあってもスキップせず、overwrite=False（別名採番で新規作成）で全3件呼ばれる
+            self.assertEqual(mock_imp._import_node_recursive.call_count, 3)
+            for c in mock_imp._import_node_recursive.call_args_list:
+                self.assertFalse(c.kwargs["overwrite"])
+            self.assertEqual(mock_imp.db_mode_overrides[static_db_id], "static_table")
+
+    def test_via_api_resolves_block_id_parent_for_new_database(self):
+        import argparse
+        import project as proj_cli
+        from src.delta_planner import ApiDeltaResult, save_snapshot
+        from src.registry import save_registry_file
+
+        root_page_id = _mk_uuid("1")
+        col_block_id = _mk_uuid("b")
+        new_db_id = _mk_uuid("d")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = os.path.join(tmp, "runs")
+            os.makedirs(runs_dir, exist_ok=True)
+            reg_path = os.path.join(tmp, "registry.json")
+            snap_path = os.path.join(tmp, "snapshot.json")
+            # レジストリにハイフン付きUUIDキーで保存されていても解決できること
+            root_uuid = f"{root_page_id[:8]}-{root_page_id[8:12]}-{root_page_id[12:16]}-{root_page_id[16:20]}-{root_page_id[20:]}"
+            save_registry_file(
+                reg_path,
+                {"version": 1, "nodes": {root_uuid: {"confluence_id": "conf-owner-77", "title": "OwnerPage", "node_type": "page", "url": "https://x/p"}}},
+            )
+            save_snapshot(snap_path, {"version": 1, "captured_at": "2026-12-20T00:00:00+00:00", "nodes": {root_page_id: {"notion_id": root_page_id, "title": "OwnerPage", "node_type": "page"}}})
+            triage_dir = os.path.join(tmp, "triage")
+            os.makedirs(triage_dir, exist_ok=True)
+            new_triage = os.path.join(triage_dir, "g1_new_db_triage.csv")
+            with open(new_triage, "w", encoding="utf-8", newline="") as f:
+                f.write("db_id,db_title,parent_notion_id,total_rows,col_count,has_relation,has_rich_views,embedded_view_count,migration_mode,recommendation,url\n")
+                f.write(f"{new_db_id},NestedDB,{col_block_id},2,2,false,false,0,static_table,,\n")
+            paths = {
+                "registry": reg_path,
+                "checkpoint": os.path.join(tmp, "cp.json"),
+                "snapshot": snap_path,
+                "notion_marked": os.path.join(tmp, "marked.json"),
+                "runs_dir": runs_dir,
+                "api_delta_cache": os.path.join(runs_dir, "cache.json"),
+                "new_db_triage": new_triage,
+            }
+            api_delta = ApiDeltaResult(
+                since_iso="2026-12-19T00:00:00.000Z",
+                new_databases=[{"notion_id": new_db_id, "title": "NestedDB", "parent_notion_id": col_block_id, "url": "https://n/d"}],
+            )
+            mock_ext = MagicMock()
+            mock_ext.notion.blocks.retrieve.return_value = {"parent": {"type": "page_id", "page_id": root_uuid}}
+            mock_ext._extract_database.return_value = _mk_page(new_db_id, "NestedDB", node_type="database")
+            mock_imp = MagicMock()
+            mock_imp.migration_map = {}
+            mock_imp.external_migration_map = {}
+            mock_imp.db_mode_overrides = {}
+            mock_imp.converter = MagicMock()
+            mock_imp._import_node_recursive.return_value = "conf-new-db"
+
+            args = argparse.Namespace(
+                project_id="p1",
+                group_id="g1",
+                env="prod",
+                phase="pre",
+                apply=True,
+                refresh_delta=True,
+                no_notion_mark=True,
+                strict_db_query=False,
+                since="2026-12-19T00:00:00+00:00",
+                allow_old_since=True,
+            )
+            with patch.dict(os.environ, {"NOTION_TOKEN": "tok", "CONFLUENCE_URL": "https://x"}, clear=False), \
+                 patch.object(proj_cli, "find_notion_api_updates_since", return_value=api_delta), \
+                 patch.object(proj_cli, "NotionExtractor", return_value=mock_ext), \
+                 patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
+                 patch.object(proj_cli, "update_group_fields"), \
+                 patch.object(proj_cli, "_resolve_env_space_and_parent", return_value=("SP", "", "")):
+                rc = proj_cli._run_via_api(args, tmp, {}, {"group_id": "g1", "phase_status": ""}, paths, phase="pre")
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_imp._import_node_recursive.call_args.kwargs["parent_id"], "conf-owner-77")
 
 
 if __name__ == "__main__":

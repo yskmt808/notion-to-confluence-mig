@@ -976,6 +976,25 @@ def _run_via_api_inner(
             except Exception as e:
                 run_log.warning(f"user_mapping_csv の読み込みをスキップしました ({cand_csv}): {e}")
 
+    triage_overrides: Dict[str, str] = {}
+    triage_consolidations: Dict[str, str] = {}
+    triage_path = _resolve_group_triage_csv(proj_dir, group, args.group_id, paths=paths)
+    if triage_path and os.path.exists(triage_path):
+        try:
+            triage_overrides, triage_consolidations = load_db_triage_config(triage_path)
+        except Exception as e:
+            run_log.warning(f"db_triage.csv の読み込みをスキップしました ({triage_path}): {e}")
+
+    # db_triage.csv と new_db_triage.csv を正規化IDでマージして ConfluenceImporter へ渡す
+    merged_db_mode_overrides: Dict[str, str] = {}
+    for k_id, v_mode in (triage_overrides or {}).items():
+        nk = normalize_notion_id(k_id) or k_id
+        merged_db_mode_overrides[nk] = v_mode
+    for k_id, v_mode in (new_db_triage_modes or {}).items():
+        if v_mode and v_mode != "manual":
+            nk = normalize_notion_id(k_id) or k_id
+            merged_db_mode_overrides[nk] = v_mode
+
     importer = ConfluenceImporter(
         url=conf_url,
         username=conf_user,
@@ -990,6 +1009,8 @@ def _run_via_api_inner(
         metadata_template="",
         registry_path=paths["registry"],
         api_url=conf_api_url or None,
+        db_mode_overrides=merged_db_mode_overrides,
+        allow_external_download=True,
         **({"db_put_url": conf_url, "db_put_user": db_put_user, "db_put_token": db_put_token} if (db_put_user and db_put_token and conf_url) else {}),
     )
     extractor = NotionExtractor(notion_token)
@@ -1057,15 +1078,6 @@ def _run_via_api_inner(
     created_db_nodes_for_snap: List[Any] = []
     updated_db_nodes_for_snap: List[Any] = []
     applied_new_db_ids: List[str] = list(cache_meta.get("applied_new_db_ids") or [])
-
-    triage_overrides: Dict[str, str] = {}
-    triage_consolidations: Dict[str, str] = {}
-    triage_path = _resolve_group_triage_csv(proj_dir, group, args.group_id, paths=paths)
-    if triage_path and os.path.exists(triage_path):
-        try:
-            triage_overrides, triage_consolidations = load_db_triage_config(triage_path)
-        except Exception as e:
-            run_log.warning(f"db_triage.csv の読み込みをスキップしました ({triage_path}): {e}")
 
     def _resolve_consolidation_root(nid: str) -> str:
         cur = nid
@@ -1169,7 +1181,8 @@ def _run_via_api_inner(
                         f"[Step 2/4] [{idx}/{len(row_delta_dbs)}] DB行本文同期 [{db_node.title}]: "
                         f"individual={body_sync_st['individual_synced']}, "
                         f"agg_replaced={body_sync_st['agg_replaced']}, "
-                        f"agg_appended={body_sync_st['agg_appended']}"
+                        f"agg_appended={body_sync_st['agg_appended']}, "
+                        f"subpages={body_sync_st.get('subpages_updated', 0)}更新/{body_sync_st.get('subpages_created', 0)}作成"
                     )
 
             prev_rows = (prev_nodes.get(db_id) or {}).get("rows") or {}
@@ -1328,16 +1341,87 @@ def _run_via_api_inner(
                 warnings_list.append(msg)
                 run_log.warning(f"[Step 3/4] [{page_seq}/{total_pages}] Telemetry Warning: {msg}")
 
+    notion_parent_cache: Dict[str, str] = {}
+
+    def _lookup_conf_id_local(cand_id: str) -> str:
+        raw_c = str(cand_id or "").strip()
+        if not raw_c:
+            return ""
+        norm_c = normalize_notion_id(raw_c) or raw_c
+        uuid_c = _to_uuid(norm_c)
+        for k in (norm_c, raw_c, uuid_c):
+            if k in created_conf_by_nid and created_conf_by_nid[k]:
+                return str(created_conf_by_nid[k]).strip()
+        for k in (norm_c, raw_c, uuid_c):
+            ent = reg_nodes.get(k)
+            if isinstance(ent, dict):
+                cid_v = str(ent.get("confluence_id") or "").strip()
+                if cid_v:
+                    return cid_v
+        return ""
+
+    def _fetch_notion_parent_id(cand_id: str) -> str:
+        norm_c = normalize_notion_id(cand_id) or str(cand_id or "").strip()
+        if not norm_c:
+            return ""
+        if norm_c in notion_parent_cache:
+            return notion_parent_cache[norm_c]
+        uuid_c = _to_uuid(norm_c)
+        found_pid = ""
+        notion_cli = getattr(extractor, "notion", None)
+        if notion_cli is not None:
+            for getter in (
+                lambda: notion_cli.blocks.retrieve(block_id=uuid_c),
+                lambda: notion_cli.pages.retrieve(page_id=uuid_c),
+                lambda: notion_cli.databases.retrieve(database_id=uuid_c),
+            ):
+                try:
+                    obj = getter() or {}
+                    p_obj = obj.get("parent") if isinstance(obj, dict) else None
+                    if isinstance(p_obj, dict):
+                        p_type = str(p_obj.get("type") or "")
+                        raw_p = str(p_obj.get(p_type) or "").strip() if p_type in ("page_id", "database_id", "block_id") else ""
+                        if raw_p:
+                            found_pid = normalize_notion_id(raw_p) or raw_p
+                            break
+                except Exception:
+                    continue
+        notion_parent_cache[norm_c] = found_pid
+        return found_pid
+
+    def _resolve_parent_confluence_id(raw_pid: str, fallback_node_id: str = "") -> Optional[str]:
+        """
+        Notion の親ID (block_id / page_id / database_id) から Confluence 親IDを解決する。
+        block_id（カラム・トグル等）や未登録中間ノードの場合は Notion API で祖先を遡る。
+        """
+        start_id = str(raw_pid or "").strip() or str(fallback_node_id or "").strip()
+        cur = start_id
+        visited: Set[str] = set()
+        for _ in range(10):
+            if not cur:
+                break
+            norm_cur = normalize_notion_id(cur) or cur
+            if norm_cur in visited:
+                break
+            visited.add(norm_cur)
+            if cur != fallback_node_id or not raw_pid:
+                # fallback_node_id 自身から開始した場合は 1 回目だけスキップせず親を辿る
+                if norm_cur != (normalize_notion_id(fallback_node_id) or fallback_node_id):
+                    hit = _lookup_conf_id_local(norm_cur)
+                    if hit:
+                        return hit
+            cur = _fetch_notion_parent_id(norm_cur)
+        return default_parent_id or None
+
     for added in api_delta.added_pages:
         page_seq += 1
         nid = added["notion_id"]
         pid = added.get("parent_notion_id") or ""
-        target_parent = (
-            created_conf_by_nid.get(pid)
-            or str((reg_nodes.get(pid) or {}).get("confluence_id") or "").strip()
-            or default_parent_id
-            or None
-        )
+        target_parent = _resolve_parent_confluence_id(pid, fallback_node_id=nid)
+        if not target_parent:
+            run_log.warning(
+                f"[Step 3/4] [{page_seq}/{total_pages}] 新規ページ [{added.get('title')}] ({nid}) の親ページを特定できないためスペース最上位に配置します (parent_notion_id={pid or '空'})"
+            )
         prev_err_n = len(getattr(telemetry, "errors", []) or [])
         prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
         try:
@@ -1352,7 +1436,7 @@ def _run_via_api_inner(
                 extra_known_db_titles=known_db_titles,
             )
             run_log.info(f"[Step 3/4] [{page_seq}/{total_pages}] 新規ページ作成中: [{p_node.title}] ({nid}, parent={target_parent})")
-            cid = importer._import_node_recursive(p_node, parent_id=target_parent, overwrite=True, allow_sub_parallel=False)
+            cid = importer._import_node_recursive(p_node, parent_id=target_parent, overwrite=False, allow_sub_parallel=False)
             if cid:
                 updated_page_nodes_for_snap.append(p_node)
                 minfo = checkpoint.get_node_info(p_node.id) or {"confluence_id": cid, "title": p_node.title, "node_type": p_node.node_type, "url": ""}
@@ -1395,7 +1479,11 @@ def _run_via_api_inner(
             if _is_already_migrated_db(nid) or str((reg_nodes.get(nid) or {}).get("confluence_id") or "").strip():
                 run_log.info(f"[Step 3/4] 新規DBスキップ (既にレジストリ登録済み): [{db_title_hint}] ({nid})")
                 continue
-            eff_mode = (new_db_triage_modes.get(nid) or triage_overrides.get(nid) or "manual").strip().lower()
+            raw_triage_mode = new_db_triage_modes.get(nid)
+            if raw_triage_mode in NEW_DB_AUTO_CREATE_MODES or raw_triage_mode == "skip":
+                eff_mode = raw_triage_mode
+            else:
+                eff_mode = (triage_overrides.get(nid) or raw_triage_mode or "manual").strip().lower()
             if eff_mode == "skip":
                 run_log.info(f"[Step 3/4] 新規DBスキップ (triage=skip): [{db_title_hint}] ({nid})")
                 continue
@@ -1406,21 +1494,19 @@ def _run_via_api_inner(
                 continue
 
             pid = str(ndb.get("parent_notion_id") or "").strip()
-            norm_pid = normalize_notion_id(pid) or pid
-            target_parent = (
-                created_conf_by_nid.get(norm_pid)
-                or created_conf_by_nid.get(pid)
-                or str((reg_nodes.get(norm_pid) or reg_nodes.get(pid) or {}).get("confluence_id") or "").strip()
-                or default_parent_id
-                or None
-            )
+            target_parent = _resolve_parent_confluence_id(pid, fallback_node_id=nid)
+            if not target_parent:
+                run_log.warning(
+                    f"[Step 3/4] [{ndb_idx}/{len(api_delta.new_databases)}] 新規DB [{db_title_hint}] ({nid}) の親ページを特定できないためスペース最上位に配置します (parent_notion_id={pid or '空'})"
+                )
             p_uuid = f"{nid[:8]}-{nid[8:12]}-{nid[12:16]}-{nid[16:20]}-{nid[20:]}" if len(nid) == 32 else nid
             prev_err_n = len(getattr(telemetry, "errors", []) or [])
             prev_warn_n = len(getattr(telemetry, "warnings", []) or [])
             try:
+                is_page_mode = eff_mode in ("static_table", "csv_only")
                 run_log.info(
                     f"[Step 3/4] [{ndb_idx}/{len(api_delta.new_databases)}] 新規DB抽出・作成開始: "
-                    f"[{db_title_hint}] ({nid}, mode={eff_mode}, parent={target_parent})"
+                    f"[{db_title_hint}] ({nid}, mode={eff_mode}{' (通常ページ)' if is_page_mode else ''}, parent={target_parent})"
                 )
                 db_node = extractor._extract_database(p_uuid)
                 mark_unresolved_external_references(
@@ -1435,7 +1521,7 @@ def _run_via_api_inner(
                 cid = importer._import_node_recursive(
                     db_node,
                     parent_id=target_parent,
-                    overwrite=True,
+                    overwrite=False,
                     allow_sub_parallel=False,
                 )
                 if cid:

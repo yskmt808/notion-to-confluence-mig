@@ -855,6 +855,7 @@ def upsert_aggregated_detail_page_sections(
     updated_rows: List[Any],
     importer: Optional[Any] = None,
     parent_id: Optional[str] = None,
+    extra_anchor_by_row_id: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, Dict[str, int]]:
     """
     aggregated モードの集約詳細ページに対し、更新・追加されたDB行のセクションのみを差し替え／追記する。
@@ -874,16 +875,28 @@ def upsert_aggregated_detail_page_sections(
             logger.warning(f"Failed uploading attachments for aggregated detail page {agg_page_id}: {e}")
 
     p_obj = client.get_page_by_id(agg_page_id, expand="space,body.storage,version,title")
-    cur_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+    raw_cur_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value")
+    cur_body = raw_cur_body if isinstance(raw_cur_body, str) else ""
     cur_ver = ((p_obj or {}).get("version") or {}).get("number") or 1
     p_title = str((p_obj or {}).get("title") or f"{getattr(db_node, 'title', '')} - 詳細ページ一覧")
     ref_space_key = str(((p_obj or {}).get("space") or {}).get("key") or space_key).strip() or space_key
 
+    def _build_section_pattern(target_anchor: str) -> re.Pattern:
+        esc = re.escape(target_anchor)
+        return re.compile(
+            rf"<h2\b[^>]*>\s*<ac:structured-macro\b[^>]*ac:name=[\"']anchor[\"'][^>]*>\s*"
+            rf"<ac:parameter\b[^>]*>\s*{esc}\s*</ac:parameter>\s*"
+            rf"</ac:structured-macro>.*?(?:<hr\s*/?>|(?=<h2\b[^>]*>\s*<ac:structured-macro\b[^>]*ac:name=[\"']anchor[\"'])|\Z)",
+            re.DOTALL | re.IGNORECASE,
+        )
+
+    extra_anchors = extra_anchor_by_row_id or {}
     replaced = 0
     appended = 0
     new_body = cur_body
     for row_node in updated_rows:
         r_id = getattr(row_node, "id", None)
+        norm_rid = normalize_notion_id(r_id or "") or str(r_id or "")
         r_title = getattr(row_node, "title", None) or "(無題)"
         anchor_id = make_aggregated_row_anchor_id(r_id, r_title)
         entry_id = getattr(row_node, "entry_id", None)
@@ -895,21 +908,32 @@ def upsert_aggregated_detail_page_sections(
         )
         section_html = rendered_full.split("<hr />", 1)[1].lstrip("\n") if "<hr />" in rendered_full else rendered_full
 
-        sec_pat = re.compile(
-            rf"<h2>\s*<ac:structured-macro[^>]*ac:name=[\"']anchor[\"'][^>]*>\s*"
-            rf"<ac:parameter[^>]*>\s*{re.escape(anchor_id)}\s*</ac:parameter>\s*"
-            rf"</ac:structured-macro>.*?<hr\s*/?>",
-            re.DOTALL | re.IGNORECASE,
-        )
-        if sec_pat.search(new_body):
-            new_body = sec_pat.sub(lambda _m: section_html, new_body, count=1)
+        candidate_anchors: List[str] = [anchor_id]
+        for alt_a in (
+            extra_anchors.get(norm_rid),
+            extra_anchors.get(str(r_id or "")),
+            make_aggregated_row_anchor_id(None, r_title),
+        ):
+            alt_s = str(alt_a or "").strip()
+            if alt_s and alt_s not in candidate_anchors:
+                candidate_anchors.append(alt_s)
+
+        matched_anchor = None
+        for cand_a in candidate_anchors:
+            sec_pat = _build_section_pattern(cand_a)
+            if sec_pat.search(new_body):
+                new_body = sec_pat.sub(lambda _m: section_html, new_body, count=1)
+                matched_anchor = cand_a
+                break
+
+        if matched_anchor is not None:
             replaced += 1
         else:
             toc_li = (
                 f'<li><ac:link ac:anchor="{_html.escape(anchor_id)}">'
                 f'<ac:link-body>{_html.escape(r_title)}</ac:link-body></ac:link></li>'
             )
-            if "</ul>" in new_body:
+            if "</ul>" in new_body and f'ac:anchor="{_html.escape(anchor_id)}"' not in new_body:
                 new_body = new_body.replace("</ul>", f"{toc_li}</ul>", 1)
             new_body = (new_body.rstrip("\n") + "\n" + section_html) if new_body else rendered_full
             appended += 1
@@ -1003,7 +1027,7 @@ def sync_db_row_bodies_for_delta(
                 pass
 
     individual_synced = 0
-    agg_rows: List[Any] = []
+    agg_rows: List[Tuple[str, Any, List[Any]]] = []
     rem_subpages_by_row: List[Tuple[Any, List[Any]]] = []
     parent_for_child = str(
         db_reg.get("wrapper_page_id")
@@ -1023,7 +1047,21 @@ def sync_db_row_bodies_for_delta(
     for rid in unique_rids:
         norm_rid = normalize_notion_id(rid) or rid
         row_reg = reg_nodes.get(norm_rid) or reg_nodes.get(rid) or {}
-        has_individual_page = isinstance(row_reg, dict) and bool(row_reg.get("confluence_id")) and row_reg.get("node_type") in ("database_row", "page")
+        row_cid = str(row_reg.get("confluence_id") or "").strip() if isinstance(row_reg, dict) else ""
+        is_row_in_agg_page = isinstance(row_reg, dict) and bool(row_reg.get("aggregated_anchor") or row_reg.get("aggregated_page_title"))
+        if isinstance(row_reg, dict) and row_cid:
+            if row_cid == str(db_reg.get("aggregated_detail_page_id") or "").strip():
+                is_row_in_agg_page = True
+            for pm in (db_reg.get("aggregated_detail_pages") or []):
+                if isinstance(pm, dict) and str(pm.get("confluence_id") or "").strip() == row_cid:
+                    is_row_in_agg_page = True
+                    break
+        has_individual_page = (
+            isinstance(row_reg, dict)
+            and bool(row_cid)
+            and not is_row_in_agg_page
+            and row_reg.get("node_type") in ("database_row", "page")
+        )
 
         if not (is_individual_mode or has_individual_page or is_aggregated_mode):
             continue
@@ -1078,32 +1116,183 @@ def sync_db_row_bodies_for_delta(
             if getattr(row_page, "children", None) and hasattr(importer, "_prepare_row_subpage_aggregation"):
                 agg_subs, rem_subs = importer._prepare_row_subpage_aggregation(row_page)
             if has_body or agg_subs:
-                agg_rows.append(row_page)
+                agg_rows.append((norm_rid, row_page, agg_subs))
             if rem_subs:
                 rem_subpages_by_row.append((row_page, rem_subs))
 
     agg_replaced = 0
     agg_appended = 0
     agg_created = False
-    target_agg_page_id = str(db_reg.get("aggregated_detail_page_id") or "").strip()
+    subpages_created = 0
+    subpages_updated = 0
+    default_agg_page_id = str(db_reg.get("aggregated_detail_page_id") or "").strip()
+    default_agg_page_url = str(db_reg.get("aggregated_detail_page_url") or "").strip()
+    default_agg_page_title = str(db_reg.get("aggregated_detail_page_title") or "").strip()
+    web_base = str(getattr(importer.client, "web_url", None) or getattr(importer.client, "base_url", "") or "").rstrip("/")
+
+    # 分割詳細ページごとの行ID対応表を構築（2ページ目以降のセクションを正しく差し替えるため）
+    row_to_split_agg: Dict[str, Tuple[str, str, str]] = {}
+    for pm in (db_reg.get("aggregated_detail_pages") or []):
+        if isinstance(pm, dict) and pm.get("confluence_id"):
+            pm_cid = str(pm["confluence_id"]).strip()
+            pm_url = str(pm.get("url") or "").strip()
+            pm_title = str(pm.get("title") or default_agg_page_title).strip()
+            for r_id_item in (pm.get("row_ids") or []):
+                row_to_split_agg[normalize_notion_id(r_id_item) or str(r_id_item)] = (pm_cid, pm_url, pm_title)
+
+    def _resolve_row_agg_page(rnid: str) -> Tuple[str, str, str]:
+        r_reg = reg_nodes.get(rnid) or {}
+        if isinstance(r_reg, dict):
+            rcid = str(r_reg.get("confluence_id") or "").strip()
+            rurl = str(r_reg.get("url") or "").split("#", 1)[0].strip()
+            rtitle = str(r_reg.get("aggregated_page_title") or default_agg_page_title).strip()
+            if rcid and rcid != str(db_conf_id):
+                if not rurl and web_base:
+                    rurl = f"{web_base}/spaces/{space_key}/pages/{rcid}"
+                return rcid, rurl, rtitle
+        if rnid in row_to_split_agg:
+            return row_to_split_agg[rnid]
+        if default_agg_page_id:
+            url_v = default_agg_page_url or (f"{web_base}/spaces/{space_key}/pages/{default_agg_page_id}" if web_base else "")
+            return default_agg_page_id, url_v, default_agg_page_title
+        return "", "", ""
+
+    from src.converter import make_aggregated_row_anchor_id
+
+    rows_by_agg_page: Dict[str, List[Any]] = {}
+    new_agg_pending: List[Tuple[str, Any, List[Any]]] = []
+    extra_anchor_by_row_id: Dict[str, str] = {}
+    target_agg_page_id = default_agg_page_id
+
     if agg_rows:
-        if target_agg_page_id:
+        for rnid, row_page, agg_subs in agg_rows:
+            prev_r_reg = reg_nodes.get(rnid) if isinstance(reg_nodes.get(rnid), dict) else {}
+            if isinstance(prev_r_reg, dict) and prev_r_reg.get("aggregated_anchor"):
+                extra_anchor_by_row_id[rnid] = str(prev_r_reg["aggregated_anchor"]).strip()
+
+            t_agg_id, t_agg_url, t_agg_title = _resolve_row_agg_page(rnid)
+            if not t_agg_id:
+                new_agg_pending.append((rnid, row_page, agg_subs))
+                continue
+
+            target_agg_page_id = target_agg_page_id or t_agg_id
+            anchor_id = make_aggregated_row_anchor_id(row_page.id, row_page.title)
+            row_anchor_url = f"{t_agg_url}#{anchor_id}" if (t_agg_url and anchor_id) else t_agg_url
+
+            # レコード配下の集約子ページ（{row_id}__subpages）を作成・更新
+            if agg_subs:
+                sub_agg_key = f"{rnid}__subpages"
+                sub_agg_raw_key = f"{row_page.id}__subpages"
+                sub_ext = reg_nodes.get(sub_agg_key) or reg_nodes.get(sub_agg_raw_key)
+                sub_agg_id = str((sub_ext or {}).get("confluence_id") or "").strip()
+                sub_agg_title = str((sub_ext or {}).get("title") or f"{row_page.title} - 子ページ集約").strip()
+                sub_agg_url = str((sub_ext or {}).get("url") or "").strip()
+
+                if not sub_agg_id and hasattr(importer.client, "create_page"):
+                    created_sub = importer.client.create_page(
+                        space_key=space_key,
+                        title=sub_agg_title,
+                        body="<p>子ページ集約ページを生成中...</p>",
+                        parent_id=t_agg_id,
+                    )
+                    sub_agg_id = str((created_sub or {}).get("id") or "").strip()
+                    if sub_agg_id:
+                        if hasattr(importer.client, "mark_page_attachments_empty"):
+                            importer.client.mark_page_attachments_empty(sub_agg_id)
+                        s_webui = ((created_sub or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/pages/{sub_agg_id}"
+                        sub_agg_url = f"{web_base}{s_webui}" if web_base else s_webui
+                        subpages_created += 1
+                elif sub_agg_id:
+                    if not sub_agg_url and web_base:
+                        sub_agg_url = f"{web_base}/spaces/{space_key}/pages/{sub_agg_id}"
+                    subpages_updated += 1
+
+                if sub_agg_id:
+                    if hasattr(importer, "_upload_aggregated_subpages_attachments"):
+                        try:
+                            importer._upload_aggregated_subpages_attachments(
+                                row_page, sub_agg_id, uploaded_filenames=set(), row_idx=1, page_title=sub_agg_title
+                            )
+                        except Exception as e:
+                            logger.warning(f"Failed uploading attachments for row subpage agg {sub_agg_id}: {e}")
+                    if hasattr(converter, "generate_row_subpage_aggregation_html"):
+                        sub_body = converter.generate_row_subpage_aggregation_html(
+                            row_page,
+                            parent_title=t_agg_title or row_page.title,
+                            parent_url=row_anchor_url,
+                            parent_anchor=anchor_id,
+                        )
+                        if sub_body.strip() and hasattr(importer.client, "get_page_by_id") and hasattr(importer.client, "update_page"):
+                            latest_s = importer.client.get_page_by_id(sub_agg_id, expand="space,version,title")
+                            cur_sv = ((latest_s or {}).get("version") or {}).get("number") or 1
+                            s_space = str(((latest_s or {}).get("space") or {}).get("key") or space_key).strip() or space_key
+                            s_title = str((latest_s or {}).get("title") or sub_agg_title)
+                            importer.client.update_page(
+                                page_id=sub_agg_id,
+                                space_key=s_space,
+                                title=s_title,
+                                body=sub_body,
+                                current_version=cur_sv,
+                                parent_id=t_agg_id,
+                            )
+                    setattr(row_page, "_subpages_agg_page_id", sub_agg_id)
+                    setattr(row_page, "_subpages_agg_page_title", sub_agg_title)
+                    setattr(row_page, "_subpages_agg_page_url", sub_agg_url)
+                    reg_nodes[sub_agg_key] = {
+                        "confluence_id": sub_agg_id,
+                        "title": sub_agg_title,
+                        "node_type": "page",
+                        "space_key": space_key,
+                        "url": sub_agg_url,
+                    }
+                    if hasattr(importer, "_register_aggregated_subpages_in_map"):
+                        importer._register_aggregated_subpages_in_map(row_page, sub_agg_id, sub_agg_url, sub_agg_title)
+                    if hasattr(importer, "_iter_aggregated_subpage_descendants"):
+                        for sp in importer._iter_aggregated_subpage_descendants(agg_subs):
+                            sp_nid = normalize_notion_id(getattr(sp, "id", "") or "") or str(getattr(sp, "id", "") or "")
+                            sp_anchor = make_aggregated_row_anchor_id(sp.id, sp.title)
+                            reg_nodes[sp_nid] = {
+                                "confluence_id": sub_agg_id,
+                                "title": sp.title,
+                                "node_type": getattr(sp, "node_type", "page"),
+                                "space_key": space_key,
+                                "url": f"{sub_agg_url}#{sp_anchor}" if sp_anchor else sub_agg_url,
+                                "aggregated_page_title": sub_agg_title,
+                                "aggregated_anchor": sp_anchor,
+                            }
+
+            rows_by_agg_page.setdefault(t_agg_id, []).append(row_page)
+            reg_nodes[rnid] = {
+                **(prev_r_reg if isinstance(prev_r_reg, dict) else {}),
+                "confluence_id": t_agg_id,
+                "title": row_page.title,
+                "node_type": "database_row",
+                "space_key": space_key,
+                "url": row_anchor_url,
+                "aggregated_page_title": t_agg_title,
+                "aggregated_anchor": anchor_id,
+            }
+
+        for t_agg_id, page_rows in rows_by_agg_page.items():
             _, st = upsert_aggregated_detail_page_sections(
                 client=importer.client,
                 converter=converter,
                 db_node=db_node,
                 db_web_url=db_url,
-                agg_page_id=target_agg_page_id,
+                agg_page_id=t_agg_id,
                 space_key=space_key,
-                updated_rows=agg_rows,
+                updated_rows=page_rows,
                 importer=importer,
                 parent_id=db_conf_id or None,
+                extra_anchor_by_row_id=extra_anchor_by_row_id,
             )
-            agg_replaced = st["replaced"]
-            agg_appended = st["appended"]
-        elif hasattr(importer.client, "create_page"):
+            agg_replaced += st["replaced"]
+            agg_appended += st["appended"]
+
+        if new_agg_pending and hasattr(importer.client, "create_page"):
+            new_row_objs = [x[1] for x in new_agg_pending]
             agg_title = f"{getattr(db_node, 'title', '')} - 詳細ページ一覧"
-            row_entries = [(r, getattr(r, "entry_id", None)) for r in agg_rows]
+            row_entries = [(r, getattr(r, "entry_id", None)) for r in new_row_objs]
             agg_html = converter.generate_aggregated_database_details_html(db_node, db_url, row_entries)
             created_agg = importer.client.create_page(
                 space_key=space_key,
@@ -1113,22 +1302,41 @@ def sync_db_row_bodies_for_delta(
             )
             new_agg_id = str((created_agg or {}).get("id") or "").strip()
             if new_agg_id:
-                target_agg_page_id = new_agg_id
+                target_agg_page_id = target_agg_page_id or new_agg_id
                 if hasattr(importer, "_process_aggregated_attachments"):
                     try:
-                        importer._process_aggregated_attachments(agg_rows, new_agg_id)
+                        importer._process_aggregated_attachments(new_row_objs, new_agg_id)
                     except Exception:
                         pass
                 webui = ((created_agg or {}).get("_links") or {}).get("webui") or f"/spaces/{space_key}/pages/{new_agg_id}"
-                web_base = getattr(importer.client, "web_url", None) or getattr(importer.client, "base_url", "")
-                new_agg_url = f"{str(web_base).rstrip('/')}{webui}"
-                if isinstance(db_reg, dict):
-                    db_reg["aggregated_detail_page_id"] = new_agg_id
-                    db_reg["aggregated_detail_page_title"] = agg_title
-                    db_reg["aggregated_detail_page_url"] = new_agg_url
-                    reg_nodes[db_id] = db_reg
+                new_agg_url = f"{web_base}{webui}" if web_base else webui
+                db_reg["aggregated_detail_page_id"] = new_agg_id
+                db_reg["aggregated_detail_page_title"] = agg_title
+                db_reg["aggregated_detail_page_url"] = new_agg_url
+                reg_nodes[db_id] = db_reg
+                reg_nodes[f"{db_id}__details"] = {
+                    "confluence_id": new_agg_id,
+                    "title": agg_title,
+                    "node_type": "page",
+                    "space_key": space_key,
+                    "url": new_agg_url,
+                }
+                for rnid, row_page, _agg_subs in new_agg_pending:
+                    prev_r_reg = reg_nodes.get(rnid) if isinstance(reg_nodes.get(rnid), dict) else {}
+                    anchor_id = make_aggregated_row_anchor_id(row_page.id, row_page.title)
+                    row_anchor_url = f"{new_agg_url}#{anchor_id}" if (new_agg_url and anchor_id) else new_agg_url
+                    reg_nodes[rnid] = {
+                        **(prev_r_reg if isinstance(prev_r_reg, dict) else {}),
+                        "confluence_id": new_agg_id,
+                        "title": row_page.title,
+                        "node_type": "database_row",
+                        "space_key": space_key,
+                        "url": row_anchor_url,
+                        "aggregated_page_title": agg_title,
+                        "aggregated_anchor": anchor_id,
+                    }
                 agg_created = True
-                agg_appended = len(agg_rows)
+                agg_appended += len(new_row_objs)
 
     if rem_subpages_by_row:
         rem_parent = target_agg_page_id or parent_for_agg
@@ -1144,6 +1352,8 @@ def sync_db_row_bodies_for_delta(
         "agg_replaced": agg_replaced,
         "agg_appended": agg_appended,
         "agg_created": agg_created,
+        "subpages_created": subpages_created,
+        "subpages_updated": subpages_updated,
     }
 
 

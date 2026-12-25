@@ -2,6 +2,7 @@
 Confluence REST API (v1) を利用してページツリーを再現・作成・更新するモジュール。
 """
 
+import base64
 import contextlib
 import hashlib
 import html
@@ -284,6 +285,54 @@ def detect_attachment_mime_type(filename: str) -> str:
         return ATTACHMENT_MIME_MAP[ext]
     guessed, _ = mimetypes.guess_type(filename)
     return guessed or "application/octet-stream"
+
+
+_DATA_URI_EXT_MAP = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "image/bmp": ".bmp",
+    "image/x-icon": ".ico",
+    "application/pdf": ".pdf",
+    "video/mp4": ".mp4",
+    "audio/mpeg": ".mp3",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+}
+
+
+def _decode_data_uri(url: str) -> Optional[Tuple[bytes, str, str]]:
+    """data:<mime>[;base64],<payload> 形式のURIを (bytes, mime_type, ext) へデコードする。"""
+    if not url or not isinstance(url, str):
+        return None
+    s = url.strip()
+    if not s.lower().startswith("data:") or "," not in s:
+        return None
+    header, payload = s.split(",", 1)
+    meta = header[5:].strip()
+    parts = [p.strip() for p in meta.split(";") if p.strip()]
+    mime_type = parts[0].lower() if parts and "/" in parts[0] else "application/octet-stream"
+    is_base64 = any(p.lower() == "base64" for p in parts[1:] if parts)
+    try:
+        if is_base64:
+            clean_b64 = re.sub(r"\s+", "", urllib.parse.unquote(payload))
+            pad = len(clean_b64) % 4
+            if pad:
+                clean_b64 += "=" * (4 - pad)
+            raw_bytes = base64.b64decode(clean_b64)
+        else:
+            raw_bytes = urllib.parse.unquote_to_bytes(payload)
+    except Exception:
+        return None
+    if not raw_bytes:
+        return None
+    ext = _DATA_URI_EXT_MAP.get(mime_type) or (mimetypes.guess_extension(mime_type) or ".bin")
+    if ext == ".jpe":
+        ext = ".jpg"
+    return raw_bytes, mime_type, ext
 
 
 def _is_safe_external_url(url: str) -> bool:
@@ -8261,7 +8310,49 @@ class ConfluenceImporter:
                         b.pop("_attachment_zip_entry", None)
                         b.pop("_attachment_zip_path", None)
             elif file_url and not is_embed:
-                if is_broken_or_placeholder_url(file_url):
+                if file_url.strip().lower().startswith("data:"):
+                    decoded = _decode_data_uri(file_url)
+                    b_id_short = str(b.get("id") or "").replace("-", "")[:8] or "inline"
+                    if decoded is None:
+                        b["_attachment_uploaded"] = False
+                        self._record_attachment_warning(page_id, f"{b_type}_{b_id_short}", "invalid data URI / base64 payload")
+                    else:
+                        data_bytes, mime_type, ext = decoded
+                        if b.get("_attachment_filename"):
+                            filename = unicodedata.normalize("NFC", self.converter._sanitize_attachment_filename(str(b["_attachment_filename"])))
+                        else:
+                            filename = unicodedata.normalize("NFC", f"{b_type}_{b_id_short}{ext}")
+                        b["_attachment_filename"] = filename
+                        if filename in uploaded_filenames:
+                            advance_progress()
+                            b["_attachment_uploaded"] = True
+                        else:
+                            logger.info(f"Uploading inline base64/data URI attachment for page {page_id}: {filename} ({len(data_bytes)} bytes)")
+                            try:
+                                advance_progress()
+                                upload_res = self.client.upload_attachment(
+                                    page_id=page_id,
+                                    filename=filename,
+                                    file_bytes=data_bytes,
+                                    mime_type=mime_type,
+                                )
+                                if upload_res is not None:
+                                    actual_title = filename
+                                    if isinstance(upload_res, dict) and isinstance(upload_res.get("results"), list) and upload_res["results"]:
+                                        t = upload_res["results"][0].get("title")
+                                        if t:
+                                            actual_title = str(t)
+                                            b["_attachment_filename"] = actual_title
+                                    uploaded_filenames.add(actual_title)
+                                    uploaded_filenames.add(filename)
+                                    b["_attachment_uploaded"] = True
+                                else:
+                                    b["_attachment_uploaded"] = False
+                                    self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "upload returned no result"))
+                            except Exception as e:
+                                b["_attachment_uploaded"] = False
+                                self._record_attachment_warning(page_id, filename, str(e))
+                elif is_broken_or_placeholder_url(file_url):
                     b["_attachment_uploaded"] = False
                     b["_is_unsupported_external_embed"] = True
                     b["_unsupported_reason"] = "broken_or_placeholder_url"
