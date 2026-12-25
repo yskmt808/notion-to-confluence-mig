@@ -1476,8 +1476,32 @@ def _run_via_api_inner(
             db_title_hint = str(ndb.get("title") or "Untitled Database").strip()
             if not nid:
                 continue
-            if _is_already_migrated_db(nid) or str((reg_nodes.get(nid) or {}).get("confluence_id") or "").strip():
-                run_log.info(f"[Step 3/4] 新規DBスキップ (既にレジストリ登録済み): [{db_title_hint}] ({nid})")
+            p_uuid = _to_uuid(nid)
+            already_cp_info = None
+            if hasattr(checkpoint, "is_pass1_done"):
+                for cand_k in (nid, p_uuid):
+                    if checkpoint.is_pass1_done(cand_k):
+                        already_cp_info = checkpoint.get_node_info(cand_k) or {}
+                        break
+            already_map_info = None
+            for cand_k in (nid, p_uuid):
+                ent_m = (getattr(importer, "migration_map", None) or {}).get(cand_k)
+                if isinstance(ent_m, dict) and str(ent_m.get("confluence_id") or "").strip():
+                    already_map_info = ent_m
+                    break
+            if (
+                _is_already_migrated_db(nid)
+                or str((reg_nodes.get(nid) or {}).get("confluence_id") or "").strip()
+                or already_map_info is not None
+                or (isinstance(already_cp_info, dict) and str(already_cp_info.get("confluence_id") or "").strip())
+            ):
+                if not str((reg_nodes.get(nid) or {}).get("confluence_id") or "").strip():
+                    sync_info = already_map_info or already_cp_info
+                    if isinstance(sync_info, dict) and str(sync_info.get("confluence_id") or "").strip():
+                        reg_nodes[nid] = dict(sync_info)
+                        reg_data["nodes"] = reg_nodes
+                        save_registry_file(paths["registry"], reg_data)
+                run_log.info(f"[Step 3/4] 新規DBスキップ (既に登録/作成済み): [{db_title_hint}] ({nid})")
                 continue
             raw_triage_mode = new_db_triage_modes.get(nid)
             if raw_triage_mode in NEW_DB_AUTO_CREATE_MODES or raw_triage_mode == "skip":
