@@ -610,28 +610,65 @@ class NotionApiEnricher:
                     db_nodes_order.append(node)
 
             total_dbs = len(db_items)
+            compact_db_log = total_dbs > 5
             logger.info(
                 f"[0/{total_nodes}] [API-ENRICH] Starting enrichment for {total_nodes} node(s) ({total_dbs} database(s))..."
             )
+
+            db_t0 = time.monotonic()
+            db_progress_lock = threading.Lock()
+            db_prog = {"done": 0, "cached": 0, "fetched": 0, "props": 0, "views": 0, "last_log": db_t0}
+
+            def _run_enrich_db(node_idx: int, db_n: PageNode) -> None:
+                prev_compact = getattr(self._thread_local, "compact_log", False)
+                self._thread_local.compact_log = compact_db_log
+                try:
+                    meta = self._enrich_database(
+                        db_n,
+                        summary,
+                        progress_prefix=f"[{node_idx}/{total_nodes}] ",
+                    )
+                finally:
+                    self._thread_local.compact_log = prev_compact
+                with db_progress_lock:
+                    db_prog["done"] += 1
+                    if isinstance(meta, dict):
+                        if meta.get("cached"):
+                            db_prog["cached"] += 1
+                        elif meta.get("fetched"):
+                            db_prog["fetched"] += 1
+                        db_prog["props"] += int(meta.get("props") or 0)
+                        db_prog["views"] += int(meta.get("views") or 0)
+                    now_db = time.monotonic()
+                    if compact_db_log and (db_prog["done"] == total_dbs or now_db - db_prog["last_log"] >= 3.0):
+                        pct = (db_prog["done"] * 100.0) / max(1, total_dbs)
+                        logger.info(
+                            f"[API-ENRICH] DB進捗: {db_prog['done']}/{total_dbs} ({pct:.1f}%) | "
+                            f"props={db_prog['props']}, views={db_prog['views']}, "
+                            f"cache={db_prog['cached']}, 経過={now_db - db_t0:.1f}s"
+                        )
+                        db_prog["last_log"] = now_db
 
             use_parallel = (not self._is_requests_mocked()) and self.max_workers > 1
 
             if use_parallel and total_dbs > 1:
                 with ThreadPoolExecutor(max_workers=min(self.max_workers, total_dbs)) as executor:
                     futures = [
-                        executor.submit(
-                            self._enrich_database,
-                            db_n,
-                            summary,
-                            progress_prefix=f"[{node_idx}/{total_nodes}] ",
-                        )
+                        executor.submit(_run_enrich_db, node_idx, db_n)
                         for node_idx, db_n in db_items
                     ]
                     for fut in as_completed(futures):
                         fut.result()
             else:
                 for node_idx, db_n in db_items:
-                    self._enrich_database(db_n, summary, progress_prefix=f"[{node_idx}/{total_nodes}] ")
+                    _run_enrich_db(node_idx, db_n)
+
+            if total_dbs > 0:
+                logger.info(
+                    f"[API-ENRICH] DB補完完了: {db_prog['done']}/{total_dbs} DB "
+                    f"(新規取得={db_prog['fetched']}, キャッシュ={db_prog['cached']}, "
+                    f"props={db_prog['props']}, views={db_prog['views']}, 所要={time.monotonic() - db_t0:.1f}s)"
+                )
 
             sync_items: List[Tuple[int, PageNode]] = [
                 (node_idx, node)
@@ -728,6 +765,13 @@ class NotionApiEnricher:
             return f"{clean[:8]}-{clean[8:12]}-{clean[12:16]}-{clean[16:20]}-{clean[20:]}"
         return raw_id
 
+    def _log_detail(self, msg: str) -> None:
+        """大量DB・大量ビュー時はDEBUGへ抑え、小規模時はINFOに出力する。"""
+        if getattr(self._thread_local, "compact_log", False):
+            logger.debug(msg)
+        else:
+            logger.info(msg)
+
     def _fetch_views_for_database_id(
         self,
         raw_id: str,
@@ -790,7 +834,7 @@ class NotionApiEnricher:
             if res_v.status_code == 200:
                 raw_views = (res_v.json() or {}).get("results", [])
                 if not raw_views:
-                    logger.info(
+                    self._log_detail(
                         f"{eff_prefix}[API-ENRICH] Views API returned 0 results for {label or formatted_id} "
                         f"(query database_id={formatted_id})"
                     )
@@ -808,7 +852,7 @@ class NotionApiEnricher:
                                 detail_failed = True
                     cacheable = not detail_failed
             else:
-                logger.info(
+                self._log_detail(
                     f"{eff_prefix}[API-ENRICH] Views API query by database_id={formatted_id} returned HTTP {res_v.status_code} "
                     f"for {label or formatted_id}"
                 )
@@ -833,7 +877,7 @@ class NotionApiEnricher:
                             cacheable = True
                             if disk_cache is not None:
                                 disk_cache.set_json(f"view_detail:{vd['id']}", vd_dict)
-                            logger.info(
+                            self._log_detail(
                                 f"{eff_prefix}[API-ENRICH] Resolved view directly via /v1/views/{formatted_id} "
                                 f"for {label or formatted_id}: name={vd.get('name')!r}, type={vd.get('type')!r}"
                             )
@@ -841,7 +885,7 @@ class NotionApiEnricher:
                         s_code = getattr(res_single, "status_code", 0)
                         if s_code in (400, 404):
                             cacheable = True
-                        logger.info(
+                        self._log_detail(
                             f"{eff_prefix}[API-ENRICH] Direct /v1/views/{formatted_id} returned HTTP {s_code} "
                             f"for {label or formatted_id}"
                         )
@@ -926,6 +970,16 @@ class NotionApiEnricher:
             if norm_bid and norm_tid and norm_bid != norm_tid and norm_bid not in prefetch_jobs:
                 prefetch_jobs[norm_bid] = (block_id, page_title, f"[{lv_idx}/{total_linked}] ")
 
+        compact_lv_log = total_linked > 5
+        lv_t0 = time.monotonic()
+        lv_last_log_ts = lv_t0
+        lv_stats = {
+            "resolved_blocks": 0,
+            "resolved_views": 0,
+            "empty_blocks": 0,
+            "skipped_ext": 0,
+            "skipped_self": 0,
+        }
         if total_linked > 0:
             logger.info(
                 f"[0/{total_linked}] [API-ENRICH] Starting linked database view lookup for {total_linked} child_database block(s) "
@@ -934,11 +988,14 @@ class NotionApiEnricher:
 
         if (not self._is_requests_mocked()) and self.max_workers > 1 and len(prefetch_jobs) > 1:
             def _fetch_worker(blk_id: str, ptitle: str, pprefix: str) -> List[Dict[str, Any]]:
+                prev_compact = getattr(self._thread_local, "compact_log", False)
                 self._thread_local.progress_prefix = pprefix
+                self._thread_local.compact_log = compact_lv_log
                 try:
                     return self._fetch_views_for_database_id(blk_id, label=f"linked view on [{ptitle}]")
                 finally:
                     self._thread_local.progress_prefix = ""
+                    self._thread_local.compact_log = prev_compact
 
             total_prefetch = len(prefetch_jobs)
             completed_prefetch = 0
@@ -958,19 +1015,20 @@ class NotionApiEnricher:
                     prefetch_views_total += len(res_views or [])
                     now_t = time.monotonic()
                     if (
-                        total_prefetch <= 20
-                        or completed_prefetch == total_prefetch
-                        or completed_prefetch % 25 == 0
-                        or (now_t - last_progress_log) >= 5.0
+                        completed_prefetch == total_prefetch
+                        or (now_t - last_progress_log) >= 3.0
                     ):
                         logger.info(
                             f"[prefetch {completed_prefetch}/{total_prefetch}] [API-ENRICH] "
                             f"Linked view lookup progress: {completed_prefetch}/{total_prefetch} unique block(s) fetched "
-                            f"({prefetch_views_total} view(s) found)"
+                            f"({prefetch_views_total} view(s) found, 経過={now_t - lv_t0:.1f}s)"
                         )
                         last_progress_log = now_t
 
-        for lv_idx, (b, page_title) in enumerate(linked_candidates, 1):
+        prev_lv_compact = getattr(self._thread_local, "compact_log", False)
+        self._thread_local.compact_log = compact_lv_log
+        try:
+          for lv_idx, (b, page_title) in enumerate(linked_candidates, 1):
             progress_prefix = f"[{lv_idx}/{total_linked}] "
             block_id = str(b.get("id") or "").strip()
             target_id = str(
@@ -979,7 +1037,8 @@ class NotionApiEnricher:
                 or ""
             ).strip()
             if b.get("_is_unresolved_external_db"):
-                logger.info(
+                lv_stats["skipped_ext"] += 1
+                self._log_detail(
                     f"{progress_prefix}[API-ENRICH] Skipping unresolved external child_database on [{page_title}] "
                     f"(block={block_id}, target={target_id}, views={b.get('views')})"
                 )
@@ -987,7 +1046,8 @@ class NotionApiEnricher:
             norm_bid = block_id.replace("-", "").lower()
             norm_tid = target_id.replace("-", "").lower()
             if not norm_bid or not norm_tid or norm_bid == norm_tid:
-                logger.info(
+                lv_stats["skipped_self"] += 1
+                self._log_detail(
                     f"{progress_prefix}[API-ENRICH] Skipping child_database linked-view lookup on [{page_title}] "
                     f"(block={block_id}, target={target_id}, is_linked={b.get('is_linked_database')}, "
                     f"views={b.get('views')})"
@@ -1004,11 +1064,14 @@ class NotionApiEnricher:
                         self._current_progress_prefix = ""
                 linked_views = fetched_block_cache[norm_bid]
                 if not linked_views:
-                    logger.info(
+                    lv_stats["empty_blocks"] += 1
+                    self._log_detail(
                         f"{progress_prefix}[API-ENRICH] No linked views retrieved on [{page_title}] "
                         f"(block={block_id}, target={target_id}, orig_views={b.get('views')})"
                     )
                 if linked_views:
+                            lv_stats["resolved_blocks"] += 1
+                            lv_stats["resolved_views"] += len(linked_views)
                             summary["views_enriched"] += len(linked_views)
                             orig_views = b.get("views") or []
                             orig_hint_name = (
@@ -1121,10 +1184,27 @@ class NotionApiEnricher:
                                 "target_database_id": target_id,
                                 "views": resolved_block_views,
                             })
-                            logger.info(
+                            self._log_detail(
                                 f"{progress_prefix}[API-ENRICH] Retrieved {len(linked_views)} linked view(s) on [{page_title}] "
                                 f"(block={block_id}): {[rv.get('name') for rv in resolved_block_views]}"
                             )
+            if compact_lv_log and (lv_idx == total_linked or (time.monotonic() - lv_last_log_ts) >= 3.0):
+                pct = (lv_idx * 100.0) / max(1, total_linked)
+                logger.info(
+                    f"[API-ENRICH] Linked DBビュー進捗: {lv_idx}/{total_linked} ({pct:.1f}%) | "
+                    f"取得={lv_stats['resolved_blocks']}件/{lv_stats['resolved_views']}ビュー, "
+                    f"0件={lv_stats['empty_blocks']}件, 経過={time.monotonic() - lv_t0:.1f}s"
+                )
+                lv_last_log_ts = time.monotonic()
+        finally:
+            self._thread_local.compact_log = prev_lv_compact
+        if total_linked > 0:
+            logger.info(
+                f"[API-ENRICH] Linked DBビュー補完完了: 対象={total_linked}件 "
+                f"(取得成功={lv_stats['resolved_blocks']}件/{lv_stats['resolved_views']}ビュー, "
+                f"0件={lv_stats['empty_blocks']}件, 外部未解決スキップ={lv_stats['skipped_ext']}件, "
+                f"本体同一スキップ={lv_stats['skipped_self']}件, 所要={time.monotonic() - lv_t0:.1f}s)"
+            )
         return linked_dumps
 
     def _enrich_database(self, db_node: PageNode, summary: Dict[str, Any], progress_prefix: str = ""):
@@ -1136,7 +1216,7 @@ class NotionApiEnricher:
         else:
             formatted_id = db_node.id
 
-        logger.info(f"{progress_prefix}[API-ENRICH] Fetching exact schema for database [{db_node.title}] ({formatted_id})")
+        self._log_detail(f"{progress_prefix}[API-ENRICH] Fetching exact schema for database [{db_node.title}] ({formatted_id})")
 
         # 1. データベースのプロパティスキーマ取得 (2022-06-28 API)
         existing_col_order: List[str] = []
@@ -1154,13 +1234,16 @@ class NotionApiEnricher:
 
         url_db = f"https://api.notion.com/v1/databases/{formatted_id}"
         schema: Dict[str, Any] = {}
+        db_meta: Dict[str, Any] = {"cached": False, "fetched": False, "props": 0, "views": 0}
         if isinstance(cached_schema, dict) and isinstance(cached_schema.get("properties"), dict):
             schema = cached_schema["properties"]
             db_node.properties["schema"] = schema
+            db_meta["cached"] = True
+            db_meta["props"] = len(schema)
             with self._summary_lock:
                 summary["databases_enriched"] += 1
                 summary["properties_mapped"] += len(schema)
-            logger.info(f"{progress_prefix}[API-ENRICH] Reused cached schema ({len(schema)} props) for [{db_node.title}]")
+            self._log_detail(f"{progress_prefix}[API-ENRICH] Reused cached schema ({len(schema)} props) for [{db_node.title}]")
         else:
             try:
                 res = self._api_request("GET", url_db, headers=self.headers_v1, timeout=15)
@@ -1168,12 +1251,14 @@ class NotionApiEnricher:
                     data = res.json() or {}
                     schema = data.get("properties", {})
                     db_node.properties["schema"] = schema
+                    db_meta["fetched"] = True
+                    db_meta["props"] = len(schema)
                     if disk_cache is not None:
                         disk_cache.set_json(schema_cache_key, {"properties": schema})
                     with self._summary_lock:
                         summary["databases_enriched"] += 1
                         summary["properties_mapped"] += len(schema)
-                    logger.info(f"{progress_prefix}[API-ENRICH] Mapped {len(schema)} exact properties for [{db_node.title}]: {list(schema.keys())}")
+                    self._log_detail(f"{progress_prefix}[API-ENRICH] Mapped {len(schema)} exact properties for [{db_node.title}]: {list(schema.keys())}")
                 else:
                     err_msg = f"{progress_prefix}Failed to retrieve DB schema for {db_node.title}: HTTP {res.status_code} - {res.text}"
                     logger.warning(err_msg)
@@ -1198,9 +1283,10 @@ class NotionApiEnricher:
             self._thread_local.progress_prefix = ""
         if views_info:
             db_node.properties["views_config"] = views_info
+            db_meta["views"] = len(views_info)
             with self._summary_lock:
                 summary["views_enriched"] += len(views_info)
-            logger.info(f"{progress_prefix}[API-ENRICH] Retrieved {len(views_info)} view configs for [{db_node.title}]: {[v['name'] for v in views_info]}")
+            self._log_detail(f"{progress_prefix}[API-ENRICH] Retrieved {len(views_info)} view configs for [{db_node.title}]: {[v['name'] for v in views_info]}")
 
         # 2.5. Notion上の見た目（ビューのproperties順、または既存のHTML/CSV列順）に合わせてschemaキー順を整列
         if schema:
@@ -1239,6 +1325,7 @@ class NotionApiEnricher:
         # 4. 各子レコード（database_row）のプロパティを正確なスキーマ型へ同期
         if schema and db_node.children:
             self._align_row_properties(db_node.children, schema)
+        return db_meta
 
     @staticmethod
     def _extract_compact_audit_row(api_row: Dict[str, Any]) -> Dict[str, Any]:

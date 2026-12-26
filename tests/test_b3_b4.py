@@ -322,6 +322,75 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
 
     @patch("requests.post")
     @patch("requests.get")
+    def test_enrich_tree_aggregates_logs_when_many_dbs_and_linked_views(self, mock_get, mock_post):
+        """DB/Linked DBビューが多い(>5)場合は個別INFOログを抑制し、集約進捗と完了サマリーを出力する"""
+        def _fake_get(url, headers=None, timeout=15):
+            r = MagicMock()
+            if "/v1/users" in url:
+                r.status_code = 200
+                r.ok = True
+                r.json.return_value = {"results": [], "has_more": False}
+            elif "/v1/databases/" in url:
+                r.status_code = 200
+                r.ok = True
+                r.json.return_value = {"properties": {"Name": {"type": "title"}}}
+            elif "/v1/views?database_id=" in url:
+                r.status_code = 200
+                r.ok = True
+                r.json.return_value = {"results": [{"id": "v-1"}]}
+            elif "/v1/views/" in url:
+                r.status_code = 200
+                r.ok = True
+                r.json.return_value = {"id": "v-1", "name": "All", "type": "table", "configuration": {}}
+            else:
+                r.status_code = 404
+                r.ok = False
+                r.json.return_value = {}
+            return r
+
+        mock_get.side_effect = _fake_get
+        mock_post.return_value = MagicMock(status_code=200, ok=True, json=lambda: {"results": [], "has_more": False})
+
+        dbs = [
+            PageNode(
+                id=f"11111111-1111-1111-1111-11111111110{i}",
+                title=f"DB{i}",
+                node_type="database",
+                properties={},
+                children=[],
+            )
+            for i in range(6)
+        ]
+        linked_blocks = [
+            {
+                "id": f"22222222-2222-2222-2222-22222222220{i}",
+                "type": "child_database",
+                "database_id": f"1111111111111111111111111111110{i}",
+                "is_linked_database": True,
+            }
+            for i in range(6)
+        ]
+        root = PageNode(
+            id="00000000-0000-0000-0000-000000000001",
+            title="Root",
+            node_type="page",
+            blocks=linked_blocks,
+            children=dbs,
+        )
+
+        with self.assertLogs("src.api_enricher", level="INFO") as cm:
+            self.enricher.enrich_tree(root)
+
+        logs_joined = "\n".join(cm.output)
+        # 個別DB/個別ビューログはINFOに出力されないこと
+        self.assertNotIn("Fetching exact schema for database [DB0]", logs_joined)
+        self.assertNotIn("Retrieved 1 linked view(s) on [Root]", logs_joined)
+        # 集約サマリーは出力されること
+        self.assertIn("[API-ENRICH] DB補完完了: 6/6 DB", logs_joined)
+        self.assertIn("[API-ENRICH] Linked DBビュー補完完了: 対象=6件", logs_joined)
+
+    @patch("requests.post")
+    @patch("requests.get")
     def test_skip_row_query_skips_database_query_and_preserves_schema_views_users(self, mock_get, mock_post):
         """--enrich-skip-row-query / skip_row_query=True skips POST /query while retaining schema, views, and users."""
         db_id = "11111111-1111-1111-1111-111111111111"
