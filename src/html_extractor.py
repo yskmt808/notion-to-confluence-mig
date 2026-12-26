@@ -1959,8 +1959,14 @@ class HtmlZipExtractor:
                     f"skipping CSV rows for [{db_node.title}] ({db_node.id})."
                 )
                 return
-        reader = csv.DictReader(io.StringIO(raw_csv, newline=""))
+        sio = io.StringIO(raw_csv, newline="")
+        del raw_csv
+        reader = csv.DictReader(sio)
         rows = list(reader)
+        fieldnames = [fn.lstrip("\ufeff").strip() for fn in (reader.fieldnames or []) if fn is not None]
+        del reader
+        sio.close()
+        del sio
 
         # 同名ディレクトリ内の各行HTMLファイルをインデックス化（無題DBで親ディレクトリを誤認しないよう共通ヘルパーを利用）
         clean_db_path = re.sub(r"_all\.html$", ".html", db_html_path)
@@ -1996,6 +2002,7 @@ class HtmlZipExtractor:
             return re.sub(r"[\s_:\-\.,\(\)\[\]#]+", "", t)
 
         consumed_files = getattr(self, "_consumed_files", None)
+        preparsed_map = getattr(self, "_preparsed_html_map", None)
         row_html_map: Dict[str, str] = {}  # row_id -> html_path
         row_html_by_title: Dict[str, List[Tuple[str, str]]] = {}  # norm_title -> [(row_id, html_path), ...]
         row_html_by_stem: Dict[str, List[Tuple[str, str]]] = {}  # norm_stem -> [(row_id, html_path), ...]
@@ -2011,6 +2018,13 @@ class HtmlZipExtractor:
                 stem_no_id = re.sub(r"\s+[0-9a-fA-F]{32}$", "", stem).strip()
                 row_html_by_stem.setdefault(_norm_title_key(stem_no_id), []).append((r_id, f))
 
+                # プリパース済みタイトルがあれば再読込をスキップ
+                pre_entry = preparsed_map.get(f) if isinstance(preparsed_map, dict) else None
+                pre_title = (pre_entry.get("title") or "").strip() if isinstance(pre_entry, dict) else ""
+                if pre_title:
+                    row_html_by_title.setdefault(_norm_title_key(pre_title), []).append((r_id, f))
+                    continue
+
                 # HTML内のタイトルを事前読み込み（BeautifulSoup DOM生成を回避し正規表現で高速・省メモリ抽出）
                 try:
                     raw_html_bytes = zf.read(f)
@@ -2025,7 +2039,8 @@ class HtmlZipExtractor:
                 except Exception:
                     pass
 
-        # DB HTML（テーブル表示用HTML）が存在する場合、cell-title 内のリンクから行タイトルと行UUIDを抽出
+        # DB HTML（テーブル表示用HTML）が存在する場合、正規表現で cell-title 内のリンクから行タイトルと行UUIDを抽出（巨大DOM展開を回避）
+        import html as _html_mod
         html_title_to_uuid: Dict[str, List[str]] = {}
         file_set = getattr(self, "_file_set", None)
         target_db_html = None
@@ -2040,29 +2055,51 @@ class HtmlZipExtractor:
             if hasattr(self, "_consumed_files"):
                 self._consumed_files.add(target_db_html)
             try:
-                db_soup = BeautifulSoup(self._decode_text_bytes(zf.read(target_db_html)), _BS4_PARSER)
-                for cell in db_soup.find_all(class_=lambda c: c and "cell-title" in c):
-                    a_el = cell.find("a")
-                    if a_el:
-                        a_txt = a_el.get_text(strip=True)
-                        a_target_id = None
-                        if a_el.get("data-notion-page-id"):
-                            a_target_id = normalize_id(a_el["data-notion-page-id"])
-                        else:
-                            a_uids = extract_uuids(a_el.get("href", ""))
+                db_html_text = self._decode_text_bytes(zf.read(target_db_html))
+                _re_cell_title = re.compile(
+                    r'<td\b[^>]*class=["\'][^"\']*\bcell-title\b[^"\']*["\'][^>]*>(.*?)</td>',
+                    re.IGNORECASE | re.DOTALL,
+                )
+                _re_anchor = re.compile(r'<a\b([^>]*)>(.*?)</a>', re.IGNORECASE | re.DOTALL)
+                _re_data_pid = re.compile(r'data-notion-page-id=["\']([^"\']+)["\']', re.IGNORECASE)
+                _re_href = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
+
+                for m_cell in _re_cell_title.finditer(db_html_text):
+                    m_a = _re_anchor.search(m_cell.group(1))
+                    if not m_a:
+                        continue
+                    attrs, inner_html = m_a.group(1), m_a.group(2)
+                    a_txt = _html_mod.unescape(re.sub(r"<[^>]+>", "", inner_html)).strip()
+                    if not a_txt:
+                        continue
+                    a_target_id = None
+                    m_pid = _re_data_pid.search(attrs)
+                    if m_pid:
+                        a_target_id = normalize_id(m_pid.group(1))
+                    else:
+                        m_href = _re_href.search(attrs)
+                        if m_href:
+                            a_uids = extract_uuids(m_href.group(1))
                             if a_uids:
                                 a_target_id = normalize_id(a_uids[-1])
-                        if a_target_id and a_txt:
-                            html_title_to_uuid.setdefault(_norm_title_key(a_txt), []).append(a_target_id)
+                    if a_target_id:
+                        html_title_to_uuid.setdefault(_norm_title_key(a_txt), []).append(a_target_id)
+
                 if not html_title_to_uuid and row_html_map:
-                    for a_el in db_soup.find_all("a", href=True):
-                        a_txt = a_el.get_text(strip=True)
-                        a_uids = extract_uuids(a_el.get("href", ""))
-                        if a_uids and a_txt:
-                            a_target_id = normalize_id(a_uids[-1])
-                            if a_target_id in row_html_map:
+                    for m_a in _re_anchor.finditer(db_html_text):
+                        attrs, inner_html = m_a.group(1), m_a.group(2)
+                        m_href = _re_href.search(attrs)
+                        if not m_href:
+                            continue
+                        a_uids = extract_uuids(m_href.group(1))
+                        if not a_uids:
+                            continue
+                        a_target_id = normalize_id(a_uids[-1])
+                        if a_target_id in row_html_map:
+                            a_txt = _html_mod.unescape(re.sub(r"<[^>]+>", "", inner_html)).strip()
+                            if a_txt:
                                 html_title_to_uuid.setdefault(_norm_title_key(a_txt), []).append(a_target_id)
-                db_soup.decompose()
+                del db_html_text
             except Exception as e:
                 logger.debug(f"Failed parsing db_html_path for row mapping: {e}")
 
@@ -2072,7 +2109,6 @@ class HtmlZipExtractor:
         self._maybe_log_db_build_progress()
         used_row_ids = set()
 
-        fieldnames = [fn.lstrip("\ufeff").strip() for fn in (reader.fieldnames or []) if fn is not None]
         known_title_keys = set(html_title_to_uuid.keys()) | set(row_html_by_title.keys()) | set(row_html_by_stem.keys())
 
         def _score_title_col(col_name: str) -> int:
@@ -2149,16 +2185,48 @@ class HtmlZipExtractor:
             }
 
         col_html_types: Dict[str, str] = {}
-        col_csv_values: Dict[str, List[str]] = {}
+        col_infer_state: Dict[str, Dict[str, bool]] = {}
         extra_html_cols: List[str] = []
-        staged_rows: List[Dict[str, Any]] = []
         row_html_norm_paths: List[Tuple[str, str, str]] = [
             (r_id, r_path, _norm_title_key(r_path))
             for r_id, r_path in row_html_map.items()
         ]
+        norm_paths_used_since_compact = 0
 
-        import gc
+        def _update_col_infer(col_name: str, val: str) -> None:
+            st = col_infer_state.get(col_name)
+            if st is None:
+                st = {
+                    "has_val": True,
+                    "can_rel": True,
+                    "can_bool": True,
+                    "can_date": True,
+                    "can_num": True,
+                    "can_url": True,
+                    "saw_comma": False,
+                    "saw_newline": False,
+                }
+                col_infer_state[col_name] = st
+            if st["can_rel"] and not _is_csv_relation_val(val):
+                st["can_rel"] = False
+            if st["can_bool"] and not (val in _CSV_CHECKBOX_TRUE or val in _CSV_CHECKBOX_FALSE):
+                st["can_bool"] = False
+            if st["can_date"] and _parse_date_range(val) is None:
+                st["can_date"] = False
+            if st["can_num"] and not _is_safe_number(val):
+                st["can_num"] = False
+            if st["can_url"] and not _is_valid_http_url(val):
+                st["can_url"] = False
+            if not st["saw_comma"] and "," in val:
+                st["saw_comma"] = True
+            if not st["saw_newline"] and ("\n" in val or "\r" in val):
+                st["saw_newline"] = True
+
+        # Pass 1: 行ID紐付け・列型ストリーミング推論（row_blocks/DOMを溜め込まない省メモリ処理）
+        row_metas: List[Tuple[str, str, str, Optional[str], Dict[str, str]]] = []
+        total_csv_rows = len(rows)
         for idx, row in enumerate(rows, 1):
+            rows[idx - 1] = None  # 処理済み生辞書を即解放
             clean_row = {k.lstrip("\ufeff").strip(): (v or "") for k, v in row.items() if k is not None}
             if title_col_name and title_col_name in clean_row:
                 raw_title = clean_row.get(title_col_name, "")
@@ -2217,8 +2285,14 @@ class HtmlZipExtractor:
                         row_html_file = cand_path
                         break
 
-            # 5. 部分一致
-            if not row_html_file and norm_k:
+            # 5. 部分一致（消費済み要素を適宜圧縮して O(N^2) ハングを回避）
+            if not row_html_file and norm_k and row_html_norm_paths:
+                if norm_paths_used_since_compact >= max(64, len(row_html_norm_paths) // 4):
+                    row_html_norm_paths = [
+                        item for item in row_html_norm_paths
+                        if item[0] not in used_row_ids and (consumed_files is None or item[1] not in consumed_files)
+                    ]
+                    norm_paths_used_since_compact = 0
                 for r_id, r_path, r_norm_path in row_html_norm_paths:
                     if r_id in used_row_ids or (consumed_files is not None and r_path in consumed_files):
                         continue
@@ -2250,60 +2324,35 @@ class HtmlZipExtractor:
             if not row_id:
                 row_id = f"{db_node.id}_row_{idx - 1}"
             used_row_ids.add(row_id)
-
-            # レコード本文ブロック、アイコン、カバーおよびコメントの抽出
-            row_blocks = []
-            row_comments = []
-            row_icon = None
-            row_cover = None
-            row_children: List[PageNode] = []
-            row_html_props: Dict[str, Dict[str, Any]] = {}
-            if row_html_file and (row_html_file in file_set if file_set is not None else row_html_file in zf.namelist()):
+            if row_html_file:
+                norm_paths_used_since_compact += 1
                 if hasattr(self, "_consumed_files"):
                     self._consumed_files.add(row_html_file)
-                row_parsed = self._consume_preparsed_payload(
-                    zf, row_html_file, db_csv_map or {}, force_parse_body=True
-                )
-                row_icon = row_parsed["icon"]
-                row_cover = row_parsed["cover"]
-                row_html_props = row_parsed["page_properties"]
-                for col_k, col_t in (row_parsed.get("col_html_types") or {}).items():
-                    if col_t == "multi_select" or col_k not in col_html_types:
-                        col_html_types[col_k] = col_t
-                row_blocks = row_parsed["blocks"]
-                row_comments = row_parsed["comments"]
-                row_children = self._collect_child_nodes_in_dir(
-                    zf, row_html_file, db_csv_map or {}
-                )
+                # プリパース済みなら型情報のみ先取りして HTML 型を優先確定
+                pre_p = preparsed_map.get(row_html_file) if isinstance(preparsed_map, dict) else None
+                if isinstance(pre_p, dict):
+                    for col_k, col_t in (pre_p.get("col_html_types") or {}).items():
+                        if col_t == "multi_select" or col_k not in col_html_types:
+                            col_html_types[col_k] = col_t
+                    for hp_name in (pre_p.get("page_properties") or {}).keys():
+                        if hp_name and hp_name != title_col_name and hp_name not in fieldnames and hp_name not in extra_html_cols:
+                            extra_html_cols.append(hp_name)
 
             for col_name, val in clean_row.items():
                 if not col_name or col_name == title_col_name:
                     continue
                 clean_val = val.strip()
                 if clean_val:
-                    col_csv_values.setdefault(col_name, []).append(clean_val)
+                    _update_col_infer(col_name, clean_val)
 
-            for hp_name in row_html_props.keys():
-                if hp_name and hp_name != title_col_name and hp_name not in fieldnames and hp_name not in extra_html_cols:
-                    extra_html_cols.append(hp_name)
+            row_metas.append((row_id, row_title, raw_title, row_html_file, clean_row))
+            if idx % 200 == 0:
+                self._maybe_log_db_build_progress()
 
-            staged_rows.append({
-                "row_id": row_id,
-                "row_title": row_title,
-                "raw_title": raw_title,
-                "row_html_file": row_html_file,
-                "clean_row": clean_row,
-                "row_html_props": row_html_props,
-                "row_blocks": row_blocks,
-                "row_comments": row_comments,
-                "row_icon": row_icon,
-                "row_cover": row_cover,
-                "row_children": row_children,
-            })
-            if idx % 500 == 0:
-                gc.collect(0)
+        del rows
+        row_html_norm_paths.clear()
 
-        # 列単位の型確定（HTML解析結果を最優先し、未確定列のみCSV列全体の非空値を走査して推論）
+        # 列単位の型確定（HTML解析結果を最優先し、未確定列のみストリーミング推論フラグから確定）
         non_title_cols = [c for c in fieldnames if c and c != title_col_name]
         for c in extra_html_cols:
             if c not in non_title_cols:
@@ -2314,24 +2363,20 @@ class HtmlZipExtractor:
             if col_name in col_html_types:
                 resolved_col_types[col_name] = col_html_types[col_name]
                 continue
-            vals = col_csv_values.get(col_name, [])
-            if not vals:
+            st = col_infer_state.get(col_name)
+            if not st or not st["has_val"]:
                 resolved_col_types[col_name] = "text"
-            elif all(_is_csv_relation_val(v) for v in vals):
+            elif st["can_rel"]:
                 resolved_col_types[col_name] = "relation"
-            elif all(v in _CSV_CHECKBOX_TRUE or v in _CSV_CHECKBOX_FALSE for v in vals):
+            elif st["can_bool"]:
                 resolved_col_types[col_name] = "checkbox"
-            elif all(_parse_date_range(v) is not None for v in vals):
+            elif st["can_date"]:
                 resolved_col_types[col_name] = "date"
-            elif all(_is_safe_number(v) for v in vals):
+            elif st["can_num"]:
                 resolved_col_types[col_name] = "number"
-            elif all(_is_valid_http_url(v) for v in vals):
+            elif st["can_url"]:
                 resolved_col_types[col_name] = "url"
-            elif (
-                col_name.lower() in _EXPLICIT_MULTI_SELECT_COLS
-                and any("," in v for v in vals)
-                and not any("\n" in v or "\r" in v for v in vals)
-            ):
+            elif col_name.lower() in _EXPLICIT_MULTI_SELECT_COLS and st["saw_comma"] and not st["saw_newline"]:
                 resolved_col_types[col_name] = "multi_select"
             else:
                 resolved_col_types[col_name] = "text"
@@ -2347,17 +2392,106 @@ class HtmlZipExtractor:
             existing_meta = schema.get(col_name) if isinstance(schema.get(col_name), dict) else {}
             schema[col_name] = {**existing_meta, "type": resolved_col_types[col_name]}
 
-        # 確定した列型とHTMLプロパティを統合して各行 PageNode を構築
-        for staged in staged_rows:
-            clean_row = staged["clean_row"]
-            row_html_props = staged["row_html_props"]
-            row_properties: Dict[str, Any] = {}
-
-            if title_col_name and staged["raw_title"]:
-                row_properties[title_col_name] = {
-                    "type": "title",
-                    "value": staged["row_title"],
+        def _convert_csv_cell_by_type(col_name: str, clean_val: str, ctype: str) -> Dict[str, Any]:
+            if ctype == "relation" or _is_csv_relation_val(clean_val):
+                return _build_csv_relation_prop(clean_val)
+            if ctype == "multi_select":
+                items = [item.strip() for item in clean_val.split(",") if item.strip()]
+                item_objs = [{"name": item, "value": item} for item in items]
+                return {
+                    "type": "multi_select",
+                    "items": item_objs,
+                    "multi_select": [{"name": item} for item in items],
+                    "value": [{"name": item} for item in items],
                 }
+            if ctype in ("select", "status"):
+                if "\n" in clean_val or "\r" in clean_val:
+                    return {"type": "text", "value": clean_val}
+                return {"type": ctype, ctype: {"name": clean_val}, "value": clean_val}
+            if ctype == "checkbox":
+                if clean_val in _CSV_CHECKBOX_TRUE:
+                    is_checked = True
+                elif clean_val in _CSV_CHECKBOX_FALSE:
+                    is_checked = False
+                else:
+                    is_checked = clean_val.lower() in ("yes", "true", "1")
+                return {"type": "checkbox", "checkbox": is_checked, "value": is_checked}
+            if ctype in ("date", "created_time", "last_edited_time"):
+                dr = _parse_date_range(clean_val)
+                if dr:
+                    st_d, en_d = dr
+                    prop_d: Dict[str, Any] = {"type": ctype, "start": st_d, "value": st_d}
+                    if en_d:
+                        prop_d["end"] = en_d
+                    return prop_d
+                return {"type": ctype, "start": clean_val, "value": clean_val}
+            if ctype == "number":
+                num_val = _parse_safe_number(clean_val)
+                final_num = num_val if num_val is not None else clean_val
+                return {"type": "number", "number": final_num, "value": final_num}
+            if ctype == "url":
+                return {"type": "url", "url": clean_val, "value": clean_val}
+            if ctype in ("people", "created_by", "last_edited_by"):
+                users_csv: List[Dict[str, Any]] = []
+                for raw_n in clean_val.split(","):
+                    tok = raw_n.strip().lstrip("@").strip()
+                    if not tok:
+                        continue
+                    if is_uuid_like_user_label(tok):
+                        users_csv.append({"id": normalize_id(tok)})
+                    else:
+                        users_csv.append({"name": tok})
+                prop_u_csv: Dict[str, Any] = {
+                    "type": ctype,
+                    "users": users_csv,
+                    "value": ", ".join((u.get("name") or DELETED_USER_LABEL) for u in users_csv),
+                }
+                if ctype in ("created_by", "last_edited_by") and users_csv:
+                    prop_u_csv[ctype] = users_csv[0]
+                return prop_u_csv
+            return {"type": "text", "value": clean_val}
+
+        # Pass 2: HTML本体を読み込みながら PageNode を逐次構築（staged_rows による二重保持を排除）
+        import gc
+        late_upgraded_cols: Dict[str, str] = {}
+        for m_idx, meta in enumerate(row_metas, 1):
+            row_metas[m_idx - 1] = None  # type: ignore[assignment]
+            row_id, row_title, raw_title, row_html_file, clean_row = meta
+
+            row_blocks = []
+            row_comments = []
+            row_icon = None
+            row_cover = None
+            row_children: List[PageNode] = []
+            row_html_props: Dict[str, Dict[str, Any]] = {}
+            if row_html_file and (row_html_file in file_set if file_set is not None else row_html_file in zf.namelist()):
+                row_parsed = self._consume_preparsed_payload(
+                    zf, row_html_file, db_csv_map or {}, force_parse_body=True
+                )
+                row_icon = row_parsed["icon"]
+                row_cover = row_parsed["cover"]
+                row_html_props = row_parsed["page_properties"]
+                for col_k, col_t in (row_parsed.get("col_html_types") or {}).items():
+                    if col_t == "multi_select" or col_k not in col_html_types:
+                        col_html_types[col_k] = col_t
+                        if resolved_col_types.get(col_k) != col_t:
+                            resolved_col_types[col_k] = col_t
+                            existing_meta = schema.get(col_k) if isinstance(schema.get(col_k), dict) else {}
+                            schema[col_k] = {**existing_meta, "type": col_t}
+                            late_upgraded_cols[col_k] = col_t
+                for hp_name in row_html_props.keys():
+                    if hp_name and hp_name != title_col_name and hp_name not in schema:
+                        hp_t = (row_html_props.get(hp_name) or {}).get("type") or "text"
+                        schema[hp_name] = {"type": hp_t}
+                row_blocks = row_parsed["blocks"]
+                row_comments = row_parsed["comments"]
+                row_children = self._collect_child_nodes_in_dir(
+                    zf, row_html_file, db_csv_map or {}
+                )
+
+            row_properties: Dict[str, Any] = {}
+            if title_col_name and raw_title:
+                row_properties[title_col_name] = {"type": "title", "value": row_title}
 
             for col_name, val in clean_row.items():
                 if not col_name or col_name == title_col_name or not val:
@@ -2365,98 +2499,9 @@ class HtmlZipExtractor:
                 clean_val = val.strip()
                 if not clean_val:
                     continue
-
-                ctype = resolved_col_types.get(col_name, "text")
-                if ctype == "relation" or _is_csv_relation_val(clean_val):
-                    row_properties[col_name] = _build_csv_relation_prop(clean_val)
-                elif ctype == "multi_select":
-                    items = [item.strip() for item in clean_val.split(",") if item.strip()]
-                    item_objs = [{"name": item, "value": item} for item in items]
-                    row_properties[col_name] = {
-                        "type": "multi_select",
-                        "items": item_objs,
-                        "multi_select": [{"name": item} for item in items],
-                        "value": [{"name": item} for item in items],
-                    }
-                elif ctype in ("select", "status"):
-                    if "\n" in clean_val or "\r" in clean_val:
-                        row_properties[col_name] = {
-                            "type": "text",
-                            "value": clean_val,
-                        }
-                    else:
-                        row_properties[col_name] = {
-                            "type": ctype,
-                            ctype: {"name": clean_val},
-                            "value": clean_val,
-                        }
-                elif ctype == "checkbox":
-                    if clean_val in _CSV_CHECKBOX_TRUE:
-                        is_checked = True
-                    elif clean_val in _CSV_CHECKBOX_FALSE:
-                        is_checked = False
-                    else:
-                        is_checked = clean_val.lower() in ("yes", "true", "1")
-                    row_properties[col_name] = {
-                        "type": "checkbox",
-                        "checkbox": is_checked,
-                        "value": is_checked,
-                    }
-                elif ctype in ("date", "created_time", "last_edited_time"):
-                    dr = _parse_date_range(clean_val)
-                    if dr:
-                        st, en = dr
-                        prop_d: Dict[str, Any] = {
-                            "type": ctype,
-                            "start": st,
-                            "value": st,
-                        }
-                        if en:
-                            prop_d["end"] = en
-                        row_properties[col_name] = prop_d
-                    else:
-                        row_properties[col_name] = {
-                            "type": ctype,
-                            "start": clean_val,
-                            "value": clean_val,
-                        }
-                elif ctype == "number":
-                    num_val = _parse_safe_number(clean_val)
-                    final_num = num_val if num_val is not None else clean_val
-                    row_properties[col_name] = {
-                        "type": "number",
-                        "number": final_num,
-                        "value": final_num,
-                    }
-                elif ctype == "url":
-                    row_properties[col_name] = {
-                        "type": "url",
-                        "url": clean_val,
-                        "value": clean_val,
-                    }
-                elif ctype in ("people", "created_by", "last_edited_by"):
-                    users_csv: List[Dict[str, Any]] = []
-                    for raw_n in clean_val.split(","):
-                        tok = raw_n.strip().lstrip("@").strip()
-                        if not tok:
-                            continue
-                        if is_uuid_like_user_label(tok):
-                            users_csv.append({"id": normalize_id(tok)})
-                        else:
-                            users_csv.append({"name": tok})
-                    prop_u_csv: Dict[str, Any] = {
-                        "type": ctype,
-                        "users": users_csv,
-                        "value": ", ".join((u.get("name") or DELETED_USER_LABEL) for u in users_csv),
-                    }
-                    if ctype in ("created_by", "last_edited_by") and users_csv:
-                        prop_u_csv[ctype] = users_csv[0]
-                    row_properties[col_name] = prop_u_csv
-                else:
-                    row_properties[col_name] = {
-                        "type": "text",
-                        "value": clean_val,
-                    }
+                row_properties[col_name] = _convert_csv_cell_by_type(
+                    col_name, clean_val, resolved_col_types.get(col_name, "text")
+                )
 
             # HTMLプロパティテーブルから取得した全プロパティ型を優先マージ（CSV側の複数リレーション補完は維持）
             row_created_by = None
@@ -2481,34 +2526,51 @@ class HtmlZipExtractor:
                     elif hp_type == "last_edited_by" and users_list and not row_last_edited_by:
                         row_last_edited_by = users_list[0]
 
-            row_blocks = staged["row_blocks"]
             row_ext_synced = collect_external_synced_blocks_from_blocks(row_blocks)
             if row_ext_synced:
                 logger.warning(
-                    f"External/unexpanded synced_block detected in DB row [{staged['row_title']}] ({staged['row_id']}): {len(row_ext_synced)} block(s)"
+                    f"External/unexpanded synced_block detected in DB row [{row_title}] ({row_id}): {len(row_ext_synced)} block(s)"
                 )
 
             row_node = PageNode(
-                id=staged["row_id"],
-                title=staged["row_title"],
+                id=row_id,
+                title=row_title,
                 node_type="database_row",
-                icon=staged["row_icon"],
-                cover=staged["row_cover"],
+                icon=row_icon,
+                cover=row_cover,
                 properties=row_properties,
                 blocks=row_blocks,
-                children=staged.get("row_children") or [],
-                comments=staged["row_comments"],
+                children=row_children,
+                comments=row_comments,
                 created_by=row_created_by,
                 last_edited_by=row_last_edited_by,
                 external_synced_blocks=row_ext_synced,
             )
-            r_html = staged.get("row_html_file")
-            if r_html:
-                setattr(row_node, "_source_html_path", r_html.replace("\\", "/"))
-                setattr(row_node, "_child_dir_candidates", self._compute_child_dir_candidates(r_html))
+            if row_html_file:
+                setattr(row_node, "_source_html_path", row_html_file.replace("\\", "/"))
+                setattr(row_node, "_child_dir_candidates", self._compute_child_dir_candidates(row_html_file))
             db_node.children.append(row_node)
+            if m_idx % 200 == 0:
+                self._maybe_log_db_build_progress()
+            if m_idx % 500 == 0:
+                gc.collect(0)
 
-        if len(rows) >= 500:
+        # 後続行HTMLで列型が判明・格上げされた場合のみ、先行行のCSV由来セルを補正
+        if late_upgraded_cols:
+            for rn in db_node.children:
+                r_props = getattr(rn, "properties", None)
+                if not isinstance(r_props, dict):
+                    continue
+                for col_k, new_t in late_upgraded_cols.items():
+                    cur_p = r_props.get(col_k)
+                    if not isinstance(cur_p, dict) or cur_p.get("type") == new_t:
+                        continue
+                    # CSVフォールバックで text/select 等のままだった文字列値のみ再変換
+                    cur_val = cur_p.get("value")
+                    if isinstance(cur_val, str) and cur_val.strip():
+                        r_props[col_k] = _convert_csv_cell_by_type(col_k, cur_val.strip(), new_t)
+
+        if total_csv_rows >= 500:
             gc.collect(0)
 
     @staticmethod

@@ -3045,6 +3045,70 @@ class ConfluenceImporter:
             self.converter.external_migration_map = self.external_migration_map
         return len(self.external_migration_map)
 
+    @staticmethod
+    def _build_title_lookup_index(
+        entries: Any,
+        *,
+        include_raw_title: bool = False,
+    ) -> Tuple[Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]], Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]]]:
+        """マップエントリ群から (node_type, title)/(node_type, norm_title) -> (初出順, entry) のO(1)索引を構築する。"""
+        exact_idx: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]] = {}
+        norm_idx: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]] = {}
+        norm_cache: Dict[str, str] = {}
+        seq = 0
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            ntype = entry.get("node_type")
+            if not ntype:
+                continue
+            cands = (entry.get("title", ""), entry.get("raw_title", "")) if include_raw_title else (entry.get("title", ""),)
+            for cand in cands:
+                if not cand:
+                    continue
+                ek = (ntype, cand)
+                if ek not in exact_idx:
+                    exact_idx[ek] = (seq, entry)
+                nt = norm_cache.get(cand)
+                if nt is None:
+                    nt = normalize_db_title(cand)
+                    norm_cache[cand] = nt
+                if nt:
+                    nk = (ntype, nt)
+                    if nk not in norm_idx:
+                        norm_idx[nk] = (seq, entry)
+            seq += 1
+        return exact_idx, norm_idx
+
+    @staticmethod
+    def _query_title_lookup_index(
+        exact_idx: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]],
+        norm_idx: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]],
+        clean_t: str,
+        allowed_types: Tuple[str, ...],
+        norm_cache: Optional[Dict[str, str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not clean_t:
+            return None
+        if norm_cache is not None:
+            norm_t = norm_cache.get(clean_t)
+            if norm_t is None:
+                norm_t = normalize_db_title(clean_t)
+                norm_cache[clean_t] = norm_t
+        else:
+            norm_t = normalize_db_title(clean_t)
+        best_seq: Optional[int] = None
+        best_entry: Optional[Dict[str, Any]] = None
+        for nt_type in allowed_types:
+            hit_e = exact_idx.get((nt_type, clean_t))
+            if hit_e is not None and (best_seq is None or hit_e[0] < best_seq):
+                best_seq, best_entry = hit_e
+            if norm_t:
+                hit_n = norm_idx.get((nt_type, norm_t))
+                if hit_n is not None and (best_seq is None or hit_n[0] < best_seq):
+                    best_seq, best_entry = hit_n
+        return best_entry
+
     def _lookup_external_entry(
         self,
         candidate_ids: Optional[List[str]] = None,
@@ -3063,6 +3127,15 @@ class ConfluenceImporter:
                 return entry
         if candidate_title:
             clean_t = candidate_title.strip()
+            fast_idx = getattr(self, "_fast_ref_lookup_indexes", None)
+            if fast_idx is not None:
+                return self._query_title_lookup_index(
+                    fast_idx["ext_exact"],
+                    fast_idx["ext_norm"],
+                    clean_t,
+                    allowed_types,
+                    norm_cache=fast_idx["norm_cache"],
+                )
             norm_t = normalize_db_title(clean_t)
             for entry in self.external_migration_map.values():
                 if entry.get("node_type") not in allowed_types:
@@ -3310,13 +3383,25 @@ class ConfluenceImporter:
                     return self.migration_map[norm]
 
             if clean_t:
-                norm_t = normalize_db_title(clean_t)
-                for mid, minfo in list(self.migration_map.items()):
-                    if minfo.get("node_type") == "database":
-                        m_title = minfo.get("title", "")
-                        norm_m = normalize_db_title(m_title)
-                        if m_title == clean_t or (norm_t and norm_m == norm_t):
-                            return minfo
+                fast_idx = getattr(self, "_fast_ref_lookup_indexes", None)
+                if fast_idx is not None:
+                    hit_mm = self._query_title_lookup_index(
+                        fast_idx["mm_exact"],
+                        fast_idx["mm_norm"],
+                        clean_t,
+                        ("database",),
+                        norm_cache=fast_idx["norm_cache"],
+                    )
+                    if hit_mm is not None:
+                        return hit_mm
+                else:
+                    norm_t = normalize_db_title(clean_t)
+                    for mid, minfo in list(self.migration_map.items()):
+                        if minfo.get("node_type") == "database":
+                            m_title = minfo.get("title", "")
+                            norm_m = normalize_db_title(m_title)
+                            if m_title == clean_t or (norm_t and norm_m == norm_t):
+                                return minfo
 
             ext_db = self._lookup_external_entry(
                 candidate_ids=cand_list,
@@ -3428,13 +3513,25 @@ class ConfluenceImporter:
                     return self.migration_map[norm]
 
             if clean_t:
-                norm_t = normalize_db_title(clean_t)
-                for mid, minfo in list(self.migration_map.items()):
-                    if minfo.get("node_type") in ("page", "database_row"):
-                        m_title = minfo.get("title", "")
-                        norm_m = normalize_db_title(m_title)
-                        if m_title == clean_t or (norm_t and norm_m == norm_t):
-                            return minfo
+                fast_idx = getattr(self, "_fast_ref_lookup_indexes", None)
+                if fast_idx is not None:
+                    hit_mm = self._query_title_lookup_index(
+                        fast_idx["mm_exact"],
+                        fast_idx["mm_norm"],
+                        clean_t,
+                        ("page", "database_row"),
+                        norm_cache=fast_idx["norm_cache"],
+                    )
+                    if hit_mm is not None:
+                        return hit_mm
+                else:
+                    norm_t = normalize_db_title(clean_t)
+                    for mid, minfo in list(self.migration_map.items()):
+                        if minfo.get("node_type") in ("page", "database_row"):
+                            m_title = minfo.get("title", "")
+                            norm_m = normalize_db_title(m_title)
+                            if m_title == clean_t or (norm_t and norm_m == norm_t):
+                                return minfo
 
             ext_page = self._lookup_external_entry(
                 candidate_ids=cand_list,
@@ -3848,12 +3945,32 @@ class ConfluenceImporter:
         total_scan = len(nodes_with_blocks)
         if self.dashboard and total_scan > 0:
             self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 (0/{total_scan} ページ)")
-        for idx, n in enumerate(nodes_with_blocks, 1):
-            # 2パス走査: 1パス目で解決があった場合のみ2パス目でIDのみのlink_to_page等を再解消（API呼び出しなし）
-            if _scan_blocks(n.blocks):
-                _scan_blocks(n.blocks)
-            if self.dashboard and (idx % 50 == 0 or idx == total_scan):
-                self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 ({idx}/{total_scan} ページ)")
+        # 参照フラグ反映中は migration_map / external_migration_map を更新しないため、
+        # O(1) タイトル索引を1回だけ構築して線形走査・重複正規化を排除する
+        with self._lock:
+            mm_exact, mm_norm = self._build_title_lookup_index(
+                self.migration_map.values(), include_raw_title=False
+            )
+            ext_exact, ext_norm = self._build_title_lookup_index(
+                (self.external_migration_map or {}).values(), include_raw_title=True
+            )
+        prev_fast_idx = getattr(self, "_fast_ref_lookup_indexes", None)
+        self._fast_ref_lookup_indexes = {
+            "mm_exact": mm_exact,
+            "mm_norm": mm_norm,
+            "ext_exact": ext_exact,
+            "ext_norm": ext_norm,
+            "norm_cache": {},
+        }
+        try:
+            for idx, n in enumerate(nodes_with_blocks, 1):
+                # 2パス走査: 1パス目で解決があった場合のみ2パス目でIDのみのlink_to_page等を再解消（API呼び出しなし）
+                if _scan_blocks(n.blocks):
+                    _scan_blocks(n.blocks)
+                if self.dashboard and (idx % 50 == 0 or idx == total_scan):
+                    self.dashboard.set_main_task(f"事前解決中: 参照フラグ反映中 ({idx}/{total_scan} ページ)")
+        finally:
+            self._fast_ref_lookup_indexes = prev_fast_idx
 
         # 外部レジストリ DB の不足ビュー確認・作成は、DB単位に重複排除して最後に1回ずつ（並列可）実行
         if pending_ext_db_views:
