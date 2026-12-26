@@ -715,8 +715,12 @@ class NotionToConfluenceConverter:
     @staticmethod
     def _render_iframe_embed_macro(url: str, label: str = "", caption_html: str = "") -> str:
         """外部Web/Embedページ（例: mackerel.io/embed/...）をツール側通信なしのiframeマクロ＋直リンクとして描画する。"""
-        escaped_url = html.escape(url)
-        disp = (label or "").strip() or url
+        clean_url = (url or "").strip()
+        if not clean_url or not clean_url.lower().startswith(("http://", "https://")):
+            disp = (label or "").strip() or clean_url
+            return f"<p>🔗 {html.escape(disp)}</p>{caption_html}" if disp else caption_html
+        escaped_url = html.escape(clean_url)
+        disp = (label or "").strip() or clean_url
         escaped_label = html.escape(disp)
         return (
             f'<ac:structured-macro ac:name="iframe" ac:schema-version="1">'
@@ -2489,7 +2493,7 @@ class NotionToConfluenceConverter:
                 img_data = b.get("image", {})
                 img_file = img_data.get("file") or {}
                 img_ext = img_data.get("external") or {}
-                img_url = img_file.get("url") or img_ext.get("url", "")
+                img_url = str(img_file.get("url") or img_ext.get("url") or "").strip()
                 filename = b.get("_attachment_filename") or self._get_attachment_filename(b)
                 caption = self.convert_rich_text(img_data.get("caption", []))
                 caption_html = f"<p><em>{caption}</em></p>" if caption else ""
@@ -2518,7 +2522,7 @@ class NotionToConfluenceConverter:
                     if note_html:
                         output.append(note_html)
                 elif not b.get("_attachment_uploaded", True):
-                    if img_url and img_url.startswith(("http://", "https://")) and not is_broken_or_placeholder_url(img_url):
+                    if img_url and img_url.lower().startswith(("http://", "https://")) and not is_broken_or_placeholder_url(img_url):
                         output.append(
                             f'<p>{img_anchor}<ac:image>'
                             f'<ri:url ri:value="{html.escape(img_url)}" />'
@@ -2528,7 +2532,7 @@ class NotionToConfluenceConverter:
                         note_html = self._render_unsupported_external_embed_note(b)
                         if note_html:
                             output.append(note_html)
-                elif img_url or filename:
+                elif filename:
                     output.append(
                         f'<p>{img_anchor}<ac:image>'
                         f'<ri:attachment ri:filename="{html.escape(filename)}" />'

@@ -1388,6 +1388,36 @@ class TestPass2And429Resilience(ClientTestCase):
         self.assertIn("/rest/api/content/parent-1/child/page", self.req.get.call_args_list[0].args[0])
         self.assertIn("/api/v2/pages/parent-1/direct-children", self.req.get.call_args_list[1].args[0])
 
+    def test_update_page_fails_fast_on_xhtml_missing_attribute_and_logs_bad_ri_tags(self):
+        self.client._prefer_v2_page_update = True
+        self.req.put.return_value = R(
+            500,
+            text="com.atlassian.confluence.content.render.xhtml.MissingAttributeException: Missing required attribute: {http://atlassian.com/resource/identifier}value",
+        )
+        bad_body = '<p><ac:image><ri:url ri:value="" /></ac:image><ac:link><ri:attachment ri:filename="  " /></ac:link></p>'
+        with self.assertRaises(RuntimeError) as ctx:
+            self.client.update_page("p-bad", "SP", "BadXML", bad_body, current_version=1)
+        self.assertEqual(self.req.put.call_count, 1)
+        msg = str(ctx.exception)
+        self.assertIn("malformed_ri_tags=", msg)
+        self.assertIn('<ri:url ri:value="" />', msg)
+        self.assertIn('<ri:attachment ri:filename="  " />', msg)
+
+    def test_iframe_embed_macro_skips_empty_or_non_http_url(self):
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        self.assertEqual(conv._render_iframe_embed_macro("   ", label=""), "")
+        out_lbl = conv._render_iframe_embed_macro("   ", label="EmbedLabel")
+        self.assertNotIn("iframe", out_lbl)
+        self.assertNotIn("ri:url", out_lbl)
+        self.assertIn("EmbedLabel", out_lbl)
+        out_rel = conv._render_iframe_embed_macro("/relative/path", label="Rel")
+        self.assertNotIn("iframe", out_rel)
+        self.assertNotIn("ri:url", out_rel)
+        out_ok = conv._render_iframe_embed_macro("https://example.com/embed/1")
+        self.assertIn('<ri:url ri:value="https://example.com/embed/1" />', out_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

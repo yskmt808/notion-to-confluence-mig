@@ -1297,6 +1297,36 @@ class ConfluenceClient:
             return {}
         return res.json()
 
+    @staticmethod
+    def _find_malformed_ri_tags(body: str) -> List[str]:
+        """Storage XML 本文から必須属性が空/欠落している <ri:*> タグを診断用に最大5件抽出する。"""
+        if not body or "<ri:" not in body:
+            return []
+        checks = (
+            ("url", "ri:value"),
+            ("attachment", "ri:filename"),
+            ("page", "ri:content-title"),
+            ("user", "ri:account-id"),
+        )
+        found: List[str] = []
+        for local_name, req_attr in checks:
+            attr_pat = re.compile(rf'\b{re.escape(req_attr)}\s*=\s*"([^"]*)"', re.IGNORECASE)
+            for m in re.finditer(rf"<ri:{local_name}\b[^>]*>", body, re.IGNORECASE):
+                tag = m.group(0)
+                am = attr_pat.search(tag)
+                if not am or not am.group(1).strip():
+                    found.append(tag[:160])
+                    if len(found) >= 5:
+                        return found
+        return found
+
+    @staticmethod
+    def _is_non_retryable_xhtml_error(status_code: int, text: str) -> bool:
+        """再試行しても回復しない Confluence XHTML パースエラーかを判定する。"""
+        if status_code != 500 or not text:
+            return False
+        return ("MissingAttributeException" in text) or ("XhtmlException" in text)
+
     def _update_page_v2(
         self,
         page_id: str,
@@ -1371,7 +1401,11 @@ class ConfluenceClient:
                     f"without parentId={dropped_pid}: {(res.text or '')[:200]}"
                 )
                 continue
-            elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
+            elif (
+                res.status_code in (409, 429, 500, 502, 503, 504)
+                and not self._is_non_retryable_xhtml_error(res.status_code, res.text or "")
+                and attempt < max_retries - 1
+            ):
                 is_429 = (res.status_code == 429)
                 need_version_refresh = (res.status_code == 409)
                 default_wait = min(30.0 if is_429 else 15.0, (2 ** min(attempt, 4)) + random.uniform(1.0, 2.5))
@@ -1384,7 +1418,9 @@ class ConfluenceClient:
                 self._sleep_with_rate_limit(backoff, is_rate_limit=is_429)
                 continue
             else:
-                err_msg = f"Failed to update page [{title}] ({page_id}) via v2: {res.status_code} - {res.text}"
+                suspect_ri = self._find_malformed_ri_tags(body) if res.status_code == 500 else []
+                diag = f" | malformed_ri_tags={suspect_ri}" if suspect_ri else ""
+                err_msg = f"Failed to update page [{title}] ({page_id}) via v2: {res.status_code} - {res.text}{diag}"
                 logger.error(err_msg)
                 raise RuntimeError(err_msg)
 
@@ -1473,7 +1509,11 @@ class ConfluenceClient:
                     current_version=current_version,
                     parent_id=parent_id,
                 )
-            elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
+            elif (
+                res.status_code in (409, 429, 500, 502, 503, 504)
+                and not self._is_non_retryable_xhtml_error(res.status_code, res.text or "")
+                and attempt < max_retries - 1
+            ):
                 is_429 = (res.status_code == 429)
                 need_version_refresh = (res.status_code == 409)
                 default_wait = min(30.0 if is_429 else 15.0, (2 ** min(attempt, 4)) + random.uniform(1.0, 2.5))
@@ -1486,7 +1526,9 @@ class ConfluenceClient:
                 self._sleep_with_rate_limit(backoff, is_rate_limit=is_429)
                 continue
             else:
-                err_msg = f"Failed to update page [{title}] ({page_id}): {res.status_code} - {res.text}"
+                suspect_ri = self._find_malformed_ri_tags(body) if res.status_code == 500 else []
+                diag = f" | malformed_ri_tags={suspect_ri}" if suspect_ri else ""
+                err_msg = f"Failed to update page [{title}] ({page_id}): {res.status_code} - {res.text}{diag}"
                 logger.error(err_msg)
                 raise RuntimeError(err_msg)
 
