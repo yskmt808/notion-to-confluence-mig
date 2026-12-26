@@ -1218,6 +1218,176 @@ class TestPass2And429Resilience(ClientTestCase):
         imp.client.update_page.assert_called_once()
         imp.client.set_page_emoji.assert_not_called()
 
+    def test_update_page_falls_back_to_v2_on_410_and_caches(self):
+        r_410 = R(
+            410,
+            text='{"statusCode":410,"message":"GoneException: This deprecated endpoint has been removed."}',
+        )
+        r_ok1 = R(200, {"id": "p-410", "title": "Detail List", "version": {"number": 2}})
+        r_ok2 = R(200, {"id": "p-410", "title": "Detail List", "version": {"number": 3}})
+        self.req.put.side_effect = [r_410, r_ok1, r_ok2]
+
+        out1 = self.client.update_page(
+            "p-410", "SP", "Detail List", "<p>v2 body</p>", current_version=1, parent_id="db-1"
+        )
+        self.assertEqual(out1["version"]["number"], 2)
+        self.assertTrue(self.client._prefer_v2_page_update)
+        self.assertIn("/rest/api/content/p-410", self.req.put.call_args_list[0].args[0])
+        self.assertIn("/api/v2/pages/p-410", self.req.put.call_args_list[1].args[0])
+        sent_v2 = self.req.put.call_args_list[1].kwargs["json"]
+        self.assertEqual(sent_v2["status"], "current")
+        self.assertEqual(sent_v2["body"], {"representation": "storage", "value": "<p>v2 body</p>"})
+        self.assertEqual(sent_v2["version"], {"number": 2})
+        self.assertEqual(sent_v2["parentId"], "db-1")
+
+        out2 = self.client.update_page("p-410", "SP", "Detail List", "<p>v3 body</p>", current_version=2)
+        self.assertEqual(out2["version"]["number"], 3)
+        self.assertEqual(self.req.put.call_count, 3)
+        self.assertIn("/api/v2/pages/p-410", self.req.put.call_args_list[2].args[0])
+        self.assertNotIn("parentId", self.req.put.call_args_list[2].kwargs["json"])
+
+    def test_update_page_v2_drops_invalid_parent_id_and_retries(self):
+        self.client._prefer_v2_page_update = True
+        r_400 = R(400, text='{"message":"Invalid parentId for page"}')
+        r_ok = R(200, {"id": "p-agg", "version": {"number": 5}})
+        self.req.put.side_effect = [r_400, r_ok]
+
+        out = self.client.update_page(
+            "p-agg", "SP", "Agg", "<p>body</p>", current_version=4, parent_id="db-999"
+        )
+        self.assertEqual(out["id"], "p-agg")
+        self.assertEqual(self.req.put.call_count, 2)
+        self.assertEqual(self.req.put.call_args_list[0].kwargs["json"].get("parentId"), "db-999")
+        self.assertNotIn("parentId", self.req.put.call_args_list[1].kwargs["json"])
+
+    def test_update_page_v2_refreshes_version_on_409(self):
+        self.client._prefer_v2_page_update = True
+        self.req.put.side_effect = [
+            R(409, text="Version conflict"),
+            R(200, {"id": "p-c", "version": {"number": 7}}),
+        ]
+        self.req.get.return_value = R(200, {"id": "p-c", "version": {"number": 6}})
+
+        out = self.client.update_page("p-c", "SP", "Conflict", "<p>x</p>", current_version=4)
+        self.assertEqual(out["version"]["number"], 7)
+        self.assertEqual(self.req.put.call_args_list[1].kwargs["json"]["version"], {"number": 7})
+
+    def test_get_page_by_id_falls_back_to_v2_on_410_and_caches(self):
+        self.req.get.side_effect = [
+            R(410, text='{"statusCode":410,"message":"This deprecated endpoint has been removed."}'),
+            R(200, {"id": "p-10", "title": "Ten", "version": {"number": 2}, "body": {"storage": {"value": "<p>ok</p>"}}}),
+        ]
+        out = self.client.get_page_by_id("p-10", expand="body.storage,version")
+        self.assertIsNotNone(out)
+        self.assertEqual(out["version"]["number"], 2)
+        self.assertTrue(self.client._prefer_v2_content_read)
+        self.assertIn("/rest/api/content/p-10", self.req.get.call_args_list[0].args[0])
+        self.assertIn("/api/v2/pages/p-10", self.req.get.call_args_list[1].args[0])
+
+    def test_get_space_id_falls_back_to_v2_on_410_and_caches_flag(self):
+        self.req.get.side_effect = [
+            R(410, text='{"statusCode":410,"message":"This deprecated endpoint has been removed."}'),
+            R(200, {"results": [{"id": 777, "key": "SP"}]}),
+            R(200, {"results": [{"id": 888, "key": "SP2"}]}),
+        ]
+        self.assertEqual(self.client.get_space_id("SP"), "777")
+        self.assertTrue(self.client._prefer_v2_space_read)
+        self.assertIn("/rest/api/space/SP", self.req.get.call_args_list[0].args[0])
+        self.assertIn("/api/v2/spaces", self.req.get.call_args_list[1].args[0])
+        self.assertEqual(self.req.get.call_args_list[1].kwargs["params"], {"keys": "SP"})
+
+        # 2回目は直接 v2 のみ呼ばれること
+        self.assertEqual(self.client.get_space_id("SP2"), "888")
+        self.assertEqual(self.req.get.call_count, 3)
+        self.assertIn("/api/v2/spaces", self.req.get.call_args_list[2].args[0])
+
+    def test_get_page_by_title_falls_back_to_v2_on_410_and_caches(self):
+        self.req.get.side_effect = [
+            R(410, text="gone"),  # v1 /rest/api/content
+            R(200, {"id": 555}),  # get_space_id v1 -> 200 (cached for v2 helpers)
+            R(200, {"results": [{"id": "p-found", "title": "Target", "version": {"number": 3}, "parentId": "p-parent"}]}),
+            R(200, {"results": [{"id": "p-found-2", "title": "Target2", "version": {"number": 1}}]}),
+        ]
+        p1 = self.client.get_page_by_title("SP", "Target")
+        self.assertEqual(p1["id"], "p-found")
+        self.assertEqual(p1["ancestors"], [{"id": "p-parent"}])
+        self.assertEqual(p1["version"], {"number": 3})
+        self.assertTrue(self.client._prefer_v2_content_read)
+        self.assertIn("/api/v2/pages", self.req.get.call_args_list[2].args[0])
+        self.assertEqual(
+            self.req.get.call_args_list[2].kwargs["params"],
+            {"space-id": "555", "title": "Target", "status": "current", "limit": 10},
+        )
+
+        # 2回目は space_id キャッシュと _prefer_v2_content_read により /api/v2/pages 1回のみ
+        p2 = self.client.get_page_by_title("SP", "Target2")
+        self.assertEqual(p2["id"], "p-found-2")
+        self.assertEqual(self.req.get.call_count, 4)
+
+    def test_create_page_falls_back_to_v2_on_410_and_caches(self):
+        self.req.get.return_value = R(200, {"id": 321})  # space_id
+        self.req.post.side_effect = [
+            R(410, text='{"statusCode":410,"message":"This deprecated endpoint has been removed."}'),
+            R(201, {"id": "new-1", "title": "Page1", "_links": {"webui": "/spaces/SP/pages/new-1"}}),
+            R(201, {"id": "new-2", "title": "Page2", "_links": {"webui": "/spaces/SP/pages/new-2"}}),
+        ]
+        out1 = self.client.create_page("SP", "Page1", "<p>hello</p>", parent_id="root-1")
+        self.assertEqual(out1["id"], "new-1")
+        self.assertTrue(self.client._prefer_v2_page_create)
+        self.assertIn("/rest/api/content", self.req.post.call_args_list[0].args[0])
+        self.assertIn("/api/v2/pages", self.req.post.call_args_list[1].args[0])
+        sent = self.req.post.call_args_list[1].kwargs["json"]
+        self.assertEqual(sent["spaceId"], "321")
+        self.assertEqual(sent["status"], "current")
+        self.assertEqual(sent["parentId"], "root-1")
+        self.assertEqual(sent["body"], {"representation": "storage", "value": "<p>hello</p>"})
+
+        out2 = self.client.create_page("SP", "Page2", "<p>world</p>")
+        self.assertEqual(out2["id"], "new-2")
+        self.assertEqual(self.req.post.call_count, 3)
+        self.assertIn("/api/v2/pages", self.req.post.call_args_list[2].args[0])
+        self.assertNotIn("parentId", self.req.post.call_args_list[2].kwargs["json"])
+
+    def test_create_comment_falls_back_to_v2_on_410_and_caches(self):
+        self.req.post.side_effect = [
+            R(410, text="gone"),
+            R(201, {"id": "fc-1"}),
+            R(201, {"id": "fc-2"}),
+        ]
+        out1 = self.client.create_comment("42", "<p>c1</p>")
+        self.assertEqual(out1, {"id": "fc-1"})
+        self.assertTrue(self.client._prefer_v2_comment_create)
+        self.assertIn("/api/v2/footer-comments", self.req.post.call_args_list[1].args[0])
+        self.assertEqual(
+            self.req.post.call_args_list[1].kwargs["json"],
+            {"pageId": "42", "body": {"representation": "storage", "value": "<p>c1</p>"}},
+        )
+        out2 = self.client.create_comment("42", "<p>c2</p>")
+        self.assertEqual(out2, {"id": "fc-2"})
+        self.assertEqual(self.req.post.call_count, 3)
+        self.assertIn("/api/v2/footer-comments", self.req.post.call_args_list[2].args[0])
+
+    def test_get_direct_child_pages_falls_back_to_v2_on_410_and_filters_type(self):
+        self.req.get.side_effect = [
+            R(410, text="gone"),
+            R(
+                200,
+                {
+                    "results": [
+                        {"id": "cp-1", "type": "page"},
+                        {"id": "db-1", "type": "database"},
+                        {"id": "cp-2", "type": "page"},
+                    ],
+                    "_links": {},
+                },
+            ),
+        ]
+        ids = self.client.get_direct_child_pages("parent-1")
+        self.assertEqual(ids, ["cp-1", "cp-2"])
+        self.assertTrue(self.client._prefer_v2_content_read)
+        self.assertIn("/rest/api/content/parent-1/child/page", self.req.get.call_args_list[0].args[0])
+        self.assertIn("/api/v2/pages/parent-1/direct-children", self.req.get.call_args_list[1].args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

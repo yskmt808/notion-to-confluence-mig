@@ -525,6 +525,11 @@ class ConfluenceClient:
         self._batch_view_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._batch_db_version_cache: Dict[str, int] = {}
         self._prefer_v2_content_read: bool = False
+        self._prefer_v2_page_update: bool = False
+        self._prefer_v2_page_create: bool = False
+        self._prefer_v2_comment_create: bool = False
+        self._prefer_v2_space_read: bool = False
+        self._space_id_cache: Dict[str, str] = {}
         self._database_put_unsupported: bool = False
         self._thread_local = threading.local()
         self._page_attachments_cache: Dict[str, Dict[str, str]] = {}
@@ -758,6 +763,67 @@ class ConfluenceClient:
                     continue
                 raise
 
+    @staticmethod
+    def _normalize_v2_page_response(v2_data: Dict[str, Any], fallback_id: str = "") -> Dict[str, Any]:
+        """Confluence REST API v2 ページレスポンスを v1 互換の dict 構造へ正規化する。"""
+        parent_id = v2_data.get("parentId")
+        storage_val = ((v2_data.get("body") or {}).get("storage") or {}).get("value", "")
+        pid = str(v2_data.get("id") or fallback_id)
+        out: Dict[str, Any] = {
+            "id": pid,
+            "title": v2_data.get("title", ""),
+            "version": v2_data.get("version") or {"number": 1},
+            "ancestors": [{"id": str(parent_id)}] if parent_id else [],
+            "body": {
+                "storage": {"value": storage_val},
+                "view": {"value": ""},
+            },
+            "space": {"id": v2_data.get("spaceId", "")},
+        }
+        if isinstance(v2_data.get("_links"), dict):
+            out["_links"] = v2_data["_links"]
+        return out
+
+    def _get_page_by_title_v2(
+        self, space_key: str, title: str, title_prefix: str = "", use_cache: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        self._set_last_lookup_error(False)
+        cache_key = (space_key, "page", title, title_prefix)
+        space_id = self._get_space_id_cached(space_key)
+        if not space_id:
+            self._set_last_lookup_error(True)
+            return None
+        v2_url = f"{self.base_url}/api/v2/pages"
+        candidates = [self._sanitize_query_title(title)]
+        if title_prefix and not title.startswith(title_prefix):
+            candidates.append(self._sanitize_query_title(f"{title_prefix}{title}"))
+        had_error = False
+        for cand_title in candidates:
+            try:
+                v2_res = self._get_with_transient_retry(
+                    v2_url,
+                    params={"space-id": space_id, "title": cand_title, "status": "current", "limit": 10},
+                    timeout=30,
+                )
+                if v2_res.status_code == 200:
+                    results = (v2_res.json() or {}).get("results") or []
+                    if results:
+                        norm = self._normalize_v2_page_response(results[0])
+                        if use_cache:
+                            with self._cache_lock:
+                                self._space_title_cache[cache_key] = norm
+                        return norm
+                elif v2_res.status_code != 404:
+                    had_error = True
+            except Exception as e:
+                had_error = True
+                logger.warning(f"v2 page lookup failed for [{cand_title[:80]}]: {e}")
+        self._set_last_lookup_error(had_error)
+        if use_cache and not had_error:
+            with self._cache_lock:
+                self._space_title_cache[cache_key] = None
+        return None
+
     def get_page_by_title(
         self, space_key: str, title: str, title_prefix: str = "", cql_fallback: bool = False, use_cache: bool = False
     ) -> Optional[Dict[str, Any]]:
@@ -767,6 +833,8 @@ class ConfluenceClient:
             with self._cache_lock:
                 if cache_key in self._space_title_cache:
                     return self._space_title_cache[cache_key]
+        if self._prefer_v2_content_read:
+            return self._get_page_by_title_v2(space_key, title, title_prefix=title_prefix, use_cache=use_cache)
 
         title = self._sanitize_query_title(title)
         url = f"{self.base_url}/rest/api/content"
@@ -785,6 +853,9 @@ class ConfluenceClient:
                         with self._cache_lock:
                             self._space_title_cache[cache_key] = results[0]
                     return results[0]
+            elif res.status_code in (401, 403, 410):
+                self._prefer_v2_content_read = True
+                return self._get_page_by_title_v2(space_key, title, title_prefix=title_prefix, use_cache=use_cache)
             elif res.status_code != 404:
                 had_error = True
         except Exception as e:
@@ -874,19 +945,7 @@ class ConfluenceClient:
             )
             if v2_res.status_code == 200:
                 v2_data = v2_res.json() or {}
-                parent_id = v2_data.get("parentId")
-                storage_val = ((v2_data.get("body") or {}).get("storage") or {}).get("value", "")
-                return {
-                    "id": str(v2_data.get("id") or page_id),
-                    "title": v2_data.get("title", ""),
-                    "version": v2_data.get("version") or {"number": 1},
-                    "ancestors": [{"id": str(parent_id)}] if parent_id else [],
-                    "body": {
-                        "storage": {"value": storage_val},
-                        "view": {"value": ""},
-                    },
-                    "space": {"id": v2_data.get("spaceId", "")},
-                }
+                return self._normalize_v2_page_response(v2_data, fallback_id=page_id)
             if v2_res.status_code != 404:
                 self._set_last_lookup_error(True)
                 logger.warning(f"Failed to get page {page_id} via v2: HTTP {v2_res.status_code}")
@@ -918,8 +977,8 @@ class ConfluenceClient:
                     logger.warning(f"Retrying get_page_by_id({page_id}) due to HTTP {res.status_code} (attempt {attempt + 1}/{max_attempts})...")
                     self._sleep_with_rate_limit(wait_sec, is_rate_limit=is_429)
                     continue
-                if res.status_code in (401, 403):
-                    # スコープ付きAPIトークン等で v1 が 401/403 の場合、以降は v2 を優先し /api/v2/pages/{id} へフォールバック
+                if res.status_code in (401, 403, 410):
+                    # スコープ付きAPIトークンや v1 廃止(410)の場合、以降は v2 を優先し /api/v2/pages/{id} へフォールバック
                     self._prefer_v2_content_read = True
                     return self._get_page_by_id_v2(page_id, expand=expand)
                 if res.status_code != 404:
@@ -1036,8 +1095,8 @@ class ConfluenceClient:
                     res = self._http_request(
                         "get", next_url, action=f"get_attachments({page_id})", auth=self.auth, timeout=30
                     )
-                if res.status_code in (401, 403) and not all_results and next_url == base_att_url:
-                    # スコープ付きトークン等で v1 が 401/403 の場合、以降は v2 を優先し /api/v2/pages/{id}/attachments へ切り替え
+                if res.status_code in (401, 403, 410) and not all_results and next_url == base_att_url:
+                    # スコープ付きトークンや v1 廃止(410)の場合、以降は v2 を優先し /api/v2/pages/{id}/attachments へ切り替え
                     self._prefer_v2_content_read = True
                     return self._get_page_attachments_v2(page_id)
                 if res.status_code != 200:
@@ -1066,6 +1125,66 @@ class ConfluenceClient:
             logger.warning(f"Failed to move page {page_id} {position} {target_id}: {e}")
             return False
 
+    def _create_page_v2(
+        self,
+        space_key: str,
+        title: str,
+        body: str,
+        parent_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Confluence REST API v2 (POST /api/v2/pages) でページを作成する。"""
+        space_id = self._get_space_id_cached(space_key)
+        if not space_id:
+            err_msg = f"Failed to create page [{title}] via v2: could not resolve Space ID for '{space_key}'"
+            logger.error(err_msg)
+            raise RuntimeError(err_msg)
+        url = f"{self.base_url}/api/v2/pages"
+        payload: Dict[str, Any] = {
+            "spaceId": str(space_id),
+            "status": "current",
+            "title": title,
+            "body": {
+                "representation": "storage",
+                "value": body,
+            },
+        }
+        if parent_id:
+            payload["parentId"] = str(parent_id)
+
+        max_retries = 6
+        for attempt in range(max_retries):
+            try:
+                res = self._http_request(
+                    "post", url, action=f"create_page_v2([{title}])", json=payload, auth=self.auth, headers=self.headers, timeout=30
+                )
+            except _CONNECT_TIMEOUT_ERRORS as e:
+                if attempt < max_retries - 1:
+                    backoff = (2 ** min(attempt, 4)) + random.uniform(0.3, 1.0)
+                    logger.warning(
+                        f"[Network/DNS] Retrying create_page_v2 for [{title}] under parent {parent_id} "
+                        f"(attempt {attempt + 1}/{max_retries}) after {backoff:.2f}s: {e}"
+                    )
+                    self._sleep_with_rate_limit(backoff, is_rate_limit=False)
+                    continue
+                raise
+            if res.status_code in (200, 201):
+                return res.json()
+            elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                is_429 = (res.status_code == 429)
+                default_wait = min(30.0 if is_429 else 15.0, (2 ** min(attempt, 4)) + random.uniform(0.5, 1.5))
+                backoff = self._parse_retry_after_seconds(res, default_wait) if is_429 else default_wait
+                tag = "409 Conflict" if res.status_code == 409 else f"HTTP {res.status_code}"
+                logger.warning(
+                    f"[{tag}] Retrying create_page_v2 for [{title}] under parent {parent_id} "
+                    f"(attempt {attempt + 1}/{max_retries}) after {backoff:.2f}s..."
+                )
+                self._sleep_with_rate_limit(backoff, is_rate_limit=is_429)
+                continue
+            else:
+                err_msg = f"Failed to create page [{title}] under parent {parent_id} via v2: {res.status_code} - {res.text}"
+                logger.error(err_msg)
+                raise RuntimeError(err_msg)
+
     def create_page(
         self,
         space_key: str,
@@ -1075,6 +1194,8 @@ class ConfluenceClient:
     ) -> Dict[str, Any]:
         if title and len(title) > 255:
             title = title[:252] + "..."
+        if self._prefer_v2_page_create:
+            return self._create_page_v2(space_key, title, body, parent_id=parent_id)
         url = f"{self.base_url}/rest/api/content"
         payload = {
             "type": "page",
@@ -1108,6 +1229,13 @@ class ConfluenceClient:
                 raise
             if res.status_code in (200, 201):
                 return res.json()
+            elif res.status_code in (401, 403, 410):
+                self._prefer_v2_page_create = True
+                logger.warning(
+                    f"[HTTP {res.status_code}] v1 create_page endpoint unavailable for [{title}]; "
+                    "switching to REST API v2 (/api/v2/pages)."
+                )
+                return self._create_page_v2(space_key, title, body, parent_id=parent_id)
             elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
                 # 409 Conflict / 429 / 5xx: ジッター付き指数バックオフで再試行
                 is_429 = (res.status_code == 429)
@@ -1125,8 +1253,28 @@ class ConfluenceClient:
                 logger.error(err_msg)
                 raise RuntimeError(err_msg)
 
+    def _create_comment_v2(self, page_id: str, body_html: str) -> Dict[str, Any]:
+        """Confluence REST API v2 (POST /api/v2/footer-comments) でコメントを追加する。"""
+        url = f"{self.base_url}/api/v2/footer-comments"
+        payload = {
+            "pageId": str(page_id),
+            "body": {
+                "representation": "storage",
+                "value": body_html,
+            },
+        }
+        res = self._http_request(
+            "post", url, action=f"create_comment_v2({page_id})", json=payload, auth=self.auth, headers=self.headers, timeout=30
+        )
+        if res.status_code not in (200, 201):
+            logger.warning(f"Failed to add comment to page {page_id} via v2: {res.status_code} - {res.text}")
+            return {}
+        return res.json()
+
     def create_comment(self, page_id: str, body_html: str) -> Dict[str, Any]:
         """ページに対して最上位コメントを追加する。"""
+        if self._prefer_v2_comment_create:
+            return self._create_comment_v2(page_id, body_html)
         url = f"{self.base_url}/rest/api/content"
         payload = {
             "type": "comment",
@@ -1141,10 +1289,104 @@ class ConfluenceClient:
         res = self._http_request(
             "post", url, action=f"create_comment({page_id})", json=payload, auth=self.auth, headers=self.headers, timeout=30
         )
+        if res.status_code in (401, 403, 410):
+            self._prefer_v2_comment_create = True
+            return self._create_comment_v2(page_id, body_html)
         if res.status_code not in (200, 201):
             logger.warning(f"Failed to add comment to page {page_id}: {res.status_code} - {res.text}")
             return {}
         return res.json()
+
+    def _update_page_v2(
+        self,
+        page_id: str,
+        title: str,
+        body: str,
+        current_version: int,
+        parent_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Confluence REST API v2 (PUT /api/v2/pages/{id}) でページを更新する。"""
+        url = f"{self.base_url}/api/v2/pages/{page_id}"
+        payload: Dict[str, Any] = {
+            "id": str(page_id),
+            "status": "current",
+            "title": title,
+            "body": {
+                "representation": "storage",
+                "value": body,
+            },
+            "version": {"number": current_version + 1},
+        }
+        if parent_id:
+            payload["parentId"] = str(parent_id)
+
+        attachment_count = (body or "").count("<ri:attachment")
+        put_timeout = max(120, min(300, 90 + (len(body or "") // 8192) + (attachment_count // 3)))
+        max_retries = 7
+        need_version_refresh = False
+        parent_dropped = False
+        for attempt in range(max_retries):
+            if need_version_refresh:
+                try:
+                    latest = self.get_page_by_id(page_id, expand="version")
+                    if latest and "version" in latest:
+                        current_version = latest["version"]["number"]
+                        payload["version"]["number"] = current_version + 1
+                except Exception as ve:
+                    logger.warning(f"Could not fetch latest page version for [{title}] ({page_id}): {ve}")
+                need_version_refresh = False
+
+            try:
+                res = self._http_request(
+                    "put", url, action=f"update_page_v2([{title}] {page_id})", json=payload, auth=self.auth, headers=self.headers, timeout=put_timeout
+                )
+            except _REQUEST_EXCEPTION_BASE as req_err:
+                if attempt < max_retries - 1:
+                    need_version_refresh = True
+                    backoff = min(15.0, (2 ** min(attempt, 4)) + random.uniform(1.0, 2.5))
+                    logger.warning(
+                        f"[Network/Timeout] Retrying update_page_v2 for [{title}] ({page_id}) "
+                        f"(attempt {attempt + 1}/{max_retries}, timeout={put_timeout}s) after {backoff:.2f}s: {req_err}"
+                    )
+                    self._sleep_with_rate_limit(backoff, is_rate_limit=False)
+                    continue
+                err_msg = f"Failed to update page [{title}] ({page_id}) via v2 due to request error: {req_err}"
+                logger.error(err_msg)
+                raise RuntimeError(err_msg) from req_err
+
+            if res.status_code == 200:
+                return res.json()
+            elif (
+                res.status_code == 400
+                and not parent_dropped
+                and "parentId" in payload
+                and "parent" in (res.text or "").lower()
+                and attempt < max_retries - 1
+            ):
+                dropped_pid = payload.get("parentId")
+                payload = {k: v for k, v in payload.items() if k != "parentId"}
+                parent_dropped = True
+                logger.warning(
+                    f"[v2 400 parentId] Retrying update_page_v2 for [{title}] ({page_id}) "
+                    f"without parentId={dropped_pid}: {(res.text or '')[:200]}"
+                )
+                continue
+            elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                is_429 = (res.status_code == 429)
+                need_version_refresh = (res.status_code == 409)
+                default_wait = min(30.0 if is_429 else 15.0, (2 ** min(attempt, 4)) + random.uniform(1.0, 2.5))
+                backoff = self._parse_retry_after_seconds(res, default_wait) if is_429 else default_wait
+                tag = "409 Conflict" if res.status_code == 409 else str(res.status_code)
+                logger.warning(
+                    f"[{tag}] Retrying update_page_v2 for [{title}] ({page_id}) "
+                    f"(attempt {attempt + 1}/{max_retries}) after {backoff:.2f}s..."
+                )
+                self._sleep_with_rate_limit(backoff, is_rate_limit=is_429)
+                continue
+            else:
+                err_msg = f"Failed to update page [{title}] ({page_id}) via v2: {res.status_code} - {res.text}"
+                logger.error(err_msg)
+                raise RuntimeError(err_msg)
 
     def update_page(
         self,
@@ -1157,6 +1399,14 @@ class ConfluenceClient:
     ) -> Dict[str, Any]:
         if title and len(title) > 255:
             title = title[:252] + "..."
+        if self._prefer_v2_page_update:
+            return self._update_page_v2(
+                page_id=page_id,
+                title=title,
+                body=body,
+                current_version=current_version,
+                parent_id=parent_id,
+            )
         url = f"{self.base_url}/rest/api/content/{page_id}"
         payload = {
             "id": page_id,
@@ -1209,6 +1459,20 @@ class ConfluenceClient:
 
             if res.status_code == 200:
                 return res.json()
+            elif res.status_code in (401, 403, 410):
+                # スコープ付きAPIトークンや v1 廃止(410 Gone)時は、以降は REST API v2 (PUT /api/v2/pages/{id}) へフォールバック
+                self._prefer_v2_page_update = True
+                logger.warning(
+                    f"[HTTP {res.status_code}] v1 update_page endpoint unavailable for [{title}] ({page_id}); "
+                    "switching to REST API v2 (/api/v2/pages/{id})."
+                )
+                return self._update_page_v2(
+                    page_id=page_id,
+                    title=title,
+                    body=body,
+                    current_version=current_version,
+                    parent_id=parent_id,
+                )
             elif res.status_code in (409, 429, 500, 502, 503, 504) and attempt < max_retries - 1:
                 is_429 = (res.status_code == 429)
                 need_version_refresh = (res.status_code == 409)
@@ -1423,7 +1687,7 @@ class ConfluenceClient:
         for attempt in range(max_retries):
             try:
                 get_res = self._http_request("get", url, action=f"get_property({page_id}/{prop_key})", auth=self.auth, timeout=15)
-                if get_res.status_code in (401, 403):
+                if get_res.status_code in (401, 403, 410):
                     self._prefer_v2_content_read = True
                     return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
                 if get_res.status_code in retryable_statuses and attempt < max_retries - 1:
@@ -1455,7 +1719,7 @@ class ConfluenceClient:
                         headers=self.headers,
                         timeout=15,
                     )
-                if res.status_code in (401, 403):
+                if res.status_code in (401, 403, 410):
                     self._prefer_v2_content_read = True
                     return self._upsert_page_property_v2(page_id, prop_key, prop_value, max_retries=max_retries)
                 if res.status_code in retryable_statuses and attempt < max_retries - 1:
@@ -1533,7 +1797,7 @@ class ConfluenceClient:
             res = self._http_request("get", url, action=f"get_property({page_id}/{prop_key})", auth=self.auth, timeout=15)
             if res.status_code == 200:
                 return res.json()
-            if res.status_code in (401, 403):
+            if res.status_code in (401, 403, 410):
                 self._prefer_v2_content_read = True
                 return self._get_page_property_v2(page_id, prop_key)
         except Exception as e:
@@ -1710,8 +1974,45 @@ class ConfluenceClient:
                 self._space_title_cache[cache_key] = None
         return None
 
+    def _get_space_id_v2(self, space_key: str) -> Optional[str]:
+        """REST API v2 (/api/v2/spaces?keys=...) からスペースキーの Space ID を取得する。"""
+        url = f"{self.base_url}/api/v2/spaces"
+        try:
+            res = self._http_request(
+                "get", url, action=f"get_space_id_v2({space_key})", params={"keys": space_key}, auth=self.auth, timeout=30
+            )
+            if res.status_code == 200:
+                results = (res.json() or {}).get("results") or []
+                for item in results:
+                    if isinstance(item, dict) and item.get("id") is not None:
+                        if not item.get("key") or str(item.get("key")) == str(space_key):
+                            return str(item["id"])
+                logger.warning(f"Confluence v2 spaces response missing space key '{space_key}'.")
+                return None
+            logger.warning(f"Failed to resolve Confluence Space ID for '{space_key}' via v2: HTTP {res.status_code}")
+        except Exception as e:
+            logger.warning(f"Exception resolving Confluence Space ID for '{space_key}' via v2: {e}")
+        return None
+
+    def _get_space_id_cached(self, space_key: str) -> Optional[str]:
+        """内部の v2 ヘルパー向けにキャッシュ付きで Space ID を解決する。"""
+        sk = str(space_key or "").strip()
+        if not sk:
+            return None
+        with self._cache_lock:
+            cached = self._space_id_cache.get(sk)
+        if cached:
+            return cached
+        resolved = self.get_space_id(sk)
+        if resolved:
+            with self._cache_lock:
+                self._space_id_cache[sk] = resolved
+        return resolved
+
     def get_space_id(self, space_key: str) -> Optional[str]:
         """スペースキーからSpace IDを取得する。"""
+        if self._prefer_v2_space_read:
+            return self._get_space_id_v2(space_key)
         url = f"{self.base_url}/rest/api/space/{space_key}"
         res = self._http_request("get", url, action=f"get_space_id({space_key})", auth=self.auth, timeout=30)
         if res.status_code == 200:
@@ -1720,6 +2021,9 @@ class ConfluenceClient:
                 return str(s_id)
             logger.warning(f"Confluence space response missing 'id' for space key '{space_key}'.")
             return None
+        if res.status_code in (401, 403, 410):
+            self._prefer_v2_space_read = True
+            return self._get_space_id_v2(space_key)
         logger.warning(f"Failed to resolve Confluence Space ID for '{space_key}': HTTP {res.status_code}")
         return None
 
@@ -2347,16 +2651,64 @@ class ConfluenceClient:
             logger.debug(f"search_pages_containing_text error ({spaces}, {text}): {e}")
         return page_ids
 
+    def _get_direct_child_pages_v2(self, parent_id: str, limit: int = 100) -> List[str]:
+        """v2 direct-children API (/api/v2/pages/{id}/direct-children) で直下の子ページID一覧を取得する。"""
+        if not parent_id:
+            return []
+        child_ids: List[str] = []
+        next_url: Optional[str] = f"{self.base_url}/api/v2/pages/{parent_id}/direct-children"
+        is_first = True
+        visited: Set[str] = set()
+        try:
+            for _ in range(20):
+                if not next_url or next_url in visited:
+                    break
+                visited.add(next_url)
+                if is_first:
+                    res = self._http_request(
+                        "get", next_url, action=f"get_direct_child_pages_v2({parent_id})", params={"limit": limit}, auth=self.auth, timeout=20
+                    )
+                    is_first = False
+                else:
+                    res = self._http_request(
+                        "get", next_url, action=f"get_direct_child_pages_v2({parent_id})", auth=self.auth, timeout=20
+                    )
+                if not res.ok:
+                    break
+                data = res.json() or {}
+                results = data.get("results") or []
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    item_type = str(item.get("type") or "page").strip().lower()
+                    if item_type == "page":
+                        cid = str(item.get("id") or "").strip()
+                        if cid and cid not in child_ids:
+                            child_ids.append(cid)
+                next_link = (data.get("_links") or {}).get("next")
+                if next_link and results:
+                    next_url = self._resolve_next_link(next_link)
+                else:
+                    next_url = None
+        except Exception as e:
+            logger.debug(f"get_direct_child_pages_v2 error ({parent_id}): {e}")
+        return child_ids
+
     def get_direct_child_pages(self, parent_id: str, limit: int = 100) -> List[str]:
         """指定ページ／DB直下の子ページID一覧を取得する。"""
         if not parent_id:
             return []
+        if self._prefer_v2_content_read:
+            return self._get_direct_child_pages_v2(parent_id, limit=limit)
         child_ids: List[str] = []
         url = f"{self.base_url}/rest/api/content/{parent_id}/child/page"
         start = 0
         try:
             while True:
                 res = self._http_request("get", url, action=f"get_direct_child_pages({parent_id})", params={"limit": limit, "start": start}, auth=self.auth, timeout=20)
+                if res.status_code in (401, 403, 410) and start == 0:
+                    self._prefer_v2_content_read = True
+                    return self._get_direct_child_pages_v2(parent_id, limit=limit)
                 if not res.ok:
                     break
                 data = res.json() or {}
