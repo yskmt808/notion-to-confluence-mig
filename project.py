@@ -2807,6 +2807,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     # 既存DB維持モードの後処理: migrate.py 完了後に差分CSV添付＋詳細ページ/子ページ集約のページ更新を適用
     zip_manual_csv_dbs: List[Dict[str, Any]] = []
+    zip_delta_failed_items: List[Dict[str, Any]] = []
     if use_delta_plan and deferred_zip_db_deltas and os.path.exists(paths["registry"]):
         try:
             from src.cancellation import CancellationManager
@@ -2884,52 +2885,71 @@ def cmd_run(args: argparse.Namespace) -> int:
                         or None
                     )
                     redo_cmd = f"python project.py redo-subtree {args.project_id} {args.group_id} --env {args.env} --subtree-id {db_id} --apply"
-                    st = apply_zip_db_delta_without_recreate(
-                        client=imp_delta.client,
-                        importer=imp_delta,
-                        converter=imp_delta.converter,
-                        db_node=db_node,
-                        db_conf_id=db_conf_id,
-                        db_url=db_url,
-                        row_delta=rd,
-                        plan=plan,
-                        reg_nodes=reg_after_nodes,
-                        space_key=group_space,
-                        target_notice_page_id=target_notice_pid,
-                        triage_mode=triage_mode_overrides.get(db_id),
-                        prev_snapshot_rows=(prev_nodes_after.get(db_id) or {}).get("rows") or {},
-                        reports_dir=report_dir,
-                        redo_hint_cmd=redo_cmd,
-                    )
-                    print(
-                        f"   ✅ 既存DB維持・差分更新完了 [{db_node.title}]: "
-                        f"CSV={st['csv_rows']}行(添付={'OK' if st['csv_uploaded'] else 'スキップ/未添付'}), "
-                        f"詳細更新={st['agg_replaced']}置換/{st['agg_appended']}追記, "
-                        f"子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成"
-                    )
-                    if not st.get("skipped_native_csv_for_page_db") and (st.get("csv_rows", 0) > 0 or st.get("schema_changed")):
-                        zip_manual_csv_dbs.append({
-                            "title": db_node.title,
-                            "notion_id": db_id,
-                            "db_url": db_url,
-                            "reason": "schema_changed" if st.get("schema_changed") else "zip_delta_no_recreate",
-                            "csv_rows": st.get("csv_rows", 0),
-                            "csv_path": st.get("csv_path", ""),
-                            "csv_uploaded": bool(st.get("csv_uploaded", False)),
-                            "notice_page_id": target_notice_pid or "",
-                            "agg_summary": f"詳細={st['agg_replaced']}置換/{st['agg_appended']}追記, 子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成",
-                            "redo_cmd": redo_cmd,
+                    try:
+                        st = apply_zip_db_delta_without_recreate(
+                            client=imp_delta.client,
+                            importer=imp_delta,
+                            converter=imp_delta.converter,
+                            db_node=db_node,
+                            db_conf_id=db_conf_id,
+                            db_url=db_url,
+                            row_delta=rd,
+                            plan=plan,
+                            reg_nodes=reg_after_nodes,
+                            space_key=group_space,
+                            target_notice_page_id=target_notice_pid,
+                            triage_mode=triage_mode_overrides.get(db_id),
+                            prev_snapshot_rows=(prev_nodes_after.get(db_id) or {}).get("rows") or {},
+                            reports_dir=report_dir,
+                            redo_hint_cmd=redo_cmd,
+                        )
+                        print(
+                            f"   ✅ 既存DB維持・差分更新完了 [{db_node.title}]: "
+                            f"CSV={st['csv_rows']}行(添付={'OK' if st['csv_uploaded'] else 'スキップ/未添付'}), "
+                            f"詳細更新={st['agg_replaced']}置換/{st['agg_appended']}追記, "
+                            f"子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成"
+                        )
+                        if not st.get("skipped_native_csv_for_page_db") and (st.get("csv_rows", 0) > 0 or st.get("schema_changed")):
+                            zip_manual_csv_dbs.append({
+                                "title": db_node.title,
+                                "notion_id": db_id,
+                                "db_url": db_url,
+                                "reason": "schema_changed" if st.get("schema_changed") else "zip_delta_no_recreate",
+                                "csv_rows": st.get("csv_rows", 0),
+                                "csv_path": st.get("csv_path", ""),
+                                "csv_uploaded": bool(st.get("csv_uploaded", False)),
+                                "notice_page_id": target_notice_pid or "",
+                                "agg_summary": f"詳細={st['agg_replaced']}置換/{st['agg_appended']}追記, 子ページ集約={st['subpages_updated']}更新/{st['subpages_created']}作成",
+                                "redo_cmd": redo_cmd,
+                            })
+                    except Exception as db_err:
+                        print(f"❌ 差分CSV添付・詳細ページ更新失敗 [{db_node.title}] ({db_id}): {db_err}")
+                        zip_delta_failed_items.append({
+                            "kind": "zip_db_delta",
+                            "title": str(getattr(db_node, "title", "") or db_id),
+                            "notion_id": str(db_id),
+                            "error": str(db_err),
                         })
                 reg_after["nodes"] = reg_after_nodes
                 save_registry_file(paths["registry"], reg_after)
             else:
                 print("⚠️ Confluence接続情報が未設定のため、差分CSV添付・詳細ページ更新をスキップしました。")
         except Exception as e:
-            print(f"⚠️ 差分CSV添付・詳細ページ更新中にエラーが発生しました: {e}")
+            print(f"❌ 差分CSV添付・詳細ページ更新中にエラーが発生しました: {e}")
+            zip_delta_failed_items.append({
+                "kind": "zip_db_delta",
+                "title": "ZIP差分DB後処理",
+                "notion_id": str(args.group_id),
+                "error": str(e),
+            })
 
     mapping, result_elapsed = _load_migration_result_mapping("migration_result.json")
     elapsed_sec = result_elapsed or wall_elapsed
     errors_count, warnings_list = _collect_warnings_and_errors_from_report_dir(report_dir)
+    if zip_delta_failed_items:
+        errors_count += len(zip_delta_failed_items)
+        for fi in zip_delta_failed_items:
+            warnings_list.append(f"[{fi.get('kind')}] {fi.get('title')} ({fi.get('notion_id')}): {fi.get('error')}")
     created_nodes = _diff_created_nodes(pre_registry_ids, mapping)
 
     manifest_path = save_run_manifest(
@@ -2968,6 +2988,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 delta_summary=delta_summary,
                 manual_csv_dbs=zip_manual_csv_dbs,
                 manual_new_dbs=zip_manual_new_dbs,
+                failed_items=zip_delta_failed_items,
                 deleted_nodes=del_items,
                 auto_created_pages=[cn for cn in created_nodes if cn.get("node_type") != "database"],
                 auto_created_dbs=[cn for cn in created_nodes if cn.get("node_type") == "database"],
@@ -2980,15 +3001,16 @@ def cmd_run(args: argparse.Namespace) -> int:
             save_delta_transfer_report(zip_report_path, rpt_md)
             print(
                 f"📋 差分転送レポートを保存しました: {zip_report_path} "
-                f"(要手動対応={len(zip_manual_csv_dbs) + len(zip_manual_new_dbs) + len(del_items)}件: "
-                f"CSV手動インポート={len(zip_manual_csv_dbs)}, 新規DB手動={len(zip_manual_new_dbs)}, 削除検知={len(del_items)})"
+                f"(要手動対応={len(zip_manual_csv_dbs) + len(zip_manual_new_dbs) + len(zip_delta_failed_items) + len(del_items)}件: "
+                f"CSV手動インポート={len(zip_manual_csv_dbs)}, 新規DB手動={len(zip_manual_new_dbs)}, "
+                f"失敗={len(zip_delta_failed_items)}, 削除検知={len(del_items)})"
             )
         except Exception as rpt_err:
             print(f"⚠️ 差分転送レポートの保存に失敗しました: {rpt_err}")
 
     # スナップショット保存 (pre / final)
     snap_tree = None
-    if phase in ("pre", "final"):
+    if phase in ("pre", "final") and not zip_delta_failed_items:
         try:
             snap_tree = final_tree if final_tree is not None else _extract_group_tree(proj_dir, group, phase=phase)
             snapshot = build_tree_snapshot(snap_tree, migration_map=mapping, group_id=args.group_id)
@@ -2996,6 +3018,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"📸 スナップショットを保存しました: {paths['snapshot']} ({len(snapshot['nodes'])}ノード)")
         except Exception as e:
             print(f"⚠️ スナップショット保存に失敗しました: {e}")
+    elif zip_delta_failed_items:
+        print(
+            f"⚠️ 差分CSV添付・詳細ページ更新で {len(zip_delta_failed_items)} 件の失敗があるため、"
+            "スナップショット更新をスキップしました（再実行時に差分を再検出します）。"
+        )
 
     # Notion 移行済みマーク付与予定件数・推定時間の算出と出力 (pre完了時)
     if phase == "pre" and snap_tree is not None:
@@ -3050,11 +3077,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"   🔧 db_triage.csv へ 413縮小DBの推奨注記を {fb['triage_updated']} 件反映しました。")
 
     # 本番事前転送のステータス更新
-    if args.env == "prod" and phase == "pre":
+    if args.env == "prod" and phase == "pre" and not zip_delta_failed_items:
         update_group_fields(proj_dir, args.group_id, {"phase_status": "pre_transferred"})
 
     # 最終移行時の Notion 移行済みコールアウト付与（--no-notion-mark 時はスキップ、--defer-notion-mark 時はキュー保存）
-    if phase == "final":
+    if phase == "final" and not zip_delta_failed_items:
         nm_cfg = cfg.get("notion_mark") or {}
         should_mark = bool(nm_cfg.get("enabled_on_final", True)) and not bool(args.no_notion_mark)
         should_defer_mark = bool(getattr(args, "defer_notion_mark", False)) or bool(nm_cfg.get("defer_by_default", False))
@@ -3111,8 +3138,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         elif args.no_notion_mark:
             print("ℹ️ --no-notion-mark 指定のため、Notion 側コールアウト付与をスキップしました（Notion更新時刻を変更しません）。")
 
-        if args.env == "prod":
+        if args.env == "prod" and not zip_delta_failed_items:
             update_group_fields(proj_dir, args.group_id, {"phase_status": "finalized"})
+
+    if zip_delta_failed_items:
+        print(
+            f"❌ 差分CSV添付・詳細ページ更新で {len(zip_delta_failed_items)} 件のエラーが発生したため、異常終了します。"
+            "レポートの「失敗した項目」を確認し、解消後に再実行してください。"
+        )
+        return 1
 
     return 0
 

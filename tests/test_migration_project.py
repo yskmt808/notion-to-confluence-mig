@@ -3257,6 +3257,100 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             # 変更のある既存DBであってもデフォルトでは再作成せずスキップ対象に入れる
             self.assertIn(db_id, skip_data["unchanged_ids"])
 
+    @patch("project.subprocess.run")
+    def test_zip_delta_db_postprocess_failure_reports_error_skips_snapshot_and_returns_nonzero(self, mock_run):
+        import zipfile
+
+        mock_run.return_value = SimpleNamespace(returncode=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_dbfail", base_dir=tmp, test_space_key="TEST", test_parent_id="999")
+            add_group(proj_dir, group_id="g1", group_name="G1", source_type="zip", pre_source_path="sources/pre/g1.zip", enrich_via_api=False)
+            paths = get_env_paths(proj_dir, "test", "g1")
+
+            db_id = _mk_uuid("d")
+            row_id = _mk_uuid("1")
+            zpath = os.path.join(proj_dir, "sources", "pre", "g1.zip")
+            os.makedirs(os.path.dirname(zpath), exist_ok=True)
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr(
+                    f"Tasks {db_id}.html",
+                    "<html><body><article><h1 class='page-title'>Tasks</h1><div class='page-body'></div></article></body></html>",
+                )
+                zf.writestr(f"Tasks {db_id}.csv", "Name\nRow1\n".encode("utf-8-sig"))
+                zf.writestr(
+                    f"Tasks/Row1 {row_id}.html",
+                    "<html><body><article><h1 class='page-title'>Row1</h1><div class='page-body'><p>changed</p></div></article></body></html>",
+                )
+
+            save_registry_file(paths["registry"], {
+                "version": 1,
+                "nodes": {
+                    db_id: {
+                        "confluence_id": "db-existing-1",
+                        "title": "Tasks",
+                        "node_type": "database",
+                        "space_key": "TEST",
+                        "url": "https://example.atlassian.net/wiki/spaces/TEST/database/db-existing-1",
+                    }
+                },
+            })
+            save_snapshot(paths["snapshot"], {
+                "version": 1,
+                "nodes": {
+                    db_id: {
+                        "notion_id": db_id,
+                        "node_type": "database",
+                        "title": "Tasks",
+                        "content_hash": "old_db_hash",
+                        "schema_keys": ["Name"],
+                        "rows": {row_id: {"notion_id": row_id, "title": "Row1", "content_hash": "old_row_hash"}},
+                    }
+                },
+            })
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CONFLUENCE_URL": "https://example.atlassian.net/wiki",
+                    "CONFLUENCE_USERNAME": "u",
+                    "CONFLUENCE_API_TOKEN": "t",
+                    "NOTION_TOKEN": "",
+                },
+                clear=False,
+            ), patch(
+                "project.apply_zip_db_delta_without_recreate",
+                side_effect=RuntimeError("410 GoneException: deprecated"),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = project_cli.main([
+                        "--base-dir", tmp, "run", "p_dbfail", "g1", "--env", "test", "--phase", "pre", "--no-notion-mark", "--apply"
+                    ])
+
+            self.assertEqual(rc, 1)
+            out = buf.getvalue()
+            self.assertIn("失敗=1", out)
+            self.assertIn("スナップショット更新をスキップしました", out)
+
+            # スナップショットが更新されていないこと（次回再実行で同じ差分を再検出できること）
+            snap_after = load_snapshot(paths["snapshot"])
+            self.assertEqual(snap_after["nodes"][db_id]["content_hash"], "old_db_hash")
+
+            # レポートとマニフェストにエラーが記録されていること
+            runs_files = os.listdir(paths["runs_dir"])
+            report_files = [f for f in runs_files if f.endswith("_delta_report.md")]
+            self.assertTrue(report_files)
+            with open(os.path.join(paths["runs_dir"], report_files[0]), "r", encoding="utf-8") as rf:
+                report_md = rf.read()
+            self.assertIn("取得・作成・更新に失敗した項目 (1 件)", report_md)
+            self.assertIn("410 GoneException: deprecated", report_md)
+
+            manifest_dirs = [d for d in runs_files if d.endswith("_pre") and os.path.isdir(os.path.join(paths["runs_dir"], d))]
+            self.assertTrue(manifest_dirs)
+            with open(os.path.join(paths["runs_dir"], manifest_dirs[0], "run_manifest.json"), "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            self.assertGreaterEqual(manifest["errors_count"], 1)
+
     @patch("src.delta_planner.time.sleep")
     @patch("src.delta_planner.requests.get")
     def test_hydrate_missing_attachments_retries_ssl_error_and_prints_progress(self, mock_get, mock_sleep):
