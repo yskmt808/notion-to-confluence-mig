@@ -949,11 +949,35 @@ class HtmlZipExtractor:
                 pass
 
     def _record_attachment_loaded(self, detail_msg: str):
-        """添付ファイル解決ログはDEBUGに抑え、INFOには100件ごとの進捗のみ出力する。"""
+        """添付ファイル解決ログはDEBUGに抑え、INFOには500件ごとの集約進捗のみ出力する。"""
         logger.debug(detail_msg)
         self._resolved_attachments_count += 1
-        if not getattr(self, "_suppress_attachment_progress_log", False) and self._resolved_attachments_count % 100 == 0:
-            logger.info(f"添付ファイル・メディア読み込み進捗: {self._resolved_attachments_count} 件解決済み...")
+        if not getattr(self, "_suppress_attachment_progress_log", False) and self._resolved_attachments_count % 500 == 0:
+            logger.info(
+                f"  ⏳ 添付解決進捗 ({os.path.basename(self.zip_path)}): {self._resolved_attachments_count} 件"
+            )
+
+    def _maybe_log_db_build_progress(self, force: bool = False) -> None:
+        """DB行結合・単独CSV DB構築の進捗を時間間引き（3秒間隔）で集約出力する。"""
+        start_ts = getattr(self, "_tree_build_start_ts", 0.0)
+        if start_ts <= 0.0:
+            return
+        now = time.monotonic()
+        last_ts = getattr(self, "_tree_build_last_log_ts", start_ts)
+        if not force and (now - last_ts < 3.0):
+            return
+        db_cnt = getattr(self, "_attached_db_count", 0)
+        standalone_cnt = getattr(self, "_standalone_db_count", 0)
+        if not force and db_cnt == 0 and standalone_cnt == 0:
+            return
+        row_cnt = getattr(self, "_attached_db_row_total", 0)
+        att_cnt = getattr(self, "_resolved_attachments_count", 0)
+        elapsed = max(0.0, now - start_ts)
+        logger.info(
+            f"  ⏳ DB行結合進捗 ({os.path.basename(self.zip_path)}): "
+            f"DB={db_cnt}件/{row_cnt}行, 単独CSV={standalone_cnt}件, 添付解決={att_cnt}件 (経過={elapsed:.1f}s)"
+        )
+        self._tree_build_last_log_ts = now
 
     @staticmethod
     def _strip_html_title_base(html_path: str) -> Tuple[str, bool]:
@@ -1034,6 +1058,12 @@ class HtmlZipExtractor:
                 setattr(sub_ext, "_skip_bundle_check", True)
                 return sub_ext.extract_root_nodes(include_deeper_unparented=include_deeper_unparented)
         self._resolved_attachments_count = 0
+        self._standalone_db_count = 0
+        self._attached_db_count = 0
+        self._attached_db_row_total = 0
+        self._zero_row_collection_count = 0
+        self._tree_build_start_ts = time.monotonic()
+        self._tree_build_last_log_ts = self._tree_build_start_ts
         logger.info(f"Opening and scanning Notion HTML export ZIP: {self.zip_path}")
         with zipfile.ZipFile(self.zip_path, "r") as zf:
             file_list = zf.namelist()
@@ -1175,8 +1205,18 @@ class HtmlZipExtractor:
             finally:
                 # 消費済み／未到達のプリパースキャッシュを解放
                 self._preparsed_html_map = None
-            if self._resolved_attachments_count > 0:
-                logger.info(f"添付ファイル・メディア読み込み完了: 合計 {self._resolved_attachments_count} 件")
+            build_elapsed = max(0.0, time.monotonic() - getattr(self, "_tree_build_start_ts", time.monotonic()))
+            html_root_cnt = sum(1 for rn in root_nodes if not getattr(rn, "_is_synthetic_csv_db", False))
+            csv_root_cnt = len(root_nodes) - html_root_cnt
+            zero_view_cnt = getattr(self, "_zero_row_collection_count", 0)
+            zero_view_sfx = f", 0件View={zero_view_cnt}件" if zero_view_cnt > 0 else ""
+            logger.info(
+                f"✅ ZIPツリー構築完了 ({os.path.basename(self.zip_path)}): "
+                f"ルート={len(root_nodes)}件 (HTML={html_root_cnt}, 単独CSV={csv_root_cnt}), "
+                f"DB結合={self._attached_db_count}件/{self._attached_db_row_total}行, "
+                f"添付解決={self._resolved_attachments_count}件{zero_view_sfx} "
+                f"(所要={build_elapsed:.1f}s)"
+            )
             if self.mark_unresolved:
                 for rn in root_nodes:
                     mark_unresolved_external_references(rn)
@@ -1443,7 +1483,7 @@ class HtmlZipExtractor:
                         f"{cc.parent.name if cc.parent else None}(class={cc.parent.get('class') if cc.parent else None}, id={cc.get('id')})"
                         for cc in dom_collections
                     ]
-                    logger.info(
+                    logger.debug(
                         f"[HTML-EXTRACT] Unextracted div.collection-content in [{title}] ({html_file}): "
                         f"dom={len(dom_collections)}, extracted_child_db={ext_cnt}, parents={parents_info}"
                     )
@@ -1509,9 +1549,10 @@ class HtmlZipExtractor:
             if att_inc > 0:
                 prev_cnt = self._resolved_attachments_count
                 self._resolved_attachments_count += att_inc
-                if prev_cnt // 100 < self._resolved_attachments_count // 100:
+                if prev_cnt // 500 < self._resolved_attachments_count // 500:
                     logger.info(
-                        f"添付ファイル・メディア読み込み進捗: {(self._resolved_attachments_count // 100) * 100} 件解決済み..."
+                        f"  ⏳ 添付解決進捗 ({os.path.basename(self.zip_path)}): "
+                        f"{(self._resolved_attachments_count // 500) * 500} 件"
                     )
             return parsed
         payload = self._parse_single_html_payload(zf, html_file, db_csv_map, force_parse_body=force_parse_body)
@@ -1852,7 +1893,9 @@ class HtmlZipExtractor:
         setattr(db_node, "_source_html_path", fake_html_path)
         setattr(db_node, "_child_dir_candidates", self._compute_child_dir_candidates(fake_html_path))
         self._attach_database_rows(zf, db_node, csv_file, fake_html_path, db_csv_map=db_csv_map)
-        logger.info(f"Built database PageNode from standalone CSV: [{db_node.title}] (ID: {db_id}, {len(db_node.children)} rows)")
+        self._standalone_db_count = getattr(self, "_standalone_db_count", 0) + 1
+        logger.debug(f"Built database PageNode from standalone CSV: [{db_node.title}] (ID: {db_id}, {len(db_node.children)} rows)")
+        self._maybe_log_db_build_progress()
         return db_node
 
     @staticmethod
@@ -2017,7 +2060,10 @@ class HtmlZipExtractor:
             except Exception as e:
                 logger.debug(f"Failed parsing db_html_path for row mapping: {e}")
 
-        logger.info(f"Extracting {len(rows)} records from database CSV: [{db_node.title}]")
+        self._attached_db_count = getattr(self, "_attached_db_count", 0) + 1
+        self._attached_db_row_total = getattr(self, "_attached_db_row_total", 0) + len(rows)
+        logger.debug(f"Extracting {len(rows)} records from database CSV: [{db_node.title}]")
+        self._maybe_log_db_build_progress()
         used_row_ids = set()
 
         fieldnames = [fn.lstrip("\ufeff").strip() for fn in (reader.fieldnames or []) if fn is not None]
@@ -3494,7 +3540,8 @@ class HtmlZipExtractor:
                 if via_synced_wrapper:
                     db_block["_via_synced_block"] = True
                 if len(el.find_all("tr")) <= 1:
-                    logger.info(
+                    self._zero_row_collection_count = getattr(self, "_zero_row_collection_count", 0) + 1
+                    logger.debug(
                         f"[HTML-EXTRACT] 0-row collection-content extracted: "
                         f"id={db_el_id!r}, db_title={db_title!r}, target_db_id={target_db_id!r}, "
                         f"view_name={view_info.get('name')!r}, html_dir={current_dir!r}"
@@ -4722,15 +4769,21 @@ class MultiZipExtractor:
                 )
 
         logger.info(f"🔗 分割ZIPルート統合開始 (抽出ルート候補: {len(block_nodes)} 件)...")
+        merge_t0 = time.monotonic()
         block_nodes = self._merge_split_zip_roots(block_nodes)
-        logger.info(f"✅ 分割ZIPルート統合完了 (最終ルート数: {len(block_nodes)} 件)")
+        logger.info(
+            f"✅ 分割ZIPルート統合完了 (最終ルート数: {len(block_nodes)} 件, 所要={time.monotonic() - merge_t0:.1f}s)"
+        )
 
         # ブロックノードをタイトル順にソート（Block A, Block B...）
         block_nodes.sort(key=lambda n: n.title)
 
         logger.info(f"全 {len(block_nodes)} ブロックの並行抽出が完了しました:")
-        for idx, bn in enumerate(block_nodes, 1):
+        max_show_blocks = 10
+        for idx, bn in enumerate(block_nodes[:max_show_blocks], 1):
             logger.info(f"  [{idx}] {bn.title} (ID: {bn.id}, 子要素数: {len(bn.children)})")
+        if len(block_nodes) > max_show_blocks:
+            logger.info(f"  ... 他 {len(block_nodes) - max_show_blocks} 件")
 
         if len(block_nodes) == 1:
             single_root = block_nodes[0]
@@ -4915,25 +4968,37 @@ class MultiZipExtractor:
         deduped_roots: List[PageNode] = []
         root_by_id: Dict[str, PageNode] = {}
         step1_redirect: Dict[int, Tuple[PageNode, PageNode]] = {}
+        merged_split_cnt = 0
+        merged_dup_cnt = 0
+        reattached_child_cnt = 0
+        reattached_deeper_db_cnt = 0
+        merge_pass = 0
+        merge_last_log_ts = time.monotonic()
         for r in ordered_roots:
             nid = normalize_id(r.id)
             if nid and nid in nested_by_id:
                 target = _resolve_live(nested_by_id[nid], step1_redirect)
                 if target is not None and target is not r and not _is_descendant(r, target):
                     MultiZipExtractor._merge_page_nodes(target, r, redirect_map=step1_redirect)
-                    logger.info(f"[MultiZip] Merged split root [{r.title}] ({r.id}) into existing parent tree node.")
+                    merged_split_cnt += 1
+                    logger.debug(f"[MultiZip] Merged split root [{r.title}] ({r.id}) into existing parent tree node.")
                     continue
             if nid and nid in root_by_id:
                 target_r = _resolve_live(root_by_id[nid], step1_redirect)
                 if target_r is not None and target_r is not r and not _is_descendant(r, target_r):
                     MultiZipExtractor._merge_page_nodes(target_r, r, redirect_map=step1_redirect)
-                    logger.info(f"[MultiZip] Merged duplicate root [{r.title}] ({r.id}) across ZIPs.")
+                    merged_dup_cnt += 1
+                    logger.debug(f"[MultiZip] Merged duplicate root [{r.title}] ({r.id}) across ZIPs.")
                     continue
             deduped_roots.append(r)
             if nid:
                 root_by_id[nid] = r
 
         if len(deduped_roots) <= 1:
+            if merged_split_cnt or merged_dup_cnt:
+                logger.info(
+                    f"  📊 ルート統合内訳: 親ツリー統合={merged_split_cnt}件, 重複統合={merged_dup_cnt}件"
+                )
             return deduped_roots
 
         # 2. パス一致および親HTML内の相対サブディレクトリリンク一致で孤立ルートを本来の親へ差し込む
@@ -4995,11 +5060,15 @@ class MultiZipExtractor:
                     score += 1
             return True, score
 
-        merge_pass = 0
         while True:
             merge_pass += 1
-            if len(deduped_roots) >= 100:
-                logger.info(f"  🔗 ルート統合パス {merge_pass}: 対象 {len(deduped_roots)} 件を索引化・結合中...")
+            now_mp = time.monotonic()
+            if len(deduped_roots) >= 100 and (merge_pass == 1 or now_mp - merge_last_log_ts >= 3.0):
+                logger.info(
+                    f"  ⏳ ルート統合進捗: パス {merge_pass}, 残り候補 {len(deduped_roots)} 件 "
+                    f"(再接続累計={reattached_child_cnt}件)"
+                )
+                merge_last_log_ts = now_mp
             dir_to_parent: Dict[str, PageNode] = {}
             canon_dir_to_parents: Dict[str, List[Tuple[PageNode, Tuple[Tuple[str, str], ...], FrozenSet[str]]]] = {}
             suffix_candidates: Dict[str, List[PageNode]] = {}
@@ -5191,10 +5260,10 @@ class MultiZipExtractor:
                         target_parent.children.append(r)
                         if r_nid:
                             p_id_map[r_nid] = r
-                    if len(deduped_roots) < 100:
-                        logger.info(
-                            f"[MultiZip] Re-attached split-export child [{r.title}] ({r.id}) under parent [{target_parent.title}] ({target_parent.id})."
-                        )
+                    reattached_child_cnt += 1
+                    logger.debug(
+                        f"[MultiZip] Re-attached split-export child [{r.title}] ({r.id}) under parent [{target_parent.title}] ({target_parent.id})."
+                    )
                     attached_any = True
                 else:
                     next_roots.append(r)
@@ -5257,10 +5326,17 @@ class MultiZipExtractor:
                 ancestor_target = _find_surviving_ancestor(r, src_p)
             if ancestor_target is not None:
                 ancestor_target.children.append(r)
-                logger.info(
+                reattached_deeper_db_cnt += 1
+                logger.debug(
                     f"[MultiZip] Re-attached deeper CSV DB [{r.title}] ({r.id}) to nearest ancestor [{ancestor_target.title}] ({ancestor_target.id})."
                 )
             else:
                 # 外部リンクDBを除外する際も、配下に誤って接続された通常ルート配下ノードがあれば救済する
                 _rescue_target_descendants(r)
+        if merged_split_cnt or merged_dup_cnt or reattached_child_cnt or reattached_deeper_db_cnt:
+            logger.info(
+                f"  📊 ルート統合内訳: 親ツリー統合={merged_split_cnt}件, 重複統合={merged_dup_cnt}件, "
+                f"子ノード再接続={reattached_child_cnt}件, 深層CSV DB再接続={reattached_deeper_db_cnt}件, "
+                f"パス数={merge_pass}"
+            )
         return final_roots
