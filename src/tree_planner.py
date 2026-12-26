@@ -1113,20 +1113,21 @@ def collect_zip_file_size_stats(
     attachment_bytes = 0
     attachments: List[Dict[str, Any]] = []
 
+    per_zip_infos: List[Tuple[str, List[zipfile.ZipInfo]]] = []
     has_uuid_htmls = False
-    for z_path in zip_paths:
-        with zipfile.ZipFile(z_path, "r") as zf:
-            if any(not info.is_dir() and is_notion_page_html_filename(info.filename) for info in zf.infolist()):
-                has_uuid_htmls = True
-                break
-
-    def _is_page_html_entry(path: str) -> bool:
-        return is_notion_page_html_filename(path) if has_uuid_htmls else path.lower().endswith(".html")
-
     for z_path in zip_paths:
         z_name = os.path.basename(z_path)
         with zipfile.ZipFile(z_path, "r") as zf:
             infos = [info for info in zf.infolist() if not info.is_dir()]
+        if not has_uuid_htmls and any(is_notion_page_html_filename(info.filename) for info in infos):
+            has_uuid_htmls = True
+        per_zip_infos.append((z_name, infos))
+
+    def _is_page_html_entry(path: str) -> bool:
+        return is_notion_page_html_filename(path) if has_uuid_htmls else path.lower().endswith(".html")
+
+    for z_name, infos in per_zip_infos:
+        if True:
             excluded_prefixes: List[str] = []
             if ex_ids:
                 for info in infos:
@@ -1214,22 +1215,24 @@ def analyze_zips_lightweight(
     largest_attachments: List[Dict[str, Any]] = []
     attachment_bytes = 0
 
-    has_uuid_htmls = False
-    for zp in zip_paths:
-        with zipfile.ZipFile(zp, "r") as zf:
-            if any(not info.is_dir() and is_notion_page_html_filename(info.filename) for info in zf.infolist()):
+    import contextlib
+    with contextlib.ExitStack() as stack:
+        per_zip_infos_stats: List[Tuple[str, zipfile.ZipFile, List[zipfile.ZipInfo]]] = []
+        has_uuid_htmls = False
+        for z_idx, zp in enumerate(zip_paths, start=1):
+            z_name = os.path.basename(zp)
+            if progress_cb:
+                progress_cb(z_idx, len(zip_paths), z_name)
+            zf_obj = stack.enter_context(zipfile.ZipFile(zp, "r"))
+            infos = [info for info in zf_obj.infolist() if not info.is_dir()]
+            if not has_uuid_htmls and any(is_notion_page_html_filename(info.filename) for info in infos):
                 has_uuid_htmls = True
-                break
+            per_zip_infos_stats.append((z_name, zf_obj, infos))
 
-    def _is_page_html_entry(path: str) -> bool:
-        return is_notion_page_html_filename(path) if has_uuid_htmls else path.lower().endswith(".html")
+        def _is_page_html_entry(path: str) -> bool:
+            return is_notion_page_html_filename(path) if has_uuid_htmls else path.lower().endswith(".html")
 
-    for z_idx, zp in enumerate(zip_paths, start=1):
-        z_name = os.path.basename(zp)
-        if progress_cb:
-            progress_cb(z_idx, len(zip_paths), z_name)
-        with zipfile.ZipFile(zp, "r") as zf:
-            infos = [info for info in zf.infolist() if not info.is_dir()]
+        for z_name, zf, infos in per_zip_infos_stats:
             excluded_prefixes: List[str] = []
             if ex_ids:
                 for info in infos:

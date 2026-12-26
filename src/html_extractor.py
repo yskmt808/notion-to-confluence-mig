@@ -945,8 +945,7 @@ class HtmlZipExtractor:
         if not os.path.isfile(self.zip_path):
             raise IsADirectoryError(f"Export zip path is not a file: {self.zip_path}")
         if not _skip_zip_verify:
-            with zipfile.ZipFile(self.zip_path, "r"):
-                pass
+            _get_cached_thread_zipfile(self.zip_path)
 
     def _record_attachment_loaded(self, detail_msg: str):
         """添付ファイル解決ログはDEBUGに抑え、INFOには500件ごとの集約進捗のみ出力する。"""
@@ -1065,7 +1064,8 @@ class HtmlZipExtractor:
         self._tree_build_start_ts = time.monotonic()
         self._tree_build_last_log_ts = self._tree_build_start_ts
         logger.info(f"Opening and scanning Notion HTML export ZIP: {self.zip_path}")
-        with zipfile.ZipFile(self.zip_path, "r") as zf:
+        zf, _ = _get_cached_thread_zipfile(self.zip_path)
+        if True:
             file_list = zf.namelist()
             self._file_list = file_list
             self._file_set = set(file_list)
@@ -1938,15 +1938,21 @@ class HtmlZipExtractor:
         else:
             alt_zip_path = getattr(self, "global_db_csv_zip_map", {}).get(csv_path)
             if alt_zip_path and os.path.exists(alt_zip_path):
-                with zipfile.ZipFile(alt_zip_path, "r") as alt_zf:
-                    if csv_path in alt_zf.namelist():
-                        raw_csv = self._decode_csv_bytes(alt_zf.read(csv_path))
-                    else:
-                        logger.warning(
-                            f"DB CSV '{csv_path}' not found in {self.zip_path} or {alt_zip_path}; "
-                            f"skipping CSV rows for [{db_node.title}] ({db_node.id})."
-                        )
-                        return
+                try:
+                    alt_zf, _ = _get_cached_thread_zipfile(alt_zip_path)
+                    raw_csv = self._decode_csv_bytes(alt_zf.read(csv_path))
+                except KeyError:
+                    logger.warning(
+                        f"DB CSV '{csv_path}' not found in {self.zip_path} or {alt_zip_path}; "
+                        f"skipping CSV rows for [{db_node.title}] ({db_node.id})."
+                    )
+                    return
+                except Exception as alt_e:
+                    logger.warning(
+                        f"Failed reading DB CSV '{csv_path}' from {alt_zip_path}: {alt_e}; "
+                        f"skipping CSV rows for [{db_node.title}] ({db_node.id})."
+                    )
+                    return
             else:
                 logger.warning(
                     f"DB CSV '{csv_path}' not found in {self.zip_path}; "
@@ -2921,8 +2927,7 @@ class HtmlZipExtractor:
                     try:
                         if azp == getattr(self, "zip_path", None):
                             return zf.read(orig_f), orig_f
-                        with zipfile.ZipFile(azp, "r") as alt_zf:
-                            return alt_zf.read(orig_f), orig_f
+                        return _read_attachment_bytes_from_zip(azp, orig_f), orig_f
                     except Exception:
                         pass
 
@@ -3055,8 +3060,7 @@ class HtmlZipExtractor:
                 if target_zip == self.zip_path:
                     data = zf.read(target)
                 else:
-                    with zipfile.ZipFile(target_zip, "r") as alt_zf:
-                        data = alt_zf.read(target)
+                    data = _read_attachment_bytes_from_zip(target_zip, target)
                 return data, target
             except Exception as e:
                 logger.warning(f"Error reading attachment from ZIP ({target}): {e}")
@@ -4634,8 +4638,7 @@ class MultiZipExtractor:
                 raise FileNotFoundError(f"指定されたZIPファイルが見つかりません: {p}")
             if not os.path.isfile(p):
                 raise IsADirectoryError(f"指定されたZIPパスはファイルではありません: {p}")
-            with zipfile.ZipFile(p, "r"):
-                pass
+            _get_cached_thread_zipfile(p)
             validated_paths.append(p)
         self.zip_paths = expand_bundle_zips(validated_paths)
         self.root_title = root_title
@@ -4661,7 +4664,8 @@ class MultiZipExtractor:
         for z_path in self.zip_paths:
             abs_z_path = os.path.abspath(z_path)
             try:
-                with zipfile.ZipFile(abs_z_path, "r") as zf:
+                zf, _ = _get_cached_thread_zipfile(abs_z_path)
+                if True:
                     for f in zf.namelist():
                         if not f.endswith("/"):
                             # ページ本体HTML (.html + 32桁UUID) は添付ファイル探索対象外としてインデックスメモリを節約
