@@ -327,11 +327,92 @@ def _is_valid_http_url(val: str) -> bool:
     return True
 
 
+_ZIP_POOL_MAX_PER_THREAD = 8
+_zip_pool_tls = threading.local()
+_zip_pool_lock = threading.Lock()
+_zip_pool_handles: List[zipfile.ZipFile] = []
+
+
+def _close_and_untrack_zip_handle(zf: zipfile.ZipFile) -> None:
+    try:
+        zf.close()
+    except Exception:
+        pass
+    with _zip_pool_lock:
+        try:
+            _zip_pool_handles.remove(zf)
+        except ValueError:
+            pass
+
+
+def close_cached_zip_handles() -> None:
+    """スレッドローカルに保持した全 ZipFile ハンドルを安全にクローズする。"""
+    with _zip_pool_lock:
+        handles = list(_zip_pool_handles)
+        _zip_pool_handles.clear()
+    for zf in handles:
+        try:
+            zf.close()
+        except Exception:
+            pass
+    if hasattr(_zip_pool_tls, "handles"):
+        _zip_pool_tls.handles = {}
+
+
+atexit.register(close_cached_zip_handles)
+
+
+def _get_cached_thread_zipfile(zip_p: str) -> Tuple[zipfile.ZipFile, Tuple[str, int, int]]:
+    abs_p = os.path.abspath(zip_p)
+    st = os.stat(abs_p)
+    key = (abs_p, st.st_size, st.st_mtime_ns)
+    handles: Optional[Dict[Tuple[str, int, int], zipfile.ZipFile]] = getattr(_zip_pool_tls, "handles", None)
+    if handles is None:
+        handles = {}
+        _zip_pool_tls.handles = handles
+    zf = handles.get(key)
+    if zf is not None and getattr(zf, "fp", None) is not None:
+        return zf, key
+    # 同一パスでサイズ/更新時刻が変わった旧ハンドルがあれば先に閉じる
+    stale_keys = [k for k in handles if k[0] == abs_p and k != key]
+    for sk in stale_keys:
+        old_zf = handles.pop(sk, None)
+        if old_zf is not None:
+            _close_and_untrack_zip_handle(old_zf)
+    while len(handles) >= _ZIP_POOL_MAX_PER_THREAD:
+        oldest_k = next(iter(handles))
+        old_zf = handles.pop(oldest_k, None)
+        if old_zf is not None:
+            _close_and_untrack_zip_handle(old_zf)
+    zf = zipfile.ZipFile(abs_p, "r")
+    handles[key] = zf
+    with _zip_pool_lock:
+        _zip_pool_handles.append(zf)
+    return zf, key
+
+
+def _read_attachment_bytes_from_zip(zip_p: str, zip_e: str) -> bytes:
+    """スレッドローカルにキャッシュした ZipFile ハンドルを使って添付バイナリを高速に読み込む。"""
+    for attempt in range(2):
+        zf, key = _get_cached_thread_zipfile(zip_p)
+        try:
+            return zf.read(zip_e)
+        except Exception:
+            handles = getattr(_zip_pool_tls, "handles", None)
+            if isinstance(handles, dict):
+                handles.pop(key, None)
+            _close_and_untrack_zip_handle(zf)
+            if attempt == 1:
+                raise
+    raise RuntimeError(f"Failed to read {zip_e} from {zip_p}")
+
+
 class AttachmentBlockDict(dict):
     """添付ファイルの実体バイナリをオンメモリに常駐させず、
     アクセス時にZIPから遅延読み込み（Lazy Loading）する辞書クラス。
     メモリ削減のため、通常時はZIPファイルパスとエントリ名のみを保持し、
     アップロード時等の要求時にのみオンデマンドでバイナリを読み込む。
+    ZipFile ハンドルはスレッドローカルで再利用し、Central Directory の再解析を避ける。
     """
 
     def __getitem__(self, key):
@@ -340,8 +421,7 @@ class AttachmentBlockDict(dict):
             zip_e = super().get("_attachment_zip_entry")
             if zip_p and zip_e:
                 try:
-                    with zipfile.ZipFile(zip_p, "r") as zf:
-                        return zf.read(zip_e)
+                    return _read_attachment_bytes_from_zip(zip_p, zip_e)
                 except Exception as e:
                     logger.warning(f"Lazy loading attachment failed from {zip_p} ({zip_e}): {e}")
                     return None
@@ -353,9 +433,8 @@ class AttachmentBlockDict(dict):
             zip_e = super().get("_attachment_zip_entry")
             if zip_p and zip_e:
                 try:
-                    with zipfile.ZipFile(zip_p, "r") as zf:
-                        data = zf.read(zip_e)
-                        return data if data is not None else default
+                    data = _read_attachment_bytes_from_zip(zip_p, zip_e)
+                    return data if data is not None else default
                 except Exception as e:
                     logger.warning(f"Lazy loading attachment failed from {zip_p} ({zip_e}): {e}")
                     return default
@@ -368,12 +447,16 @@ class AttachmentBlockDict(dict):
             return bool(super().get("_attachment_zip_path") and super().get("_attachment_zip_entry"))
         return super().__contains__(key)
 
+    def discard_attachment_bytes(self) -> None:
+        """ZIP の遅延読み込みを起こさずにバイト列・ZIP参照情報だけを即時破棄する。"""
+        super().pop("_attachment_bytes", None)
+        super().pop("_attachment_zip_path", None)
+        super().pop("_attachment_zip_entry", None)
+
     def pop(self, key, *args):
         if key == "_attachment_bytes":
             val = self.get("_attachment_bytes", *args) if args else self.get("_attachment_bytes")
-            super().pop("_attachment_bytes", None)
-            super().pop("_attachment_zip_path", None)
-            super().pop("_attachment_zip_entry", None)
+            self.discard_attachment_bytes()
             return val
         return super().pop(key, *args)
 

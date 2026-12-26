@@ -341,7 +341,7 @@ def is_unsupported_page_element_block(block: Dict[str, Any]) -> bool:
         if is_broken_or_placeholder_url(url) or classify_external_app_url(url) is not None:
             return True
     if b_type in ("file", "pdf"):
-        has_local_bytes = bool(block.get("_attachment_bytes") or block.get("_attachment_zip_entry"))
+        has_local_bytes = bool(("_attachment_bytes" in block) or block.get("_attachment_zip_entry"))
         if not has_local_bytes and not block.get("_attachment_uploaded", True):
             if is_broken_or_placeholder_url(url) or classify_external_app_url(url) is not None:
                 return True
@@ -374,7 +374,7 @@ def is_substanceless_unsupported_block(block: Dict[str, Any]) -> bool:
         return False
 
     # 1. ローカル添付実体や子ブロックがある場合は意味ありとして保持
-    if block.get("_attachment_bytes") or block.get("_attachment_zip_entry"):
+    if ("_attachment_bytes" in block) or block.get("_attachment_zip_entry"):
         return False
     if block.get("children_blocks"):
         return False
@@ -458,7 +458,7 @@ def normalize_notion_block(block: Dict[str, Any]) -> Dict[str, Any]:
         return block
 
     if b_type in ("pdf", "file"):
-        if block.get("_attachment_bytes") or block.get("_attachment_zip_entry"):
+        if ("_attachment_bytes" in block) or block.get("_attachment_zip_entry"):
             return block
         data = block.get(b_type) if isinstance(block.get(b_type), dict) else {}
         f_obj = data.get("file") if isinstance(data.get("file"), dict) else {}

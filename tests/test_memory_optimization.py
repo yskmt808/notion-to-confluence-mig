@@ -151,6 +151,97 @@ class TestMemoryOptimization(unittest.TestCase):
             if os.path.exists(tmp_zip):
                 os.remove(tmp_zip)
 
+    def test_zip_handle_cached_and_single_read_per_attachment(self):
+        """同一ZIP内の複数添付ファイル処理で ZipFile オープンは1回のみ、重複ファイル名は0回読込になること"""
+        from unittest.mock import patch
+        from src.html_extractor import close_cached_zip_handles
+
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
+            tmp_zip = tf.name
+
+        try:
+            with zipfile.ZipFile(tmp_zip, "w") as zf:
+                zf.writestr("a.png", b"AAA_DATA")
+                zf.writestr("b.png", b"BBB_DATA")
+                zf.writestr("dup.png", b"DUP_DATA")
+
+            close_cached_zip_handles()
+            blocks = [
+                AttachmentBlockDict({
+                    "id": "b1",
+                    "type": "image",
+                    "_attachment_filename": "a.png",
+                    "_attachment_zip_path": tmp_zip,
+                    "_attachment_zip_entry": "a.png",
+                }),
+                AttachmentBlockDict({
+                    "id": "b2",
+                    "type": "image",
+                    "_attachment_filename": "b.png",
+                    "_attachment_zip_path": tmp_zip,
+                    "_attachment_zip_entry": "b.png",
+                }),
+                AttachmentBlockDict({
+                    "id": "b3",
+                    "type": "image",
+                    "_attachment_filename": "dup.png",
+                    "_attachment_zip_path": tmp_zip,
+                    "_attachment_zip_entry": "dup.png",
+                }),
+            ]
+
+            importer = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="test_user",
+                token="test_token",
+                space_key="TEST",
+            )
+            importer.client = MagicMock()
+            uploaded = {"dup.png"}
+
+            real_zipfile = zipfile.ZipFile
+            open_calls = {"n": 0}
+            read_calls = []
+
+            class _CountingZip(real_zipfile):
+                def __init__(self, *args, **kwargs):
+                    open_calls["n"] += 1
+                    super().__init__(*args, **kwargs)
+
+                def read(self, name, pwd=None):
+                    read_calls.append(name)
+                    return super().read(name, pwd=pwd)
+
+            with patch("src.html_extractor.zipfile.ZipFile", _CountingZip):
+                importer._process_attachments(blocks, page_id="999", uploaded_filenames=uploaded)
+
+            # 3ブロックでも ZipFile のオープンは 1 回のみ、read も重複以外の 2 回のみ
+            self.assertEqual(open_calls["n"], 1)
+            self.assertEqual(read_calls, ["a.png", "b.png"])
+            for blk in blocks:
+                self.assertTrue(blk.get("_attachment_uploaded"))
+                self.assertNotIn("_attachment_bytes", blk)
+                self.assertNotIn("_attachment_zip_path", blk)
+                self.assertNotIn("_attachment_zip_entry", blk)
+        finally:
+            close_cached_zip_handles()
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
+
+    def test_known_empty_attachment_pages_survive_2000_limit(self):
+        """2,000ページ超の新規作成でも空ページ Set が追い出されず不要な GET を抑止すること"""
+        from src.importer import ConfluenceClient
+
+        client = ConfluenceClient("https://example.atlassian.net/wiki", "u", "t")
+        for i in range(2500):
+            client.mark_page_attachments_empty(str(10000 + i))
+        client.get_page_attachments = MagicMock(return_value=[])
+
+        # 先頭(最も古い)ページでも追い出されずに空マップを返すこと
+        res = client.prefetch_page_attachments_map("10000")
+        self.assertEqual(res, {})
+        client.get_page_attachments.assert_not_called()
+
     def test_database_fast_regex_title_extraction_without_dom_overhead(self):
         """データベース行のHTMLからBeautifulSoup DOMを使わずに正規表現で正確にタイトルが抽出されること"""
         root_html = """<!DOCTYPE html>

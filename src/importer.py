@@ -130,7 +130,7 @@ def _count_blocks_attachments(blocks: Any) -> int:
     for b in blocks or []:
         if not isinstance(b, dict):
             continue
-        if b.get("_attachment_filename") or b.get("_attachment_bytes") or b.get("type") in ("image", "file", "pdf", "video", "audio"):
+        if b.get("_attachment_filename") or ("_attachment_bytes" in b) or b.get("type") in ("image", "file", "pdf", "video", "audio"):
             total += 1
         if b.get("children_blocks"):
             total += _count_blocks_attachments(b["children_blocks"])
@@ -528,6 +528,7 @@ class ConfluenceClient:
         self._database_put_unsupported: bool = False
         self._thread_local = threading.local()
         self._page_attachments_cache: Dict[str, Dict[str, str]] = {}
+        self._known_empty_attachment_pages: Set[str] = set()
         self._cache_lock = threading.Lock()
         self._rate_limit_lock = threading.Lock()
         self._rate_limit_until: float = 0.0
@@ -661,18 +662,22 @@ class ConfluenceClient:
         return bool(getattr(self._thread_local, "last_lookup_error", False))
 
     def mark_page_attachments_empty(self, page_id: str) -> None:
-        """新規作成直後のページについて既存添付ファイルが0件であることをキャッシュに登録する。"""
+        """新規作成直後のページについて既存添付ファイルが0件であることを軽量 Set に登録する。"""
         if not page_id:
             return
+        pid = str(page_id)
         with self._cache_lock:
-            if len(self._page_attachments_cache) >= 2000:
-                self._page_attachments_cache.pop(next(iter(self._page_attachments_cache)), None)
-            self._page_attachments_cache[str(page_id)] = {}
+            if not hasattr(self, "_known_empty_attachment_pages"):
+                self._known_empty_attachment_pages = set()
+            self._known_empty_attachment_pages.add(pid)
+            self._page_attachments_cache.pop(pid, None)
 
     def prefetch_page_attachments_map(self, page_id: str) -> Dict[str, str]:
         """既存ページの添付ファイル一覧を1回だけ取得し {filename: attachment_id} マップをキャッシュする。"""
         pid = str(page_id)
         with self._cache_lock:
+            if hasattr(self, "_known_empty_attachment_pages") and pid in self._known_empty_attachment_pages:
+                return {}
             if pid in self._page_attachments_cache:
                 return self._page_attachments_cache[pid]
         att_map: Dict[str, str] = {}
@@ -687,8 +692,11 @@ class ConfluenceClient:
 
     def clear_page_attachments_cache(self, page_id: str) -> None:
         """ページ単位の添付キャッシュを解放する。"""
+        pid = str(page_id)
         with self._cache_lock:
-            self._page_attachments_cache.pop(str(page_id), None)
+            if hasattr(self, "_known_empty_attachment_pages"):
+                self._known_empty_attachment_pages.discard(pid)
+            self._page_attachments_cache.pop(pid, None)
 
     @contextlib.contextmanager
     def batch_view_context(self, database_id: str, existing_views: List[Dict[str, Any]]):
@@ -1227,11 +1235,17 @@ class ConfluenceClient:
         files = {"file": (filename, file_bytes, mime_type)}
         pid = str(page_id)
 
-        # ページ単位キャッシュがあれば事前 GET を省略して高速化する
+        # ページ単位キャッシュ（または新規作成直後の空ページ Set）があれば事前 GET を省略して高速化する
         cached_map: Optional[Dict[str, str]] = None
         if hasattr(self, "_cache_lock") and hasattr(self, "_page_attachments_cache"):
             with self._cache_lock:
                 cached_map = self._page_attachments_cache.get(pid)
+                if cached_map is None and hasattr(self, "_known_empty_attachment_pages") and pid in self._known_empty_attachment_pages:
+                    cached_map = {}
+                    if len(self._page_attachments_cache) >= 2000:
+                        self._page_attachments_cache.pop(next(iter(self._page_attachments_cache)), None)
+                    self._page_attachments_cache[pid] = cached_map
+                    self._known_empty_attachment_pages.discard(pid)
 
         # 既存添付ファイルがあるか確認
         def _lookup_existing_att_id() -> Optional[str]:
@@ -7489,7 +7503,7 @@ class ConfluenceImporter:
             if not isinstance(b, dict):
                 continue
             b_type = b.get("type")
-            if b_type in ("image", "file", "pdf", "video", "audio") or b.get("_attachment_bytes") or b.get("_attachment_zip_path"):
+            if b_type in ("image", "file", "pdf", "video", "audio") or ("_attachment_bytes" in b) or b.get("_attachment_zip_path"):
                 base_fn = unicodedata.normalize("NFC", self.converter._get_attachment_filename(b))
                 if base_fn and base_fn in used_filenames:
                     candidate = f"r{row_idx}_{base_fn}"
@@ -8523,47 +8537,62 @@ class ConfluenceImporter:
                             b["_attachment_uploaded"] = False
                             self._record_attachment_warning(page_id, filename, str(e))
 
-            if b.get("_attachment_bytes"):
+            if (
+                ("_attachment_bytes" in b)
+                if hasattr(b, "discard_attachment_bytes")
+                else bool(b.get("_attachment_bytes"))
+            ):
                 filename = unicodedata.normalize("NFC", self.converter._get_attachment_filename(b))
                 b["_attachment_filename"] = filename
                 if filename in uploaded_filenames:
                     advance_progress()
                     b["_attachment_uploaded"] = True
-                    b.pop("_attachment_bytes", None)
-                    b.pop("_attachment_zip_entry", None)
-                    b.pop("_attachment_zip_path", None)
+                    if hasattr(b, "discard_attachment_bytes"):
+                        b.discard_attachment_bytes()
+                    else:
+                        b.pop("_attachment_bytes", None)
+                        b.pop("_attachment_zip_entry", None)
+                        b.pop("_attachment_zip_path", None)
                 else:
                     logger.info(f"Uploading attachment for page {page_id}: {filename}")
                     try:
                         advance_progress()
-                        mime_type = detect_attachment_mime_type(filename)
-                        upload_res = self.client.upload_attachment(
-                            page_id=page_id,
-                            filename=filename,
-                            file_bytes=b["_attachment_bytes"],
-                            mime_type=mime_type,
-                        )
-                        if upload_res is not None:
-                            actual_title = filename
-                            if isinstance(upload_res, dict) and isinstance(upload_res.get("results"), list) and upload_res["results"]:
-                                t = upload_res["results"][0].get("title")
-                                if t:
-                                    actual_title = str(t)
-                                    b["_attachment_filename"] = actual_title
-                            uploaded_filenames.add(actual_title)
-                            uploaded_filenames.add(filename)
-                            b["_attachment_uploaded"] = True
-                            logger.info(f"Successfully uploaded attachment: {actual_title}")
-                        else:
+                        raw_bytes = b.pop("_attachment_bytes", None)
+                        if not raw_bytes:
                             b["_attachment_uploaded"] = False
-                            self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "upload returned no result"))
+                            self._record_attachment_warning(page_id, filename, "attachment bytes empty or unreadable from ZIP")
+                        else:
+                            mime_type = detect_attachment_mime_type(filename)
+                            upload_res = self.client.upload_attachment(
+                                page_id=page_id,
+                                filename=filename,
+                                file_bytes=raw_bytes,
+                                mime_type=mime_type,
+                            )
+                            if upload_res is not None:
+                                actual_title = filename
+                                if isinstance(upload_res, dict) and isinstance(upload_res.get("results"), list) and upload_res["results"]:
+                                    t = upload_res["results"][0].get("title")
+                                    if t:
+                                        actual_title = str(t)
+                                        b["_attachment_filename"] = actual_title
+                                uploaded_filenames.add(actual_title)
+                                uploaded_filenames.add(filename)
+                                b["_attachment_uploaded"] = True
+                                logger.info(f"Successfully uploaded attachment: {actual_title}")
+                            else:
+                                b["_attachment_uploaded"] = False
+                                self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "upload returned no result"))
                     except Exception as e:
                         b["_attachment_uploaded"] = False
                         self._record_attachment_warning(page_id, filename, str(e))
                     finally:
-                        b.pop("_attachment_bytes", None)
-                        b.pop("_attachment_zip_entry", None)
-                        b.pop("_attachment_zip_path", None)
+                        if hasattr(b, "discard_attachment_bytes"):
+                            b.discard_attachment_bytes()
+                        else:
+                            b.pop("_attachment_bytes", None)
+                            b.pop("_attachment_zip_entry", None)
+                            b.pop("_attachment_zip_path", None)
             elif file_url and not is_embed:
                 if file_url.strip().lower().startswith("data:"):
                     decoded = _decode_data_uri(file_url)

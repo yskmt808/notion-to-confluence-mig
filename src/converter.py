@@ -2546,7 +2546,7 @@ class NotionToConfluenceConverter:
                 caption = self.convert_rich_text(pdf_data.get("caption", []))
                 caption_html = f"<p><em>{caption}</em></p>" if caption else ""
                 has_local_attachment = bool(
-                    b.get("_attachment_bytes") or b.get("_attachment_zip_entry") or b.get("_attachment_filename")
+                    ("_attachment_bytes" in b) or b.get("_attachment_zip_entry") or b.get("_attachment_filename")
                 )
                 if b.get("_attachment_missing_in_zip"):
                     disp = str(b.get("_display_name") or filename or b.get("_missing_attachment_src") or "PDF文書")
@@ -2558,7 +2558,7 @@ class NotionToConfluenceConverter:
                     )
                 elif b.get("_is_unsupported_external_embed") or (
                     not b.get("_attachment_uploaded", True)
-                    and not b.get("_attachment_bytes")
+                    and ("_attachment_bytes" not in b)
                     and not b.get("_attachment_zip_entry")
                     and (
                         not pdf_url
@@ -2607,7 +2607,7 @@ class NotionToConfluenceConverter:
                     )
                 elif b.get("_is_unsupported_external_embed") or (
                     not b.get("_attachment_uploaded", True)
-                    and not b.get("_attachment_bytes")
+                    and ("_attachment_bytes" not in b)
                     and not b.get("_attachment_zip_entry")
                     and (
                         not file_url
@@ -2681,7 +2681,7 @@ class NotionToConfluenceConverter:
                     )
                 elif b.get("_is_unsupported_external_embed") or (
                     not b.get("_attachment_uploaded", True)
-                    and not b.get("_attachment_bytes")
+                    and ("_attachment_bytes" not in b)
                     and not b.get("_attachment_zip_entry")
                     and (not video_url or is_broken_or_placeholder_url(video_url) or classify_external_app_url(video_url) is not None)
                 ):
@@ -2736,7 +2736,7 @@ class NotionToConfluenceConverter:
                     )
                 elif b.get("_is_unsupported_external_embed") or (
                     not b.get("_attachment_uploaded", True)
-                    and not b.get("_attachment_bytes")
+                    and ("_attachment_bytes" not in b)
                     and not b.get("_attachment_zip_entry")
                     and (not audio_url or is_broken_or_placeholder_url(audio_url) or classify_external_app_url(audio_url) is not None)
                 ):
