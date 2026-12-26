@@ -4965,6 +4965,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
         client.get_page_by_id.return_value = {"id": "agg-new-1", "title": "MyDB - 詳細ページ一覧", "space": {"key": "SP"}, "version": {"number": 1}, "body": {"storage": {"value": ""}}}
         conv = MagicMock()
         conv.generate_aggregated_database_details_html.return_value = "<p>ROW</p>"
+        conv.generate_database_static_table_html.return_value = "<table><tr><td>Row1</td></tr></table>"
         conv.generate_database_csv.return_value = "a,b\n1,2\n"
         reg_nodes = {
             db_id: {"confluence_id": "conf-db-1", "title": "MyDB", "node_type": "database"},
@@ -4992,6 +4993,7 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                     reports_dir=tmp,
                 )
                 self.assertTrue(st_static["skipped_native_csv_for_page_db"])
+                self.assertTrue(st_static["static_table_updated"])
                 self.assertEqual(mock_upsert.call_args.kwargs["extra_anchor_by_row_id"].get(row_id), "row-old-anchor")
                 client.upload_attachment.assert_not_called()
 
@@ -5494,6 +5496,115 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertEqual(rc, 130)
             self.assertEqual(mock_mn.call_args.kwargs["workers"], 6)
             self.assertTrue(os.path.exists(pending_path))
+
+    def test_static_table_delta_updates_table_page_and_agg_detail_for_zip_and_via_api(self):
+        from src.converter import NotionToConfluenceConverter
+        from src.delta_planner import (
+            DatabaseRowDelta,
+            apply_zip_db_delta_without_recreate,
+            sync_db_row_bodies_for_delta,
+        )
+
+        db_id = _mk_uuid("d")
+        row1_id = _mk_uuid("1")
+        row2_id = _mk_uuid("2")
+        row1 = PageNode(
+            id=row1_id,
+            title="行1",
+            node_type="database_row",
+            properties={"名前": {"type": "title", "value": "行1"}},
+            blocks=[{"id": "b1", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "本文1", "text": {"content": "本文1"}}]}}],
+        )
+        row2 = PageNode(
+            id=row2_id,
+            title="行2",
+            node_type="database_row",
+            properties={"名前": {"type": "title", "value": "行2"}},
+            blocks=[{"id": "b2", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "新規本文2", "text": {"content": "新規本文2"}}]}}],
+        )
+        db_node = PageNode(
+            id=db_id,
+            title="静的テーブルDB",
+            node_type="database",
+            properties={"schema": {"名前": {"type": "title"}}},
+            children=[row1, row2],
+        )
+        reg_nodes = {
+            db_id.replace("-", ""): {
+                "confluence_id": "7001",
+                "title": "静的テーブルDB",
+                "node_type": "page",
+                "migration_mode": "static_table",
+                "url": "https://conf/spaces/PROD/pages/7001",
+                "aggregated_detail_page_id": "7002",
+                "aggregated_detail_page_title": "静的テーブルDB - 詳細ページ一覧",
+                "aggregated_detail_page_url": "https://conf/spaces/PROD/pages/7002",
+            }
+        }
+        updated_pages = {}
+
+        mock_client = MagicMock()
+        mock_client.web_url = "https://conf"
+        mock_client.base_url = "https://conf/wiki"
+        mock_client.get_page_by_id.side_effect = lambda pid, expand="": {
+            "id": str(pid),
+            "title": "静的テーブルDB" if str(pid) == "7001" else "静的テーブルDB - 詳細ページ一覧",
+            "version": {"number": 2},
+            "space": {"key": "PROD"},
+            "body": {"storage": {"value": "<p>old</p>"}},
+        }
+        mock_client.update_page.side_effect = lambda **kw: updated_pages.__setitem__(str(kw["page_id"]), kw["body"])
+
+        conv = NotionToConfluenceConverter()
+        rd = DatabaseRowDelta(db_id=db_id, db_title="静的テーブルDB", schema_changed=False, added_row_ids=[row2_id], modified_row_ids=[])
+
+        # 1) ZIP 差分: 集約詳細ページ＋static_table 本体の両方が更新され、CSV添付はスキップ
+        st = apply_zip_db_delta_without_recreate(
+            client=mock_client,
+            importer=None,
+            converter=conv,
+            db_node=db_node,
+            db_conf_id="7001",
+            db_url="https://conf/spaces/PROD/pages/7001",
+            row_delta=rd,
+            plan=None,
+            reg_nodes=reg_nodes,
+            space_key="PROD",
+            target_notice_page_id="7001",
+            triage_mode="static_table",
+        )
+        self.assertTrue(st["static_table_updated"])
+        self.assertTrue(st["skipped_native_csv_for_page_db"])
+        self.assertIn("7001", updated_pages)
+        self.assertIn("7002", updated_pages)
+        self.assertIn("行2", updated_pages["7001"])
+        self.assertIn("https://conf/spaces/PROD/pages/7002#", updated_pages["7001"])
+        self.assertIn("新規本文2", updated_pages["7002"])
+        mock_client.upload_attachment.assert_not_called()
+
+        # 2) via-api 差分: sync_db_row_bodies_for_delta でも static_table の集約詳細ページが同期される
+        updated_pages.clear()
+        mock_extractor = MagicMock()
+        mock_extractor.extract_single_page.return_value = row2
+        mock_importer = MagicMock()
+        mock_importer.client = mock_client
+        bs = sync_db_row_bodies_for_delta(
+            extractor=mock_extractor,
+            importer=mock_importer,
+            converter=conv,
+            db_id=db_id.replace("-", ""),
+            db_node=db_node,
+            changed_row_ids=[row2_id],
+            reg_nodes=reg_nodes,
+            space_key="PROD",
+            db_conf_id="7001",
+            db_url="https://conf/spaces/PROD/pages/7001",
+            default_parent_id="7001",
+            triage_mode="static_table",
+        )
+        self.assertGreaterEqual(bs["agg_replaced"] + bs["agg_appended"], 1)
+        self.assertIn("7002", updated_pages)
+        self.assertIn("新規本文2", updated_pages["7002"])
 
 
 if __name__ == "__main__":

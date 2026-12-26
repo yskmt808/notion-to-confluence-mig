@@ -56,6 +56,7 @@ from src.delta_planner import (
     save_delta_transfer_report,
     save_snapshot,
     sync_db_row_bodies_for_delta,
+    update_static_table_page_body,
     update_existing_page_in_place,
     validate_since_timestamp,
 )
@@ -1799,7 +1800,32 @@ def _run_via_api_inner(
                 added_row_ids=api_delta.added_db_row_ids_by_db.get(db_id, []),
                 modified_row_ids=api_delta.modified_db_row_ids_by_db.get(db_id, []),
             )
-            if consolidated_srcs:
+            db_reg_entry_now = reg_nodes.get(db_id) or {}
+            db_mode_now = (triage_overrides.get(db_id) or "").strip().lower()
+            is_static_table_db = (
+                db_mode_now == "static_table"
+                or (
+                    db_reg_entry_now.get("node_type") == "page"
+                    and db_mode_now not in ("csv_only", "skip", "consolidate", "individual")
+                    and str(db_reg_entry_now.get("migration_mode") or "").lower() != "csv_only"
+                )
+            )
+            if is_static_table_db:
+                run_log.info(
+                    f"[Step 3/4] [{idx}/{len(row_delta_dbs)}] static_table DBページ本体更新中: "
+                    f"[{db_node.title}] ({db_id} -> {db_conf_id})"
+                )
+                ok, info = update_static_table_page_body(
+                    client=importer.client,
+                    converter=converter,
+                    db_node=db_node,
+                    db_page_id=db_conf_id,
+                    reg_nodes=reg_nodes,
+                    space_key=space_key,
+                )
+                if ok:
+                    info = {"added": len(rd.added_row_ids), "updated": len(rd.modified_row_ids), **info}
+            elif consolidated_srcs:
                 src_nodes = [extractor.extract_database_rows_for_delta(_to_uuid(s)) for s in consolidated_srcs]
                 tmp_container = PageNode(
                     id="__consolidate_delta__",

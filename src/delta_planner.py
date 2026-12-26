@@ -1291,7 +1291,7 @@ def sync_db_row_bodies_for_delta(
     db_reg = dict(reg_nodes.get(db_id) or {}) if isinstance(reg_nodes.get(db_id), dict) else {}
     norm_mode = (triage_mode or "").strip().lower()
     is_individual_mode = norm_mode == "individual"
-    is_aggregated_mode = norm_mode not in ("individual", "skip", "csv_only", "static_table")
+    is_aggregated_mode = norm_mode not in ("individual", "skip", "consolidate")
 
     if is_aggregated_mode and not db_reg.get("aggregated_detail_page_id") and hasattr(importer.client, "get_page_by_title"):
         cand_titles: List[str] = []
@@ -1865,6 +1865,84 @@ def _strip_delta_db_csv_notice_panels(body: str, db_titles: List[str]) -> str:
     return macro_pat.sub(lambda m: "" if _is_target(m.group(0)) else m.group(0), body)
 
 
+def update_static_table_page_body(
+    *,
+    client: Any,
+    converter: Any,
+    db_node: Any,
+    db_page_id: str,
+    reg_nodes: Dict[str, Any],
+    space_key: str,
+) -> Tuple[bool, Dict[str, Any]]:
+    """static_table 方式で移行済みのDBページ本体（固定HTMLテーブル＋詳細ページ一覧リンク）を最新内容へ自動更新する。"""
+    import html as _html
+
+    db_id = normalize_notion_id(getattr(db_node, "id", "") or "") or str(getattr(db_node, "id", "") or "")
+    db_reg = reg_nodes.get(db_id) if isinstance(reg_nodes.get(db_id), dict) else {}
+
+    child_link_map: Dict[str, str] = {}
+    for row_c in (getattr(db_node, "children", None) or []):
+        if getattr(row_c, "node_type", "") != "database_row" or is_empty_database_row(row_c):
+            continue
+        r_raw = str(getattr(row_c, "id", "") or "")
+        rnid = normalize_notion_id(r_raw) or r_raw
+        r_reg = reg_nodes.get(rnid) or reg_nodes.get(r_raw) or {}
+        if isinstance(r_reg, dict) and r_reg.get("url"):
+            r_url = str(r_reg["url"]).strip()
+            if r_raw:
+                child_link_map[r_raw] = r_url
+            if rnid:
+                child_link_map[rnid] = r_url
+
+    body_parts: List[str] = []
+    props = getattr(db_node, "properties", None)
+    desc_txt = str(props.get("_db_description") or "").strip() if isinstance(props, dict) else ""
+    if desc_txt:
+        body_parts.append(f"<p>{_html.escape(desc_txt).replace(chr(10), '<br/>')}</p>")
+
+    table_html = converter.generate_database_static_table_html(db_node, child_link_map)
+    body_parts.append(table_html)
+
+    agg_pages_meta: List[Dict[str, str]] = []
+    for pm in (db_reg.get("aggregated_detail_pages") or []):
+        if isinstance(pm, dict) and pm.get("url"):
+            agg_pages_meta.append({
+                "title": str(pm.get("title") or f"{getattr(db_node, 'title', 'DB')} - 詳細ページ一覧"),
+                "url": str(pm["url"]),
+            })
+    if not agg_pages_meta and db_reg.get("aggregated_detail_page_url"):
+        agg_pages_meta.append({
+            "title": str(db_reg.get("aggregated_detail_page_title") or f"{getattr(db_node, 'title', 'DB')} - 詳細ページ一覧"),
+            "url": str(db_reg["aggregated_detail_page_url"]),
+        })
+    if agg_pages_meta:
+        links_li = "".join(
+            f'<li><a href="{_html.escape(pm["url"])}">{_html.escape(pm["title"])}</a></li>'
+            for pm in agg_pages_meta
+        )
+        body_parts.append(f"<p><strong>レコード詳細ページ一覧</strong></p><ul>{links_li}</ul>")
+
+    latest = client.get_page_by_id(db_page_id, expand="version,space,title")
+    if not isinstance(latest, dict):
+        return False, {"reason": f"static_table_page_not_found:{db_page_id}"}
+
+    cur_ver = int((latest.get("version") or {}).get("number") or 1)
+    cur_space = str(((latest.get("space") or {}).get("key")) or space_key).strip() or space_key
+    cur_title = str(latest.get("title") or db_reg.get("title") or getattr(db_node, "title", ""))
+    client.update_page(
+        page_id=str(db_page_id),
+        space_key=cur_space,
+        title=cur_title,
+        body="".join(body_parts),
+        current_version=cur_ver,
+    )
+    row_count = sum(
+        1 for c in (getattr(db_node, "children", None) or [])
+        if getattr(c, "node_type", "") == "database_row" and not is_empty_database_row(c)
+    )
+    return True, {"rows": row_count, "links": len(child_link_map) // 2 if child_link_map else 0, "agg_pages": len(agg_pages_meta)}
+
+
 def apply_zip_db_delta_without_recreate(
     client: Any,
     importer: Any,
@@ -2169,9 +2247,34 @@ def apply_zip_db_delta_without_recreate(
             stats["agg_replaced"] += up_st.get("replaced", 0)
             stats["agg_appended"] += up_st.get("appended", 0)
 
-    # 2. 追加・変更レコードの差分CSV（手動WebUIインポート用）を生成・添付・案内パネル更新
+    # 2. static_table はページ本体のHTML表を自動更新、ネイティブDBは差分CSV（手動WebUIインポート用）を生成・添付
     has_csv_changes = bool(csv_target_rid_set or del_rids or stats["schema_changed"])
-    if has_csv_changes and is_page_backed_mode and not is_skip_mode:
+    is_static_table_mode = norm_mode == "static_table" or (
+        db_reg.get("node_type") == "page"
+        and norm_mode != "csv_only"
+        and str(db_reg.get("migration_mode") or "").lower() != "csv_only"
+    )
+    stats["static_table_updated"] = False
+    if has_csv_changes and is_static_table_mode and not is_skip_mode and db_conf_id:
+        st_ok, st_info = update_static_table_page_body(
+            client=client,
+            converter=converter,
+            db_node=db_node,
+            db_page_id=str(db_conf_id),
+            reg_nodes=reg_nodes,
+            space_key=space_key,
+        )
+        stats["static_table_updated"] = bool(st_ok)
+        stats["skipped_native_csv_for_page_db"] = True
+        if st_ok:
+            logger.info(
+                f"Updated static_table DB page [{base_db_title}] (ID: {db_conf_id}, rows={st_info.get('rows', 0)})."
+            )
+        else:
+            logger.warning(
+                f"Failed to update static_table DB page [{base_db_title}] (ID: {db_conf_id}): {st_info.get('reason')}"
+            )
+    elif has_csv_changes and is_page_backed_mode and not is_skip_mode:
         stats["skipped_native_csv_for_page_db"] = True
         logger.info(
             f"Skipping native DB delta CSV upload for page-backed DB [{base_db_title}] "
