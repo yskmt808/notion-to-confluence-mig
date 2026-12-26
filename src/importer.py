@@ -6194,7 +6194,7 @@ class ConfluenceImporter:
                     f"</ac:rich-text-body></ac:structured-macro>"
                 )
 
-        if agg_pages_meta:
+        if agg_pages_meta and not is_static:
             links_li = "".join(
                 f'<li><a href="{html.escape(pm["url"])}">{html.escape(pm["title"])}</a></li>'
                 for pm in agg_pages_meta

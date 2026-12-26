@@ -24,6 +24,7 @@ LARGE_DB_BODY_BLOCKS_THRESHOLD = 1000
 SMALL_DB_BODY_ROW_THRESHOLD = 30
 DEFAULT_STATIC_TABLE_MAX_ROWS = 100
 DEFAULT_STATIC_TABLE_MAX_COLS = 15
+DEFAULT_STATIC_TABLE_MAX_EMBEDDED_VIEWS = 1
 
 
 def _count_db_columns(db_node: Any) -> int:
@@ -122,9 +123,10 @@ def is_static_table_candidate(
     has_rich_views: bool = False,
     max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
     max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
+    max_embedded_views: int = DEFAULT_STATIC_TABLE_MAX_EMBEDDED_VIEWS,
 ) -> bool:
-    """小規模・他ページ/他DBから未参照・単純テーブル構成の DB か（static_table 候補）を判定する。"""
-    if embedded_view_count > 0 or has_column_ref or has_rich_views:
+    """小規模・単純テーブル構成で埋め込みビューが閾値以下（既定: 1件以下、link_to_page除く）の DB か判定する。"""
+    if embedded_view_count > max(0, int(max_embedded_views)) or has_column_ref or has_rich_views:
         return False
     if max_rows > 0 and total_rows > max_rows:
         return False
@@ -138,11 +140,13 @@ def collect_static_table_candidate_ids(
     *,
     max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
     max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
+    max_embedded_views: int = DEFAULT_STATIC_TABLE_MAX_EMBEDDED_VIEWS,
 ) -> Set[str]:
-    """ツリー全体を走査し、小規模・非参照の static_table 候補 DB の正規化 ID 集合を返す。"""
+    """ツリー全体を走査し、小規模・単純テーブル構成の static_table 候補 DB の正規化 ID 集合を返す。"""
     if not root_node:
         return set()
-    embedded_counts = _count_embedded_db_views(root_node)
+    # link_to_page（単なるページリンク）は除外し、実際の child_database 埋め込みビュー数のみで判定する
+    actual_embedded_counts = _count_embedded_db_views(root_node, include_page_links=False)
     referenced_db_ids = _collect_column_referenced_db_ids(root_node)
     candidates: Set[str] = set()
 
@@ -155,11 +159,12 @@ def collect_static_table_candidate_ids(
                 if is_static_table_candidate(
                     total_rows=stats["total_rows"],
                     col_count=col_count,
-                    embedded_view_count=embedded_counts.get(nid, 0),
+                    embedded_view_count=actual_embedded_counts.get(nid, 0),
                     has_column_ref=(nid in referenced_db_ids),
                     has_rich_views=_database_has_rich_views(node),
                     max_rows=max_rows,
                     max_cols=max_cols,
+                    max_embedded_views=max_embedded_views,
                 ):
                     candidates.add(nid)
         for ch in (getattr(node, "children", None) or []):
@@ -287,7 +292,7 @@ def _recommend_db_triage(
     return "✅ 標準 (aggregated推奨)"
 
 
-def _count_embedded_db_views(root_node: Any) -> Dict[str, int]:
+def _count_embedded_db_views(root_node: Any, *, include_page_links: bool = True) -> Dict[str, int]:
     """ツリー全体のブロックを走査し、各DB(正規化ID)が他ページからビュー埋め込み/リンク参照されている回数を集計する。"""
     db_by_norm_id: Dict[str, str] = {}
     db_by_title: Dict[str, str] = {}
@@ -344,7 +349,7 @@ def _count_embedded_db_views(root_node: Any) -> Dict[str, int]:
                 target_db = _resolve_target([c for c in c_ids if c], src_name)
                 if target_db:
                     counts[target_db] = counts.get(target_db, 0) + 1
-            elif b_type == "link_to_page":
+            elif include_page_links and b_type == "link_to_page":
                 lp = b.get("link_to_page") or {}
                 target_id = lp.get("page_id") or lp.get("database_id")
                 target_db = _resolve_target([target_id] if target_id else [])
@@ -376,7 +381,8 @@ def collect_db_triage_rows(
     if not root_node:
         return rows
 
-    embedded_counts = _count_embedded_db_views(root_node)
+    embedded_counts = _count_embedded_db_views(root_node, include_page_links=True)
+    actual_embedded_counts = _count_embedded_db_views(root_node, include_page_links=False)
     referenced_db_ids = _collect_column_referenced_db_ids(root_node)
 
     def _walk(node: Any):
@@ -392,13 +398,14 @@ def collect_db_triage_rows(
             )
             norm_id = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
             emb_cnt = embedded_counts.get(norm_id, 0)
+            actual_emb_cnt = actual_embedded_counts.get(norm_id, 0)
             has_col_ref = norm_id in referenced_db_ids
             col_cnt = _count_db_columns(node)
             has_rich = _database_has_rich_views(node)
             is_static_cand = is_static_table_candidate(
                 total_rows=stats["total_rows"],
                 col_count=col_cnt,
-                embedded_view_count=emb_cnt,
+                embedded_view_count=actual_emb_cnt,
                 has_column_ref=has_col_ref,
                 has_rich_views=has_rich,
                 max_rows=static_table_max_rows,
@@ -420,7 +427,10 @@ def collect_db_triage_rows(
                 has_column_ref=has_col_ref,
             )
             if auto_static_table and mode == "static_table":
-                rec = "⚡ 小規模独立DB (static_table自動選択)"
+                if actual_emb_cnt == 0:
+                    rec = "⚡ 小規模独立DB (static_table自動選択)"
+                else:
+                    rec = f"⚡ 小規模シンプルDB (埋込{actual_emb_cnt}件/static_table自動選択)"
             rows.append({
                 "db_id": norm_id,
                 "db_title": title,

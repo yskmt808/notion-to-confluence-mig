@@ -1980,24 +1980,22 @@ class NotionToConfluenceConverter:
                     if db_info:
                         db_url = db_info.get("url")
                         if db_info.get("node_type") == "page" and not db_info.get("is_consolidated_alias"):
-                            if db_url:
-                                escaped_db_url = html.escape(db_url)
-                                output.append(
-                                    f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
-                                )
-                            else:
-                                raw_disp_name = str(db_info.get("title") or source_name or "Database")
-                                disp_name = html.escape(raw_disp_name)
+                            raw_disp_name = str(db_info.get("title") or source_name or "").strip()
+                            if raw_disp_name:
                                 ri_page_xml = format_ri_page(
                                     raw_disp_name,
                                     target_info=db_info,
                                     current_space_key=getattr(self, "space_key", ""),
                                 )
                                 output.append(
-                                    f'<p><ac:link ac:card-appearance="inline">'
-                                    f'{ri_page_xml}'
-                                    f'<ac:link-body>{disp_name}</ac:link-body>'
-                                    f'</ac:link></p>'
+                                    '<ac:structured-macro ac:name="include">'
+                                    f'<ac:parameter ac:name=""><ac:link>{ri_page_xml}</ac:link></ac:parameter>'
+                                    '</ac:structured-macro>'
+                                )
+                            elif db_url:
+                                escaped_db_url = html.escape(db_url)
+                                output.append(
+                                    f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
                                 )
                             continue
                         if db_info.get("is_consolidated_alias") and db_url:

@@ -1903,24 +1903,13 @@ def update_static_table_page_body(
     table_html = converter.generate_database_static_table_html(db_node, child_link_map)
     body_parts.append(table_html)
 
+    # static_table は表の各行タイトルから直接詳細アンカーへリンク済みのため、詳細ページ一覧リストは表示しない
     agg_pages_meta: List[Dict[str, str]] = []
     for pm in (db_reg.get("aggregated_detail_pages") or []):
         if isinstance(pm, dict) and pm.get("url"):
-            agg_pages_meta.append({
-                "title": str(pm.get("title") or f"{getattr(db_node, 'title', 'DB')} - 詳細ページ一覧"),
-                "url": str(pm["url"]),
-            })
+            agg_pages_meta.append({"url": str(pm["url"])})
     if not agg_pages_meta and db_reg.get("aggregated_detail_page_url"):
-        agg_pages_meta.append({
-            "title": str(db_reg.get("aggregated_detail_page_title") or f"{getattr(db_node, 'title', 'DB')} - 詳細ページ一覧"),
-            "url": str(db_reg["aggregated_detail_page_url"]),
-        })
-    if agg_pages_meta:
-        links_li = "".join(
-            f'<li><a href="{_html.escape(pm["url"])}">{_html.escape(pm["title"])}</a></li>'
-            for pm in agg_pages_meta
-        )
-        body_parts.append(f"<p><strong>レコード詳細ページ一覧</strong></p><ul>{links_li}</ul>")
+        agg_pages_meta.append({"url": str(db_reg["aggregated_detail_page_url"])})
 
     latest = client.get_page_by_id(db_page_id, expand="version,space,title")
     if not isinstance(latest, dict):

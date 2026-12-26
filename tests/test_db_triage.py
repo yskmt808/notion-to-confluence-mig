@@ -250,8 +250,10 @@ class TestDbTriage(unittest.TestCase):
             ],
         )
         html_out = conv.generate_page_content(page)
-        self.assertIn("https://example.atlassian.net/wiki/spaces/S/pages/7045206", html_out)
+        self.assertIn('ac:name="include"', html_out)
+        self.assertIn('ri:content-title="同じ名前 (2)"', html_out)
         self.assertNotIn("7110696", html_out)
+        self.assertNotIn('ri:content-title="同じ名前"', html_out)
 
     def test_html_extractor_resolves_short_uuid_db_row_directory(self):
         """同名DB衝突時にNotionが生成する `<DB名> <先頭4桁>-<末尾4桁>/` 配下の行HTMLを正しく読み込むこと"""
@@ -843,16 +845,31 @@ class TestDbTriage(unittest.TestCase):
             node_type="database",
             children=[_row(f"r-m-{i}", f"M-{i}") for i in range(6)],
         )
+        # 6. 2箇所から埋め込みビュー参照あり -> 除外 (1件＋link_to_page の db_embedded は static_table 対象!)
+        db_multi_embedded = PageNode(
+            id="aaaa0000-0000-0000-0000-000000000106",
+            title="複数埋込DB",
+            node_type="database",
+            children=[_row("r-me-1", "ME-1")],
+        )
         root = PageNode(
             id="root-st",
             title="Root",
             node_type="page",
-            blocks=[{"type": "child_database", "is_linked_database": True, "database_id": db_embedded.id}],
-            children=[db_small_plain, db_embedded, db_rel_target, db_board, db_too_many],
+            blocks=[
+                {"type": "child_database", "is_linked_database": True, "database_id": db_embedded.id},
+                {"type": "link_to_page", "link_to_page": {"database_id": db_embedded.id}},
+                {"type": "child_database", "is_linked_database": True, "database_id": db_multi_embedded.id},
+                {"type": "child_database", "is_linked_database": True, "database_id": db_multi_embedded.id},
+            ],
+            children=[db_small_plain, db_embedded, db_rel_target, db_board, db_too_many, db_multi_embedded],
         )
 
         cand_ids = collect_static_table_candidate_ids(root, max_rows=5, max_cols=15)
-        self.assertEqual(cand_ids, {"aaaa0000000000000000000000000101"})
+        self.assertEqual(
+            cand_ids,
+            {"aaaa0000000000000000000000000101", "aaaa0000000000000000000000000102"},
+        )
 
         rows = {
             r["db_title"]: r
@@ -860,7 +877,11 @@ class TestDbTriage(unittest.TestCase):
         }
         self.assertEqual(rows["設定一覧"]["migration_mode"], "static_table")
         self.assertIn("static_table自動選択", rows["設定一覧"]["recommendation"])
-        self.assertEqual(rows["埋め込みDB"]["migration_mode"], "aggregated")
+        # link_to_page を除外すると実埋込1件のため static_table 自動選択になること
+        self.assertEqual(rows["埋め込みDB"]["embedded_view_count"], 2)
+        self.assertEqual(rows["埋め込みDB"]["migration_mode"], "static_table")
+        self.assertIn("埋込1件/static_table自動選択", rows["埋め込みDB"]["recommendation"])
+        self.assertEqual(rows["複数埋込DB"]["migration_mode"], "aggregated")
         self.assertEqual(rows["参照先DB"]["migration_mode"], "aggregated")
         self.assertEqual(rows["カンバンDB"]["migration_mode"], "aggregated")
         self.assertEqual(rows["行数超過DB"]["migration_mode"], "aggregated")
@@ -987,7 +1008,8 @@ class TestDbTriage(unittest.TestCase):
         self.assertIn("<table>", wb_body)
         self.assertIn("定例 #1", wb_body)
         self.assertIn("#row-row-wb-1", wb_body)
-        self.assertIn("レコード詳細ページ一覧", wb_body)
+        # static_table は各行タイトルから直接詳細アンカーへ飛べるため一覧リストは出さない
+        self.assertNotIn("レコード詳細ページ一覧", wb_body)
 
         # Verifier で検証しても PASS すること
         verifier = MigrationVerifier(
@@ -1030,7 +1052,8 @@ class TestDbTriage(unittest.TestCase):
         )
         html_out = conv.generate_page_content(node)
         self.assertNotIn("native-embed:database", html_out)
-        self.assertIn("https://example.atlassian.net/wiki/spaces/TEST/pages/conf-100", html_out)
+        self.assertIn('ac:name="include"', html_out)
+        self.assertIn('ri:content-title="小規模マスタ"', html_out)
         assert_valid_storage_xml(self, html_out)
 
     def test_project_cli_forwards_auto_static_table_flags(self):
