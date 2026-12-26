@@ -5819,6 +5819,7 @@ class ConfluenceImporter:
     def _build_incoming_links_map(self, root_node: PageNode) -> Dict[str, List[Dict[str, Any]]]:
         """全ノードを走査し、各ターゲットノードに対する受信リンク（リンク元一覧）を構築する (Task B.9)。"""
         incoming_map: Dict[str, List[Dict[str, Any]]] = {}
+        seen_sources: Dict[str, Set[str]] = {}
 
         norm_to_node_id: Dict[str, str] = {}
         def _index_node_ids(n: PageNode):
@@ -5841,9 +5842,13 @@ class ConfluenceImporter:
                 for ref in ref_norms:
                     target_id = norm_to_node_id.get(ref)
                     if target_id and target_id != n.id:
-                        if target_id not in incoming_map:
+                        src_set = seen_sources.get(target_id)
+                        if src_set is None:
+                            src_set = set()
+                            seen_sources[target_id] = src_set
                             incoming_map[target_id] = []
-                        if not any(item["id"] == n.id for item in incoming_map[target_id]):
+                        if n.id not in src_set:
+                            src_set.add(n.id)
                             incoming_map[target_id].append(source_entry)
 
             for c in n.children:
