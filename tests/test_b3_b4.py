@@ -324,7 +324,7 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
     @patch("requests.get")
     def test_enrich_tree_aggregates_logs_when_many_dbs_and_linked_views(self, mock_get, mock_post):
         """DB/Linked DBビューが多い(>5)場合は個別INFOログを抑制し、集約進捗と完了サマリーを出力する"""
-        def _fake_get(url, headers=None, timeout=15):
+        def _fake_get(url, headers=None, timeout=15, **kwargs):
             r = MagicMock()
             if "/v1/users" in url:
                 r.status_code = 200
@@ -388,6 +388,98 @@ class TestTaskB3ApiEnricher(unittest.TestCase):
         # 集約サマリーは出力されること
         self.assertIn("[API-ENRICH] DB補完完了: 6/6 DB", logs_joined)
         self.assertIn("[API-ENRICH] Linked DBビュー補完完了: 対象=6件", logs_joined)
+
+    @patch("requests.post")
+    @patch("requests.get")
+    def test_linked_view_source_db_confirmed_and_rebound_via_data_source_id(self, mock_get, mock_post):
+        """同名DB等でHTML推測が誤っていても Views API の data_source_id から真のソースDBへ補正・紐付け確定すること"""
+        db_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        db_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        db_ext = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        ds_b = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        ds_ext = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        lv_block_b = "22222222-2222-2222-2222-222222222222"
+        lv_block_ext = "33333333-3333-3333-3333-333333333333"
+
+        def _fake_get(url, headers=None, timeout=15, **kwargs):
+            r = MagicMock()
+            r.ok = True
+            r.status_code = 200
+            if "/v1/users" in url:
+                r.json.return_value = {"results": [], "has_more": False}
+            elif f"/v1/databases/{db_a}" in url or f"/v1/databases/{db_b}" in url:
+                r.json.return_value = {"properties": {"Name": {"type": "title"}}}
+            elif f"database_id={db_a}" in url:
+                r.json.return_value = {"results": [{"id": "va-1"}]}
+            elif f"database_id={db_b}" in url:
+                r.json.return_value = {"results": [{"id": "vb-1"}]}
+            elif f"database_id={lv_block_b}" in url:
+                r.json.return_value = {"results": [{"id": "vb-linked"}]}
+            elif f"database_id={lv_block_ext}" in url:
+                r.json.return_value = {"results": [{"id": "vext-linked"}]}
+            elif "/v1/views/va-1" in url:
+                r.json.return_value = {"id": "va-1", "name": "All", "type": "table", "data_source_id": "11111111-1111-1111-1111-111111111111", "configuration": {}}
+            elif "/v1/views/vb-1" in url:
+                r.json.return_value = {"id": "vb-1", "name": "All", "type": "table", "data_source_id": ds_b, "configuration": {}}
+            elif "/v1/views/vb-linked" in url:
+                r.json.return_value = {"id": "vb-linked", "name": "BoardB", "type": "board", "data_source_id": ds_b, "configuration": {}}
+            elif "/v1/views/vext-linked" in url:
+                r.json.return_value = {"id": "vext-linked", "name": "ExtView", "type": "table", "data_source_id": ds_ext, "configuration": {}}
+            elif f"/v1/data_sources/{ds_ext}" in url:
+                r.json.return_value = {"id": ds_ext, "parent": {"type": "database_id", "database_id": db_ext}}
+            else:
+                r.ok = False
+                r.status_code = 404
+                r.json.return_value = {}
+            return r
+
+        mock_get.side_effect = _fake_get
+        mock_post.return_value = MagicMock(status_code=200, ok=True, json=lambda: {"results": [], "has_more": False})
+
+        node_a = PageNode(id=db_a, title="Tasks", node_type="database", properties={}, children=[])
+        node_b = PageNode(id=db_b, title="Tasks", node_type="database", properties={}, children=[])
+        blk_b = {
+            "id": lv_block_b,
+            "type": "child_database",
+            "database_id": db_a,  # HTML側の誤推測
+            "database_title": "Tasks",
+            "data_sources": [{"id": db_a, "name": "Tasks"}],
+            "is_linked_database": True,
+        }
+        blk_ext = {
+            "id": lv_block_ext,
+            "type": "child_database",
+            "database_id": db_a,  # HTML側の誤推測（実際はツリー外DB）
+            "database_title": "Tasks",
+            "data_sources": [{"id": db_a, "name": "Tasks"}],
+            "is_linked_database": True,
+        }
+        root = PageNode(
+            id="00000000-0000-0000-0000-000000000001",
+            title="Root",
+            node_type="page",
+            blocks=[blk_b, blk_ext],
+            children=[node_a, node_b],
+        )
+
+        summary = self.enricher.enrich_tree(root)
+
+        # 1) ツリー内 DB-B への補正（追加 /v1/data_sources 呼び出し不要）
+        self.assertEqual(blk_b["database_id"], db_b)
+        self.assertEqual(blk_b["data_sources"][0]["id"], db_b)
+        self.assertTrue(blk_b["_source_db_confirmed_by_api"])
+        self.assertEqual(blk_b["_previous_guessed_database_id"], db_a)
+        self.assertEqual(blk_b["views"][0]["data_source_id"], ds_b)
+        b_view_names = [v.get("name") for v in node_b.properties.get("views_config", [])]
+        a_view_names = [v.get("name") for v in node_a.properties.get("views_config", [])]
+        self.assertIn("BoardB", b_view_names)
+        self.assertNotIn("BoardB", a_view_names)
+
+        # 2) ツリー外 DB は GET /v1/data_sources/{ds_id} で確定して補正
+        self.assertEqual(blk_ext["database_id"], db_ext)
+        self.assertEqual(blk_ext["data_sources"][0]["id"], db_ext)
+        self.assertTrue(blk_ext["_source_db_confirmed_by_api"])
+        self.assertEqual(summary.get("linked_views_rebound"), 2)
 
     @patch("requests.post")
     @patch("requests.get")

@@ -207,6 +207,8 @@ class NotionApiEnricher:
         self._summary_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._inflight_block_locks: Dict[str, threading.Lock] = {}
+        self._ds_map_lock = threading.Lock()
+        self._data_source_to_db_id: Dict[str, str] = {}
 
         if rate_limit is None:
             try:
@@ -772,6 +774,70 @@ class NotionApiEnricher:
         else:
             logger.info(msg)
 
+    def _register_data_source_mapping(self, raw_ds_id: Optional[str], raw_db_id: Optional[str]) -> None:
+        """data_source_id -> database_id (ハイフン付きUUID) の確定対応をメモリ＆ディスクキャッシュへ登録する。"""
+        norm_ds = _normalize_uuid(raw_ds_id)
+        norm_db = _normalize_uuid(raw_db_id)
+        if not norm_ds or not norm_db:
+            return
+        formatted_db = self._format_uuid(norm_db)
+        with self._ds_map_lock:
+            self._data_source_to_db_id[norm_ds] = formatted_db
+        disk_cache = self._ensure_disk_cache()
+        if disk_cache is not None:
+            disk_cache.set_json(f"ds_to_db:{norm_ds}", {"database_id": formatted_db})
+
+    def _resolve_database_id_from_data_source(self, raw_ds_id: Optional[str]) -> Optional[str]:
+        """data_source_id から親 database_id を確定する（メモリ → ディスクキャッシュ → GET /v1/data_sources/{id}）。"""
+        norm_ds = _normalize_uuid(raw_ds_id)
+        if not norm_ds or not re.fullmatch(r"[0-9a-f]{32}", norm_ds):
+            return None
+        with self._ds_map_lock:
+            cached = self._data_source_to_db_id.get(norm_ds)
+        if cached is not None:
+            return cached or None
+
+        disk_cache = self._ensure_disk_cache()
+        if disk_cache is not None:
+            dc_entry = disk_cache.get_json(f"ds_to_db:{norm_ds}")
+            if isinstance(dc_entry, dict) and isinstance(dc_entry.get("database_id"), str):
+                norm_dc = _normalize_uuid(dc_entry["database_id"])
+                if re.fullmatch(r"[0-9a-f]{32}", norm_dc):
+                    resolved_dc = self._format_uuid(norm_dc)
+                    with self._ds_map_lock:
+                        self._data_source_to_db_id[norm_ds] = resolved_dc
+                    return resolved_dc
+
+        if not self.token:
+            return None
+        formatted_ds = self._format_uuid(norm_ds)
+        try:
+            res = self._api_request(
+                "GET",
+                f"https://api.notion.com/v1/data_sources/{formatted_ds}",
+                headers=self.headers_v2,
+                timeout=15,
+            )
+            if getattr(res, "ok", False):
+                data = res.json() or {}
+                if isinstance(data, dict):
+                    parent = data.get("parent") if isinstance(data.get("parent"), dict) else {}
+                    parent_db = parent.get("database_id") or data.get("database_id")
+                    if isinstance(parent_db, str):
+                        norm_db = _normalize_uuid(parent_db)
+                        if re.fullmatch(r"[0-9a-f]{32}", norm_db):
+                            self._register_data_source_mapping(norm_ds, norm_db)
+                            return self._format_uuid(norm_db)
+            s_code = getattr(res, "status_code", 0)
+            if s_code in (400, 403, 404):
+                with self._ds_map_lock:
+                    self._data_source_to_db_id[norm_ds] = ""
+            else:
+                logger.debug(f"[API-ENRICH] GET /v1/data_sources/{formatted_ds} returned HTTP {s_code}")
+        except Exception as exc:
+            logger.debug(f"[API-ENRICH] Failed resolving data_source_id {formatted_ds}: {exc}")
+        return None
+
     def _fetch_views_for_database_id(
         self,
         raw_id: str,
@@ -976,6 +1042,8 @@ class NotionApiEnricher:
         lv_stats = {
             "resolved_blocks": 0,
             "resolved_views": 0,
+            "confirmed_blocks": 0,
+            "rebound_blocks": 0,
             "empty_blocks": 0,
             "skipped_ext": 0,
             "skipped_self": 0,
@@ -1073,6 +1141,51 @@ class NotionApiEnricher:
                             lv_stats["resolved_blocks"] += 1
                             lv_stats["resolved_views"] += len(linked_views)
                             summary["views_enriched"] += len(linked_views)
+
+                            # Views API の data_source_id から真のソース database_id を確定し、HTML 推測値と異なれば補正する
+                            confirmed_db_id: Optional[str] = None
+                            seen_ds_ids: Set[str] = set()
+                            for lv_item in linked_views:
+                                ds_cand = str(lv_item.get("data_source_id") or "").strip()
+                                norm_ds = _normalize_uuid(ds_cand)
+                                if not norm_ds or norm_ds in seen_ds_ids:
+                                    continue
+                                seen_ds_ids.add(norm_ds)
+                                resolved_db = self._resolve_database_id_from_data_source(ds_cand)
+                                if resolved_db:
+                                    confirmed_db_id = resolved_db
+                                    break
+
+                            if confirmed_db_id:
+                                norm_confirmed = _normalize_uuid(confirmed_db_id)
+                                b["_source_db_confirmed_by_api"] = True
+                                lv_stats["confirmed_blocks"] += 1
+                                if norm_confirmed and norm_confirmed != norm_tid:
+                                    orig_target_id = target_id
+                                    b["_previous_guessed_database_id"] = orig_target_id
+                                    b["database_id"] = confirmed_db_id
+                                    target_id = confirmed_db_id
+                                    norm_tid = norm_confirmed
+                                    confirmed_db_node = db_nodes_by_norm_id.get(norm_confirmed)
+                                    confirmed_name = (
+                                        (confirmed_db_node.title if confirmed_db_node is not None else "")
+                                        or str(b.get("database_title") or "")
+                                        or ((b.get("data_sources") or [{}])[0].get("name") if b.get("data_sources") else "")
+                                        or ""
+                                    )
+                                    b["data_sources"] = [{"id": confirmed_db_id, "name": confirmed_name}]
+                                    if confirmed_db_node is not None and confirmed_db_node.title:
+                                        b["database_title"] = confirmed_db_node.title
+                                        b.pop("_is_unresolved_external_db", None)
+                                    elif confirmed_db_node is None:
+                                        b["_is_unresolved_external_db"] = True
+                                    lv_stats["rebound_blocks"] += 1
+                                    summary["linked_views_rebound"] = summary.get("linked_views_rebound", 0) + 1
+                                    self._log_detail(
+                                        f"{progress_prefix}[API-ENRICH] Rebound linked view source DB on [{page_title}] "
+                                        f"(block={block_id}): {orig_target_id} -> {confirmed_db_id}"
+                                    )
+
                             orig_views = b.get("views") or []
                             orig_hint_name = (
                                 str(orig_views[0].get("name") or "").strip()
@@ -1160,12 +1273,15 @@ class NotionApiEnricher:
                                         if lv.get("id"):
                                             existing_ids.add(lv.get("id"))
 
-                                    resolved_block_views.append({
+                                    rv_item: Dict[str, Any] = {
                                         "id": lv.get("id"),
                                         "name": assigned_name,
                                         "type": lv.get("type") or "table",
                                         "configuration": lv.get("configuration") or {},
-                                    })
+                                    }
+                                    if lv.get("data_source_id"):
+                                        rv_item["data_source_id"] = lv.get("data_source_id")
+                                    resolved_block_views.append(rv_item)
                             else:
                                 resolved_block_views = [
                                     {
@@ -1173,6 +1289,7 @@ class NotionApiEnricher:
                                         "name": lv.get("name"),
                                         "type": lv.get("type") or "table",
                                         "configuration": lv.get("configuration") or {},
+                                        **({"data_source_id": lv.get("data_source_id")} if lv.get("data_source_id") else {}),
                                     }
                                     for lv in linked_views
                                 ]
@@ -1199,11 +1316,16 @@ class NotionApiEnricher:
         finally:
             self._thread_local.compact_log = prev_lv_compact
         if total_linked > 0:
+            rebound_sfx = (
+                f", ソースDB確定={lv_stats['confirmed_blocks']}件/補正={lv_stats['rebound_blocks']}件"
+                if (lv_stats["confirmed_blocks"] or lv_stats["rebound_blocks"])
+                else ""
+            )
             logger.info(
                 f"[API-ENRICH] Linked DBビュー補完完了: 対象={total_linked}件 "
                 f"(取得成功={lv_stats['resolved_blocks']}件/{lv_stats['resolved_views']}ビュー, "
                 f"0件={lv_stats['empty_blocks']}件, 外部未解決スキップ={lv_stats['skipped_ext']}件, "
-                f"本体同一スキップ={lv_stats['skipped_self']}件, 所要={time.monotonic() - lv_t0:.1f}s)"
+                f"本体同一スキップ={lv_stats['skipped_self']}件{rebound_sfx}, 所要={time.monotonic() - lv_t0:.1f}s)"
             )
         return linked_dumps
 
@@ -1283,6 +1405,9 @@ class NotionApiEnricher:
             self._thread_local.progress_prefix = ""
         if views_info:
             db_node.properties["views_config"] = views_info
+            for vc in views_info:
+                if isinstance(vc, dict) and vc.get("data_source_id"):
+                    self._register_data_source_mapping(vc.get("data_source_id"), formatted_id)
             db_meta["views"] = len(views_info)
             with self._summary_lock:
                 summary["views_enriched"] += len(views_info)

@@ -986,14 +986,17 @@ def collect_unresolved_external_dbs_from_blocks(
             is_unresolved = False
             if known_db_ids is not None or known_db_titles is not None:
                 id_matched = any(cid in (known_db_ids or set()) for cid in candidate_ids)
-                norm_source = normalize_db_title(source_name)
-                title_matched = bool(
-                    norm_source
-                    and any(
-                        kt == norm_source or kt.endswith(norm_source) or norm_source.endswith(kt)
-                        for kt in norm_known_titles
+                if b.get("_source_db_confirmed_by_api"):
+                    title_matched = False
+                else:
+                    norm_source = normalize_db_title(source_name)
+                    title_matched = bool(
+                        norm_source
+                        and any(
+                            kt == norm_source or kt.endswith(norm_source) or norm_source.endswith(kt)
+                            for kt in norm_known_titles
+                        )
                     )
-                )
                 is_unresolved = not (id_matched or title_matched)
             else:
                 is_unresolved = bool(b.get("_is_unresolved_external_db"))
@@ -1129,21 +1132,25 @@ def mark_unresolved_external_references(
                         if cid:
                             candidate_ids.append(str(cid).replace("-", "").lower())
                     id_matched = any(cid in known_db_ids for cid in candidate_ids)
-                    norm_src = normalize_db_title(source_name)
-                    if norm_src in db_title_to_id:
-                        matched_db_id = db_title_to_id[norm_src]
-                    elif norm_src in db_title_match_cache:
-                        matched_db_id = db_title_match_cache[norm_src]
-                    else:
+                    if b.get("_source_db_confirmed_by_api"):
+                        # Notion API で確定済みのソース DB ID はタイトル一致で上書きしない
                         matched_db_id = None
-                        if norm_src:
-                            for kt, k_id in db_title_to_id.items():
-                                if kt.endswith(norm_src) or norm_src.endswith(kt):
-                                    matched_db_id = k_id
-                                    break
-                        db_title_match_cache[norm_src] = matched_db_id
-
-                    title_matched = matched_db_id is not None
+                        title_matched = False
+                    else:
+                        norm_src = normalize_db_title(source_name)
+                        if norm_src in db_title_to_id:
+                            matched_db_id = db_title_to_id[norm_src]
+                        elif norm_src in db_title_match_cache:
+                            matched_db_id = db_title_match_cache[norm_src]
+                        else:
+                            matched_db_id = None
+                            if norm_src:
+                                for kt, k_id in db_title_to_id.items():
+                                    if kt.endswith(norm_src) or norm_src.endswith(kt):
+                                        matched_db_id = k_id
+                                        break
+                            db_title_match_cache[norm_src] = matched_db_id
+                        title_matched = matched_db_id is not None
                     if id_matched or title_matched:
                         b.pop("_is_unresolved_external_db", None)
                         b.pop("_external_db_warning", None)
