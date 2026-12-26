@@ -19,15 +19,18 @@ import logging.handlers
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
+from src.atomic_io import atomic_write_text
 from src.db_triage import apply_db_consolidations, count_db_refs_in_blocks, load_db_triage_config
 from src.delta_planner import (
     NEW_DB_AUTO_CREATE_MODES,
@@ -684,6 +687,93 @@ def _run_final_via_api_inner(
     return _run_via_api_inner(
         args, proj_dir, cfg, group, paths, notion_token, since_iso, root_ids, prev_snapshot, log_path, run_log, phase="final"
     )
+
+
+def _get_pending_notion_marks_path(paths: Dict[str, str], group_id: str) -> str:
+    return os.path.join(paths["runs_dir"], f"{group_id}_pending_notion_marks.json")
+
+
+def _build_notion_mark_targets_from_maps(
+    nodes_map: Dict[str, Any],
+    transferred_map: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, str]]:
+    """snapshot / registry と今回転送結果マップから Notion 移行済みマーク対象一覧を構築する。"""
+    t_map = transferred_map or {}
+    mark_targets: List[Dict[str, str]] = []
+    seen_mark: Set[str] = set()
+    for nid, pinfo in (nodes_map or {}).items():
+        if not isinstance(pinfo, dict):
+            continue
+        norm_nid = normalize_notion_id(nid) or str(nid)
+        ntype = str(pinfo.get("node_type") or "")
+        fresh_url = str((t_map.get(norm_nid) or t_map.get(nid) or {}).get("url") or "")
+        target_url = (
+            str(pinfo.get("wrapper_url") or fresh_url or pinfo.get("url") or "")
+            if ntype == "database"
+            else str(fresh_url or pinfo.get("url") or "")
+        )
+        if ntype in ("page", "database") and target_url and norm_nid not in seen_mark:
+            seen_mark.add(norm_nid)
+            mark_targets.append({
+                "notion_id": norm_nid,
+                "node_type": ntype,
+                "title": str(pinfo.get("title") or ""),
+                "confluence_url": target_url,
+            })
+    for nid, tinfo in t_map.items():
+        if not isinstance(tinfo, dict):
+            continue
+        norm_nid = normalize_notion_id(nid) or str(nid)
+        ntype = str(tinfo.get("node_type") or "page")
+        if norm_nid not in seen_mark and ntype in ("page", "database") and tinfo.get("url"):
+            seen_mark.add(norm_nid)
+            mark_targets.append({
+                "notion_id": norm_nid,
+                "node_type": ntype,
+                "title": str(tinfo.get("title") or ""),
+                "confluence_url": str(tinfo.get("url") or ""),
+            })
+    return mark_targets
+
+
+def _save_pending_notion_marks(
+    pending_path: str,
+    targets: List[Dict[str, str]],
+    *,
+    group_id: str,
+    env: str,
+    phase: str,
+) -> str:
+    payload = {
+        "version": 1,
+        "group_id": group_id,
+        "env": env,
+        "phase": phase,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "targets": list(targets),
+    }
+    atomic_write_text(
+        pending_path,
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        prefix=".pending_marks_",
+        suffix=".tmp",
+        encoding="utf-8",
+        chmod_mode=0o600,
+    )
+    return pending_path
+
+
+def _load_pending_notion_marks(pending_path: str) -> Optional[Dict[str, Any]]:
+    if not pending_path or not os.path.exists(pending_path):
+        return None
+    try:
+        with open(pending_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("targets"), list):
+            return data
+    except Exception:
+        return None
+    return None
 
 
 def _run_via_api_inner(
@@ -1923,46 +2013,34 @@ def _run_via_api_inner(
     # 3. Notion 移行済みコールアウト付与（phase=final かつ --no-notion-mark 未指定時のみ）
     nm_cfg = cfg.get("notion_mark") or {}
     if phase == "final" and bool(nm_cfg.get("enabled_on_final", True)) and not bool(args.no_notion_mark):
-        mark_targets: List[Dict[str, str]] = []
-        seen_mark: Set[str] = set()
-        for nid, pinfo in prev_nodes.items():
-            ntype = str((pinfo or {}).get("node_type") or "")
-            fresh_url = str((transferred_map.get(nid) or {}).get("url") or "")
-            target_url = (
-                str((pinfo or {}).get("wrapper_url") or fresh_url or (pinfo or {}).get("url") or "")
-                if ntype == "database"
-                else str(fresh_url or (pinfo or {}).get("url") or "")
+        mark_targets = _build_notion_mark_targets_from_maps(prev_nodes, transferred_map=transferred_map)
+        should_defer_mark = bool(getattr(args, "defer_notion_mark", False)) or bool(nm_cfg.get("defer_by_default", False))
+        if should_defer_mark:
+            pending_path = _get_pending_notion_marks_path(paths, args.group_id)
+            _save_pending_notion_marks(pending_path, mark_targets, group_id=args.group_id, env=args.env, phase=phase)
+            proj_id_lbl = str(getattr(args, "project_id", "") or os.path.basename(proj_dir))
+            run_log.info(
+                f"[Step 4/4] Notion 移行済みマーク付与を後回しキューへ保存しました: {len(mark_targets)} 件 -> {pending_path}"
             )
-            if ntype in ("page", "database") and target_url:
-                seen_mark.add(nid)
-                mark_targets.append({
-                    "notion_id": nid,
-                    "node_type": ntype,
-                    "title": str(pinfo.get("title") or ""),
-                    "confluence_url": target_url,
-                })
-        for nid, tinfo in transferred_map.items():
-            ntype = str((tinfo or {}).get("node_type") or "page")
-            if nid not in seen_mark and (tinfo or {}).get("url"):
-                seen_mark.add(nid)
-                mark_targets.append({
-                    "notion_id": nid,
-                    "node_type": ntype,
-                    "title": str(tinfo.get("title") or ""),
-                    "confluence_url": str(tinfo.get("url") or ""),
-                })
-        run_log.info(f"[Step 4/4] Notion 移行済みマーク付与開始: 対象 {len(mark_targets)} 件")
-        marker = NotionMigrationMarker(
-            notion_token=notion_token,
-            ledger_path=paths["notion_marked"],
-            callout_template=str(nm_cfg.get("callout_template") or ""),
-            rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
-        )
-        stats = marker.mark_nodes(mark_targets, group_id=args.group_id, dry_run=False)
-        run_log.info(
-            f"[Step 4/4] Notion 移行済みマーク付与完了: "
-            f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, 失敗={stats['failed']}"
-        )
+            print(
+                f"⏭️ Notion 移行済みマーク付与をキューへ退避しました ({len(mark_targets)} 件): {pending_path}\n"
+                f"   次のグループの final 転送をすぐ開始できます。別ターミナルまたは後で次を実行してください:\n"
+                f"   python project.py mark-notion {proj_id_lbl} {args.group_id} --env {args.env} --apply"
+            )
+        else:
+            run_log.info(f"[Step 4/4] Notion 移行済みマーク付与開始: 対象 {len(mark_targets)} 件")
+            marker = NotionMigrationMarker(
+                notion_token=notion_token,
+                ledger_path=paths["notion_marked"],
+                callout_template=str(nm_cfg.get("callout_template") or ""),
+                rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
+                workers=int(nm_cfg.get("workers") or 2),
+            )
+            stats = marker.mark_nodes(mark_targets, group_id=args.group_id, dry_run=False)
+            run_log.info(
+                f"[Step 4/4] Notion 移行済みマーク付与完了: "
+                f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, 失敗={stats['failed']}"
+            )
 
     run_log.info(
         f"完了: エラー={errors_count}件, 警告={len(warnings_list)}件, 詳細ログ={log_path}"
@@ -2949,11 +3027,29 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.env == "prod" and phase == "pre":
         update_group_fields(proj_dir, args.group_id, {"phase_status": "pre_transferred"})
 
-    # 最終移行時の Notion 移行済みコールアウト付与（--no-notion-mark 時はスキップ）
+    # 最終移行時の Notion 移行済みコールアウト付与（--no-notion-mark 時はスキップ、--defer-notion-mark 時はキュー保存）
     if phase == "final":
         nm_cfg = cfg.get("notion_mark") or {}
         should_mark = bool(nm_cfg.get("enabled_on_final", True)) and not bool(args.no_notion_mark)
-        if should_mark:
+        should_defer_mark = bool(getattr(args, "defer_notion_mark", False)) or bool(nm_cfg.get("defer_by_default", False))
+        if should_mark and should_defer_mark:
+            mark_tree = final_tree if final_tree is not None else _extract_group_tree(proj_dir, group, phase="final")
+            merged_map = dict(mapping)
+            if os.path.exists(paths["registry"]):
+                reg_all = load_registry_file(paths["registry"]).get("nodes") or {}
+                for k, v in reg_all.items():
+                    nk = normalize_notion_id(k) or str(k)
+                    if nk not in merged_map and isinstance(v, dict):
+                        merged_map[nk] = v
+            targets = select_nodes_for_notion_mark(mark_tree, merged_map)
+            pending_path = _get_pending_notion_marks_path(paths, args.group_id)
+            _save_pending_notion_marks(pending_path, targets, group_id=args.group_id, env=args.env, phase=phase)
+            print(
+                f"⏭️ Notion 移行済みマーク付与をキューへ退避しました ({len(targets)} 件): {pending_path}\n"
+                f"   次のグループの final 転送をすぐ開始できます。別ターミナルまたは後で次を実行してください:\n"
+                f"   python project.py mark-notion {args.project_id} {args.group_id} --env {args.env} --apply"
+            )
+        elif should_mark:
             notion_token = os.getenv("NOTION_TOKEN", "").strip()
             if not notion_token:
                 print("⚠️ NOTION_TOKEN が未設定のため、Notion 移行済みコールアウト付与をスキップします。")
@@ -2977,6 +3073,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         ledger_path=paths["notion_marked"],
                         callout_template=str(nm_cfg.get("callout_template") or ""),
                         rate_limit_delay=float(nm_cfg.get("rate_limit_delay", 0.35)),
+                        workers=int(nm_cfg.get("workers") or 2),
                     )
                     stats = marker.mark_nodes(targets, group_id=args.group_id, dry_run=False)
                     mark_log.info(
@@ -2992,6 +3089,196 @@ def cmd_run(args: argparse.Namespace) -> int:
             update_group_fields(proj_dir, args.group_id, {"phase_status": "finalized"})
 
     return 0
+
+
+def cmd_mark_notion(args: argparse.Namespace) -> int:
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
+    cfg = load_project_config(proj_dir)
+    nm_cfg = cfg.get("notion_mark") or {}
+    apply_flag = bool(getattr(args, "apply", False))
+    all_pending = bool(getattr(args, "all_pending", False))
+    from_snapshot = bool(getattr(args, "from_snapshot", False))
+    rate_delay = float(nm_cfg.get("rate_limit_delay", 0.35))
+    raw_workers = getattr(args, "workers", None)
+    eff_workers = max(1, int(raw_workers if raw_workers is not None else (nm_cfg.get("workers") or 2)))
+    notion_token = os.getenv("NOTION_TOKEN", "").strip()
+
+    if apply_flag and not notion_token:
+        print("❌ NOTION_TOKEN が未設定です。")
+        return 1
+
+    if eff_workers > 4:
+        print(
+            f"⚠️ --workers {eff_workers} が指定されています。Notion API は平均 ~3 req/s の制限があるため、"
+            f"共有レートリミッタ（間隔 {rate_delay:.2f}s）により実効上限は変わりません（推奨: 1〜4, 既定: 2）。"
+        )
+
+    base_paths = get_env_paths(proj_dir, args.env, args.group_id or "_tmp")
+    runs_dir = base_paths["runs_dir"]
+
+    target_group_ids: List[str] = []
+    if all_pending or not args.group_id:
+        if os.path.isdir(runs_dir):
+            suffix = "_pending_notion_marks.json"
+            for fn in sorted(os.listdir(runs_dir)):
+                if fn.endswith(suffix) and os.path.isfile(os.path.join(runs_dir, fn)):
+                    target_group_ids.append(fn[: -len(suffix)])
+        if not target_group_ids:
+            print(f"ℹ️ 保留中の Notion マーク付与キューはありません ({runs_dir})。")
+            return 0
+    else:
+        target_group_ids = [args.group_id]
+
+    cancel_event = threading.Event()
+    interrupt_count = {"n": 0}
+    installed_handlers = False
+    orig_sigint = None
+    orig_sigterm = None
+
+    def _handle_stop(_signum: int, _frame: Any) -> None:
+        interrupt_count["n"] += 1
+        if interrupt_count["n"] == 1:
+            cancel_event.set()
+            print(
+                "\n⏸️ 停止シグナルを受信しました。実行中のリクエスト完了後に台帳を保存して安全に停止します..."
+                "（もう一度 Ctrl+C で強制終了）",
+                flush=True,
+            )
+        else:
+            print("\n⚠️ 強制終了します。", flush=True)
+            raise KeyboardInterrupt
+
+    if apply_flag:
+        try:
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, _handle_stop)
+            signal.signal(signal.SIGTERM, _handle_stop)
+            installed_handlers = True
+        except ValueError:
+            installed_handlers = False
+
+    any_failed = False
+    try:
+        for gid in target_group_ids:
+            paths = get_env_paths(proj_dir, args.env, gid)
+            pending_path = _get_pending_notion_marks_path(paths, gid)
+            pending_data = None if from_snapshot else _load_pending_notion_marks(pending_path)
+            targets: List[Dict[str, str]] = []
+            source_label = ""
+            if pending_data is not None:
+                targets = [t for t in pending_data["targets"] if isinstance(t, dict) and t.get("notion_id") and t.get("confluence_url")]
+                source_label = f"キューファイル ({pending_path})"
+            else:
+                snap = load_snapshot(paths["snapshot"])
+                snap_nodes = (snap or {}).get("nodes") or {}
+                reg_nodes = load_registry_file(paths["registry"]).get("nodes") or {} if os.path.exists(paths["registry"]) else {}
+                if snap_nodes:
+                    targets = _build_notion_mark_targets_from_maps(snap_nodes, transferred_map=reg_nodes)
+                    source_label = f"スナップショット＋レジストリ ({paths['snapshot']})"
+                elif reg_nodes:
+                    targets = _build_notion_mark_targets_from_maps(reg_nodes)
+                    source_label = f"レジストリ ({paths['registry']})"
+                else:
+                    print(f"⚠️ [{gid}] マーク対象ソース（キュー／スナップショット／レジストリ）が見つかりません。")
+                    continue
+
+            marker = NotionMigrationMarker(
+                notion_token=notion_token or "dry-run",
+                ledger_path=paths["notion_marked"],
+                callout_template=str(nm_cfg.get("callout_template") or ""),
+                rate_limit_delay=rate_delay,
+                workers=eff_workers,
+                cancel_event=cancel_event,
+            )
+            already_done = 0
+            rem_requests = 0
+            rem_targets = 0
+            for item in targets:
+                nid = normalize_notion_id(item["notion_id"]) or item["notion_id"]
+                ent = marker._ledger.get(nid) or {}
+                if ent.get("callout_block_id") or ent.get("mark_type") == "db_description":
+                    already_done += 1
+                else:
+                    rem_targets += 1
+                    rem_requests += 2 if item.get("node_type") == "database" else 1
+            eff_interval = max(rate_delay, 0.45 / eff_workers)
+            max_rps = (1.0 / eff_interval) if eff_interval > 0 else float(eff_workers)
+            est_sec = rem_requests * eff_interval
+            mode_lbl = "APPLY" if apply_flag else "DRY-RUN"
+            print(
+                f"🏷️ Notion 移行済みマーク付与 ({mode_lbl}) [group={gid}, env={args.env}]: "
+                f"ソース={source_label}"
+            )
+            print(
+                f"   対象={len(targets)} 件 (付与済みスキップ={already_done} 件, 残り={rem_targets} 件, "
+                f"workers={eff_workers}, 想定上限~{max_rps:.2f} req/s, "
+                f"推定所要={est_sec:.1f}s / 約 {est_sec / 60.0:.1f} 分)"
+            )
+            if not apply_flag:
+                continue
+
+            run_ts = time.strftime("%Y%m%d_%H%M%S")
+            mark_log_path = os.path.join(paths["runs_dir"], f"{run_ts}_{gid}_mark_notion.log")
+            mark_log, cleanup_mark_log = _setup_project_run_logger(mark_log_path)
+            try:
+                mark_log.info(
+                    f"Notion 移行済みマーク付与開始: group={gid}, 対象={len(targets)} 件, "
+                    f"workers={eff_workers}, rate_interval={rate_delay:.2f}s (ログ: {mark_log_path})"
+                )
+                stats = marker.mark_nodes(
+                    targets,
+                    group_id=gid,
+                    dry_run=False,
+                    workers=eff_workers,
+                    cancel_event=cancel_event,
+                )
+                mark_log.info(
+                    f"🏷️ Notion 移行済みマーク付与{'中断' if marker.last_cancelled else '完了'} [group={gid}]: "
+                    f"対象={stats['total']}, 付与={stats['marked']}, 既存スキップ={stats['skipped']}, "
+                    f"失敗={stats['failed']}"
+                )
+            finally:
+                cleanup_mark_log()
+
+            if marker.last_cancelled or cancel_event.is_set():
+                rem_after = max(0, stats["total"] - (stats["marked"] + stats["skipped"] + stats["failed"]))
+                resume_target = "--all-pending" if (all_pending or not args.group_id) else gid
+                resume_cmd = (
+                    f"python project.py mark-notion {args.project_id} "
+                    f"{resume_target} --env {args.env} --workers {eff_workers} --apply"
+                )
+                print(
+                    f"⏸️ [{gid}] 安全に停止しました（残り {rem_after} 件）。台帳は保存済み、キューも保持しています。\n"
+                    f"   再開コマンド（--workers を変更して並行数を調整可能）:\n"
+                    f"   {resume_cmd}"
+                )
+                return 130
+
+            if stats["failed"] == 0:
+                if pending_data is not None and os.path.exists(pending_path):
+                    try:
+                        os.remove(pending_path)
+                        print(f"🧹 完了済みキューファイルを削除しました: {pending_path}")
+                    except Exception:
+                        pass
+            else:
+                any_failed = True
+                print(
+                    f"⚠️ [{gid}] {stats['failed']} 件の付与に失敗しました。"
+                    f"キューは保持されているため、再実行すれば未付与分のみリトライします。"
+                )
+    finally:
+        if installed_handlers:
+            try:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+            except ValueError:
+                pass
+
+    if not apply_flag:
+        print("💡 実際に Notion へマークを付与するには --apply を付けて実行してください。")
+    return 1 if any_failed else 0
 
 
 def cmd_rollback(args: argparse.Namespace) -> int:
@@ -3666,6 +3953,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="最終移行時にNotion側コールアウト付与をスキップ（本番演習時にNotion更新時刻を変えたくない場合に使用）",
     )
     p_run.add_argument(
+        "--defer-notion-mark",
+        action="store_true",
+        help="phase=final 時の Notion 移行済みマーク付与をキューファイルへ退避して即座に完了させる（後で `project.py mark-notion` で別プロセス実行）",
+    )
+    p_run.add_argument(
         "--apply-triage-suggestions",
         action="store_true",
         help="テスト移行で413縮小DBを検知した場合、db_triage.csvへ推奨注記を自動追記",
@@ -3724,6 +4016,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_enrich_override_args(p_run)
     p_run.set_defaults(func=cmd_run)
+
+    # mark-notion
+    p_mn = sub.add_parser(
+        "mark-notion",
+        help="退避したキューまたはスナップショットから Notion 移行済みマークを別プロセスで付与する（デフォルトはDRY-RUN）",
+    )
+    p_mn.add_argument("project_id", help="プロジェクトID")
+    p_mn.add_argument("group_id", nargs="?", default=None, help="グループID（省略時は該当環境の全保留キューを順次処理）")
+    p_mn.add_argument("--env", choices=["test", "prod"], required=True, help="対象環境 (test または prod)")
+    p_mn.add_argument("--all-pending", action="store_true", help="保留中の全グループキューを順次処理する")
+    p_mn.add_argument("--from-snapshot", action="store_true", help="キューを使わずスナップショット＋レジストリから対象を構築する")
+    p_mn.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="並行ワーカー数（既定: project.json の notion_mark.workers または 2。推奨: 1〜4）",
+    )
+    p_mn.add_argument("--apply", action="store_true", help="実際に Notion へ移行済みマークを付与する（省略時はDRY-RUN）")
+    p_mn.set_defaults(func=cmd_mark_notion)
 
     # rollback
     p_rb = sub.add_parser("rollback", help="本番演習・テスト移行の取り消し（デフォルトはDRY-RUN）")

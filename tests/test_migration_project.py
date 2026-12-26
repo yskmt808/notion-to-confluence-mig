@@ -5288,6 +5288,213 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertNotIn("300003", page_state["body"])
             self.assertNotIn("400004", page_state["body"])
 
+    def test_defer_notion_mark_and_mark_notion_cli_and_ledger_merge(self):
+        from src.delta_planner import ApiDeltaResult, save_snapshot
+        from src.notion_marker import NotionMigrationMarker
+        from src.registry import save_registry_file
+
+        p1 = _mk_uuid("1")
+        p2 = _mk_uuid("2")
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_defer", base_dir=tmp, prod_space_key="PROD", prod_parent_id="999")
+            add_group(proj_dir, group_id="g1", group_name="G1", pre_exported_at="2026-12-01T00:00:00Z")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            save_snapshot(
+                paths["snapshot"],
+                {
+                    "version": 1,
+                    "captured_at": "2026-12-01T01:00:00Z",
+                    "nodes": {
+                        p1: {"notion_id": p1, "node_type": "page", "title": "Page1", "url": "https://x/spaces/PROD/pages/101"},
+                        p2: {"notion_id": p2, "node_type": "page", "title": "Page2", "url": "https://x/spaces/PROD/pages/102"},
+                    },
+                },
+            )
+            save_registry_file(paths["registry"], {"version": 1, "nodes": {}})
+
+            # 1) --via-api --phase final --defer-notion-mark --apply: 即完了しキュー保存、mark_nodes は呼ばない
+            mock_imp = MagicMock()
+            mock_imp.migration_map = {}
+            mock_imp.pass1_errors = []
+            mock_imp.pass2_errors = []
+            env_vars = {
+                "NOTION_TOKEN": "tok",
+                "CONFLUENCE_URL": "https://x",
+                "CONFLUENCE_USERNAME": "u",
+                "CONFLUENCE_API_TOKEN": "t",
+            }
+            with patch.dict(os.environ, env_vars), \
+                 patch.object(project_cli, "find_notion_api_updates_since", return_value=ApiDeltaResult(since_iso="2026-12-01T00:00:00.000Z")), \
+                 patch.object(project_cli, "NotionExtractor"), \
+                 patch("src.importer.ConfluenceImporter", return_value=mock_imp), \
+                 patch.object(project_cli, "NotionMigrationMarker") as mock_marker_cls:
+                rc = project_cli.main([
+                    "--base-dir", tmp, "run", "p_defer", "g1",
+                    "--env", "prod", "--phase", "final", "--via-api", "--defer-notion-mark", "--apply",
+                ])
+            self.assertEqual(rc, 0)
+            mock_marker_cls.assert_not_called()
+            pending_path = project_cli._get_pending_notion_marks_path(paths, "g1")
+            self.assertTrue(os.path.exists(pending_path))
+
+            # 2) mark-notion DRY-RUN はキューを残す
+            rc_dry = project_cli.main(["--base-dir", tmp, "mark-notion", "p_defer", "g1", "--env", "prod"])
+            self.assertEqual(rc_dry, 0)
+            self.assertTrue(os.path.exists(pending_path))
+
+            # 3) mark-notion --all-pending --apply (失敗あり -> キュー保持)
+            with patch.dict(os.environ, env_vars), \
+                 patch.object(NotionMigrationMarker, "mark_nodes", return_value={"total": 2, "marked": 1, "skipped": 0, "failed": 1}):
+                rc_fail = project_cli.main(["--base-dir", tmp, "mark-notion", "p_defer", "--env", "prod", "--all-pending", "--apply"])
+            self.assertEqual(rc_fail, 1)
+            self.assertTrue(os.path.exists(pending_path))
+
+            # 4) mark-notion --all-pending --apply (全件成功 -> キュー削除)
+            with patch.dict(os.environ, env_vars), \
+                 patch.object(NotionMigrationMarker, "mark_nodes", return_value={"total": 2, "marked": 1, "skipped": 1, "failed": 0}) as mock_mn:
+                rc_ok = project_cli.main(["--base-dir", tmp, "mark-notion", "p_defer", "--env", "prod", "--all-pending", "--apply"])
+            self.assertEqual(rc_ok, 0)
+            self.assertFalse(os.path.exists(pending_path))
+            self.assertEqual(mock_mn.call_args.kwargs["group_id"], "g1")
+
+            # 5) 2つの NotionMigrationMarker が別々に保存しても台帳エントリがマージされ失われない
+            ledger_p = os.path.join(tmp, "ledger.json")
+            m1 = NotionMigrationMarker("tok", ledger_path=ledger_p)
+            m2 = NotionMigrationMarker("tok", ledger_path=ledger_p)
+            m1._ledger[p1] = {"notion_id": p1, "callout_block_id": "blk-1", "group_id": "g1"}
+            m1._save_ledger()
+            m2._ledger[p2] = {"notion_id": p2, "callout_block_id": "blk-2", "group_id": "g2"}
+            m2._save_ledger()
+            with open(ledger_p, "r", encoding="utf-8") as lf:
+                merged = json.load(lf)
+            self.assertIn(p1, merged)
+            self.assertIn(p2, merged)
+
+    def test_notion_marker_parallel_retries_429_ssl_and_graceful_stop_resume(self):
+        import requests
+        import threading
+        from src.notion_marker import NotionMigrationMarker
+
+        ids = [_mk_uuid(str(i)) for i in range(1, 5)]
+        targets = [
+            {"notion_id": nid, "node_type": "page", "title": f"P{i}", "confluence_url": f"https://conf/p/{i}"}
+            for i, nid in enumerate(ids, start=1)
+        ]
+
+        # 1) SSLError / ConnectionError / 503 / 429(Retry-After) を回復し、Session が close されること
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_p = os.path.join(tmp, "ledger.json")
+            created_sessions = []
+            attempts = {}
+            attempts_lock = threading.Lock()
+
+            class _FakeSession:
+                def __init__(self):
+                    self.closed = False
+                    created_sessions.append(self)
+
+                def patch(self, url, headers=None, json=None, timeout=30):
+                    with attempts_lock:
+                        n = attempts.get(url, 0) + 1
+                        attempts[url] = n
+                    if ids[0][:8] in url and n == 1:
+                        raise requests.exceptions.SSLError("EOF occurred in violation of protocol")
+                    if ids[1][:8] in url and n == 1:
+                        return SimpleNamespace(ok=False, status_code=429, headers={"Retry-After": "0.02"}, text="rate limited")
+                    if ids[2][:8] in url and n == 1:
+                        return SimpleNamespace(ok=False, status_code=503, headers={}, text="service unavailable")
+                    if ids[3][:8] in url and n == 1:
+                        raise requests.exceptions.ConnectionError("connection reset by peer")
+                    return SimpleNamespace(ok=True, status_code=200, headers={}, json=lambda: {"results": [{"id": f"blk-{url[-4:]}"}]})
+
+                def close(self):
+                    self.closed = True
+
+            marker = NotionMigrationMarker(
+                "tok",
+                ledger_path=ledger_p,
+                rate_limit_delay=0.0,
+                workers=2,
+                max_retries=4,
+            )
+            with patch("src.notion_marker.requests.Session", _FakeSession), \
+                 patch.object(marker, "_sleep", return_value=False) as mock_sleep:
+                stats = marker.mark_nodes(targets, group_id="g1", dry_run=False, progress_interval=2)
+
+            self.assertEqual(stats, {"total": 4, "marked": 4, "skipped": 0, "failed": 0})
+            self.assertFalse(marker.last_cancelled)
+            self.assertEqual(marker.last_remaining, 0)
+            self.assertGreaterEqual(len(created_sessions), 1)
+            self.assertTrue(all(s.closed for s in created_sessions))
+            # 429 により共有クールダウンが設定され、他のエラーも含めリトライ待機が行われたこと
+            self.assertGreaterEqual(mock_sleep.call_count, 3)
+
+        # 2) cancel_event による安全停止と resume（付与済みはスキップして残りだけ完了）
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_p = os.path.join(tmp, "ledger_stop.json")
+            cancel_ev = threading.Event()
+            call_count = {"n": 0}
+
+            def _fake_patch(url, headers=None, json=None, timeout=30):
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    cancel_ev.set()
+                return SimpleNamespace(ok=True, status_code=200, headers={}, json=lambda: {"results": [{"id": f"blk-{call_count['n']}"}]})
+
+            marker = NotionMigrationMarker("tok", ledger_path=ledger_p, rate_limit_delay=0.0, workers=1)
+            with patch("src.notion_marker.requests.patch", side_effect=_fake_patch):
+                stats1 = marker.mark_nodes(targets, group_id="g1", cancel_event=cancel_ev)
+
+            self.assertTrue(marker.last_cancelled)
+            self.assertEqual(stats1["marked"], 1)
+            self.assertEqual(marker.last_remaining, 3)
+
+            # 再開時は 1 件スキップし残り 3 件のみ付与
+            marker_resume = NotionMigrationMarker("tok", ledger_path=ledger_p, rate_limit_delay=0.0, workers=2)
+            with patch("src.notion_marker.requests.patch", side_effect=_fake_patch):
+                stats2 = marker_resume.mark_nodes(targets, group_id="g1")
+
+            self.assertFalse(marker_resume.last_cancelled)
+            self.assertEqual(stats2, {"total": 4, "marked": 3, "skipped": 1, "failed": 0})
+            self.assertEqual(call_count["n"], 4)
+
+    def test_mark_notion_cli_workers_and_interrupt_exit_130(self):
+        from src.notion_marker import NotionMigrationMarker
+
+        p1 = _mk_uuid("a")
+        p2 = _mk_uuid("b")
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_mn_stop", base_dir=tmp, prod_space_key="PROD", prod_parent_id="999")
+            add_group(proj_dir, group_id="g1", group_name="G1", pre_exported_at="2026-12-01T00:00:00Z")
+            paths = get_env_paths(proj_dir, "prod", "g1")
+            pending_path = project_cli._get_pending_notion_marks_path(paths, "g1")
+            project_cli._save_pending_notion_marks(
+                pending_path,
+                [
+                    {"notion_id": p1, "node_type": "page", "title": "Page1", "confluence_url": "https://x/1"},
+                    {"notion_id": p2, "node_type": "page", "title": "Page2", "confluence_url": "https://x/2"},
+                ],
+                group_id="g1",
+                env="prod",
+                phase="final",
+            )
+
+            def _fake_mark_interrupted(self_m, targets, group_id="", dry_run=False, workers=None, cancel_event=None):
+                self_m.last_cancelled = True
+                self_m.last_remaining = 1
+                return {"total": 2, "marked": 1, "skipped": 0, "failed": 0}
+
+            with patch.dict(os.environ, {"NOTION_TOKEN": "tok"}), \
+                 patch.object(NotionMigrationMarker, "mark_nodes", autospec=True, side_effect=_fake_mark_interrupted) as mock_mn:
+                rc = project_cli.main([
+                    "--base-dir", tmp, "mark-notion", "p_mn_stop", "g1",
+                    "--env", "prod", "--workers", "6", "--apply",
+                ])
+
+            self.assertEqual(rc, 130)
+            self.assertEqual(mock_mn.call_args.kwargs["workers"], 6)
+            self.assertTrue(os.path.exists(pending_path))
+
 
 if __name__ == "__main__":
     unittest.main()

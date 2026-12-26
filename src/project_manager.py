@@ -130,6 +130,7 @@ def default_project_config(
             "enabled_on_final": True,
             "callout_template": "このページは Confluence へ移行済みです: {confluence_url}",
             "rate_limit_delay": 0.35,
+            "workers": 2,
         },
     }
 
