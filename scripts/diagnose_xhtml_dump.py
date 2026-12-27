@@ -26,6 +26,9 @@ def _mask_val(v: str) -> str:
         flags.append("amp")
     if '"' in v or "'" in v:
         flags.append("q")
+    bad_uri = [ch for ch in '\\|`^{}' if ch in v]
+    if bad_uri:
+        flags.append("bad=" + "".join(bad_uri))
     if len(v) > 200:
         flags.append("long")
     scheme = (v.split("://", 1)[0] + ":") if "://" in v[:12] else "no-scheme"

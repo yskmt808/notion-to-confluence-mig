@@ -1434,6 +1434,13 @@ class TestPass2And429Resilience(ClientTestCase):
         self.assertNotIn("ri:url", out_rel)
         out_ok = conv._render_iframe_embed_macro("https://example.com/embed/1")
         self.assertIn('<ri:url ri:value="https://example.com/embed/1" />', out_ok)
+        out_unsafe = conv._render_iframe_embed_macro(
+            "https://example.com/embed?a=1|2&b={3}\\4`5^6 7%208"
+        )
+        self.assertIn(
+            '<ri:url ri:value="https://example.com/embed?a=1%7C2&amp;b=%7B3%7D%5C4%605%5E6%207%208" />',
+            out_unsafe,
+        )
 
     def test_upload_attachment_lookup_falls_back_to_v2_on_410_and_updates_existing(self):
         self.req.get.side_effect = [

@@ -713,11 +713,30 @@ class NotionToConfluenceConverter:
         return f"{b_type}_{b_id_short}.{default_ext}"
 
     @staticmethod
-    def _render_iframe_embed_macro(url: str, label: str = "", caption_html: str = "") -> str:
+    def _sanitize_ri_url(url: str) -> str:
+        """Confluence <ri:url ri:value="..."/> (特に iframe src) で HTTP 500 を起こす RFC 3986 非準拠文字を安全にパーセントエンコードする。"""
+        s = (url or "").strip()
+        if not s:
+            return s
+        s = re.sub(r"[\x00-\x1f\x7f]+", "", s)
+        for raw_ch, enc in (
+            ("\\", "%5C"),
+            ("|", "%7C"),
+            ("`", "%60"),
+            ("^", "%5E"),
+            ("{", "%7B"),
+            ("}", "%7D"),
+            (" ", "%20"),
+        ):
+            s = s.replace(raw_ch, enc)
+        return s
+
+    @classmethod
+    def _render_iframe_embed_macro(cls, url: str, label: str = "", caption_html: str = "") -> str:
         """外部Web/Embedページ（例: mackerel.io/embed/...）をツール側通信なしのiframeマクロ＋直リンクとして描画する。"""
-        clean_url = (url or "").strip()
+        clean_url = cls._sanitize_ri_url(url)
         if not clean_url or not clean_url.lower().startswith(("http://", "https://")):
-            disp = (label or "").strip() or clean_url
+            disp = (label or "").strip() or (url or "").strip()
             return f"<p>🔗 {html.escape(disp)}</p>{caption_html}" if disp else caption_html
         escaped_url = html.escape(clean_url)
         disp = (label or "").strip() or clean_url
@@ -2525,7 +2544,7 @@ class NotionToConfluenceConverter:
                     if img_url and img_url.lower().startswith(("http://", "https://")) and not is_broken_or_placeholder_url(img_url):
                         output.append(
                             f'<p>{img_anchor}<ac:image>'
-                            f'<ri:url ri:value="{html.escape(img_url)}" />'
+                            f'<ri:url ri:value="{html.escape(self._sanitize_ri_url(img_url))}" />'
                             f'</ac:image></p>{caption_html}'
                         )
                     else:

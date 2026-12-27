@@ -1319,7 +1319,7 @@ class ConfluenceClient:
                     found.append(tag[:160])
                 elif local_name == "url" and (
                     not val.lower().startswith(("http://", "https://"))
-                    or any(ch.isspace() for ch in val)
+                    or any(ch.isspace() or ch in '\\|`^{}' for ch in val)
                 ):
                     found.append(tag[:160])
                 if len(found) >= 10:
