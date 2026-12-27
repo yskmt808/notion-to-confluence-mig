@@ -1299,8 +1299,8 @@ class ConfluenceClient:
 
     @staticmethod
     def _find_malformed_ri_tags(body: str) -> List[str]:
-        """Storage XML 本文から必須属性が空/欠落している <ri:*> タグを診断用に最大5件抽出する。"""
-        if not body or "<ri:" not in body:
+        """Storage XML 本文から必須属性が空/欠落・不正な <ri:*> タグや iframe src を診断用に最大10件抽出する。"""
+        if not body or ("<ri:" not in body and 'ac:name="src"' not in body):
             return []
         checks = (
             ("url", "ri:value"),
@@ -1310,15 +1310,44 @@ class ConfluenceClient:
         )
         found: List[str] = []
         for local_name, req_attr in checks:
-            attr_pat = re.compile(rf'\b{re.escape(req_attr)}\s*=\s*"([^"]*)"', re.IGNORECASE)
+            attr_pat = re.compile(rf'\b{re.escape(req_attr)}\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.IGNORECASE)
             for m in re.finditer(rf"<ri:{local_name}\b[^>]*>", body, re.IGNORECASE):
                 tag = m.group(0)
                 am = attr_pat.search(tag)
-                if not am or not am.group(1).strip():
+                val = (am.group(1) if am and am.group(1) is not None else (am.group(2) if am else "")).strip()
+                if not am or not val:
                     found.append(tag[:160])
-                    if len(found) >= 5:
-                        return found
+                elif local_name == "url" and (
+                    not val.lower().startswith(("http://", "https://"))
+                    or any(ch.isspace() for ch in val)
+                ):
+                    found.append(tag[:160])
+                if len(found) >= 10:
+                    return found
+        for m in re.finditer(
+            r'<ac:parameter\b[^>]*\bac:name\s*=\s*"src"[^>]*>(.*?)</ac:parameter>',
+            body,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            inner = m.group(1) or ""
+            if "<ri:url" not in inner.lower():
+                found.append(m.group(0)[:160])
+                if len(found) >= 10:
+                    return found
         return found
+
+    @staticmethod
+    def _dump_xhtml_error_body(page_id: str, body: str) -> str:
+        """XHTMLパースエラー時の送信本文を一時ファイルへ保存してパスを返す（調査用）。"""
+        import tempfile
+        safe_pid = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(page_id or "unknown"))[:64]
+        try:
+            fd, dump_path = tempfile.mkstemp(prefix=f"confluence_xhtml_error_{safe_pid}_", suffix=".xml")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(body or "")
+            return dump_path
+        except Exception:
+            return ""
 
     @staticmethod
     def _is_non_retryable_xhtml_error(status_code: int, text: str) -> bool:
@@ -1420,6 +1449,10 @@ class ConfluenceClient:
             else:
                 suspect_ri = self._find_malformed_ri_tags(body) if res.status_code == 500 else []
                 diag = f" | malformed_ri_tags={suspect_ri}" if suspect_ri else ""
+                if self._is_non_retryable_xhtml_error(res.status_code, res.text or ""):
+                    dump_path = self._dump_xhtml_error_body(page_id, body)
+                    if dump_path:
+                        diag += f" | xhtml_dump={dump_path}"
                 err_msg = f"Failed to update page [{title}] ({page_id}) via v2: {res.status_code} - {res.text}{diag}"
                 logger.error(err_msg)
                 raise RuntimeError(err_msg)
@@ -1528,6 +1561,10 @@ class ConfluenceClient:
             else:
                 suspect_ri = self._find_malformed_ri_tags(body) if res.status_code == 500 else []
                 diag = f" | malformed_ri_tags={suspect_ri}" if suspect_ri else ""
+                if self._is_non_retryable_xhtml_error(res.status_code, res.text or ""):
+                    dump_path = self._dump_xhtml_error_body(page_id, body)
+                    if dump_path:
+                        diag += f" | xhtml_dump={dump_path}"
                 err_msg = f"Failed to update page [{title}] ({page_id}): {res.status_code} - {res.text}{diag}"
                 logger.error(err_msg)
                 raise RuntimeError(err_msg)
@@ -8738,38 +8775,70 @@ class ConfluenceImporter:
         sub_agg_node_id = f"{row_node.id}__subpages"
         base_title = f"{row_node.title} - 子ページ集約"
         cached = self.checkpoint.get_node_info(sub_agg_node_id) if self.checkpoint else None
-        if self.checkpoint and self.checkpoint.is_pass1_done(sub_agg_node_id) and cached and cached.get("confluence_id"):
-            sub_agg_id = str(cached["confluence_id"])
-            sub_agg_title = cached.get("title") or base_title
-            sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
-        elif is_resume:
-            if not (cached and cached.get("confluence_id")):
-                return None
+        already_pass1_done = bool(
+            self.checkpoint and self.checkpoint.is_pass1_done(sub_agg_node_id) and cached and cached.get("confluence_id")
+        )
+        already_shell_created = bool(
+            (not already_pass1_done)
+            and self.checkpoint
+            and self.checkpoint.is_shell_created(sub_agg_node_id)
+            and cached
+            and cached.get("confluence_id")
+        )
+        if already_pass1_done:
             sub_agg_id = str(cached["confluence_id"])
             sub_agg_title = cached.get("title") or base_title
             sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
         else:
-            sub_agg_title, existing = self._resolve_unique_page_title(
-                base_title=base_title,
-                notion_node_id=sub_agg_node_id,
-                allow_existing_overwrite=overwrite,
-            )
-            if existing and overwrite:
-                sub_agg_id = str(existing["id"])
-                sub_webui = existing.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
+            if already_shell_created:
+                sub_agg_id = str(cached["confluence_id"])
+                sub_agg_title = cached.get("title") or base_title
+                sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
+                norm_sub_nid = normalize_notion_id(sub_agg_node_id) or sub_agg_node_id
+                with self._lock:
+                    self._shell_created_claims[norm_sub_nid] = sub_agg_id
+                logger.info(
+                    f"Resuming row subpage aggregation page from shell_created checkpoint: [{sub_agg_title}] (ID: {sub_agg_id})"
+                )
+            elif is_resume:
+                if not (cached and cached.get("confluence_id")):
+                    return None
+                sub_agg_id = str(cached["confluence_id"])
+                sub_agg_title = cached.get("title") or base_title
+                sub_agg_url = cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{sub_agg_id}"
             else:
-                with self._get_parent_lock(parent_id):
-                    created = self.client.create_page(
-                        space_key=self.space_key,
+                sub_agg_title, existing = self._resolve_unique_page_title(
+                    base_title=base_title,
+                    notion_node_id=sub_agg_node_id,
+                    allow_existing_overwrite=overwrite,
+                )
+                if existing and overwrite:
+                    sub_agg_id = str(existing["id"])
+                    sub_webui = existing.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
+                else:
+                    with self._get_parent_lock(parent_id):
+                        created = self.client.create_page(
+                            space_key=self.space_key,
+                            title=sub_agg_title,
+                            body="<p>子ページ集約ページを生成中...</p>",
+                            parent_id=parent_id,
+                        )
+                    sub_agg_id = str(created["id"])
+                    if hasattr(self.client, "mark_page_attachments_empty"):
+                        self.client.mark_page_attachments_empty(sub_agg_id)
+                    sub_webui = created.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
+                sub_agg_url = f"{self._web_base_url()}{sub_webui}"
+                norm_sub_nid = normalize_notion_id(sub_agg_node_id) or sub_agg_node_id
+                with self._lock:
+                    self._shell_created_claims[norm_sub_nid] = sub_agg_id
+                if self.checkpoint:
+                    self.checkpoint.record_shell_created(
+                        node_id=sub_agg_node_id,
+                        confluence_id=sub_agg_id,
                         title=sub_agg_title,
-                        body="<p>子ページ集約ページを生成中...</p>",
-                        parent_id=parent_id,
+                        url=sub_agg_url,
+                        node_type="page",
                     )
-                sub_agg_id = str(created["id"])
-                if hasattr(self.client, "mark_page_attachments_empty"):
-                    self.client.mark_page_attachments_empty(sub_agg_id)
-                sub_webui = created.get("_links", {}).get("webui", f"/spaces/{self.space_key}/pages/{sub_agg_id}")
-            sub_agg_url = f"{self._web_base_url()}{sub_webui}"
 
             uploaded_fn: Set[str] = set()
             self._upload_aggregated_subpages_attachments(

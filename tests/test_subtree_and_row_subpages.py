@@ -375,6 +375,45 @@ class TestImporterAndVerifierRowSubpageAggregation(unittest.TestCase):
         self.assertIn(agg_id, updated_pids)
         self.assertIn(row_sub_agg_id, updated_pids)
 
+    def test_row_subpage_agg_records_shell_created_and_resumes_body_update(self):
+        import os
+        from src.checkpoint import MigrationCheckpoint
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_path = os.path.join(tmpdir, "cp.json")
+            cp = MigrationCheckpoint(cp_path)
+            sub = PageNode(id="sub-1", title="Sub 1", node_type="page", blocks=[_pblock("sub body")])
+            row = PageNode(id="row-1", title="Row 1", node_type="database_row", blocks=[_pblock("row")], children=[sub])
+            row._aggregated_subpages = [sub]
+
+            imp = ConfluenceImporter("https://example.atlassian.net/wiki", "u", "t", "SP", checkpoint=cp)
+            imp.client = MagicMock()
+            imp.client.create_page.return_value = {"id": "sub-agg-99", "_links": {"webui": "/spaces/SP/pages/sub-agg-99"}}
+            imp.client.get_page_by_id.return_value = {"id": "sub-agg-99", "version": {"number": 1}}
+            # 1回目: create_page 成功後に update_page が 500 で失敗
+            imp.client.update_page.side_effect = RuntimeError("500 MissingAttributeException")
+
+            with self.assertRaises(RuntimeError):
+                imp._provision_row_subpage_agg_page(
+                    row_node=row, parent_id="agg-1", parent_title="DB - 詳細", overwrite=False, is_resume=False
+                )
+
+            self.assertTrue(cp.is_shell_created("row-1__subpages"))
+            self.assertFalse(cp.is_pass1_done("row-1__subpages"))
+
+            # 2回目 (is_resume=True): create_page は呼ばず shell_created から再開して update_page + record_pass1 を完了すること
+            imp.client.create_page.reset_mock()
+            imp.client.update_page.side_effect = None
+            imp.client.update_page.return_value = {"id": "sub-agg-99", "version": {"number": 2}}
+
+            res_id = imp._provision_row_subpage_agg_page(
+                row_node=row, parent_id="agg-1", parent_title="DB - 詳細", overwrite=False, is_resume=True
+            )
+            self.assertEqual(res_id, "sub-agg-99")
+            imp.client.create_page.assert_not_called()
+            imp.client.update_page.assert_called()
+            self.assertTrue(cp.is_pass1_done("row-1__subpages"))
+
 
 class TestMigrateCliSubtreeOption(unittest.TestCase):
     def test_dry_run_with_subtree_id_and_aggregate_row_subpages(self):

@@ -1389,12 +1389,18 @@ class TestPass2And429Resilience(ClientTestCase):
         self.assertIn("/api/v2/pages/parent-1/direct-children", self.req.get.call_args_list[1].args[0])
 
     def test_update_page_fails_fast_on_xhtml_missing_attribute_and_logs_bad_ri_tags(self):
+        import os
         self.client._prefer_v2_page_update = True
         self.req.put.return_value = R(
             500,
             text="com.atlassian.confluence.content.render.xhtml.MissingAttributeException: Missing required attribute: {http://atlassian.com/resource/identifier}value",
         )
-        bad_body = '<p><ac:image><ri:url ri:value="" /></ac:image><ac:link><ri:attachment ri:filename="  " /></ac:link></p>'
+        bad_body = (
+            '<p><ac:image><ri:url ri:value="" /></ac:image>'
+            '<ac:link><ri:attachment ri:filename="  " /></ac:link>'
+            '<ac:structured-macro ac:name="iframe"><ac:parameter ac:name="src">https://x.test/a</ac:parameter></ac:structured-macro>'
+            "<ac:image><ri:url ri:value='relative/path' /></ac:image></p>"
+        )
         with self.assertRaises(RuntimeError) as ctx:
             self.client.update_page("p-bad", "SP", "BadXML", bad_body, current_version=1)
         self.assertEqual(self.req.put.call_count, 1)
@@ -1402,6 +1408,17 @@ class TestPass2And429Resilience(ClientTestCase):
         self.assertIn("malformed_ri_tags=", msg)
         self.assertIn('<ri:url ri:value="" />', msg)
         self.assertIn('<ri:attachment ri:filename="  " />', msg)
+        self.assertIn("relative/path", msg)
+        self.assertIn('ac:name="src">https://x.test/a</ac:parameter>', msg)
+        self.assertIn("xhtml_dump=", msg)
+        dump_path = msg.split("xhtml_dump=", 1)[1].strip()
+        try:
+            self.assertTrue(os.path.isfile(dump_path))
+            with open(dump_path, "r", encoding="utf-8") as df:
+                self.assertEqual(df.read(), bad_body)
+        finally:
+            if os.path.isfile(dump_path):
+                os.remove(dump_path)
 
     def test_iframe_embed_macro_skips_empty_or_non_http_url(self):
         from src.converter import NotionToConfluenceConverter
