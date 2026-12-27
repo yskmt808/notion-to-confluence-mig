@@ -1435,6 +1435,20 @@ class TestPass2And429Resilience(ClientTestCase):
         out_ok = conv._render_iframe_embed_macro("https://example.com/embed/1")
         self.assertIn('<ri:url ri:value="https://example.com/embed/1" />', out_ok)
 
+    def test_upload_attachment_lookup_falls_back_to_v2_on_410_and_updates_existing(self):
+        self.req.get.side_effect = [
+            R(410, text="gone"),
+            R(200, {"results": [{"id": "att-77", "title": "doc.png"}], "_links": {}}),
+        ]
+        self.req.post.return_value = R(200, {"results": [{"id": "att-77", "title": "doc.png"}]})
+
+        res = self.client.upload_attachment("p-1", "doc.png", b"imgbytes", "image/png")
+        self.assertIsNotNone(res)
+        self.assertTrue(self.client._prefer_v2_content_read)
+        self.assertIn("/api/v2/pages/p-1/attachments", self.req.get.call_args_list[1].args[0])
+        # 既存添付 ID (att-77) に対する更新エンドポイントが使われること
+        self.assertIn("/child/attachment/att-77/data", self.req.post.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1611,7 +1611,7 @@ class ConfluenceClient:
                 results = get_res.json().get("results", [])
                 if results:
                     return str(results[0]["id"])
-            elif get_res.status_code in (401, 403):
+            elif get_res.status_code in (401, 403, 410):
                 self._prefer_v2_content_read = True
                 for att in self._get_page_attachments_v2(page_id):
                     if att.get("title") == filename and att.get("id"):
