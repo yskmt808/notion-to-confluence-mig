@@ -1456,6 +1456,57 @@ class TestPass2And429Resilience(ClientTestCase):
         # 既存添付 ID (att-77) に対する更新エンドポイントが使われること
         self.assertIn("/child/attachment/att-77/data", self.req.post.call_args.args[0])
 
+    def test_existing_audio_attachment_uses_put_endpoint_to_avoid_415(self):
+        self.req.get.return_value = R(200, {"results": [{"id": "att-wav", "title": "voice.wav"}]})
+        self.req.put.return_value = R(200, {"results": [{"id": "att-wav", "title": "voice.wav"}]})
+
+        out = self.client.upload_attachment("p-1", "voice.wav", b"RIFFDATA", "audio/wav")
+        self.assertEqual(out, {"results": [{"id": "att-wav", "title": "voice.wav"}]})
+        self.req.post.assert_not_called()
+        self.req.put.assert_called_once()
+        self.assertEqual(self.req.put.call_args.args[0], f"{BASE}/rest/api/content/p-1/child/attachment")
+        self.assertEqual(self.req.put.call_args.kwargs["files"]["file"][2], "audio/wav")
+
+    def test_existing_attachment_415_on_data_endpoint_falls_back_to_put(self):
+        self.req.get.return_value = R(200, {"results": [{"id": "att-99", "title": "clip.bin"}]})
+        self.req.post.return_value = R(415, text="")
+        self.req.put.return_value = R(200, {"results": [{"id": "att-99", "title": "clip.bin"}]})
+
+        out = self.client.upload_attachment("p-1", "clip.bin", b"DATA", "application/custom")
+        self.assertEqual(out, {"results": [{"id": "att-99", "title": "clip.bin"}]})
+        self.assertEqual(self.req.post.call_count, 1)
+        self.assertIn("/child/attachment/att-99/data", self.req.post.call_args.args[0])
+        self.req.put.assert_called_once()
+        self.assertEqual(self.req.put.call_args.args[0], f"{BASE}/rest/api/content/p-1/child/attachment")
+
+    def test_post_400_without_cache_falls_back_to_lookup_and_put_for_audio(self):
+        self.req.get.side_effect = [
+            R(200, {"results": []}),
+            R(200, {"results": [{"id": "att-dup-wav", "title": "rec.wav"}]}),
+        ]
+        self.req.post.return_value = R(400, text="Cannot add a new attachment with same file name")
+        self.req.put.return_value = R(200, {"results": [{"id": "att-dup-wav", "title": "rec.wav"}]})
+
+        out = self.client.upload_attachment("p-1", "rec.wav", b"RIFFDATA", "audio/wav")
+        self.assertEqual(out, {"results": [{"id": "att-dup-wav", "title": "rec.wav"}]})
+        self.assertEqual(self.req.get.call_count, 2)
+        self.req.put.assert_called_once()
+        self.assertEqual(self.req.put.call_args.args[0], f"{BASE}/rest/api/content/p-1/child/attachment")
+
+    def test_v2_attachment_lookup_matches_nfc_nfd_variants(self):
+        import unicodedata
+
+        self.client._prefer_v2_content_read = True
+        nfd_name = unicodedata.normalize("NFD", "デバッグ音声.wav")
+        nfc_name = unicodedata.normalize("NFC", "デバッグ音声.wav")
+        self.req.get.return_value = R(200, {"results": [{"id": "att-nfc", "title": nfd_name}], "_links": {}})
+        self.req.put.return_value = R(200, {"results": [{"id": "att-nfc", "title": nfc_name}]})
+
+        out = self.client.upload_attachment("p-1", nfc_name, b"RIFFDATA", "audio/wav")
+        self.assertIsNotNone(out)
+        self.req.post.assert_not_called()
+        self.req.put.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -381,7 +381,7 @@ class MigrationVerifier:
             attached_audio_blocks = [b for b in real_audio_blocks if b.get("_attachment_uploaded", True)]
             external_audio_blocks = [b for b in real_audio_blocks if not b.get("_attachment_uploaded", True)]
             if attached_audio_blocks:
-                if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:link' in storage_body):
+                if ('data-card-appearance="embed"' in storage_body or 'ac:name="native-embed:database"' in storage_body or '<ac:structured-macro ac:name="multimedia"' in storage_body or '<ac:structured-macro ac:name="view-file"' in storage_body or '<ac:link' in storage_body):
                     checks_passed.append("Audio block converted to multimedia audio player / link.")
                 else:
                     issues.append("Audio block detected in Notion, but audio player/link not found in Confluence.")

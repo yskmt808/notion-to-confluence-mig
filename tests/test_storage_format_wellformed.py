@@ -145,8 +145,26 @@ class TestConverterOutputWellFormed(unittest.TestCase):
             block("video", {"file": {"url": "v.mp4"}}, _attachment_filename="v&1.mp4", _attachment_uploaded=True),
             block("audio", {"external": {"url": "https://spotify.com/x?a=1&b=2"}}),
             block("audio", {"file": {"url": "a.mp3"}}, _attachment_filename="a&1.mp3", _attachment_uploaded=True),
+            block("audio", {"file": {"url": "a.wav"}}, _attachment_filename="a&1.wav", _attachment_uploaded=True),
         ]
         self._check(blocks, "media")
+
+    def test_audio_blocks_use_view_file_instead_of_multimedia(self):
+        for fname, esc in (
+            ("音声&1.wav", "音声&amp;1.wav"),
+            ("song.mp3", "song.mp3"),
+            ("memo.m4a", "memo.m4a"),
+            ("clip.aac", "clip.aac"),
+            ("note.ogg", "note.ogg"),
+        ):
+            with self.subTest(fname=fname):
+                out = self.conv.blocks_to_storage_format([
+                    block("audio", {"file": {"url": fname}}, _attachment_filename=fname, _attachment_uploaded=True),
+                ])
+                self.assertIn('<p class="media-group"><ac:structured-macro ac:name="view-file">', out)
+                self.assertIn(f'<ri:attachment ri:filename="{esc}" />', out)
+                self.assertNotIn('ac:name="multimedia"', out)
+                self.assertIn('<ac:link>', out)
 
     def test_link_blocks_and_fallbacks(self):
         blocks = [

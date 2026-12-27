@@ -2768,8 +2768,10 @@ class NotionToConfluenceConverter:
                     filename = b.get("_attachment_filename") or self._get_attachment_filename(b)
                     if b.get("_attachment_uploaded", True):
                         safe_fn_cdata = filename.replace("]]>", "]]]]><![CDATA[>")
+                        # Confluence Cloud の旧 multimedia マクロは非推奨（export_view で未展開変数や
+                        # 非ASCII URL 未エンコードも発生）なため、音声ファイルは Cloud 標準の view-file (media-group) カードで出力する。
                         output.append(
-                            f'<p><ac:structured-macro ac:name="multimedia">'
+                            f'<p class="media-group"><ac:structured-macro ac:name="view-file">'
                             f'<ac:parameter ac:name="name"><ri:attachment ri:filename="{html.escape(filename)}" /></ac:parameter>'
                             f'</ac:structured-macro></p>'
                             f'<p><ac:link>'

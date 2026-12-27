@@ -1591,12 +1591,25 @@ class ConfluenceClient:
                     self._known_empty_attachment_pages.discard(pid)
 
         # 既存添付ファイルがあるか確認
+        norm_filename = unicodedata.normalize("NFC", filename)
+        is_audio_mime = (mime_type or "").strip().lower().startswith("audio/")
+
+        def _match_att_id(atts: List[Dict[str, Any]]) -> Optional[str]:
+            nfc_hit: Optional[str] = None
+            for att in atts:
+                title = att.get("title")
+                aid = att.get("id")
+                if not title or not aid:
+                    continue
+                if title == filename:
+                    return str(aid)
+                if nfc_hit is None and unicodedata.normalize("NFC", str(title)) == norm_filename:
+                    nfc_hit = str(aid)
+            return nfc_hit
+
         def _lookup_existing_att_id() -> Optional[str]:
             if self._prefer_v2_content_read:
-                for att in self._get_page_attachments_v2(page_id):
-                    if att.get("title") == filename and att.get("id"):
-                        return str(att["id"])
-                return None
+                return _match_att_id(self._get_page_attachments_v2(page_id))
             get_res = self._request_with_retry(
                 "get",
                 url,
@@ -1613,25 +1626,18 @@ class ConfluenceClient:
                     return str(results[0]["id"])
             elif get_res.status_code in (401, 403, 410):
                 self._prefer_v2_content_read = True
-                for att in self._get_page_attachments_v2(page_id):
-                    if att.get("title") == filename and att.get("id"):
-                        return str(att["id"])
+                return _match_att_id(self._get_page_attachments_v2(page_id))
             return None
 
-        att_id = None
-        try:
-            if cached_map is not None:
-                with self._cache_lock:
-                    att_id = cached_map.get(filename)
-            else:
-                att_id = _lookup_existing_att_id()
-            if att_id:
-                # 既存添付ファイルを更新アップロード（500は新規作成フォールバックを維持し、503等はリトライ）
-                update_url = f"{url}/{att_id}/data"
-                res = self._request_with_retry(
+        def _update_existing_attachment(target_att_id: str, action_label: str):
+            # Confluence Cloud の POST .../attachment/{id}/data は audio/* を HTTP 415 で拒否するため、
+            # audio/* または 415 応答時は PUT .../child/attachment（MIME保持のまま更新可能）を使用する。
+            if not is_audio_mime:
+                update_url = f"{url}/{target_att_id}/data"
+                upd_res = self._request_with_retry(
                     "post",
                     update_url,
-                    action=f"update_attachment({page_id}/{filename})",
+                    action=action_label,
                     retryable_statuses=(429, 502, 503, 504),
                     max_retries=4,
                     auth=self.auth,
@@ -1639,8 +1645,42 @@ class ConfluenceClient:
                     files=files,
                     timeout=60,
                 )
+                if upd_res.status_code != 415:
+                    return upd_res
+                logger.info(
+                    f"[HTTP 415] POST /data rejected {mime_type} for [{filename}] on page {page_id}; "
+                    f"falling back to PUT /child/attachment."
+                )
+            return self._request_with_retry(
+                "put",
+                url,
+                action=f"{action_label}_put",
+                retryable_statuses=(429, 500, 502, 503, 504),
+                max_retries=4,
+                auth=self.auth,
+                headers=headers,
+                files=files,
+                timeout=60,
+            )
+
+        att_id = None
+        try:
+            if cached_map is not None:
+                with self._cache_lock:
+                    att_id = cached_map.get(filename)
+                    if not att_id and norm_filename != filename:
+                        att_id = cached_map.get(norm_filename)
+            else:
+                att_id = _lookup_existing_att_id()
+            if att_id:
+                # 既存添付ファイルを更新アップロード（500は新規作成フォールバックを維持し、415はPUTへ切替、503等はリトライ）
+                res = _update_existing_attachment(att_id, f"update_attachment({page_id}/{filename})")
                 if res.status_code == 200:
                     return res.json()
+                logger.warning(
+                    f"Existing attachment update returned HTTP {res.status_code} for [{filename}] "
+                    f"on page {page_id} (att_id={att_id}); falling back to create."
+                )
         except Exception as e:
             logger.warning(f"Error checking existing attachment {filename}: {e}")
 
@@ -1659,25 +1699,15 @@ class ConfluenceClient:
             files=files,
             timeout=60,
         )
-        # キャッシュ未登録で POST が 400（同名添付既存）になった場合は 1 回だけ GET → /data 更新へフォールバック
-        if res.status_code == 400 and cached_map is not None and att_id is None:
+        # キャッシュ未登録やリトライ競合等で POST が 400（同名添付既存）になった場合は 1 回だけ GET → 既存更新へフォールバック
+        if res.status_code == 400 and att_id is None:
             try:
                 fb_att_id = _lookup_existing_att_id()
                 if fb_att_id:
-                    with self._cache_lock:
-                        cached_map[filename] = fb_att_id
-                    update_url = f"{url}/{fb_att_id}/data"
-                    fb_res = self._request_with_retry(
-                        "post",
-                        update_url,
-                        action=f"upload_attachment_fallback({page_id}/{filename})",
-                        retryable_statuses=(429, 500, 502, 503, 504),
-                        max_retries=4,
-                        auth=self.auth,
-                        headers=headers,
-                        files=files,
-                        timeout=60,
-                    )
+                    if cached_map is not None:
+                        with self._cache_lock:
+                            cached_map[filename] = fb_att_id
+                    fb_res = _update_existing_attachment(fb_att_id, f"upload_attachment_fallback({page_id}/{filename})")
                     if fb_res.status_code == 200:
                         return fb_res.json()
             except Exception as e:
@@ -1692,11 +1722,14 @@ class ConfluenceClient:
         res_json = res.json()
         if cached_map is not None and isinstance(res_json, dict):
             results_list = res_json.get("results")
+            new_id = None
             if isinstance(results_list, list) and results_list and isinstance(results_list[0], dict):
                 new_id = results_list[0].get("id")
-                if new_id:
-                    with self._cache_lock:
-                        cached_map[filename] = str(new_id)
+            elif res_json.get("id"):
+                new_id = res_json.get("id")
+            if new_id:
+                with self._cache_lock:
+                    cached_map[filename] = str(new_id)
         return res_json
 
     def _upsert_page_property_v2(
