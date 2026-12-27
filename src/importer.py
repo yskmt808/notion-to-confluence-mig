@@ -6866,7 +6866,7 @@ class ConfluenceImporter:
         if self.telemetry:
             status_note = "resolved" if err_status != 413 else "still returning HTTP 413 after max shrink retries"
             self.telemetry.record_warning(
-                f"[Step 2] Database [{node.title}] exceeded 1MB (HTTP 413 on /views); "
+                f"[Step 2] Database [{node.title}] (Notion ID: {node.id}) exceeded 1MB (HTTP 413 on /views); "
                 f"deleted old DB ({confluence_page_id}) and recreated with {new_created_rows}/{total_data_rows} rows "
                 f"(New ID: {cur_db_id}, URL: {new_db_url}, status: {status_note})."
             )

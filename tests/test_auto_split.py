@@ -302,6 +302,91 @@ class TestAutoSplit(unittest.TestCase):
                 self.assertIn("conf-root-1", {n.get("confluence_id") for n in mf.get("created_nodes") or []})
                 self.assertIn("batch1-warn-413", mf.get("warnings") or [])
 
+    def test_project_run_auto_split_preserves_warnings_from_failed_batch_attempt(self):
+        import csv
+        import project as proj_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = init_project(os.path.join(tmpdir, "p2"), "p2", test_space_key="TESTSP", test_parent_id="100")
+            add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path="/tmp/zips")
+            triage_path = os.path.join(proj, "triage", "G1_db_triage.csv")
+            os.makedirs(os.path.dirname(triage_path), exist_ok=True)
+            with open(triage_path, "w", encoding="utf-8-sig", newline="") as tf:
+                w = csv.DictWriter(tf, fieldnames=["db_title", "recommendation"])
+                w.writeheader()
+                w.writerow({"db_title": "DB_B2", "recommendation": "aggregated"})
+                w.writerow({"db_title": "DB_B3", "recommendation": "aggregated"})
+
+            sub1 = _make_page_tree("S1", 10)
+            sub2 = _make_page_tree("S2", 10)
+            root = PageNode(id="root-1", title="Root", node_type="page", children=[sub1, sub2])
+            reg_path = os.path.join(proj, "test", "registry.json")
+            base_cp = os.path.join(proj, "test", "checkpoints", "G1_checkpoint.json")
+            batch2_cp = get_batch_checkpoint_path(base_cp, "pre", 2)
+
+            call_idx = 0
+            def fake_subproc(cmd, *args, **kwargs):
+                nonlocal call_idx
+                call_idx += 1
+                res = MagicMock()
+                if call_idx == 1:
+                    save_registry_file(reg_path, {
+                        "version": 1,
+                        "nodes": {"root-1": {"confluence_id": "conf-root-1", "title": "Root", "node_type": "page"}},
+                    })
+                    res.returncode = 0
+                elif call_idx == 2:
+                    os.makedirs(os.path.dirname(batch2_cp), exist_ok=True)
+                    with open(batch2_cp, "w", encoding="utf-8") as f:
+                        json.dump({"status": "INTERRUPTED", "nodes": {}}, f)
+                    res.returncode = 1
+                else:
+                    res.returncode = 0
+                return res
+
+            report_calls = 0
+            def fake_report_collect(report_dir):
+                nonlocal report_calls
+                report_calls += 1
+                if report_calls == 2:
+                    # Batch 2 の 1回目（失敗時）に出た 413 警告
+                    return 1, [
+                        "[Step 2] Database [DB_B2] exceeded 1MB (HTTP 413 on /views); deleted old DB (1) and recreated with 40/100 rows (New ID: 2, URL: u, status: resolved)."
+                    ]
+                if report_calls == 3:
+                    # Batch 2 の 2回目（再開・成功時）は既に縮小済みのため 413 警告なし
+                    return 0, []
+                if report_calls == 4:
+                    # Batch 3 の 413 警告
+                    return 0, [
+                        "[Step 2] Database [DB_B3] exceeded 1MB (HTTP 413 on /views); deleted old DB (3) and recreated with 20/80 rows (New ID: 4, URL: u, status: resolved)."
+                    ]
+                return 0, []
+
+            with patch.object(proj_cli, "_extract_group_tree", return_value=root), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=fake_subproc), \
+                 patch.object(proj_cli, "_load_migration_result_mapping", return_value=({}, 1.0)), \
+                 patch.object(proj_cli, "_collect_warnings_and_errors_from_report_dir", side_effect=fake_report_collect), \
+                 patch.object(proj_cli, "save_snapshot"), \
+                 patch.object(proj_cli, "build_tree_snapshot", return_value={"nodes": {}}):
+                rc1 = proj_cli.main([
+                    "--base-dir", tmpdir, "run", "p2", "G1", "--env", "test",
+                    "--auto-split", "--split-min-pages", "5", "--split-max-pages", "12",
+                    "--apply-triage-suggestions", "--apply",
+                ])
+                self.assertEqual(rc1, 1)
+                rc2 = proj_cli.main([
+                    "--base-dir", tmpdir, "run", "p2", "G1", "--env", "test",
+                    "--auto-split", "--split-min-pages", "5", "--split-max-pages", "12",
+                    "--apply-triage-suggestions", "--apply",
+                ])
+                self.assertEqual(rc2, 0)
+
+            with open(triage_path, "r", encoding="utf-8-sig", newline="") as tf:
+                rows = {r["db_title"]: r["recommendation"] for r in csv.DictReader(tf)}
+            self.assertIn("413縮小実績(40/100行)", rows["DB_B2"])
+            self.assertIn("413縮小実績(20/80行)", rows["DB_B3"])
+
     def test_project_run_auto_split_keyboard_interrupt_returns_130(self):
         import project as proj_cli
 

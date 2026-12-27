@@ -2410,6 +2410,10 @@ def _run_auto_split(
             b["status"] = "failed"
             b["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             b["elapsed_sec"] = round(wall_elapsed, 2)
+            _f_errors, _f_warnings = _collect_warnings_and_errors_from_report_dir(report_dir)
+            b["errors_count"] = _f_errors
+            if _f_warnings:
+                b["warnings"] = list(dict.fromkeys([*(b.get("warnings") or []), *_f_warnings]))
             save_split_progress(progress_path, progress)
             print(
                 f"❌ Batch {b['index']}/{total_batches} が終了コード {proc.returncode} で停止しました。\n"
@@ -2421,17 +2425,18 @@ def _run_auto_split(
         batch_mapping, result_elapsed = _load_migration_result_mapping("migration_result.json")
         batch_elapsed = result_elapsed or wall_elapsed
         b_errors, b_warnings = _collect_warnings_and_errors_from_report_dir(report_dir)
+        merged_b_warnings = list(dict.fromkeys([*(b.get("warnings") or []), *b_warnings]))
         b["status"] = "completed"
         b["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         b["elapsed_sec"] = round(batch_elapsed, 2)
         b["migrated_count"] = len(batch_mapping)
         b["errors_count"] = b_errors
-        b["warnings"] = list(b_warnings)
+        b["warnings"] = merged_b_warnings
         save_split_progress(progress_path, progress)
 
         total_elapsed += batch_elapsed
         total_errors += b_errors
-        all_warnings.extend(b_warnings)
+        all_warnings.extend(merged_b_warnings)
         print(
             f"✅ Batch {b['index']}/{total_batches} 完了: "
             f"移行={len(batch_mapping)}件, エラー={b_errors}件, 所要時間={batch_elapsed:.1f}s"
@@ -2523,8 +2528,10 @@ def _run_auto_split(
         print(
             f"📋 groups.csv にテスト結果を自動反映しました "
             f"(状態={fb['group']['phase_status']}, 所要時間={total_elapsed:.1f}s, "
-            f"エラー={total_errors}, 警告={len(all_warnings)})"
+            f"エラー={total_errors}, 警告={len(all_warnings)}, 413縮小DB={len(fb['detected_413'])})"
         )
+        if fb["triage_updated"]:
+            print(f"   🔧 db_triage.csv へ 413縮小DBの推奨注記を {fb['triage_updated']} 件反映しました。")
     elif args.env == "prod" and phase == "pre":
         update_group_fields(proj_dir, args.group_id, {"phase_status": "pre_transferred"})
 

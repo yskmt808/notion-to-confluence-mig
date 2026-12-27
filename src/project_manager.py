@@ -62,7 +62,7 @@ GROUPS_CSV_FIELDNAMES = [
 ]
 
 _413_WARN_RE = re.compile(
-    r"Database \[([^\]]+)\] exceeded 1MB \(HTTP 413 on /views\);.*recreated with (\d+)/(\d+) rows",
+    r"Database \[([^\]]+)\](?:\s*\(Notion ID:\s*([0-9a-fA-F-]+)\))?\s+exceeded 1MB \(HTTP 413 on /views\);.*recreated with (\d+)/(\d+) rows",
     re.IGNORECASE,
 )
 
@@ -561,10 +561,20 @@ def record_test_run_feedback(
     groups.csv に自動反映し、必要に応じて db_triage.csv へ max_db_create_cells 推奨値を書き戻す。
     """
     detected_413: List[Tuple[str, int, int]] = []
+    detected_413_by_id: Dict[str, Tuple[int, int]] = {}
+    detected_413_legacy: List[Tuple[str, int, int]] = []
     for w in (warnings_list or []):
         m = _413_WARN_RE.search(str(w))
         if m:
-            detected_413.append((m.group(1), int(m.group(2)), int(m.group(3))))
+            d_name = m.group(1)
+            d_nid = normalize_notion_id(m.group(2) or "") or ""
+            d_created = int(m.group(3))
+            d_total = int(m.group(4))
+            detected_413.append((d_name, d_created, d_total))
+            if d_nid:
+                detected_413_by_id[d_nid] = (d_created, d_total)
+            else:
+                detected_413_legacy.append((d_name, d_created, d_total))
 
     desc_413 = "; ".join(f"{name}({created}/{total}rows)" for name, created, total in detected_413)
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -588,7 +598,11 @@ def record_test_run_feedback(
         triage_rel = updated_group.get("db_triage_csv") or f"triage/{group_id}_db_triage.csv"
         triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.join(project_dir, triage_rel)
         if os.path.exists(triage_abs):
-            triage_updated = _apply_413_suggestions_to_triage_csv(triage_abs, detected_413)
+            triage_updated = _apply_413_suggestions_to_triage_csv(
+                triage_abs,
+                detected_413_legacy,
+                detected_413_by_id=detected_413_by_id,
+            )
 
     return {
         "group": updated_group,
@@ -600,8 +614,9 @@ def record_test_run_feedback(
 def _apply_413_suggestions_to_triage_csv(
     triage_csv_path: str,
     detected_413: List[Tuple[str, int, int]],
+    detected_413_by_id: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> int:
-    """413縮小検知したDBの推奨注記・セル上限目安を db_triage.csv に反映する。"""
+    """413縮小検知したDBの推奨注記・セル上限目安を db_triage.csv に反映する（Notion ID 優先、未含有ログはタイトル互換フォールバック）。"""
     with open(triage_csv_path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         fieldnames = list(reader.fieldnames or [])
@@ -611,12 +626,35 @@ def _apply_413_suggestions_to_triage_csv(
     if "max_db_create_cells" not in fieldnames:
         fieldnames.append("max_db_create_cells")
 
-    by_title = {re.sub(r" \(DB\)$", "", name).strip(): (created, total) for name, created, total in detected_413}
+    by_id = {
+        (normalize_notion_id(k) or k): v
+        for k, v in (detected_413_by_id or {}).items()
+        if k
+    }
+
+    def _norm_triage_title(name: str) -> str:
+        s = (name or "").strip()
+        while True:
+            prev = s
+            s = re.sub(r"\s*\(DB\)$", "", s, flags=re.IGNORECASE).strip()
+            s = re.sub(r"\s*\(\d+\)$", "", s).strip()
+            if s == prev:
+                break
+        return s
+
+    exact_by_title = {re.sub(r"\s*\(DB\)$", "", name, flags=re.IGNORECASE).strip(): (created, total) for name, created, total in detected_413}
+    norm_by_title = {_norm_triage_title(name): (created, total) for name, created, total in detected_413 if _norm_triage_title(name)}
     updated = 0
     for r in rows:
-        t = (r.get("db_title") or "").strip()
-        if t in by_title:
-            created_rows, total_rows = by_title[t]
+        row_nid = normalize_notion_id((r.get("db_id") or "").strip()) or ""
+        matched: Optional[Tuple[int, int]] = by_id.get(row_nid) if (row_nid and by_id) else None
+        if matched is None and (exact_by_title or norm_by_title):
+            t = (r.get("db_title") or "").strip()
+            matched = exact_by_title.get(t)
+            if matched is None:
+                matched = norm_by_title.get(_norm_triage_title(t))
+        if matched is not None:
+            created_rows, total_rows = matched
             rec = (r.get("recommendation") or "").strip()
             note = f"413縮小実績({created_rows}/{total_rows}行): csv_onlyまたはmax_db_create_cells調整推奨"
             if note not in rec:

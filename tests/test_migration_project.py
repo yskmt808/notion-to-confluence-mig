@@ -226,6 +226,49 @@ class TestProjectManager(unittest.TestCase):
                 rows = list(csv.DictReader(f))
             self.assertIn("413縮小実績(80/200行)", rows[0]["recommendation"])
 
+            # 重複回避サフィックス (2) や (DB) (2) が付いた警告タイトルでも db_triage.csv に一致すること
+            res2 = record_test_run_feedback(
+                proj_dir,
+                group_id="g1",
+                elapsed_sec=10.0,
+                nodes_count=5,
+                errors_count=0,
+                warnings_list=[
+                    "Database [大規模課題DB (DB) (2)] exceeded 1MB (HTTP 413 on /views); recreated with 40/200 rows.",
+                ],
+                apply_triage_suggestions=True,
+            )
+            self.assertEqual(res2["triage_updated"], 1)
+            with open(triage_path, "r", encoding="utf-8-sig", newline="") as f:
+                rows2 = list(csv.DictReader(f))
+            self.assertIn("413縮小実績(40/200行)", rows2[0]["recommendation"])
+
+            # 同名DBが複数ある場合、警告内の Notion ID に一致する行のみ追記されること
+            dup_id_1 = _mk_uuid("1")
+            dup_id_2 = _mk_uuid("2")
+            with open(triage_path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["db_id", "db_title", "recommendation"])
+                w.writeheader()
+                w.writerow({"db_id": dup_id_1, "db_title": "同名DB", "recommendation": "ok1"})
+                w.writerow({"db_id": dup_id_2, "db_title": "同名DB", "recommendation": "ok2"})
+            dup_id_2_hyphen = f"{dup_id_2[:8]}-{dup_id_2[8:12]}-{dup_id_2[12:16]}-{dup_id_2[16:20]}-{dup_id_2[20:]}"
+            res3 = record_test_run_feedback(
+                proj_dir,
+                group_id="g1",
+                elapsed_sec=10.0,
+                nodes_count=5,
+                errors_count=0,
+                warnings_list=[
+                    f"[Step 2] Database [同名DB (2)] (Notion ID: {dup_id_2_hyphen}) exceeded 1MB (HTTP 413 on /views); deleted old DB (1) and recreated with 15/90 rows (New ID: 2, URL: u, status: resolved).",
+                ],
+                apply_triage_suggestions=True,
+            )
+            self.assertEqual(res3["triage_updated"], 1)
+            with open(triage_path, "r", encoding="utf-8-sig", newline="") as f:
+                rows3 = {r["db_id"]: r["recommendation"] for r in csv.DictReader(f)}
+            self.assertEqual(rows3[dup_id_1], "ok1")
+            self.assertIn("413縮小実績(15/90行)", rows3[dup_id_2])
+
 
 class TestDeltaPlanner(unittest.TestCase):
     def test_content_hash_ignores_last_edited_time(self):
