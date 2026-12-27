@@ -37,11 +37,15 @@ from src.network_retry import (
     sleep_cancelable as _sleep_cancelable,
 )
 
+_SESSION_RESET_HTTP_ERRORS = (
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ContentDecodingError,
+)
 _TRANSIENT_HTTP_ERRORS = (
     requests.exceptions.SSLError,
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
-)
+) + _SESSION_RESET_HTTP_ERRORS
 _TIMEOUT_CONNECT_ERRORS = (
     requests.exceptions.Timeout,
     requests.exceptions.ConnectionError,
@@ -622,6 +626,8 @@ class ConfluenceClient:
                 res = self._http_request(method, url, action=action, **kwargs)
             except _TRANSIENT_HTTP_ERRORS as e:
                 if attempt < attempts - 1:
+                    if isinstance(e, _SESSION_RESET_HTTP_ERRORS):
+                        self._reset_thread_session()
                     backoff = min(15.0, (2 ** attempt) + random.uniform(0.5, 1.5))
                     logger.warning(
                         f"[{type(e).__name__}] Retrying {action or url} "
@@ -755,6 +761,8 @@ class ConfluenceClient:
                 return self._http_request("get", url, action=f"GET {url}", params=params, auth=self.auth, timeout=timeout)
             except _TRANSIENT_HTTP_ERRORS as e:
                 if attempt < max_attempts - 1:
+                    if isinstance(e, _SESSION_RESET_HTTP_ERRORS):
+                        self._reset_thread_session()
                     wait_s = 0.5 * (2 ** attempt)
                     logger.warning(
                         f"Transient HTTP/SSL error on GET {url} (attempt {attempt + 1}/{max_attempts}): {e}; retrying in {wait_s:.1f}s..."

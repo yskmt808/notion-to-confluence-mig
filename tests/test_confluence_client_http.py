@@ -1507,6 +1507,52 @@ class TestPass2And429Resilience(ClientTestCase):
         self.req.post.assert_not_called()
         self.req.put.assert_called_once()
 
+    def test_upload_attachment_retries_on_chunked_encoding_error(self):
+        import requests as real_requests
+
+        self.req.get.return_value = R(200, {"results": []})
+        self.req.post.side_effect = [
+            real_requests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+            R(200, {"results": [{"id": "att-chunk", "title": "a.png"}]}),
+        ]
+        with patch.object(self.client, "_reset_thread_session") as mock_reset:
+            out = self.client.upload_attachment("p-1", "a.png", b"IMG", "image/png")
+        self.assertEqual(out, {"results": [{"id": "att-chunk", "title": "a.png"}]})
+        self.assertEqual(self.req.post.call_count, 2)
+        mock_reset.assert_called_once()
+
+    def test_upload_attachment_recovers_when_chunked_error_followed_by_400_duplicate(self):
+        import requests as real_requests
+
+        self.req.get.side_effect = [
+            R(200, {"results": []}),
+            R(200, {"results": [{"id": "att-saved", "title": "clip.wav"}]}),
+        ]
+        self.req.post.side_effect = [
+            real_requests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+            R(400, text="Cannot add a new attachment with same file name"),
+        ]
+        self.req.put.return_value = R(200, {"results": [{"id": "att-saved", "title": "clip.wav"}]})
+        with patch.object(self.client, "_reset_thread_session") as mock_reset:
+            out = self.client.upload_attachment("p-1", "clip.wav", b"RIFF", "audio/wav")
+        self.assertEqual(out, {"results": [{"id": "att-saved", "title": "clip.wav"}]})
+        self.assertEqual(self.req.post.call_count, 2)
+        self.req.put.assert_called_once()
+        mock_reset.assert_called_once()
+
+    def test_get_with_transient_retry_handles_content_decoding_error(self):
+        import requests as real_requests
+
+        self.req.get.side_effect = [
+            real_requests.exceptions.ContentDecodingError("bad gzip stream"),
+            R(200, {"results": []}),
+        ]
+        with patch.object(self.client, "_reset_thread_session") as mock_reset:
+            res = self.client._get_with_transient_retry(f"{BASE}/rest/api/content", params={"limit": 1})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.req.get.call_count, 2)
+        mock_reset.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
