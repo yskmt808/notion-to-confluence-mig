@@ -43,10 +43,13 @@ from src.extractor import (  # noqa: E402
     normalize_notion_id,
 )
 from src.html_extractor import (  # noqa: E402
+    HtmlZipExtractor,
     MultiZipExtractor,
     _list_bundle_inner_zips,
     close_cached_zip_handles,
     expand_bundle_zips,
+    extract_uuids,
+    is_notion_page_html_filename,
 )
 from src.registry import load_registry_file  # noqa: E402
 
@@ -545,6 +548,130 @@ def run_api_checks_on_dbs(
     }
 
 
+def find_unconsumed_zip_htmls(
+    expanded_zip_paths: List[str],
+    root_node: Any,
+) -> Dict[str, Any]:
+    """
+    ZIP 内に実在する .html のうち、抽出済み PageNode ツリーに取り込まれなかったものを検出する。
+    さらに、1つの親 HTML の dir_candidates が複数の非空フォルダに同時ヒットしている箇所
+    （例: `Root abcd-1234/` と `Root/` の併存）も検知する。
+    """
+    consumed_paths_nfc: Set[str] = set()
+    tree_node_ids: Set[str] = set()
+
+    def _collect(node: Any) -> None:
+        if node is None:
+            return
+        nid = normalize_notion_id(getattr(node, "id", "") or "")
+        if nid:
+            tree_node_ids.add(nid)
+        src_p = getattr(node, "_source_html_path", None)
+        if src_p:
+            norm_p = unicodedata.normalize("NFC", str(src_p).replace("\\", "/")).lstrip("/")
+            consumed_paths_nfc.add(norm_p)
+        for ch in (getattr(node, "children", None) or []):
+            _collect(ch)
+
+    _collect(root_node)
+
+    all_zip_htmls: List[Dict[str, Any]] = []
+    unconsumed_uuid_htmls: List[Dict[str, Any]] = []
+    unconsumed_non_uuid_htmls: List[Dict[str, Any]] = []
+    split_dir_conflicts: List[Dict[str, Any]] = []
+
+    for zp in expanded_zip_paths:
+        zname = os.path.basename(zp)
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                nonempty_dirs: Dict[str, int] = {}
+                html_entries: List[str] = []
+                for info in zf.infolist():
+                    name = info.filename.replace("\\", "/")
+                    if not name or name.endswith("/") or name.startswith("__MACOSX/"):
+                        continue
+                    parent = os.path.dirname(name)
+                    if parent:
+                        pk = unicodedata.normalize("NFC", parent.rstrip("/") + "/")
+                        nonempty_dirs[pk] = nonempty_dirs.get(pk, 0) + 1
+                    if name.lower().endswith(".html") or name.lower().endswith(".htm"):
+                        html_entries.append(name)
+
+                for hpath in html_entries:
+                    h_nfc = unicodedata.normalize("NFC", hpath).lstrip("/")
+                    cands = HtmlZipExtractor._compute_child_dir_candidates(hpath)
+                    hit_dirs = []
+                    for c in cands:
+                        c_nfc = unicodedata.normalize("NFC", c).lstrip("/")
+                        if c_nfc in nonempty_dirs:
+                            hit_dirs.append({"dir": c, "direct_files": nonempty_dirs[c_nfc]})
+                    if len(hit_dirs) >= 2:
+                        split_dir_conflicts.append({
+                            "zip": zname,
+                            "html": hpath,
+                            "hit_dirs": hit_dirs,
+                        })
+
+                    uids = extract_uuids(os.path.basename(hpath))
+                    norm_uid = normalize_notion_id(uids[-1]) if uids else ""
+                    has_uuid = is_notion_page_html_filename(hpath)
+                    all_zip_htmls.append({"zip": zname, "path": hpath, "norm_uid": norm_uid, "has_uuid": has_uuid})
+                    if h_nfc in consumed_paths_nfc or (norm_uid and norm_uid in tree_node_ids):
+                        continue
+                    rec = {
+                        "zip": zname,
+                        "path": hpath,
+                        "norm_uid": norm_uid,
+                        "depth": hpath.count("/"),
+                    }
+                    if has_uuid:
+                        unconsumed_uuid_htmls.append(rec)
+                    else:
+                        unconsumed_non_uuid_htmls.append(rec)
+        except Exception:
+            continue
+
+    # 未取り込み UUID HTML を最浅の親フォルダ/ファイル単位でグルーピング（大量配下を1行で要約）
+    unconsumed_dir_set: Set[str] = {
+        unicodedata.normalize("NFC", os.path.splitext(r["path"])[0]).rstrip("/") + "/"
+        for r in unconsumed_uuid_htmls
+    }
+    unconsumed_groups: Dict[str, Dict[str, Any]] = {}
+    for r in sorted(unconsumed_uuid_htmls, key=lambda x: (x["depth"], x["path"])):
+        p_nfc = unicodedata.normalize("NFC", r["path"])
+        owner = None
+        parts = p_nfc.split("/")
+        for i in range(1, len(parts)):
+            prefix = "/".join(parts[:i]) + "/"
+            if prefix in unconsumed_dir_set:
+                owner = prefix.rstrip("/")
+                break
+        top_key = owner or (os.path.splitext(p_nfc)[0] if (os.path.splitext(p_nfc)[0].rstrip("/") + "/") in unconsumed_dir_set else p_nfc)
+        key = f"{r['zip']}::{top_key}"
+        slot = unconsumed_groups.setdefault(
+            key,
+            {
+                "zip": r["zip"],
+                "top_path": top_key,
+                "top_depth": top_key.count("/"),
+                "html_count": 0,
+            },
+        )
+        slot["html_count"] += 1
+
+    grouped_list = sorted(unconsumed_groups.values(), key=lambda x: (-x["html_count"], x["top_depth"], x["top_path"]))
+    return {
+        "total_zip_htmls": len(all_zip_htmls),
+        "consumed_paths_count": len(consumed_paths_nfc),
+        "unconsumed_uuid_count": len(unconsumed_uuid_htmls),
+        "unconsumed_uuid_groups": grouped_list,
+        "unconsumed_uuid_samples": unconsumed_uuid_htmls[:30],
+        "unconsumed_non_uuid_count": len(unconsumed_non_uuid_htmls),
+        "unconsumed_non_uuid_samples": unconsumed_non_uuid_htmls[:20],
+        "split_dir_conflicts": split_dir_conflicts,
+    }
+
+
 def evaluate_verdict(
     archive_report: Dict[str, Any],
     tree_summary: Dict[str, Any],
@@ -578,6 +705,10 @@ def evaluate_verdict(
 
     if tree_summary.get("missing_child_pages"):
         warns.append(f"child_page HTML欠損: {len(tree_summary['missing_child_pages'])} 件")
+    if tree_summary.get("unconsumed_uuid_count"):
+        fails.append(f"ZIP内に実在するがツリー未取り込みのページHTML (UUID付き): {tree_summary['unconsumed_uuid_count']} 件")
+    if tree_summary.get("split_dir_conflicts"):
+        warns.append(f"同一親HTMLに複数の子フォルダ候補が併存: {len(tree_summary['split_dir_conflicts'])} 件")
     if tree_summary.get("partial_html_dbs_count"):
         warns.append(f"一部のみ詳細HTML欠損のDB: {tree_summary['partial_html_dbs_count']} 件")
     if tree_summary.get("missing_attachments"):
@@ -670,6 +801,17 @@ def print_summary(
             f"未解決DB={len(tree_summary['unresolved_db_refs'])} | "
             f"ZIP未収録添付={len(tree_summary['missing_attachments'])}"
         )
+        unconsumed_cnt = int(tree_summary.get("unconsumed_uuid_count") or 0)
+        split_cnt = len(tree_summary.get("split_dir_conflicts") or [])
+        if unconsumed_cnt or split_cnt:
+            print(f"- ZIP内未取り込みHTML (UUID付き): {unconsumed_cnt} 件 | 分裂フォルダ候補競合: {split_cnt} 件")
+            for g in (tree_summary.get("unconsumed_uuid_groups") or [])[:15]:
+                print(
+                    f"    ❌ 未取り込み: [{g['zip']}] {g['top_path']} (depth={g['top_depth']}, 配下HTML={g['html_count']}件)"
+                )
+            for sc in (tree_summary.get("split_dir_conflicts") or [])[:10]:
+                dirs_s = ", ".join(f"{hd['dir']}({hd['direct_files']}件)" for hd in sc["hit_dirs"])
+                print(f"    ⚠️ フォルダ併存: [{sc['zip']}] {sc['html']} -> {dirs_s}")
     if api_summary:
         print(
             f"- Notion API検査 (閾値>={api_summary['row_threshold']}行, サンプル<={api_summary['sample_size']}件): "
@@ -752,6 +894,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             extractor = MultiZipExtractor(archive_report["expanded_zip_paths"], max_workers=args.workers)
             root_node = extractor.extract_tree()
             db_stats, tree_summary = analyze_extracted_tree(root_node, registry_path=args.registry or None)
+            unconsumed_info = find_unconsumed_zip_htmls(archive_report["expanded_zip_paths"], root_node)
+            tree_summary.update(unconsumed_info)
         finally:
             close_cached_zip_handles()
 

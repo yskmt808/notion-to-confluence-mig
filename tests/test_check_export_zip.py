@@ -220,6 +220,40 @@ class TestCheckExportZip(unittest.TestCase):
             self.assertEqual(rows[0]["partial_html"], "yes")
             self.assertEqual(rows[0]["sampled_missing_html"], "5")
 
+    def test_find_unconsumed_zip_htmls_and_split_dir_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = os.path.join(tmp, "split_issue.zip")
+            root_html_path = "Root 00000000000000000000000000000001.html"
+            # Root に Root 0000-0001/ (1件) と Root/ (未取り込みの 課題 配下2件) が併存するケースを模擬
+            page_ok = "Root 0000-0001/Ok 11111111111111111111111111111111.html"
+            orphan_top = "Root/課題 22222222222222222222222222222222.html"
+            orphan_sub = "Root/課題 22222222222222222222222222222222/Child 33333333333333333333333333333333.html"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr(root_html_path, "<html><body>root</body></html>")
+                zf.writestr(page_ok, "<html><body>ok</body></html>")
+                zf.writestr(orphan_top, "<html><body>orphan</body></html>")
+                zf.writestr(orphan_sub, "<html><body>orphan child</body></html>")
+
+            root = PageNode(id="00000000000000000000000000000001", title="Root", node_type="page")
+            setattr(root, "_source_html_path", root_html_path)
+            ok_child = PageNode(id="11111111111111111111111111111111", title="Ok", node_type="page")
+            setattr(ok_child, "_source_html_path", page_ok)
+            root.children = [ok_child]
+
+            info = cez.find_unconsumed_zip_htmls([zp], root)
+            self.assertEqual(info["unconsumed_uuid_count"], 2)
+            self.assertEqual(len(info["unconsumed_uuid_groups"]), 1)
+            self.assertEqual(info["unconsumed_uuid_groups"][0]["html_count"], 2)
+            self.assertIn("課題", info["unconsumed_uuid_groups"][0]["top_path"])
+            self.assertEqual(len(info["split_dir_conflicts"]), 1)
+            self.assertEqual(info["split_dir_conflicts"][0]["html"], root_html_path)
+            self.assertEqual(len(info["split_dir_conflicts"][0]["hit_dirs"]), 2)
+
+            verdict, fails, warns = cez.evaluate_verdict({"corrupt_zips": [], "crc_errors": []}, info)
+            self.assertEqual(verdict, "FAIL")
+            self.assertTrue(any("未取り込み" in f for f in fails))
+            self.assertTrue(any("複数の子フォルダ候補" in w for w in warns))
+
 
 if __name__ == "__main__":
     unittest.main()
