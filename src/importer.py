@@ -3302,6 +3302,7 @@ class ConfluenceImporter:
         allow_external_download: bool = False,
         backward_resolve_scope: str = "all",
         skip_attachments: bool = False,
+        notion_token: Optional[str] = None,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -3309,6 +3310,7 @@ class ConfluenceImporter:
         self.telemetry = telemetry
         self.allow_external_download: bool = bool(allow_external_download)
         self.skip_attachments: bool = bool(skip_attachments)
+        self.notion_token: str = str(notion_token or "").strip()
         scope_norm = str(backward_resolve_scope or "all").strip().lower()
         self.backward_resolve_scope: str = scope_norm if scope_norm in ("all", "current_run", "none") else "all"
         self.page_workers = max(1, page_workers)
@@ -8303,6 +8305,80 @@ class ConfluenceImporter:
             return str(upload_res["id"])
         return None
 
+    def _fetch_notion_api_file_bytes(
+        self,
+        *,
+        block_id: Optional[str] = None,
+        page_id_for_cover: Optional[str] = None,
+        block_type: str = "",
+        fallback_filename: str = "",
+    ) -> Tuple[Optional[bytes], str, Optional[str]]:
+        """
+        Notion API から最新の署名付きファイル URL をオンデマンド取得し、ローカル保管せずメモリ上でバイナリをダウンロードする。
+        戻り値: (bytes | None, filename, error_reason | None)
+        """
+        if not self.notion_token:
+            return None, fallback_filename, "NOTION_TOKEN not configured for on-demand attachment fetch"
+        target_raw = page_id_for_cover or block_id or ""
+        norm = re.sub(r"[^0-9a-fA-F]", "", target_raw)
+        if len(norm) != 32:
+            return None, fallback_filename, f"invalid Notion UUID ({target_raw})"
+        fmt_id = f"{norm[:8]}-{norm[8:12]}-{norm[12:16]}-{norm[16:20]}-{norm[20:]}"
+        api_url = (
+            f"https://api.notion.com/v1/pages/{fmt_id}"
+            if page_id_for_cover
+            else f"https://api.notion.com/v1/blocks/{fmt_id}"
+        )
+        headers = {
+            "Authorization": f"Bearer {self.notion_token}",
+            "Notion-Version": "2022-06-28",
+        }
+        try:
+            meta_resp = requests.get(api_url, headers=headers, timeout=30)
+            if meta_resp.status_code != 200:
+                return None, fallback_filename, f"Notion API metadata fetch failed (HTTP {meta_resp.status_code})"
+            meta = meta_resp.json()
+        except Exception as exc:
+            return None, fallback_filename, f"Notion API metadata error: {exc}"
+
+        fresh_url = ""
+        fresh_name = ""
+        if page_id_for_cover:
+            cov = meta.get("cover") or {}
+            if isinstance(cov, dict) and cov.get("type") == "file":
+                fresh_url = str((cov.get("file") or {}).get("url") or "").strip()
+        else:
+            bt = block_type or str(meta.get("type") or "")
+            bobj = meta.get(bt) or {}
+            if isinstance(bobj, dict):
+                fresh_url = str((bobj.get("file") or {}).get("url") or "").strip()
+                fresh_name = str(bobj.get("name") or "").strip()
+
+        if not fresh_url:
+            return None, fallback_filename, "fresh signed URL not found in Notion API response"
+
+        filename = fallback_filename
+        if fresh_name:
+            filename = unicodedata.normalize("NFC", self.converter._sanitize_attachment_filename(fresh_name))
+        elif not filename:
+            try:
+                parsed_path = urllib.parse.unquote(urllib.parse.urlparse(fresh_url).path)
+                base_n = os.path.basename(parsed_path)
+                if base_n:
+                    filename = unicodedata.normalize("NFC", self.converter._sanitize_attachment_filename(base_n))
+            except Exception:
+                pass
+        if not filename:
+            filename = f"{block_type or 'file'}_{norm[:8]}"
+
+        try:
+            dl_resp = requests.get(fresh_url, timeout=60)
+            if dl_resp.status_code != 200:
+                return None, filename, f"attachment download failed (HTTP {dl_resp.status_code})"
+            return dl_resp.content, filename, None
+        except Exception as exc:
+            return None, filename, f"attachment download error: {exc}"
+
     def _process_cover(self, node: PageNode, page_id: str):
         """ページのカバー画像をConfluenceへ添付アップロードし、ネイティブカバー画像プロパティ（cover-picture-id-published / draft）を設定する。"""
         if self.skip_attachments:
@@ -8325,6 +8401,20 @@ class ConfluenceImporter:
             or f"cover_{node.id.replace('-', '')[:8]}.jpg"
         )
         node._cover_filename = filename
+
+        if cover_data.get("_needs_notion_api_attachment") and not isinstance(local_bytes, (bytes, bytearray)):
+            raw_bytes, resolved_fn, err_reason = self._fetch_notion_api_file_bytes(
+                page_id_for_cover=node.id,
+                block_type="cover",
+                fallback_filename=filename,
+            )
+            if raw_bytes is None:
+                node._cover_uploaded = False
+                self._record_attachment_warning(page_id, resolved_fn or filename, err_reason or "cover API fetch failed")
+                return
+            local_bytes = raw_bytes
+            filename = resolved_fn or filename
+            node._cover_filename = filename
 
         if isinstance(local_bytes, (bytes, bytearray)):
             mime_type = detect_attachment_mime_type(filename)
@@ -9556,6 +9646,47 @@ class ConfluenceImporter:
                             b.pop("_attachment_bytes", None)
                             b.pop("_attachment_zip_entry", None)
                             b.pop("_attachment_zip_path", None)
+            elif b.get("_needs_notion_api_attachment") and b.get("id") and not is_embed:
+                fallback_fn = unicodedata.normalize("NFC", self.converter._get_attachment_filename(b))
+                advance_progress()
+                raw_bytes, resolved_fn, err_reason = self._fetch_notion_api_file_bytes(
+                    block_id=str(b["id"]),
+                    block_type=str(b_type or ""),
+                    fallback_filename=fallback_fn,
+                )
+                filename = resolved_fn or fallback_fn
+                b["_attachment_filename"] = filename
+                if raw_bytes is None:
+                    b["_attachment_uploaded"] = False
+                    self._record_attachment_warning(page_id, filename, err_reason or "on-demand Notion API attachment fetch failed")
+                elif filename in uploaded_filenames:
+                    b["_attachment_uploaded"] = True
+                else:
+                    try:
+                        mime_type = detect_attachment_mime_type(filename)
+                        upload_res = self.client.upload_attachment(
+                            page_id=page_id,
+                            filename=filename,
+                            file_bytes=raw_bytes,
+                            mime_type=mime_type,
+                        )
+                        if upload_res is not None:
+                            actual_title = filename
+                            if isinstance(upload_res, dict) and isinstance(upload_res.get("results"), list) and upload_res["results"]:
+                                t = upload_res["results"][0].get("title")
+                                if t:
+                                    actual_title = str(t)
+                                    b["_attachment_filename"] = actual_title
+                            uploaded_filenames.add(actual_title)
+                            uploaded_filenames.add(filename)
+                            b["_attachment_uploaded"] = True
+                            logger.info(f"Successfully uploaded on-demand Notion API attachment: {actual_title}")
+                        else:
+                            b["_attachment_uploaded"] = False
+                            self._record_attachment_warning(page_id, filename, self._get_attachment_error_reason(page_id, filename, "upload returned no result"))
+                    except Exception as e:
+                        b["_attachment_uploaded"] = False
+                        self._record_attachment_warning(page_id, filename, str(e))
             elif file_url and not is_embed:
                 if file_url.strip().lower().startswith("data:"):
                     decoded = _decode_data_uri(file_url)

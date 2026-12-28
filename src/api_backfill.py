@@ -161,19 +161,39 @@ def _node_dict_has_attachments(node_dict: Dict[str, Any]) -> bool:
     return False
 
 
+def _mark_notion_file_blocks_on_demand(blocks: List[Dict[str, Any]]) -> None:
+    """api_backfill 由来の Notion ホスト添付ブロック（期限付き署名URL）にオンデマンド再取得印を付与する。"""
+    for b in (blocks or []):
+        if not isinstance(b, dict):
+            continue
+        bt = b.get("type")
+        if bt in ("image", "file", "pdf", "video", "audio") and b.get("id"):
+            bobj = b.get(bt) or {}
+            if isinstance(bobj, dict) and bobj.get("type") == "file":
+                b["_needs_notion_api_attachment"] = True
+        if b.get("children_blocks"):
+            _mark_notion_file_blocks_on_demand(b["children_blocks"])
+
+
 def _deserialize_child_node(data: Dict[str, Any]) -> Any:
     """シリアライズ済み子ノード辞書を PageNode へ復元する。"""
     from src.extractor import PageNode
 
     children = [_deserialize_child_node(c) for c in (data.get("children") or []) if isinstance(c, dict)]
+    blocks = list(data.get("blocks") or [])
+    _mark_notion_file_blocks_on_demand(blocks)
+    cover = data.get("cover")
+    if isinstance(cover, dict) and cover.get("type") == "file":
+        cover = dict(cover)
+        cover["_needs_notion_api_attachment"] = True
     node = PageNode(
         id=str(data.get("id") or ""),
         title=str(data.get("title") or "(無題)"),
         node_type=str(data.get("node_type") or "page"),
         icon=data.get("icon"),
-        cover=data.get("cover"),
+        cover=cover,
         properties=dict(data.get("properties") or {}),
-        blocks=list(data.get("blocks") or []),
+        blocks=blocks,
         children=children,
         comments=list(data.get("comments") or []),
         created_by=data.get("created_by"),
@@ -1043,7 +1063,14 @@ def overlay_backfill_onto_tree(root_node: Any, backfill_dir: str) -> Dict[str, i
                         r_payload = _read_json_safe(os.path.join(rows_dir, f"{rn}.json"))
                         if r_payload:
                             if not getattr(ch, "blocks", None):
-                                ch.blocks = list(r_payload.get("blocks") or [])
+                                blks_copy = list(r_payload.get("blocks") or [])
+                                _mark_notion_file_blocks_on_demand(blks_copy)
+                                ch.blocks = blks_copy
+                            if not getattr(ch, "cover", None) and isinstance(r_payload.get("cover"), dict):
+                                cov_copy = dict(r_payload["cover"])
+                                if cov_copy.get("type") == "file":
+                                    cov_copy["_needs_notion_api_attachment"] = True
+                                ch.cover = cov_copy
                             if not getattr(ch, "comments", None) and r_payload.get("comments"):
                                 ch.comments = list(r_payload.get("comments") or [])
                             if r_payload.get("last_edited_time"):

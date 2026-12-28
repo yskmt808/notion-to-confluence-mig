@@ -291,6 +291,104 @@ class TestApiBackfill(unittest.TestCase):
             self.assertEqual(len(meta["rows"]), 10)
             self.assertTrue(all(v.get("children_fetched") for v in meta["rows"].values()))
 
+    def test_on_demand_notion_api_attachment_fetch_in_importer(self):
+        from unittest.mock import patch
+        from src.importer import ConfluenceImporter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_id = "aaaa1111-1111-1111-1111-111111111111"
+            db_norm = db_id.replace("-", "")
+            row_id = "22222222-2222-2222-2222-222222222222"
+            row_norm = row_id.replace("-", "")
+            blk_id = "55555555-5555-5555-5555-555555555555"
+
+            db_dir = os.path.join(tmp, "dbs", db_norm)
+            rows_dir = os.path.join(db_dir, "rows")
+            os.makedirs(rows_dir, exist_ok=True)
+            with open(os.path.join(rows_dir, f"{row_norm}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "id": row_id,
+                        "norm_id": row_norm,
+                        "title": "AttRow",
+                        "last_edited_time": "2026-12-01T00:00:00.000Z",
+                        "cover": {"type": "file", "file": {"url": "https://expired.example/cov.jpg"}},
+                        "blocks": [
+                            {
+                                "id": blk_id,
+                                "type": "image",
+                                "image": {"type": "file", "file": {"url": "https://expired.example/old.png"}},
+                            },
+                            {
+                                "id": "66666666-6666-6666-6666-666666666666",
+                                "type": "image",
+                                "image": {"type": "external", "external": {"url": "https://public.example/ext.png"}},
+                            },
+                        ],
+                        "comments": [],
+                        "children": [],
+                    },
+                    f,
+                )
+            with open(os.path.join(db_dir, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": 1,
+                        "db_id": db_id,
+                        "norm_id": db_norm,
+                        "title": "DB",
+                        "rows": {
+                            row_norm: {
+                                "id": row_id,
+                                "title": "AttRow",
+                                "last_edited_time": "2026-12-01T00:00:00.000Z",
+                                "has_body": True,
+                                "children_fetched": True,
+                            }
+                        },
+                    },
+                    f,
+                )
+
+            synth = PageNode(id=f"{db_id}_row_0", title="AttRow", node_type="database_row", blocks=[])
+            db_node = PageNode(id=db_id, title="DB", node_type="database", children=[synth])
+            overlay_backfill_onto_tree(db_node, tmp)
+            self.assertTrue(synth.blocks[0].get("_needs_notion_api_attachment"))
+            self.assertFalse(synth.blocks[1].get("_needs_notion_api_attachment"))
+            self.assertTrue(synth.cover.get("_needs_notion_api_attachment"))
+
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                notion_token="ntn_dummy",
+            )
+            imp.client = MagicMock()
+            imp.client.upload_attachment.return_value = {"results": [{"id": "att1", "title": "fresh.png"}]}
+
+            def _fake_get(url, headers=None, timeout=None):
+                m = MagicMock()
+                m.status_code = 200
+                if "api.notion.com/v1/blocks/" in url:
+                    m.json.return_value = {
+                        "type": "image",
+                        "image": {"type": "file", "file": {"url": "https://fresh.s3.example/fresh.png"}},
+                    }
+                elif "fresh.s3.example/fresh.png" in url:
+                    m.content = b"FRESH_PNG"
+                else:
+                    raise AssertionError(f"Unexpected URL: {url}")
+                return m
+
+            with patch("src.importer.requests.get", side_effect=_fake_get):
+                imp._process_attachments(synth.blocks, "page-100")
+
+            self.assertTrue(synth.blocks[0]["_attachment_uploaded"])
+            self.assertEqual(synth.blocks[0]["_attachment_filename"], "fresh.png")
+            imp.client.upload_attachment.assert_called_once()
+            self.assertEqual(imp.client.upload_attachment.call_args.kwargs["file_bytes"], b"FRESH_PNG")
+
 
 if __name__ == "__main__":
     unittest.main()

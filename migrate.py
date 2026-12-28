@@ -3379,6 +3379,11 @@ def _main_cli():
         **({"fallback_db_view_table": True} if getattr(args, "fallback_db_view_table", False) else {}),
         **({"only_unmigrated": True} if getattr(args, "only_unmigrated", False) else {}),
         **({"skip_attachments": True} if getattr(args, "skip_attachments", False) else {}),
+        **(
+            {"notion_token": effective_repair_notion_token}
+            if (not getattr(args, "skip_attachments", False) and effective_repair_notion_token)
+            else {}
+        ),
         **({"skip_notion_ids": skip_notion_ids_explicit} if skip_notion_ids_explicit else {}),
         **({"duplicate_title_threshold": dup_threshold_val} if dup_threshold_val != DEFAULT_DUPLICATE_TITLE_THRESHOLD else {}),
         **({"flagged_duplicate_titles": flagged_duplicate_titles} if flagged_duplicate_titles else {}),
