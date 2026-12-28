@@ -279,6 +279,81 @@ class TestStep2BackfillPipeline(unittest.TestCase):
             imp.client.create_page.assert_not_called()
             imp.client.create_database.assert_not_called()
 
+    def test_dashboard_backfill_row_and_progress_routing(self):
+        from src.dashboard import MigrationDashboard, RICH_AVAILABLE
+        from rich.console import Console
+        import io
+
+        dash = MigrationDashboard(enabled=True, page_workers=2, space_key="TEST")
+        dash.start_time = 1.0
+        # 未使用時は Backfill 行を表示しない
+        if RICH_AVAILABLE:
+            buf = io.StringIO()
+            c = Console(file=buf, force_terminal=False, width=120)
+            c.print(dash._build_renderable())
+            self.assertNotIn("Backfill:", buf.getvalue())
+
+        dash.set_backfill_status(
+            "Target DB (欠落候補=10行)",
+            done_dbs=0,
+            total_dbs=2,
+            detail="⏳ [3/10] body=2 empty=1 child=0 err=0",
+            active=True,
+        )
+        self.assertTrue(dash.backfill_active)
+        self.assertEqual(dash.backfill_total_dbs, 2)
+        self.assertEqual(dash.backfill_done_dbs, 0)
+        if RICH_AVAILABLE:
+            buf2 = io.StringIO()
+            c2 = Console(file=buf2, force_terminal=False, width=120)
+            c2.print(dash._build_renderable())
+            rendered = buf2.getvalue()
+            self.assertIn("Backfill:", rendered)
+            self.assertIn("[0/2]", rendered)
+            self.assertIn("Target DB", rendered)
+            self.assertIn("[3/10]", rendered)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, sibling, db, row = _make_sample_tree()
+            imp = _make_importer(tmpdir, page_workers=1)
+            imp.dashboard = dash
+            imp.dashboard.enabled = True
+            imp._pre_resolve_duplicate_titles = MagicMock()
+            imp._resolve_external_and_remote_references = MagicMock()
+            imp._analyze_database_view_requirements = MagicMock(return_value={})
+            imp._prefetch_resume_remote_verification = MagicMock()
+            imp._flush_pending_database_views = MagicMock(return_value={})
+            imp.resolve_pending_database_row_views = MagicMock()
+            imp._resolve_and_update_single_node = MagicMock()
+            imp._flush_pending_db_csv_notices = MagicMock()
+            imp._import_node_recursive = MagicMock(return_value="conf-id")
+
+            def fake_bf(cand, **kwargs):
+                cb = kwargs.get("progress_cb")
+                self.assertIsNotNone(cb)
+                cb("    ⏳ [1/1] body=1 empty=0 child=0 err=0")
+                return {
+                    "status": "ok",
+                    "fetched_body_rows": 1,
+                    "fetched_child_nodes": 0,
+                    "fetched_empty_rows": 0,
+                    "error_rows": 0,
+                }
+
+            with patch("src.api_backfill.backfill_database_rows", side_effect=fake_bf), \
+                 patch("src.api_backfill.overlay_backfill_onto_tree", return_value={"dbs_applied": 0, "rows_replaced_id": 0, "rows_hydrated_body": 0, "children_restored": 0}), \
+                 patch("src.api_backfill.NotionBackfillClient", MagicMock()), \
+                 patch("builtins.print") as mock_print:
+                imp.import_tree(root, parent_id="space-root")
+
+            # dashboard 有効時は backfill 進捗で raw print を行わない
+            bf_prints = [c for c in mock_print.call_args_list if "Backfill" in str(c) or "[1/1]" in str(c)]
+            self.assertEqual(bf_prints, [])
+            self.assertFalse(dash.backfill_active)
+            self.assertEqual(dash.backfill_done_dbs, 1)
+            self.assertEqual(dash.backfill_total_dbs, 1)
+            self.assertEqual(dash.backfill_status, "完了")
+
 
 if __name__ == "__main__":
     unittest.main()

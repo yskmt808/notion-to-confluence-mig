@@ -5730,19 +5730,47 @@ class ConfluenceImporter:
                         self._backfill_done_queue = []
                     self._backfill_thread_done.clear()
                     self._backfill_active = True
-                    bf_client = NotionBackfillClient(token=self.notion_token, rate_limit=self.backfill_rate_limit)
+                    use_dash_bf = bool(self.dashboard and getattr(self.dashboard, "enabled", False))
+
+                    def _bf_progress_cb(msg: str) -> None:
+                        clean = str(msg or "").strip()
+                        if not clean:
+                            return
+                        logger.info(f"[Step 2 Backfill] {clean}")
+                        if self.dashboard:
+                            self.dashboard.set_backfill_status(detail=clean)
+                        if not use_dash_bf:
+                            print(msg, flush=True)
+
+                    bf_client = NotionBackfillClient(
+                        token=self.notion_token,
+                        rate_limit=self.backfill_rate_limit,
+                        progress_cb=_bf_progress_cb,
+                    )
                     bf_client.show_heartbeat = True
                     logger.info(
                         f"Starting Step 2 background api_backfill for {len(bf_cands)} DB(s) "
                         f"(workers={self.backfill_workers}, rate={self.backfill_rate_limit}/s, dir={self.api_backfill_dir})"
                     )
-                    print(
-                        f"🔀 [Step 2 並列パイプライン] Notion API 補完をバックグラウンド開始: "
-                        f"対象={len(bf_cands)} DB (workers={self.backfill_workers}, rate={self.backfill_rate_limit}/s)",
-                        flush=True,
-                    )
+                    if self.dashboard:
+                        self.dashboard.set_backfill_status(
+                            "補完準備中...",
+                            done_dbs=0,
+                            total_dbs=len(bf_cands),
+                            detail=f"workers={self.backfill_workers}, rate={self.backfill_rate_limit}/s",
+                            active=True,
+                        )
+                    if not use_dash_bf:
+                        print(
+                            f"🔀 [Step 2 並列パイプライン] Notion API 補完をバックグラウンド開始: "
+                            f"対象={len(bf_cands)} DB (workers={self.backfill_workers}, rate={self.backfill_rate_limit}/s)",
+                            flush=True,
+                        )
 
                     def _run_bf_worker() -> None:
+                        done_count = 0
+                        deferred_large_count = 0
+                        err_count = 0
                         try:
                             for idx_bf, cand in enumerate(bf_cands, start=1):
                                 if self.cancel_manager:
@@ -5751,11 +5779,20 @@ class ConfluenceImporter:
                                     except Exception:
                                         break
                                 norm_db_id = cand["norm_id"]
-                                print(
-                                    f"  🔀 [Backfill {idx_bf}/{len(bf_cands)}] {cand['title']} "
-                                    f"(ZIP={cand['total_rows']}行, HTMLなし={cand['without_html_rows']}行)",
-                                    flush=True,
-                                )
+                                if self.dashboard:
+                                    self.dashboard.set_backfill_status(
+                                        f"{cand['title']} (欠落候補={cand['without_html_rows']}行)",
+                                        done_dbs=done_count,
+                                        total_dbs=len(bf_cands),
+                                        detail=f"ZIP={cand['total_rows']}行 / HTMLなし={cand['without_html_rows']}行",
+                                        active=True,
+                                    )
+                                if not use_dash_bf:
+                                    print(
+                                        f"  🔀 [Backfill {idx_bf}/{len(bf_cands)}] {cand['title']} "
+                                        f"(ZIP={cand['total_rows']}行, HTMLなし={cand['without_html_rows']}行)",
+                                        flush=True,
+                                    )
                                 try:
                                     res_bf = backfill_database_rows(
                                         cand,
@@ -5765,28 +5802,45 @@ class ConfluenceImporter:
                                         dry_run=False,
                                         show_progress=True,
                                         workers=self.backfill_workers,
+                                        progress_cb=_bf_progress_cb,
                                     )
                                     if res_bf["status"] == "DEFERRED_LARGE_DB":
+                                        deferred_large_count += 1
                                         logger.warning(
                                             f"[Step 2 Backfill] DEFERRED_LARGE_DB [{cand['title']}] ({cand['db_id']}): "
                                             f"未確認欠落行が max_full_scan_rows={self.backfill_max_full_scan_rows} を超過したためスキップし既存ZIP行で継続します。"
                                         )
-                                        print(
-                                            f"  ⚠️ [Backfill {idx_bf}/{len(bf_cands)}] DEFERRED_LARGE_DB: {cand['title']} "
-                                            f"(上限 {self.backfill_max_full_scan_rows} 行超過のため保留・既存ZIP行で継続。全件取得は --backfill-max-full-scan-rows 0 または個別実行)",
-                                            flush=True,
-                                        )
+                                        if self.dashboard:
+                                            self.dashboard.set_backfill_status(
+                                                f"保留(DEFERRED_LARGE_DB): {cand['title']}",
+                                                detail=f"上限 {self.backfill_max_full_scan_rows} 行超過のため既存ZIP行で継続",
+                                            )
+                                        if not use_dash_bf:
+                                            print(
+                                                f"  ⚠️ [Backfill {idx_bf}/{len(bf_cands)}] DEFERRED_LARGE_DB: {cand['title']} "
+                                                f"(上限 {self.backfill_max_full_scan_rows} 行超過のため保留・既存ZIP行で継続。全件取得は --backfill-max-full-scan-rows 0 または個別実行)",
+                                                flush=True,
+                                            )
                                     else:
-                                        print(
-                                            f"  🔀 [Backfill {idx_bf}/{len(bf_cands)}] 完了: {cand['title']} -> "
-                                            f"{res_bf['status']} (本文={res_bf['fetched_body_rows']}, "
-                                            f"子={res_bf.get('fetched_child_nodes', 0)}, 空={res_bf['fetched_empty_rows']}, "
-                                            f"err={res_bf['error_rows']})",
-                                            flush=True,
+                                        logger.info(
+                                            f"[Step 2 Backfill] Done [{cand['title']}]: {res_bf['status']} "
+                                            f"(body={res_bf['fetched_body_rows']}, child={res_bf.get('fetched_child_nodes', 0)}, "
+                                            f"empty={res_bf['fetched_empty_rows']}, err={res_bf['error_rows']})"
                                         )
+                                        if not use_dash_bf:
+                                            print(
+                                                f"  🔀 [Backfill {idx_bf}/{len(bf_cands)}] 完了: {cand['title']} -> "
+                                                f"{res_bf['status']} (本文={res_bf['fetched_body_rows']}, "
+                                                f"子={res_bf.get('fetched_child_nodes', 0)}, 空={res_bf['fetched_empty_rows']}, "
+                                                f"err={res_bf['error_rows']})",
+                                                flush=True,
+                                            )
                                 except Exception as bf_err:
+                                    err_count += 1
                                     logger.warning(f"[Step 2 Backfill] Failed DB [{cand['title']}] ({cand['db_id']}): {bf_err}")
-                                    print(f"  ⚠️ [Backfill] {cand['title']} 補完エラー（既存ZIP行で継続）: {bf_err}", flush=True)
+                                    if not use_dash_bf:
+                                        print(f"  ⚠️ [Backfill] {cand['title']} 補完エラー（既存ZIP行で継続）: {bf_err}", flush=True)
+                                done_count += 1
                                 # DB単位でローカルキャッシュを該当ノードへ即時オーバーレイ
                                 db_obj = bf_node_by_norm.get(norm_db_id)
                                 if db_obj is not None:
@@ -5813,7 +5867,26 @@ class ConfluenceImporter:
                                     self._backfill_pending_ids.discard(norm_db_id)
                                     self._backfill_ready_ids.add(norm_db_id)
                                     self._backfill_done_queue.append(norm_db_id)
+                                if self.dashboard:
+                                    self.dashboard.set_backfill_status(
+                                        f"DB完了: {cand['title']}",
+                                        done_dbs=done_count,
+                                        total_dbs=len(bf_cands),
+                                    )
                         finally:
+                            if self.dashboard:
+                                summary_parts = ["完了"]
+                                if deferred_large_count:
+                                    summary_parts.append(f"保留={deferred_large_count}")
+                                if err_count:
+                                    summary_parts.append(f"err={err_count}")
+                                self.dashboard.set_backfill_status(
+                                    " / ".join(summary_parts),
+                                    done_dbs=done_count,
+                                    total_dbs=len(bf_cands),
+                                    detail="",
+                                    active=False,
+                                )
                             with self._backfill_lock:
                                 # 中断・予期せぬ終了時も待機側がハングしないよう全pendingをreadyへ解放
                                 for rem_id in list(self._backfill_pending_ids):

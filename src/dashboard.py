@@ -78,6 +78,14 @@ class MigrationDashboard:
         self.main_task_started_at: float = 0.0
         self._last_plain_main_task: str = ""
 
+        # バックグラウンド api_backfill 進捗状態
+        self.backfill_active: bool = False
+        self.backfill_total_dbs: int = 0
+        self.backfill_done_dbs: int = 0
+        self.backfill_status: str = ""
+        self.backfill_detail: str = ""
+        self.backfill_started_at: float = 0.0
+
         # ワーカースレッド状態
         self.worker_slots: Dict[int, str] = {}
         self.worker_started_at: Dict[int, float] = {}
@@ -215,6 +223,22 @@ class MigrationDashboard:
                 main_disp = f"{self.main_task} ({self._format_elapsed(now_mono - self.main_task_started_at)})"
             t_table.add_row("🧵 Main Thread:", f"[{main_style}]{escape(main_disp)}[/{main_style}]")
 
+            # 1.5. バックグラウンド Notion API 補完 (api_backfill) 進捗行（使用時のみ表示）
+            if self.backfill_total_dbs > 0 or self.backfill_status:
+                bf_prefix = f"[{self.backfill_done_dbs}/{self.backfill_total_dbs}] " if self.backfill_total_dbs > 0 else ""
+                bf_elapsed = (
+                    f" ({self._format_elapsed(now_mono - self.backfill_started_at)})"
+                    if self.backfill_active and self.backfill_started_at > 0
+                    else ""
+                )
+                bf_style = "bold magenta" if self.backfill_active else "dim"
+                t_table.add_row(
+                    "🔀 Backfill:",
+                    f"[{bf_style}]{escape(bf_prefix + self.backfill_status + bf_elapsed)}[/{bf_style}]",
+                )
+                if self.backfill_active and self.backfill_detail:
+                    t_table.add_row("", f"[dim]{escape(self.backfill_detail)}[/dim]")
+
             # 2. ワーカースレッド並行稼働状況（ワーカー数が複数の場合のみ表示）
             if self.page_workers > 1:
                 busy_slots = sorted(
@@ -349,6 +373,33 @@ class MigrationDashboard:
                 if self._last_plain_main_task != short_task:
                     self._last_plain_main_task = short_task
                     print(f"🧵 [Main Thread] {short_task}")
+            self._refresh()
+
+    def set_backfill_status(
+        self,
+        status: Optional[str] = None,
+        *,
+        done_dbs: Optional[int] = None,
+        total_dbs: Optional[int] = None,
+        detail: Optional[str] = None,
+        active: Optional[bool] = None,
+    ):
+        """バックグラウンド Notion API 補完 (api_backfill) の進捗表示を更新する。"""
+        with self._lock:
+            if active is not None:
+                if active and not self.backfill_active:
+                    self.backfill_started_at = time.monotonic()
+                self.backfill_active = bool(active)
+            if total_dbs is not None:
+                self.backfill_total_dbs = max(0, int(total_dbs))
+            if done_dbs is not None:
+                self.backfill_done_dbs = max(0, int(done_dbs))
+            if status is not None:
+                s = str(status).strip()
+                self.backfill_status = s if len(s) <= 50 else s[:47] + "..."
+            if detail is not None:
+                d = " ".join(str(detail).strip().split())
+                self.backfill_detail = d if len(d) <= 66 else d[:63] + "..."
             self._refresh()
 
     def set_worker_busy(self, title: str, node_type: str = "page"):

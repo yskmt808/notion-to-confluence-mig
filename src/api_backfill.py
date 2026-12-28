@@ -218,6 +218,7 @@ class NotionBackfillClient:
         max_retries: int = 3,
         session: Optional[requests.Session] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ):
         self.token = token
         self.headers = {
@@ -236,9 +237,16 @@ class NotionBackfillClient:
         self.sleep_fn = sleep_fn
         self.request_count = 0
         self.show_heartbeat = False
+        self.progress_cb = progress_cb
         self._last_heartbeat_ts = time.monotonic()
         self._hb_start_ts = self._last_heartbeat_ts
         self._hb_last_req_count = 0
+
+    def _emit(self, msg: str) -> None:
+        if self.progress_cb is not None:
+            self.progress_cb(msg)
+        else:
+            print(msg, flush=True)
 
     def _get_session(self) -> requests.Session:
         if self._explicit_session is not None:
@@ -275,10 +283,9 @@ class NotionBackfillClient:
                     self._last_heartbeat_ts = now_hb
                     self._hb_last_req_count = rc
                     short_ep = url.replace("https://api.notion.com/v1/", "").split("?", 1)[0]
-                    print(
+                    self._emit(
                         f"    💓 API稼働中: 累計={rc}req ({rps:.1f} req/s) | "
-                        f"経過={_fmt_duration(now_hb - self._hb_start_ts)} | 直近={method} {short_ep}",
-                        flush=True,
+                        f"経過={_fmt_duration(now_hb - self._hb_start_ts)} | 直近={method} {short_ep}"
                     )
             try:
                 resp = sess.request(
@@ -295,17 +302,15 @@ class NotionBackfillClient:
                         if retry_after and retry_after.replace(".", "", 1).isdigit()
                         else (1.5 * (attempt + 1))
                     )
-                    print(
-                        f"    ⏳ [429 RateLimit] {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})",
-                        flush=True,
+                    self._emit(
+                        f"    ⏳ [429 RateLimit] {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})"
                     )
                     self.sleep_fn(wait_s)
                     continue
                 if resp.status_code in (500, 502, 503, 504) and attempt < self.max_retries:
                     wait_s = 1.5 * (attempt + 1)
-                    print(
-                        f"    ⏳ [HTTP {resp.status_code}] {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})",
-                        flush=True,
+                    self._emit(
+                        f"    ⏳ [HTTP {resp.status_code}] {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})"
                     )
                     self.sleep_fn(wait_s)
                     continue
@@ -314,9 +319,8 @@ class NotionBackfillClient:
                 last_exc = exc
                 if attempt < self.max_retries:
                     wait_s = 1.5 * (attempt + 1)
-                    print(
-                        f"    ⏳ [通信エラー] {type(exc).__name__}: {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})",
-                        flush=True,
+                    self._emit(
+                        f"    ⏳ [通信エラー] {type(exc).__name__}: {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})"
                     )
                     self.sleep_fn(wait_s)
                     continue
@@ -365,10 +369,9 @@ class NotionBackfillClient:
                 })
             has_more = bool(data.get("has_more"))
             if show_progress and (has_more or page_num >= 2):
-                print(
+                self._emit(
                     f"    🔎 /query 進捗: page={page_num}, 取得={len(rows)}行"
-                    f"{' (継続中...)' if has_more else ' (完了)'} [{_fmt_duration(time.monotonic() - q_t0)}]",
-                    flush=True,
+                    f"{' (継続中...)' if has_more else ' (完了)'} [{_fmt_duration(time.monotonic() - q_t0)}]"
                 )
             if not has_more:
                 break
@@ -532,17 +535,15 @@ class NotionBackfillClient:
                 if dmeta.get("status") != "ok":
                     continue
                 if self.show_heartbeat:
-                    print(
-                        f"    ↳ 子DB展開: {dmeta['title'] or ref['title'] or ref['norm_id'][:8]} ({ref['norm_id'][:8]})",
-                        flush=True,
+                    self._emit(
+                        f"    ↳ 子DB展開: {dmeta['title'] or ref['title'] or ref['norm_id'][:8]} ({ref['norm_id'][:8]})"
                     )
                 qres = self.query_database_rows(ref["id"], show_progress=self.show_heartbeat)
                 db_rows: List[Dict[str, Any]] = []
                 if qres.get("status") == "ok":
                     if self.show_heartbeat and len(qres.get("rows") or []) >= 20:
-                        print(
-                            f"    ↳ 子DB行取得開始: {dmeta['title'] or ref['title']} ({len(qres.get('rows') or [])}行)",
-                            flush=True,
+                        self._emit(
+                            f"    ↳ 子DB行取得開始: {dmeta['title'] or ref['title']} ({len(qres.get('rows') or [])}行)"
                         )
                     for dr in (qres.get("rows") or []):
                         drn = dr["norm_id"]
@@ -678,8 +679,15 @@ def backfill_database_rows(
     fetch_comments: bool = False,
     show_progress: bool = False,
     workers: int = 1,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """単一 DB の ZIP 未収録行を全件確定チェック＋ローカル永続キャッシュへ保存する（差分更新・中断再開対応）。"""
+    def _emit(msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(msg)
+        else:
+            print(msg, flush=True)
+
     db_norm_id = db_cand["norm_id"]
     db_dir = get_db_backfill_dir(backfill_dir, db_norm_id)
     meta_path = os.path.join(db_dir, "meta.json")
@@ -848,9 +856,8 @@ def backfill_database_rows(
 
     # 既存キャッシュ済み行のうち、再帰子ページ未取得の行は親ブロックを再取得せず子ノードのみ補完する
     if children_only_fetch and show_progress:
-        print(
-            f"    🌿 既存キャッシュ行の子ページ/子DB補完開始: 対象 {len(children_only_fetch)} 行 (親ブロック再取得なし, workers={eff_workers})",
-            flush=True,
+        _emit(
+            f"    🌿 既存キャッシュ行の子ページ/子DB補完開始: 対象 {len(children_only_fetch)} 行 (親ブロック再取得なし, workers={eff_workers})"
         )
     try:
         ch_t0 = time.monotonic()
@@ -881,11 +888,10 @@ def backfill_database_rows(
             if show_progress and (c_idx % 20 == 0 or (now_c - ch_last_ts) >= 10.0 or c_idx == len(children_only_fetch)):
                 elapsed_c = max(0.001, now_c - ch_t0)
                 eta_c = (len(children_only_fetch) - c_idx) / (c_idx / elapsed_c)
-                print(
+                _emit(
                     f"    🌿 子ノード補完進捗 [{c_idx}/{len(children_only_fetch)}] "
                     f"取得子ノード={result['fetched_child_nodes']} | "
-                    f"経過={_fmt_duration(elapsed_c)} / ETA={_fmt_duration(eta_c)}",
-                    flush=True,
+                    f"経過={_fmt_duration(elapsed_c)} / ETA={_fmt_duration(eta_c)}"
                 )
                 ch_last_ts = now_c
 
@@ -912,13 +918,12 @@ def backfill_database_rows(
             if show_progress:
                 min_interval = getattr(client, "min_interval", 0.34) or 0.34
                 est_sec = len(to_fetch) * max(min_interval, 0.33)
-                print(
+                _emit(
                     f"    📥 本文確定チェック開始: 対象 {len(to_fetch)} 行 "
-                    f"(キャッシュ済={cached_unchanged}行, workers={eff_workers}, 最低目安≈{_fmt_duration(est_sec)})",
-                    flush=True,
+                    f"(キャッシュ済={cached_unchanged}行, workers={eff_workers}, 最低目安≈{_fmt_duration(est_sec)})"
                 )
         elif show_progress and not children_only_fetch:
-            print(f"    ✅ 要取得行なし (キャッシュ済={cached_unchanged}行)", flush=True)
+            _emit(f"    ✅ 要取得行なし (キャッシュ済={cached_unchanged}行)")
         fetch_t0 = time.monotonic()
         last_progress_ts = fetch_t0
 
@@ -927,7 +932,7 @@ def backfill_database_rows(
             if bres.get("status") != "ok":
                 result["error_rows"] += 1
                 if show_progress:
-                    print(f"    ⚠️ [{idx}/{len(to_fetch)}] {r['title'] or rn[:8]}: {bres.get('status')} (HTTP {bres.get('http_status')})", flush=True)
+                    _emit(f"    ⚠️ [{idx}/{len(to_fetch)}] {r['title'] or rn[:8]}: {bres.get('status')} (HTTP {bres.get('http_status')})")
                 return
 
             blocks = bres.get("blocks") or []
@@ -976,11 +981,10 @@ def backfill_database_rows(
                 elapsed = max(0.001, now_ts - fetch_t0)
                 rate = idx / elapsed
                 eta = (len(to_fetch) - idx) / rate if rate > 0 else 0.0
-                print(
+                _emit(
                     f"    ⏳ [{idx}/{len(to_fetch)}] body={result['fetched_body_rows']} "
                     f"empty={result['fetched_empty_rows']} child={result['fetched_child_nodes']} "
-                    f"err={result['error_rows']} | 経過={_fmt_duration(elapsed)} / ETA={_fmt_duration(eta)}",
-                    flush=True,
+                    f"err={result['error_rows']} | 経過={_fmt_duration(elapsed)} / ETA={_fmt_duration(eta)}"
                 )
                 last_progress_ts = now_ts
 
@@ -1004,7 +1008,7 @@ def backfill_database_rows(
     except KeyboardInterrupt:
         _save_meta("INTERRUPTED")
         if show_progress:
-            print("\n    🛑 中断を検知したため現在の進捗を meta.json に保存しました。再実行で続きから再開できます。", flush=True)
+            _emit("\n    🛑 中断を検知したため現在の進捗を meta.json に保存しました。再実行で続きから再開できます。")
         raise
 
     _save_meta("PARTIAL_ERROR" if result["error_rows"] else "OK")
