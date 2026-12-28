@@ -414,6 +414,14 @@ def _collect_migrate_extra_args(args: argparse.Namespace) -> List[str]:
         extra_args.extend(["--static-table-max-rows", str(args.static_table_max_rows)])
     if getattr(args, "static_table_max_cols", None) is not None and "--static-table-max-cols" not in extra_args:
         extra_args.extend(["--static-table-max-cols", str(args.static_table_max_cols)])
+    if getattr(args, "backfill_in_step2", False) and "--backfill-in-step2" not in extra_args:
+        extra_args.append("--backfill-in-step2")
+    if getattr(args, "backfill_workers", None) is not None and "--backfill-workers" not in extra_args:
+        extra_args.extend(["--backfill-workers", str(args.backfill_workers)])
+    if getattr(args, "backfill_rate_limit", None) is not None and "--backfill-rate-limit" not in extra_args:
+        extra_args.extend(["--backfill-rate-limit", str(args.backfill_rate_limit)])
+    if getattr(args, "backfill_max_full_scan_rows", None) is not None and "--backfill-max-full-scan-rows" not in extra_args:
+        extra_args.extend(["--backfill-max-full-scan-rows", str(args.backfill_max_full_scan_rows)])
     return extra_args
 
 
@@ -2566,6 +2574,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     extra_args = _collect_migrate_extra_args(args)
     if skip_attachments_flag and "--skip-attachments" not in extra_args:
         extra_args.append("--skip-attachments")
+    if bool(getattr(args, "backfill_in_step2", False)) and "--api-backfill-dir" not in extra_args:
+        extra_args.extend(["--api-backfill-dir", os.path.join(proj_dir, "api_backfill")])
 
     # 実行前レジストリの既存IDを記録（ロールバック用マニフェスト差分計算のため）
     pre_registry_ids: Set[str] = set()
@@ -4107,6 +4117,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-skip-attachments-in-prod",
         action="store_true",
         help="本番環境 (--env prod) で --skip-attachments の安全ガードを明示解除する",
+    )
+    p_run.add_argument(
+        "--backfill-in-step2",
+        action="store_true",
+        help="Step 2 Pass 1 の開始時に Notion API 補完 (api_backfill) をバックグラウンド並列実行し、完了したDBから順に Pass 1 へ投入する",
+    )
+    p_run.add_argument(
+        "--backfill-workers",
+        type=int,
+        default=None,
+        help="--backfill-in-step2 時の並列ワーカー数（migrate.py 既定: 4）",
+    )
+    p_run.add_argument(
+        "--backfill-rate-limit",
+        type=float,
+        default=None,
+        help="--backfill-in-step2 時の Notion API レート上限 req/s（migrate.py 既定: 3.0）",
+    )
+    p_run.add_argument(
+        "--backfill-max-full-scan-rows",
+        type=int,
+        default=None,
+        help="--backfill-in-step2 時の全件スキャン上限行数（migrate.py 既定: 1000）",
     )
     _add_enrich_override_args(p_run)
     p_run.set_defaults(func=cmd_run)

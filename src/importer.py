@@ -3209,10 +3209,12 @@ class _Pass1PriorityScheduler:
                     if self._in_flight <= 0 or self._first_error is not None:
                         self._cond.notify_all()
 
-    def wait_until_done(self) -> None:
+    def wait_until_done(self, shutdown_when_done: bool = True, on_poll=None) -> None:
         dash = self._importer.dashboard
         cm = self._importer.cancel_manager
         while True:
+            if on_poll is not None:
+                on_poll()
             with self._cond:
                 if self._in_flight <= 0 or self._first_error is not None:
                     err = self._first_error
@@ -3231,7 +3233,8 @@ class _Pass1PriorityScheduler:
             with self._cond:
                 if self._in_flight > 0 and self._first_error is None:
                     self._cond.wait(timeout=0.5)
-        self.shutdown()
+        if shutdown_when_done:
+            self.shutdown()
         if err is not None:
             raise err
 
@@ -3303,6 +3306,11 @@ class ConfluenceImporter:
         backward_resolve_scope: str = "all",
         skip_attachments: bool = False,
         notion_token: Optional[str] = None,
+        api_backfill_dir: Optional[str] = None,
+        backfill_in_step2: bool = False,
+        backfill_workers: int = 4,
+        backfill_rate_limit: float = 3.0,
+        backfill_max_full_scan_rows: int = 1000,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
@@ -3311,6 +3319,18 @@ class ConfluenceImporter:
         self.allow_external_download: bool = bool(allow_external_download)
         self.skip_attachments: bool = bool(skip_attachments)
         self.notion_token: str = str(notion_token or "").strip()
+        self.api_backfill_dir: str = str(api_backfill_dir or "").strip()
+        self.backfill_in_step2: bool = bool(backfill_in_step2)
+        self.backfill_workers: int = max(1, int(backfill_workers or 1))
+        self.backfill_rate_limit: float = float(backfill_rate_limit or 3.0)
+        self.backfill_max_full_scan_rows: int = max(0, int(backfill_max_full_scan_rows if backfill_max_full_scan_rows is not None else 1000))
+        self._backfill_lock = threading.Lock()
+        self._backfill_pending_ids: Set[str] = set()
+        self._backfill_ready_ids: Set[str] = set()
+        self._backfill_deferred_dbs: Dict[str, Tuple[PageNode, Optional[str], bool, bool, int]] = {}
+        self._backfill_done_queue: List[str] = []
+        self._backfill_thread_done = threading.Event()
+        self._backfill_active: bool = False
         scope_norm = str(backward_resolve_scope or "all").strip().lower()
         self.backward_resolve_scope: str = scope_norm if scope_norm in ("all", "current_run", "none") else "all"
         self.page_workers = max(1, page_workers)
@@ -5673,6 +5693,185 @@ class ConfluenceImporter:
                 continue_on_error=continue_on_err,
             )
             self._pass1_scheduler = scheduler
+        self._backfill_active = False
+        backfill_thread: Optional[threading.Thread] = None
+        if self.backfill_in_step2 and self.api_backfill_dir and self.notion_token:
+            from src.api_backfill import (
+                NotionBackfillClient,
+                backfill_database_rows,
+                collect_backfill_candidate_dbs,
+                overlay_backfill_onto_tree,
+            )
+
+            bf_cands = collect_backfill_candidate_dbs(
+                root_node,
+                db_mode_overrides=self.db_mode_overrides,
+            )
+            if bf_cands:
+                bf_node_by_norm: Dict[str, PageNode] = {}
+
+                def _idx_bf_dbs(n: PageNode) -> None:
+                    if n is None:
+                        return
+                    if getattr(n, "node_type", "") == "database":
+                        nm = normalize_notion_id(getattr(n, "id", "") or "")
+                        if nm:
+                            bf_node_by_norm.setdefault(nm, n)
+                    for ch in (getattr(n, "children", None) or []):
+                        _idx_bf_dbs(ch)
+
+                _idx_bf_dbs(root_node)
+                bf_cands = [c for c in bf_cands if c["norm_id"] in bf_node_by_norm]
+                if bf_cands:
+                    with self._backfill_lock:
+                        self._backfill_pending_ids = {c["norm_id"] for c in bf_cands}
+                        self._backfill_ready_ids = set()
+                        self._backfill_deferred_dbs = {}
+                        self._backfill_done_queue = []
+                    self._backfill_thread_done.clear()
+                    self._backfill_active = True
+                    bf_client = NotionBackfillClient(token=self.notion_token, rate_limit=self.backfill_rate_limit)
+                    bf_client.show_heartbeat = True
+                    logger.info(
+                        f"Starting Step 2 background api_backfill for {len(bf_cands)} DB(s) "
+                        f"(workers={self.backfill_workers}, rate={self.backfill_rate_limit}/s, dir={self.api_backfill_dir})"
+                    )
+                    print(
+                        f"🔀 [Step 2 並列パイプライン] Notion API 補完をバックグラウンド開始: "
+                        f"対象={len(bf_cands)} DB (workers={self.backfill_workers}, rate={self.backfill_rate_limit}/s)",
+                        flush=True,
+                    )
+
+                    def _run_bf_worker() -> None:
+                        try:
+                            for idx_bf, cand in enumerate(bf_cands, start=1):
+                                if self.cancel_manager:
+                                    try:
+                                        self.cancel_manager.check_cancelled()
+                                    except Exception:
+                                        break
+                                norm_db_id = cand["norm_id"]
+                                print(
+                                    f"  🔀 [Backfill {idx_bf}/{len(bf_cands)}] {cand['title']} "
+                                    f"(ZIP={cand['total_rows']}行, HTMLなし={cand['without_html_rows']}行)",
+                                    flush=True,
+                                )
+                                try:
+                                    res_bf = backfill_database_rows(
+                                        cand,
+                                        backfill_dir=self.api_backfill_dir,
+                                        client=bf_client,
+                                        max_full_scan_rows=self.backfill_max_full_scan_rows,
+                                        dry_run=False,
+                                        show_progress=True,
+                                        workers=self.backfill_workers,
+                                    )
+                                    if res_bf["status"] == "DEFERRED_LARGE_DB":
+                                        logger.warning(
+                                            f"[Step 2 Backfill] DEFERRED_LARGE_DB [{cand['title']}] ({cand['db_id']}): "
+                                            f"未確認欠落行が max_full_scan_rows={self.backfill_max_full_scan_rows} を超過したためスキップし既存ZIP行で継続します。"
+                                        )
+                                        print(
+                                            f"  ⚠️ [Backfill {idx_bf}/{len(bf_cands)}] DEFERRED_LARGE_DB: {cand['title']} "
+                                            f"(上限 {self.backfill_max_full_scan_rows} 行超過のため保留・既存ZIP行で継続。全件取得は --backfill-max-full-scan-rows 0 または個別実行)",
+                                            flush=True,
+                                        )
+                                    else:
+                                        print(
+                                            f"  🔀 [Backfill {idx_bf}/{len(bf_cands)}] 完了: {cand['title']} -> "
+                                            f"{res_bf['status']} (本文={res_bf['fetched_body_rows']}, "
+                                            f"子={res_bf.get('fetched_child_nodes', 0)}, 空={res_bf['fetched_empty_rows']}, "
+                                            f"err={res_bf['error_rows']})",
+                                            flush=True,
+                                        )
+                                except Exception as bf_err:
+                                    logger.warning(f"[Step 2 Backfill] Failed DB [{cand['title']}] ({cand['db_id']}): {bf_err}")
+                                    print(f"  ⚠️ [Backfill] {cand['title']} 補完エラー（既存ZIP行で継続）: {bf_err}", flush=True)
+                                # DB単位でローカルキャッシュを該当ノードへ即時オーバーレイ
+                                db_obj = bf_node_by_norm.get(norm_db_id)
+                                if db_obj is not None:
+                                    try:
+                                        ov = overlay_backfill_onto_tree(db_obj, self.api_backfill_dir)
+                                        logger.info(
+                                            f"[Step 2 Backfill] Overlaid [{cand['title']}]: "
+                                            f"id={ov['rows_replaced_id']}, body={ov['rows_hydrated_body']}, child={ov.get('children_restored', 0)}"
+                                        )
+                                        # 置換後の実UUIDおよび復元された子ページIDをタイトルマップへ補完
+                                        def _reg_bf_titles(n_bf: PageNode) -> None:
+                                            if n_bf is None:
+                                                return
+                                            nid_bf = getattr(n_bf, "id", None)
+                                            if nid_bf:
+                                                self.converter.id_to_title_map.setdefault(nid_bf, n_bf.title)
+                                            for ch_bf in (getattr(n_bf, "children", None) or []):
+                                                _reg_bf_titles(ch_bf)
+                                        with self._lock:
+                                            _reg_bf_titles(db_obj)
+                                    except Exception as ov_err:
+                                        logger.warning(f"[Step 2 Backfill] Overlay failed for [{cand['title']}]: {ov_err}")
+                                with self._backfill_lock:
+                                    self._backfill_pending_ids.discard(norm_db_id)
+                                    self._backfill_ready_ids.add(norm_db_id)
+                                    self._backfill_done_queue.append(norm_db_id)
+                        finally:
+                            with self._backfill_lock:
+                                # 中断・予期せぬ終了時も待機側がハングしないよう全pendingをreadyへ解放
+                                for rem_id in list(self._backfill_pending_ids):
+                                    self._backfill_pending_ids.discard(rem_id)
+                                    self._backfill_ready_ids.add(rem_id)
+                                    self._backfill_done_queue.append(rem_id)
+                            self._backfill_thread_done.set()
+
+                    backfill_thread = threading.Thread(target=_run_bf_worker, name="api-backfill-step2", daemon=True)
+                    backfill_thread.start()
+
+        def _drain_ready_backfill_dbs() -> int:
+            dispatched = 0
+            while True:
+                to_run: List[Tuple[str, PageNode, Optional[str], bool, bool, int]] = []
+                with self._backfill_lock:
+                    if not self._backfill_done_queue:
+                        break
+                    ready_now = list(self._backfill_done_queue)
+                    self._backfill_done_queue.clear()
+                    for nid_r in ready_now:
+                        spec = self._backfill_deferred_dbs.pop(nid_r, None)
+                        if spec is not None:
+                            to_run.append((nid_r, *spec))
+                if not to_run:
+                    break
+                for nid_r, db_n, db_pid, db_ow, db_sub_par, db_depth in to_run:
+                    dispatched += 1
+                    def _make_bf_db_task(n=db_n, p=db_pid, ow=db_ow, sp=db_sub_par, dp=db_depth):
+                        def _run_bf_db():
+                            try:
+                                if self.dashboard:
+                                    self.dashboard.set_main_task(f"Pass 1: 補完完了DB移行中 [{n.title}]")
+                                self._import_node_recursive(n, parent_id=p, overwrite=ow, allow_sub_parallel=sp, depth=dp)
+                            except Exception as db_err:
+                                if not self._handle_pass1_task_error(
+                                    db_err,
+                                    node_id=n.id,
+                                    title=n.title,
+                                    node_type=n.node_type,
+                                    err_msg=f"Pass 1 deferred backfill DB error [{n.title}] ({n.id}): {db_err}",
+                                ):
+                                    raise
+                        return _run_bf_db
+
+                    if scheduler is not None:
+                        scheduler.submit(
+                            _make_bf_db_task(),
+                            depth=db_depth,
+                            weight=max(1, len(getattr(db_n, "children", None) or [])),
+                            label=db_n.title,
+                            node_type=db_n.node_type,
+                            has_shell=bool(getattr(db_n, "_existing_confluence_id", None)),
+                        )
+                    else:
+                        _make_bf_db_task()()
+            return dispatched
+
         try:
             try:
                 if getattr(root_node, "_is_virtual_container", False):
@@ -5736,8 +5935,37 @@ class ConfluenceImporter:
                     self._import_node_recursive(root_node, parent_id=parent_id, overwrite=overwrite, allow_sub_parallel=True, depth=0)
 
                 if scheduler is not None:
-                    scheduler.wait_until_done()
+                    scheduler.wait_until_done(
+                        shutdown_when_done=(backfill_thread is None),
+                        on_poll=(_drain_ready_backfill_dbs if backfill_thread is not None else None),
+                    )
+
+                # バックグラウンド api_backfill 完了を待ち、完了済みDBから順に Pass 1 キューへ投入する
+                if backfill_thread is not None:
+                    while True:
+                        dispatched_now = _drain_ready_backfill_dbs()
+                        if scheduler is not None and dispatched_now > 0:
+                            scheduler.wait_until_done(
+                                shutdown_when_done=False,
+                                on_poll=_drain_ready_backfill_dbs,
+                            )
+                        with self._backfill_lock:
+                            has_deferred = bool(self._backfill_deferred_dbs)
+                            has_queued = bool(self._backfill_done_queue)
+                        if self._backfill_thread_done.is_set() and not has_queued and not has_deferred:
+                            break
+                        if self._backfill_thread_done.is_set() and not has_queued and has_deferred:
+                            # スレッド終了後に未投入のまま残った遅延DBがあればそのまま解放
+                            with self._backfill_lock:
+                                self._backfill_done_queue.extend(list(self._backfill_deferred_dbs.keys()))
+                            continue
+                        if not has_queued:
+                            self._backfill_thread_done.wait(timeout=0.5)
+                    backfill_thread.join(timeout=5.0)
+                    if scheduler is not None:
+                        scheduler.wait_until_done(shutdown_when_done=False, on_poll=_drain_ready_backfill_dbs)
             finally:
+                self._backfill_active = False
                 self._pass1_scheduler = None
                 self._continue_on_pass1_error = False
                 if scheduler is not None:
@@ -10542,6 +10770,16 @@ class ConfluenceImporter:
                 self._raw_titles_by_id.setdefault(node.id, str(node.title))
 
         if node.node_type == "database":
+            if self._backfill_active:
+                _bf_norm = normalize_notion_id(getattr(node, "id", "") or "")
+                if _bf_norm:
+                    with self._backfill_lock:
+                        if _bf_norm in self._backfill_pending_ids and _bf_norm not in self._backfill_ready_ids:
+                            self._backfill_deferred_dbs[_bf_norm] = (node, parent_id, overwrite, allow_sub_parallel, depth)
+                            logger.info(
+                                f"[Step 2 Backfill] Deferring DB [{node.title}] ({node.id}) until background Notion API backfill finishes."
+                            )
+                            return None
             db_mode = self._get_db_migration_mode(node)
             if db_mode == "skip":
                 logger.info(f"[DB Triage] Skipping database [{node.title}] (ID: {node.id}) as requested (mode=skip).")

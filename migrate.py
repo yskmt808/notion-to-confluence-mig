@@ -1378,6 +1378,10 @@ _RESUMABLE_CLI_OPTIONS = (
     "backward_resolve_scope",
     "skip_attachments",
     "api_backfill_dir",
+    "backfill_in_step2",
+    "backfill_workers",
+    "backfill_rate_limit",
+    "backfill_max_full_scan_rows",
     "verbose",
 )
 
@@ -2058,6 +2062,29 @@ def _main_cli():
         help="scripts/backfill_missing_db_rows.py が生成した api_backfill 共有キャッシュディレクトリ（API呼び出しゼロで仮ID・欠落本文をオーバーレイ）",
     )
     parser.add_argument(
+        "--backfill-in-step2",
+        action="store_true",
+        help="Step 2 Pass 1 開始時に Notion API 補完 (api_backfill) をバックグラウンド並列実行し、完了済みDBから順に Pass 1 へ投入する（--api-backfill-dir と NOTION_TOKEN が必要）",
+    )
+    parser.add_argument(
+        "--backfill-workers",
+        type=int,
+        default=4,
+        help="--backfill-in-step2 時の並列ワーカー数（既定: 4）",
+    )
+    parser.add_argument(
+        "--backfill-rate-limit",
+        type=float,
+        default=3.0,
+        help="--backfill-in-step2 時の Notion API レート上限 req/s（既定: 3.0）",
+    )
+    parser.add_argument(
+        "--backfill-max-full-scan-rows",
+        type=int,
+        default=1000,
+        help="--backfill-in-step2 時の全件スキャン上限行数（既定: 1000）",
+    )
+    parser.add_argument(
         "--skip-attachments",
         action="store_true",
         help="軽量移行試験モード: 添付ファイル・画像・動画・音声・カバー画像・数式画像のアップロードを省略し、安全なプレースホルダで出力する（DBのCSV添付は維持、--hydrate-missing-attachments-via-api は自動無効化）",
@@ -2293,6 +2320,12 @@ def _main_cli():
         except RegistryLockError as rle:
             print(f"❌ エラー: {rle}")
             sys.exit(1)
+
+    if getattr(args, "backfill_in_step2", False) and not args.dry_run:
+        if not effective_repair_notion_token:
+            print("⚠️ 警告: --backfill-in-step2 が指定されていますが NOTION_TOKEN が未設定のため、Step 2 バックグラウンド補完をスキップします。")
+        if not (getattr(args, "api_backfill_dir", None) or "").strip():
+            print("⚠️ 警告: --backfill-in-step2 が指定されていますが --api-backfill-dir が未設定のため、Step 2 バックグラウンド補完をスキップします。")
 
     need_notion_check = (not is_rollback_mode) and ((not use_zip) or bool(args.enrich_via_api) or bool((args.repair_inpage_links or getattr(args, "repair_inpage_links_only", False)) and effective_repair_notion_token))
     need_conf_check = not args.dry_run
@@ -3381,7 +3414,24 @@ def _main_cli():
         **({"skip_attachments": True} if getattr(args, "skip_attachments", False) else {}),
         **(
             {"notion_token": effective_repair_notion_token}
-            if (not getattr(args, "skip_attachments", False) and effective_repair_notion_token)
+            if (
+                effective_repair_notion_token
+                and (not getattr(args, "skip_attachments", False) or getattr(args, "backfill_in_step2", False))
+            )
+            else {}
+        ),
+        **(
+            {
+                "api_backfill_dir": args.api_backfill_dir,
+                "backfill_in_step2": True,
+                "backfill_workers": max(1, int(getattr(args, "backfill_workers", 4) or 4)),
+                "backfill_rate_limit": float(getattr(args, "backfill_rate_limit", 3.0) or 3.0),
+                "backfill_max_full_scan_rows": max(
+                    0,
+                    int(args.backfill_max_full_scan_rows if getattr(args, "backfill_max_full_scan_rows", None) is not None else 1000),
+                ),
+            }
+            if getattr(args, "backfill_in_step2", False)
             else {}
         ),
         **({"skip_notion_ids": skip_notion_ids_explicit} if skip_notion_ids_explicit else {}),

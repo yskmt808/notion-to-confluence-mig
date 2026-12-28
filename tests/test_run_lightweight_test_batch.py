@@ -85,6 +85,10 @@ class TestRunLightweightTestBatch(unittest.TestCase):
                     "p_ltb",
                     "--base-dir", tmp,
                     "--auto-split",
+                    "--backfill-in-step2",
+                    "--backfill-workers", "4",
+                    "--backfill-rate-limit", "3.0",
+                    "--backfill-max-full-scan-rows", "0",
                     "--apply",
                     "--finalize-titles",
                     "--scan-undefined-links",
@@ -98,7 +102,12 @@ class TestRunLightweightTestBatch(unittest.TestCase):
             self.assertIn("--env", cmds[1])
             self.assertEqual(cmds[1][cmds[1].index("--env") + 1], "test")
             self.assertIn("--auto-split", cmds[1])
+            self.assertIn("--backfill-in-step2", cmds[1])
+            self.assertEqual(cmds[1][cmds[1].index("--backfill-workers") + 1], "4")
+            self.assertEqual(cmds[1][cmds[1].index("--backfill-rate-limit") + 1], "3.0")
+            self.assertEqual(cmds[1][cmds[1].index("--backfill-max-full-scan-rows") + 1], "0")
             self.assertIn("--skip-attachments", cmds[2])
+            self.assertIn("--backfill-in-step2", cmds[2])
             self.assertIn("list_undefined_links.py", cmds[3][1])
 
             summary_jsons = [n for n in os.listdir(p1["runs_dir"]) if n.startswith("lightweight_test_summary_") and n.endswith(".json")]

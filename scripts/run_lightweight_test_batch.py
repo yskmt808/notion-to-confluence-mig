@@ -148,7 +148,7 @@ def render_markdown_report(summary: Dict[str, Any]) -> str:
         "# 軽量移行試験（`--env test --skip-attachments`）集約レポート",
         "",
         f"- **プロジェクト**: `{summary['project_id']}`",
-        f"- **モード**: {'APPLY（実転送）' if summary['apply'] else 'DRY-RUN'} | **フェーズ**: `{summary['phase']}` | **auto-split**: {'ON' if summary['auto_split'] else 'OFF'}",
+        f"- **モード**: {'APPLY（実転送）' if summary['apply'] else 'DRY-RUN'} | **フェーズ**: `{summary['phase']}` | **auto-split**: {'ON' if summary['auto_split'] else 'OFF'} | **backfill-in-step2**: {'ON' if summary.get('backfill_in_step2') else 'OFF'}",
         f"- **開始 / 終了**: {summary['started_at']} / {summary['finished_at']}",
         f"- **総所要時間**: {summary['total_elapsed_sec']:.1f}s",
         f"- **総合判定**: **{summary['overall_status']}**",
@@ -252,6 +252,14 @@ def _build_project_run_cmd(
             cmd.extend(["--split-min-pages", str(args.split_min_pages)])
         if args.split_max_pages is not None:
             cmd.extend(["--split-max-pages", str(args.split_max_pages)])
+    if getattr(args, "backfill_in_step2", False):
+        cmd.append("--backfill-in-step2")
+        if getattr(args, "backfill_workers", None) is not None:
+            cmd.extend(["--backfill-workers", str(args.backfill_workers)])
+        if getattr(args, "backfill_rate_limit", None) is not None:
+            cmd.extend(["--backfill-rate-limit", str(args.backfill_rate_limit)])
+        if getattr(args, "backfill_max_full_scan_rows", None) is not None:
+            cmd.extend(["--backfill-max-full-scan-rows", str(args.backfill_max_full_scan_rows)])
     if args.apply:
         cmd.append("--apply")
     return cmd
@@ -268,6 +276,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--split-min-pages", type=int, default=None, help="--auto-split 最小目標ページ数")
     parser.add_argument("--split-max-pages", type=int, default=None, help="--auto-split 最大目標ページ数")
     parser.add_argument("--full", action="store_true", help="--full を付けて全件フル転送を実行")
+    parser.add_argument("--backfill-in-step2", action="store_true", help="--backfill-in-step2 を付けて Step 2 並列パイプラインで Notion API 補完を実行")
+    parser.add_argument("--backfill-workers", type=int, default=None, help="--backfill-in-step2 時の並列ワーカー数（migrate.py 既定: 4）")
+    parser.add_argument("--backfill-rate-limit", type=float, default=None, help="--backfill-in-step2 時の Notion API レート上限 req/s（migrate.py 既定: 3.0）")
+    parser.add_argument("--backfill-max-full-scan-rows", type=int, default=None, help="--backfill-in-step2 時の全件スキャン上限行数（0で無制限、migrate.py 既定: 1000）")
     parser.add_argument("--finalize-titles", action="store_true", help="開始前に project.py finalize-titles --env test を実行")
     parser.add_argument("--scan-undefined-links", action="store_true", help="全グループ完了後に list_undefined_links.py --env test --refresh-cache を実行（--apply 時のみ）")
     parser.add_argument("--apply", action="store_true", help="実際にテスト環境へ転送する（省略時は DRY-RUN）")
@@ -369,6 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "phase": args.phase,
         "apply": bool(args.apply),
         "auto_split": bool(args.auto_split),
+        "backfill_in_step2": bool(args.backfill_in_step2),
         "started_at": started_at,
         "finished_at": finished_at,
         "total_elapsed_sec": total_elapsed,
