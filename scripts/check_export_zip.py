@@ -700,6 +700,12 @@ def print_summary(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
     parser = argparse.ArgumentParser(description="Notion エクスポート ZIP の正常性・欠損チェッカー")
     parser.add_argument("--zip", action="append", default=[], help="検査対象 ZIP パス（複数指定可）")
     parser.add_argument("--zip-dir", default="", help="検査対象 ZIP を格納したディレクトリ")
