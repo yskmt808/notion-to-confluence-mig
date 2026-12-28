@@ -215,6 +215,10 @@ class NotionBackfillClient:
         self._next_slot_ts = 0.0
         self.sleep_fn = sleep_fn
         self.request_count = 0
+        self.show_heartbeat = False
+        self._last_heartbeat_ts = time.monotonic()
+        self._hb_start_ts = self._last_heartbeat_ts
+        self._hb_last_req_count = 0
 
     def _get_session(self) -> requests.Session:
         if self._explicit_session is not None:
@@ -243,6 +247,19 @@ class NotionBackfillClient:
             self._throttle()
             with self._count_lock:
                 self.request_count += 1
+                rc = self.request_count
+                now_hb = time.monotonic()
+                if self.show_heartbeat and (now_hb - self._last_heartbeat_ts) >= 10.0:
+                    dt_hb = max(0.001, now_hb - self._last_heartbeat_ts)
+                    rps = (rc - self._hb_last_req_count) / dt_hb
+                    self._last_heartbeat_ts = now_hb
+                    self._hb_last_req_count = rc
+                    short_ep = url.replace("https://api.notion.com/v1/", "").split("?", 1)[0]
+                    print(
+                        f"    💓 API稼働中: 累計={rc}req ({rps:.1f} req/s) | "
+                        f"経過={_fmt_duration(now_hb - self._hb_start_ts)} | 直近={method} {short_ep}",
+                        flush=True,
+                    )
             try:
                 resp = sess.request(
                     method,
@@ -494,9 +511,19 @@ class NotionBackfillClient:
                 dmeta = self.fetch_database_meta(ref["id"])
                 if dmeta.get("status") != "ok":
                     continue
-                qres = self.query_database_rows(ref["id"])
+                if self.show_heartbeat:
+                    print(
+                        f"    ↳ 子DB展開: {dmeta['title'] or ref['title'] or ref['norm_id'][:8]} ({ref['norm_id'][:8]})",
+                        flush=True,
+                    )
+                qres = self.query_database_rows(ref["id"], show_progress=self.show_heartbeat)
                 db_rows: List[Dict[str, Any]] = []
                 if qres.get("status") == "ok":
+                    if self.show_heartbeat and len(qres.get("rows") or []) >= 20:
+                        print(
+                            f"    ↳ 子DB行取得開始: {dmeta['title'] or ref['title']} ({len(qres.get('rows') or [])}行)",
+                            flush=True,
+                        )
                     for dr in (qres.get("rows") or []):
                         drn = dr["norm_id"]
                         if drn in seen:
@@ -806,7 +833,11 @@ def backfill_database_rows(
             flush=True,
         )
     try:
+        ch_t0 = time.monotonic()
+        ch_last_ts = ch_t0
+
         def _record_children_done(c_idx: int, rn: str, r: Dict[str, Any], existing_payload: Dict[str, Any], child_nodes: List[Dict[str, Any]], has_att: bool) -> None:
+            nonlocal ch_last_ts
             existing_payload["children"] = child_nodes
             existing_payload["children_fetched"] = True
             existing_payload["has_attachments"] = has_att
@@ -824,13 +855,19 @@ def backfill_database_rows(
                 "has_attachments": has_att,
                 "deleted_in_api": False,
             }
+            now_c = time.monotonic()
             if c_idx % 20 == 0 or c_idx == len(children_only_fetch):
                 _save_meta("IN_PROGRESS")
-                if show_progress:
-                    print(
-                        f"    🌿 子ノード補完進捗 [{c_idx}/{len(children_only_fetch)}] 取得子ノード={result['fetched_child_nodes']}",
-                        flush=True,
-                    )
+            if show_progress and (c_idx % 20 == 0 or (now_c - ch_last_ts) >= 10.0 or c_idx == len(children_only_fetch)):
+                elapsed_c = max(0.001, now_c - ch_t0)
+                eta_c = (len(children_only_fetch) - c_idx) / (c_idx / elapsed_c)
+                print(
+                    f"    🌿 子ノード補完進捗 [{c_idx}/{len(children_only_fetch)}] "
+                    f"取得子ノード={result['fetched_child_nodes']} | "
+                    f"経過={_fmt_duration(elapsed_c)} / ETA={_fmt_duration(eta_c)}",
+                    flush=True,
+                )
+                ch_last_ts = now_c
 
         if children_only_fetch:
             if eff_workers >= 2 and len(children_only_fetch) >= 2:

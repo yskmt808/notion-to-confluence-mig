@@ -111,16 +111,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     client = NotionBackfillClient(token=token, rate_limit=args.rate_limit)
+    client.show_heartbeat = True
     all_results: List[Dict[str, Any]] = []
     deferred_dbs: List[Dict[str, Any]] = []
     t_all = time.monotonic()
 
+    eff_workers = max(1, int(args.workers))
     print(
         f"🚀 api_backfill 開始: project={args.project_id} | mode={'APPLY' if args.apply else 'DRY-RUN'} | "
-        f"workers={max(1, int(args.workers))} | rate={args.rate_limit}/s | "
+        f"workers={eff_workers} | rate={args.rate_limit}/s | "
         f"max_full_scan_rows={args.max_full_scan_rows} | groups={len(groups)}件 | 保存先={backfill_dir}",
         flush=True,
     )
+    if eff_workers >= 2 and args.rate_limit <= 3.0:
+        print(
+            f"ℹ️ ヒント: 全ワーカー合算のレート上限が --rate-limit {args.rate_limit}/s に制限されています。"
+            f"429 が出ない範囲で --rate-limit 6〜10 を指定すると並行取得で高速化できます。",
+            flush=True,
+        )
 
     for g in groups:
         gid = str(g.get("group_id") or "")
