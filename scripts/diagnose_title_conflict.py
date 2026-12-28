@@ -149,6 +149,12 @@ def _check_live_status(client: Any, entry: Dict[str, Any]) -> str:
         return f"ERROR ({type(e).__name__}: {e})"
 
 
+def _is_aggregated_entry(entry: Dict[str, Any]) -> bool:
+    if entry.get("aggregated_page_title") or entry.get("aggregated_anchor"):
+        return True
+    return str(entry.get("node_type") or "") == "database_row" and "#" in str(entry.get("url") or "")
+
+
 def _print_entry(
     entry: Dict[str, Any],
     *,
@@ -169,12 +175,19 @@ def _print_entry(
     space_note = ""
     if target_space:
         space_note = " [SAME_SPACE]" if (not sk or sk == target_space) else f" [OTHER_SPACE:{sk}]"
+    agg_note = " [AGG_ROW]" if _is_aggregated_entry(entry) else ""
 
-    header = f"- [{match_kind or 'entry'}]{space_note} title={title!r}"
+    header = f"- [{match_kind or 'entry'}]{space_note}{agg_note} title={title!r}"
     if raw_title and str(raw_title) != title:
         header += f" raw_title={raw_title!r}"
     print(header)
     print(f"    notion_id={nid}  confluence_id={cid}  type={ntype}  space_key={sk!r}")
+    if _is_aggregated_entry(entry):
+        print(
+            f"    aggregated_page_title={entry.get('aggregated_page_title')!r}  "
+            f"aggregated_anchor={entry.get('aggregated_anchor')!r} "
+            f"(独立ページではないため通常はタイトル衝突対象外)"
+        )
     if updated_at:
         print(f"    updated_at={updated_at}")
     if url:
@@ -251,12 +264,25 @@ def diagnose_registries(
             (mk, e)
             for mk, e in matched
             if mk in ("exact", "exact_trimmed", "exact_nfc", "casefold", "base_match")
+            and not _is_aggregated_entry(e)
+            and (not space_key or not e.get("space_key") or e.get("space_key") == space_key)
+        ]
+        agg_claim_candidates = [
+            (mk, e)
+            for mk, e in matched
+            if mk in ("exact", "exact_trimmed", "exact_nfc", "casefold", "base_match")
+            and _is_aggregated_entry(e)
             and (not space_key or not e.get("space_key") or e.get("space_key") == space_key)
         ]
         if ext_claim_candidates:
             print(
                 f"  [!] _is_title_claimed_externally() で衝突判定(ext_claimed=True)され得る"
                 f"同一スペース候補が {len(ext_claim_candidates)} 件あります。"
+            )
+        if agg_claim_candidates:
+            print(
+                f"  [i] 集約詳細ページ内の DB 行/子ページ候補が {len(agg_claim_candidates)} 件あります"
+                f"（旧バージョンでは誤って ext_claimed=True になっていた箇所）。"
             )
         for mk, e in matched:
             any_found = True

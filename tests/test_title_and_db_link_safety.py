@@ -922,6 +922,71 @@ class TestTitleAndDbLinkSafety(unittest.TestCase):
         self.assertEqual(t_title, "Specs (2)")
         self.assertEqual(t_info["title"], "Specs (2)")
 
+    def test_aggregated_db_row_in_external_registry_does_not_cause_title_conflict(self):
+        """別グループの集約詳細ページ内 DB 行（独立ページタイトルを持たない）は、
+        同名ページの _resolve_unique_page_title() / _pre_resolve_duplicate_titles() で衝突扱いされないこと。"""
+        from unittest.mock import MagicMock
+        from src.extractor import PageNode
+        from src.importer import ConfluenceImporter
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+            page_workers=1,
+            metadata_template="",
+            duplicate_title_threshold=2,
+        )
+        importer.client = MagicMock()
+        importer.client.get_page_by_title.return_value = None
+        importer.client.get_database_by_title.return_value = None
+        importer.external_migration_map = {
+            "row-agg-1": {
+                "notion_id": "rowagg11111111111111111111111111",
+                "confluence_id": "555",
+                "title": "共有名称",
+                "node_type": "database_row",
+                "space_key": "TEST",
+                "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/555#row-agg-1",
+                "aggregated_page_title": "あるDB - 詳細ページ一覧",
+                "aggregated_anchor": "row-agg-1",
+            },
+            "row-agg-url-only": {
+                "notion_id": "rowagg22222222222222222222222222",
+                "confluence_id": "556",
+                "title": "URLアンカーのみ",
+                "node_type": "database_row",
+                "space_key": "TEST",
+                "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/556#anchor",
+            },
+            "standalone-1": {
+                "notion_id": "standalone1111111111111111111111",
+                "confluence_id": "777",
+                "title": "独立既存ページ",
+                "node_type": "page",
+                "space_key": "TEST",
+                "url": "https://example.atlassian.net/wiki/spaces/TEST/pages/777",
+            },
+        }
+
+        t1, _ = importer._resolve_unique_page_title("共有名称", "page-new-1")
+        t2, _ = importer._resolve_unique_page_title("URLアンカーのみ", "page-new-2")
+        with self.assertLogs("src.importer", level="INFO") as cm:
+            t3, _ = importer._resolve_unique_page_title("独立既存ページ", "page-new-3")
+
+        self.assertEqual(t1, "共有名称")
+        self.assertEqual(t2, "URLアンカーのみ")
+        self.assertEqual(t3, "独立既存ページ (2)")
+        self.assertTrue(any("ext_registry=777" in msg for msg in cm.output), cm.output)
+
+        # _pre_resolve_duplicate_titles でも集約DB行をカウントに含めないこと
+        n1 = PageNode(id="p-agg-check", title="共有名称", node_type="page")
+        root = PageNode(id="root-check", title="Root", node_type="page", children=[n1])
+        renamed = importer._pre_resolve_duplicate_titles(root)
+        self.assertEqual(renamed, 0)
+        self.assertEqual(n1.title, "共有名称")
+
 
 if __name__ == "__main__":
     unittest.main()

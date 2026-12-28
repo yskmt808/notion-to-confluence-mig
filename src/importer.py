@@ -9360,6 +9360,8 @@ class ConfluenceImporter:
             for minfo in (getattr(self, "external_migration_map", None) or {}).values():
                 if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
                     continue
+                if self._is_aggregated_registry_entry(minfo):
+                    continue
                 m_space = str(minfo.get("space_key") or "").strip()
                 if m_space and self.space_key and m_space != self.space_key:
                     continue
@@ -9492,6 +9494,18 @@ class ConfluenceImporter:
             )
         return renamed_count
 
+    @staticmethod
+    def _is_aggregated_registry_entry(info: Dict[str, Any]) -> bool:
+        """集約詳細ページ／子ページ集約内にアンカー統合され、独立した Confluence ページタイトルを持たないエントリか判定する。"""
+        if not isinstance(info, dict):
+            return False
+        if info.get("aggregated_page_title") or info.get("aggregated_anchor"):
+            return True
+        return (
+            str(info.get("node_type") or "") == "database_row"
+            and "#" in str(info.get("url") or "")
+        )
+
     def _set_id_to_title_variants(self, node_id: str, title: str) -> None:
         """converter.id_to_title_map へ生ID・ハイフン除去ID・ハイフン付きUUIDの全形式で最新タイトルを反映する。"""
         if not node_id or not title or not hasattr(self, "converter"):
@@ -9580,13 +9594,16 @@ class ConfluenceImporter:
             norm_target_nid = normalize_notion_id(notion_node_id)
             ext_map = getattr(self, "external_migration_map", None) or {}
 
-            def _is_title_claimed_externally(title_to_check: str) -> bool:
-                """別ZIP移行等のレジストリ (external_migration_map) 上で、同一スペース内の別ノードに同じタイトル(大文字小文字無視)が既に割り当てられているか判定する。"""
+            def _find_external_title_claim(title_to_check: str) -> Optional[Dict[str, Any]]:
+                """別ZIP移行等のレジストリ (external_migration_map) 上で、同一スペース内の別ノードが独立ページタイトルとして同じタイトル(大文字小文字無視)を占有している場合、そのエントリを返す。
+                集約詳細ページ／子ページ集約内にアンカー統合された行・子ページは独立ページタイトルを持たないため除外する。"""
                 t_clean_cf = (title_to_check or "").strip().casefold()
                 if not t_clean_cf:
-                    return False
+                    return None
                 for mid, minfo in ext_map.items():
                     if not isinstance(minfo, dict) or not minfo.get("confluence_id"):
+                        continue
+                    if self._is_aggregated_registry_entry(minfo):
                         continue
                     m_nid = normalize_notion_id(minfo.get("notion_id") or mid)
                     if m_nid and m_nid == norm_target_nid:
@@ -9596,12 +9613,16 @@ class ConfluenceImporter:
                         continue
                     m_title = str(minfo.get("title") or "").strip()
                     if m_title and m_title.casefold() == t_clean_cf:
-                        return True
-                return False
+                        return minfo
+                return None
+
+            def _is_title_claimed_externally(title_to_check: str) -> bool:
+                return _find_external_title_claim(title_to_check) is not None
 
             target_title = cleaned_title
             existing_page, existing_db = _inspect_existing(target_title)
-            ext_claimed = _is_title_claimed_externally(target_title)
+            ext_claim_entry = _find_external_title_claim(target_title)
+            ext_claimed = ext_claim_entry is not None
 
             # 同種コンテンツの既存オブジェクトを取得
             target_same_type_existing = existing_db if is_database else existing_page
@@ -9723,13 +9744,28 @@ class ConfluenceImporter:
 
                 target_title = resolved_conflict_title
 
+                conflict_details: List[str] = []
+                if target_diff_type_existing is not None:
+                    diff_kind = "page" if is_database else "database"
+                    conflict_details.append(f"existing_{diff_kind}={target_diff_type_existing.get('id')}")
+                elif target_same_type_existing is not None:
+                    same_kind = "database" if is_database else "page"
+                    conflict_details.append(f"existing_{same_kind}={target_same_type_existing.get('id')}")
+                if _is_title_reserved(cleaned_title):
+                    conflict_details.append("reserved_in_run")
+                if ext_claim_entry is not None:
+                    conflict_details.append(
+                        f"ext_registry={ext_claim_entry.get('confluence_id')} "
+                        f"(nid={ext_claim_entry.get('notion_id') or ''})"
+                    )
+                detail_str = f" [{', '.join(conflict_details)}]" if conflict_details else ""
                 conflict_reason = (
                     f"conflict with existing {'page' if is_database else 'database'}"
                     if target_diff_type_existing is not None
                     else f"duplicate {'database' if is_database else 'page'} title"
                 )
                 logger.info(
-                    f"Resolved title conflict in Confluence ({conflict_reason}): "
+                    f"Resolved title conflict in Confluence ({conflict_reason}){detail_str}: "
                     f"[{base_title}] -> [{target_title}] (Node ID: {notion_node_id})"
                 )
 

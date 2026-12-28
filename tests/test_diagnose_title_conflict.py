@@ -45,6 +45,16 @@ class TestDiagnoseTitleConflict(unittest.TestCase):
                         "space_key": "OTHER",
                         "url": "https://example.atlassian.net/wiki/spaces/OTHER/pages/303",
                     },
+                    "44444444-4444-4444-4444-444444444444": {
+                        "notion_id": "44444444444444444444444444444444",
+                        "confluence_id": "404",
+                        "title": "Specs",
+                        "node_type": "database_row",
+                        "space_key": "SP",
+                        "url": "https://example.atlassian.net/wiki/spaces/SP/pages/404#row-4",
+                        "aggregated_page_title": "SomeDB - 詳細ページ一覧",
+                        "aggregated_anchor": "row-4",
+                    },
                 },
             )
             mock_client = MagicMock()
@@ -68,6 +78,8 @@ class TestDiagnoseTitleConflict(unittest.TestCase):
             self.assertIn("NOT_FOUND (404/deleted?)", out)
             self.assertIn("[same_base] [SAME_SPACE] title='Specs (2)'", out)
             self.assertIn("[OTHER_SPACE:OTHER]", out)
+            self.assertIn("[AGG_ROW]", out)
+            self.assertIn("1 件あります（旧バージョンでは誤って ext_claimed=True になっていた箇所）", out)
             self.assertIn("ext_claimed=True", out)
 
     def test_list_duplicates_reports_casefold_collisions(self):
