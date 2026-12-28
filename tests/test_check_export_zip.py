@@ -174,6 +174,62 @@ class TestCheckExportZip(unittest.TestCase):
         self.assertEqual(verdict, "FAIL")
         self.assertEqual(len(fails), 2)
 
+    def test_run_api_checks_handles_synthetic_ids_for_bodyless_and_missing_html_dbs(self):
+        # WBS パターン: ZIP=20(実UUID=5 + 仮ID=15), API=20, 本文なし -> OK（誤検知しない）
+        real_wbs = [f"{i+1:08x}000000000000000000000000" for i in range(5)]
+        api_only_wbs = [f"aa{i+1:06x}000000000000000000000000" for i in range(15)]
+        db_wbs = {
+            "db_id": "11111111-1111-1111-1111-111111111111",
+            "norm_id": "11111111111111111111111111111111",
+            "title": "WBS",
+            "path": "WBS",
+            "total_rows": 20,
+            "with_html_rows": 5,
+            "without_html_rows": 15,
+            "partial_html": True,
+            "row_norm_ids": real_wbs + [f"11111111111111111111111111111111_row_{i}" for i in range(15)],
+            "sample_candidate_rows": [{"id": f"db_row_{i}", "norm_id": f"db_row_{i}", "title": f"Row{i}"} for i in range(15)],
+        }
+        # 課題管理パターン: ZIP=20(実UUID=2 + 仮ID=18), API=20, 仮ID側の実UUIDをサンプリングして本文あり検知 -> FAIL
+        real_issue = [f"{i+1:08x}000000000000000000000001" for i in range(2)]
+        api_only_issue = [f"bb{i+1:06x}000000000000000000000001" for i in range(18)]
+        db_issue = {
+            "db_id": "22222222-2222-2222-2222-222222222222",
+            "norm_id": "22222222222222222222222222222222",
+            "title": "課題管理",
+            "path": "課題管理",
+            "total_rows": 20,
+            "with_html_rows": 2,
+            "without_html_rows": 18,
+            "partial_html": True,
+            "row_norm_ids": real_issue + [f"22222222222222222222222222222222_row_{i}" for i in range(18)],
+            "sample_candidate_rows": [{"id": f"issue_row_{i}", "norm_id": f"issue_row_{i}", "title": f"I{i}"} for i in range(18)],
+        }
+
+        checker = MagicMock(spec=cez.LightweightNotionChecker)
+        checker.query_database_row_ids.side_effect = [
+            {"status": "ok", "row_ids": set(real_wbs + api_only_wbs), "truncated": False, "pages_fetched": 1},
+            {"status": "ok", "row_ids": set(real_issue + api_only_issue), "truncated": False, "pages_fetched": 1},
+        ]
+
+        def _fake_body(row_id: str):
+            return {"status": "ok", "has_body": row_id in api_only_issue}
+
+        checker.check_row_has_body.side_effect = _fake_body
+        summary = cez.run_api_checks_on_dbs([db_wbs, db_issue], checker=checker, row_threshold=20, sample_size=5)
+
+        self.assertEqual(db_wbs["api_check"]["synthetic_row_count"], 15)
+        self.assertEqual(db_wbs["api_check"]["missing_in_zip_count"], 0)
+        self.assertEqual(db_wbs["api_check"]["sampled_missing_html"], 5)
+        self.assertEqual(len(db_wbs["api_check"]["confirmed_missing_html_rows"]), 0)
+
+        self.assertEqual(db_issue["api_check"]["missing_in_zip_count"], 0)
+        self.assertEqual(db_issue["api_check"]["sampled_missing_html"], 5)
+        self.assertEqual(len(db_issue["api_check"]["confirmed_missing_html_rows"]), 5)
+        self.assertEqual(summary["row_count_mismatch_dbs"], [])
+        self.assertEqual(len(summary["confirmed_missing_html_dbs"]), 1)
+        self.assertEqual(summary["confirmed_missing_html_dbs"][0]["title"], "課題管理")
+
     def test_cli_outputs_json_and_csv(self):
         with tempfile.TemporaryDirectory() as tmp:
             zp = os.path.join(tmp, "sample.zip")

@@ -523,35 +523,57 @@ def run_api_checks_on_dbs(
 
         checked_dbs += 1
         api_ids: Set[str] = qres["row_ids"]
-        zip_ids: Set[str] = set(db.get("row_norm_ids") or [])
-        missing_in_zip = sorted(api_ids - zip_ids)
-        extra_in_zip = sorted(zip_ids - api_ids) if not qres.get("truncated") else []
+        all_zip_ids: Set[str] = set(db.get("row_norm_ids") or [])
+        zip_real_uuid_ids: Set[str] = {rid for rid in all_zip_ids if _UUID_32_RE.match(rid)}
+        synthetic_row_count = max(0, int(db["total_rows"]) - len(zip_real_uuid_ids))
+        missing_in_zip = sorted(api_ids - zip_real_uuid_ids)
+        extra_in_zip = sorted(zip_real_uuid_ids - api_ids) if not qres.get("truncated") else []
+        truly_missing_rows = max(0, len(api_ids) - int(db["total_rows"]), len(missing_in_zip) - synthetic_row_count)
 
-        api_entry["missing_in_zip_count"] = len(missing_in_zip)
+        api_entry["synthetic_row_count"] = synthetic_row_count
+        api_entry["zip_real_uuid_count"] = len(zip_real_uuid_ids)
+        api_entry["unmatched_api_uuid_count"] = len(missing_in_zip)
+        api_entry["missing_in_zip_count"] = truly_missing_rows
         api_entry["missing_in_zip_sample"] = missing_in_zip[:10]
         api_entry["extra_in_zip_count"] = len(extra_in_zip)
 
-        if missing_in_zip:
+        if truly_missing_rows > 0:
             row_count_mismatch_dbs.append({
                 "db_id": db["db_id"],
                 "title": db["title"],
                 "path": db["path"],
                 "zip_rows": db["total_rows"],
                 "api_rows": len(api_ids),
-                "missing_in_zip_count": len(missing_in_zip),
+                "synthetic_rows": synthetic_row_count,
+                "unmatched_api_uuid_count": len(missing_in_zip),
+                "missing_in_zip_count": truly_missing_rows,
                 "truncated": bool(qres.get("truncated")),
             })
 
-        # レベル2: 詳細 HTML がない行がある DB だけ少数サンプリングして本文ブロック有無を確認
-        candidates = [c for c in (db.get("sample_candidate_rows") or []) if format_notion_uuid(c.get("id") or "")]
-        if candidates and sample_size > 0:
-            for cand in candidates[:sample_size]:
+        # レベル2: 詳細 HTML がない（仮ID / ZIP側未一致の）行がある DB だけ、
+        # 実 UUID (missing_in_zip) を少数サンプリングして Notion API 上の本文ブロック有無を確認
+        sample_candidates: List[Tuple[str, str]] = []
+        seen_cand_ids: Set[str] = set()
+        for c in (db.get("sample_candidate_rows") or []):
+            cid = str(c.get("id") or "")
+            if format_notion_uuid(cid):
+                cn = normalize_notion_id(cid)
+                if cn not in seen_cand_ids:
+                    seen_cand_ids.add(cn)
+                    sample_candidates.append((cid, str(c.get("title") or cid)))
+        for mu in missing_in_zip:
+            if mu not in seen_cand_ids:
+                seen_cand_ids.add(mu)
+                sample_candidates.append((mu, mu[:8]))
+
+        if sample_candidates and sample_size > 0 and (db["without_html_rows"] > 0 or synthetic_row_count > 0):
+            for cand_id, cand_title in sample_candidates[:sample_size]:
                 api_entry["sampled_missing_html"] += 1
-                bres = checker.check_row_has_body(cand["id"])
+                bres = checker.check_row_has_body(cand_id)
                 if bres.get("status") == "ok" and bres.get("has_body"):
                     api_entry["confirmed_missing_html_rows"].append({
-                        "id": cand["id"],
-                        "title": cand["title"],
+                        "id": cand_id,
+                        "title": cand_title,
                     })
             if api_entry["confirmed_missing_html_rows"]:
                 confirmed_missing_html_dbs.append({
@@ -568,10 +590,11 @@ def run_api_checks_on_dbs(
             db_sec = time.monotonic() - db_t0
             elapsed = time.monotonic() - start_ts
             conf_cnt = len(api_entry["confirmed_missing_html_rows"])
-            tag = "❌" if (missing_in_zip or conf_cnt) else "OK"
+            tag = "❌" if (truly_missing_rows > 0 or conf_cnt) else "OK"
             trunc_tag = " [truncated]" if api_entry["truncated"] else ""
+            synth_tag = f", 仮ID={synthetic_row_count}" if synthetic_row_count else ""
             print(
-                f"{tag} (API={len(api_ids)}行{trunc_tag}, ZIP欠落={len(missing_in_zip)}, "
+                f"{tag} (API={len(api_ids)}行{trunc_tag}{synth_tag}, 実欠落={truly_missing_rows}, "
                 f"サンプル={api_entry['sampled_missing_html']}, 本文あり={conf_cnt}) "
                 f"[{db_sec:.1f}s / 累計{elapsed:.1f}s]",
                 flush=True,
