@@ -1376,6 +1376,7 @@ _RESUMABLE_CLI_OPTIONS = (
     "link_registry",
     "fallback_db_view_table",
     "backward_resolve_scope",
+    "skip_attachments",
     "verbose",
 )
 
@@ -2050,6 +2051,11 @@ def _main_cli():
         help="最終差分移行等でスキップする未変更 Notion ID 一覧ファイル (JSON配列または改行区切り) のパス",
     )
     parser.add_argument(
+        "--skip-attachments",
+        action="store_true",
+        help="軽量移行試験モード: 添付ファイル・画像・動画・音声・カバー画像・数式画像のアップロードを省略し、安全なプレースホルダで出力する（DBのCSV添付は維持、--hydrate-missing-attachments-via-api は自動無効化）",
+    )
+    parser.add_argument(
         "--hydrate-missing-attachments-via-api",
         action="store_true",
         help="添付ファイルなしZIPで不足している画像・添付バイナリを、移行対象ページのみ Notion API から補完取得する",
@@ -2125,6 +2131,8 @@ def _main_cli():
                 setup_logger(args.verbose)
             logging.info(f"[Resume] チェックポイントから前回のオプションを自動復元しました: {', '.join(restored_opts)}")
             print(f"   復元された前回オプション: {', '.join(restored_opts)}")
+        if saved_source.get("skip_attachments") and not getattr(args, "skip_attachments", False):
+            print("⚠️ 警告: このチェックポイントは --skip-attachments で作成されました。添付ファイルありで本移行する場合は別チェックポイントで実行してください。")
     elif args.recover_db and os.path.exists(args.checkpoint):
         if checkpoint.load():
             print(f"🛠️ チェックポイントを読み込みました (--recover-db): {len(checkpoint.nodes)} 件のノードが記録済み")
@@ -2962,6 +2970,12 @@ def _main_cli():
                 skip_notion_id_map[_norm_nid_skip(k)] = str(v["confluence_id"])
         print(f"⏭️ 未移行ノードのみ移行モード (--only-unmigrated): レジストリ上の既存 {len(skip_notion_id_map)} ノードをスキップします")
 
+    if getattr(args, "skip_attachments", False):
+        if getattr(args, "hydrate_missing_attachments_via_api", False):
+            args.hydrate_missing_attachments_via_api = False
+            print("ℹ️ --skip-attachments 指定のため --hydrate-missing-attachments-via-api を無効化しました。")
+        print("⚡ 軽量移行試験モード (--skip-attachments): 添付/画像/カバー/数式画像のアップロードを省略します（DB CSV添付は維持）。")
+
     if getattr(args, "hydrate_missing_attachments_via_api", False) and not args.dry_run:
         ntok = (getattr(args, "notion_token", None) or os.getenv("NOTION_TOKEN", "") or "").strip()
         if ntok:
@@ -3347,6 +3361,7 @@ def _main_cli():
         **({"link_registry_paths": args.link_registry} if getattr(args, "link_registry", None) else {}),
         **({"fallback_db_view_table": True} if getattr(args, "fallback_db_view_table", False) else {}),
         **({"only_unmigrated": True} if getattr(args, "only_unmigrated", False) else {}),
+        **({"skip_attachments": True} if getattr(args, "skip_attachments", False) else {}),
         **({"skip_notion_ids": skip_notion_ids_explicit} if skip_notion_ids_explicit else {}),
         **({"duplicate_title_threshold": dup_threshold_val} if dup_threshold_val != DEFAULT_DUPLICATE_TITLE_THRESHOLD else {}),
         **({"flagged_duplicate_titles": flagged_duplicate_titles} if flagged_duplicate_titles else {}),
@@ -3555,6 +3570,7 @@ def _main_cli():
                 "migrated_at": end_time.isoformat(),
                 "space_key": conf_space,
                 "pages_count": len(mapping),
+                "skipped_attachments": bool(getattr(args, "skip_attachments", False)),
                 "timing": {
                     "started_at": start_time.isoformat(),
                     "finished_at": end_time.isoformat(),

@@ -232,6 +232,7 @@ class NotionToConfluenceConverter:
         self.migration_map: Dict[str, Dict[str, Any]] = {}
         self.external_migration_map: Dict[str, Dict[str, Any]] = {}
         self.fallback_db_view_table: bool = False
+        self.skip_attachments: bool = False
         self.emit_unresolved_markers: bool = False
         self.unresolved_references_emitted: Dict[str, Dict[str, Any]] = {}
         self._unresolved_seq: int = 0
@@ -1778,11 +1779,16 @@ class NotionToConfluenceConverter:
                 expr = b.get("equation", {}).get("expression", "")
                 block_id_short = b.get("id", "").replace("-", "")[:8]
                 filename = b.get("_attachment_filename") or f"equation_{block_id_short}.png"
-                output.append(
-                    f'<p><ac:image ac:align="center">'
-                    f'<ri:attachment ri:filename="{html.escape(filename)}" />'
-                    f'</ac:image></p>'
-                )
+                if self.skip_attachments or b.get("_skipped_attachment"):
+                    output.append(
+                        f'<p><code>{html.escape(expr)}</code> <em>[数式画像省略]</em></p>'
+                    )
+                else:
+                    output.append(
+                        f'<p><ac:image ac:align="center">'
+                        f'<ri:attachment ri:filename="{html.escape(filename)}" />'
+                        f'</ac:image></p>'
+                    )
 
             elif b_type == "code":
                 code_data = b.get("code", {})
@@ -2537,7 +2543,12 @@ class NotionToConfluenceConverter:
                             f'<ac:parameter ac:name="">{norm_id}</ac:parameter>'
                             f'</ac:structured-macro>'
                         )
-                if b.get("_attachment_missing_in_zip"):
+                if self.skip_attachments or b.get("_skipped_attachment"):
+                    disp = filename or b.get("_missing_attachment_src") or "image"
+                    output.append(
+                        f'<p>{img_anchor}<em>[添付画像省略: {html.escape(disp)}]</em></p>{caption_html}'
+                    )
+                elif b.get("_attachment_missing_in_zip"):
                     disp = filename or b.get("_missing_attachment_src") or "画像ファイル"
                     output.append(
                         self._render_warning_note_macro(
@@ -2578,7 +2589,12 @@ class NotionToConfluenceConverter:
                 has_local_attachment = bool(
                     ("_attachment_bytes" in b) or b.get("_attachment_zip_entry") or b.get("_attachment_filename")
                 )
-                if b.get("_attachment_missing_in_zip"):
+                if self.skip_attachments or b.get("_skipped_attachment"):
+                    disp = str(b.get("_display_name") or filename or "PDF")
+                    output.append(
+                        f'<p><em>[添付PDF省略: {html.escape(disp)}]</em></p>{caption_html}'
+                    )
+                elif b.get("_attachment_missing_in_zip"):
                     disp = str(b.get("_display_name") or filename or b.get("_missing_attachment_src") or "PDF文書")
                     output.append(
                         self._render_warning_note_macro(
@@ -2627,7 +2643,12 @@ class NotionToConfluenceConverter:
                 display_label = unicodedata.normalize("NFC", str(b.get("_display_name") or filename))
                 caption = self.convert_rich_text(file_data.get("caption", []))
                 caption_html = f"<p><em>{caption}</em></p>" if caption else ""
-                if b.get("_attachment_missing_in_zip"):
+                if self.skip_attachments or b.get("_skipped_attachment"):
+                    disp = display_label or filename or "file"
+                    output.append(
+                        f'<p><em>[添付ファイル省略: {html.escape(disp)}]</em></p>{caption_html}'
+                    )
+                elif b.get("_attachment_missing_in_zip"):
                     disp = display_label or str(b.get("_missing_attachment_src") or "添付ファイル")
                     output.append(
                         self._render_warning_note_macro(
@@ -2701,6 +2722,12 @@ class NotionToConfluenceConverter:
                         f'</ac:rich-text-body>'
                         f'</ac:structured-macro>'
                     )
+                elif self.skip_attachments or b.get("_skipped_attachment"):
+                    filename = b.get("_attachment_filename") or self._get_attachment_filename(b)
+                    disp = str(b.get("_display_name") or filename or "video")
+                    output.append(
+                        f'<p><em>[添付動画省略: {html.escape(disp)}]</em></p>{caption_html}'
+                    )
                 elif b.get("_attachment_missing_in_zip"):
                     disp = str(b.get("_display_name") or b.get("_attachment_filename") or b.get("_missing_attachment_src") or "動画ファイル")
                     output.append(
@@ -2755,6 +2782,12 @@ class NotionToConfluenceConverter:
                         f'{caption_html}'
                         f'</ac:rich-text-body>'
                         f'</ac:structured-macro>'
+                    )
+                elif self.skip_attachments or b.get("_skipped_attachment"):
+                    filename = b.get("_attachment_filename") or self._get_attachment_filename(b)
+                    disp = str(b.get("_display_name") or filename or "audio")
+                    output.append(
+                        f'<p><em>[添付音声省略: {html.escape(disp)}]</em></p>{caption_html}'
                     )
                 elif b.get("_attachment_missing_in_zip"):
                     disp = str(b.get("_display_name") or b.get("_attachment_filename") or b.get("_missing_attachment_src") or "音声ファイル")
@@ -3808,7 +3841,7 @@ class NotionToConfluenceConverter:
         self._unresolved_seq = 0
         self._collect_page_anchors(getattr(node, "blocks", []))
         cover_html = ""
-        if getattr(node, "_legacy_inline_cover", False):
+        if getattr(node, "_legacy_inline_cover", False) and not self.skip_attachments:
             cover_file = getattr(node, "_cover_filename", None) or (
                 f"cover_{node.id.replace('-', '')[:8]}.jpg" if getattr(node, "cover", None) else None
             )

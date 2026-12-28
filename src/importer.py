@@ -3301,12 +3301,14 @@ class ConfluenceImporter:
         static_table_max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
         allow_external_download: bool = False,
         backward_resolve_scope: str = "all",
+        skip_attachments: bool = False,
     ):
         self.space_key = space_key
         self.checkpoint = checkpoint
         self.cancel_manager = cancel_manager
         self.telemetry = telemetry
         self.allow_external_download: bool = bool(allow_external_download)
+        self.skip_attachments: bool = bool(skip_attachments)
         scope_norm = str(backward_resolve_scope or "all").strip().lower()
         self.backward_resolve_scope: str = scope_norm if scope_norm in ("all", "current_run", "none") else "all"
         self.page_workers = max(1, page_workers)
@@ -3434,6 +3436,7 @@ class ConfluenceImporter:
         self.converter.space_key = self.space_key
         self.converter.external_migration_map = self.external_migration_map
         self.converter.fallback_db_view_table = self.fallback_db_view_table
+        self.converter.skip_attachments = self.skip_attachments
         self.converter.emit_unresolved_markers = bool(self.registry_path)
         self.migration_map: Dict[str, Dict[str, Any]] = {}
         self._shell_created_claims: Dict[str, str] = {}
@@ -8302,6 +8305,10 @@ class ConfluenceImporter:
 
     def _process_cover(self, node: PageNode, page_id: str):
         """ページのカバー画像をConfluenceへ添付アップロードし、ネイティブカバー画像プロパティ（cover-picture-id-published / draft）を設定する。"""
+        if self.skip_attachments:
+            node._cover_uploaded = False
+            node._native_cover_set = False
+            return
         if not getattr(node, "cover", None):
             return
 
@@ -9032,6 +9039,17 @@ class ConfluenceImporter:
                     "aggregated_anchor": anchor_id,
                 }
 
+    def _mark_blocks_attachments_skipped(self, blocks: Optional[List[Dict[str, Any]]]) -> None:
+        """--skip-attachments 時に添付対象ブロックへスキップ印を付与し、本文生成で <ri:attachment> を出さないようにする。"""
+        for b in (blocks or []):
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") in ("image", "pdf", "file", "video", "audio", "equation"):
+                b["_skipped_attachment"] = True
+                b["_attachment_uploaded"] = False
+            if b.get("children_blocks"):
+                self._mark_blocks_attachments_skipped(b["children_blocks"])
+
     def _upload_aggregated_subpages_attachments(
         self,
         row_node: PageNode,
@@ -9045,6 +9063,10 @@ class ConfluenceImporter:
         if not subpages:
             return
         descendants = [sp for sp in self._iter_aggregated_subpage_descendants(subpages) if getattr(sp, "blocks", None)]
+        if self.skip_attachments:
+            for sp in descendants:
+                self._mark_blocks_attachments_skipped(sp.blocks)
+            return
         if page_title:
             with self._lock:
                 self._attachment_page_titles[page_id] = page_title
@@ -9078,6 +9100,11 @@ class ConfluenceImporter:
         page_title: Optional[str] = None,
     ):
         """1ページ集約詳細ページ配下の全レコード本文に含まれる画像・添付ファイルを一括アップロードする。"""
+        if self.skip_attachments:
+            for child in body_children:
+                if getattr(child, "blocks", None):
+                    self._mark_blocks_attachments_skipped(child.blocks)
+            return
         agg_uploaded_filenames: Set[str] = set()
         if page_title:
             with self._lock:
@@ -9352,6 +9379,9 @@ class ConfluenceImporter:
         uploaded_filenames: Optional[Set[str]] = None,
     ):
         """ブロックツリー内の画像・添付ファイル・メディアをダウンロードし、Confluenceにアップロードする。"""
+        if self.skip_attachments:
+            self._mark_blocks_attachments_skipped(blocks)
+            return
         if uploaded_filenames is None:
             uploaded_filenames = set()
         with self._lock:

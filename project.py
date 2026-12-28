@@ -2549,10 +2549,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     paths = get_env_paths(proj_dir, args.env, args.group_id)
 
     phase = args.phase or ("pre" if args.env == "test" else "pre")
+    skip_attachments_flag = bool(getattr(args, "skip_attachments", False))
+    if skip_attachments_flag and args.env == "prod" and not bool(getattr(args, "allow_skip_attachments_in_prod", False)):
+        print(
+            "❌ 安全ガード: --skip-attachments はテスト環境 (--env test) 専用です。\n"
+            "   本番環境 (--env prod) で実行するには明示的に --allow-skip-attachments-in-prod を併用してください。"
+        )
+        return 2
     if getattr(args, "via_api", False):
         return _run_via_api(args, proj_dir, cfg, group, paths, phase=phase)
     ensure_project_title_rules_up_to_date(proj_dir, env=args.env, phase=phase)
     extra_args = _collect_migrate_extra_args(args)
+    if skip_attachments_flag and "--skip-attachments" not in extra_args:
+        extra_args.append("--skip-attachments")
 
     # 実行前レジストリの既存IDを記録（ロールバック用マニフェスト差分計算のため）
     pre_registry_ids: Set[str] = set()
@@ -2780,7 +2789,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         with open(skip_file_path, "w", encoding="utf-8") as sf:
             json.dump({"unchanged_ids": sorted(delta_skip_ids)}, sf, ensure_ascii=False, indent=2)
         extra_with_report.extend(["--skip-notion-ids-file", skip_file_path])
-    if use_delta_plan and os.getenv("NOTION_TOKEN", "").strip():
+    if use_delta_plan and os.getenv("NOTION_TOKEN", "").strip() and not bool(getattr(args, "skip_attachments", False)):
         extra_with_report.append("--hydrate-missing-attachments-via-api")
 
     if use_delta_plan and zip_new_db_triage_modes:
@@ -4084,6 +4093,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--reset-split",
         action="store_true",
         help="既存の自動分割進捗ファイルを破棄して最初から分割計画を作り直す",
+    )
+    p_run.add_argument(
+        "--skip-attachments",
+        action="store_true",
+        help="軽量移行試験モード: 添付ファイル・画像・カバー・数式画像のアップロードを省略（--env test 専用、DB CSV添付は維持）",
+    )
+    p_run.add_argument(
+        "--allow-skip-attachments-in-prod",
+        action="store_true",
+        help="本番環境 (--env prod) で --skip-attachments の安全ガードを明示解除する",
     )
     _add_enrich_override_args(p_run)
     p_run.set_defaults(func=cmd_run)
