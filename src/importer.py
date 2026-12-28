@@ -262,6 +262,84 @@ def _extract_plain_csv_from_structured_db_csv(csv_body: str) -> Tuple[str, int]:
     data_row_count = max(0, len(plain_lines) - 1)
     return "\n".join(plain_lines) + "\n", data_row_count
 
+def _escape_db_csv_cell(val: Any) -> str:
+    """Confluence Databases CSV メタデータ行の 1 セルを RFC 4180 形式で安全にエスケープする。"""
+    s = re.sub(r"[\r\n]+", " ", str(val or "")).strip()
+    if any(ch in s for ch in ',"'):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+def _quote_db_csv_expr(expr: Any) -> str:
+    """add_filter / add_sort の式セルを常に RFC 4180 ダブルクォートで囲む。"""
+    s = re.sub(r"[\r\n]+", " ", str(expr or ""))
+    return '"' + s.replace('"', '""') + '"'
+
+
+def _escape_db_expr_token(val: Any) -> str:
+    """Confluence add_filter / add_sort 式内のシングルクォート囲みトークンを安全にエスケープする。
+    実環境検証済み: SQL流の '' ではなくバックスラッシュエスケープ \\' が必要。"""
+    s = re.sub(r"[\r\n]+", " ", str(val or ""))
+    return s.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _build_db_view_metadata_lines(
+    view_name: str,
+    layout: str,
+    *,
+    group_by: Optional[str] = None,
+    filters: Optional[List[Dict[str, Any]]] = None,
+    sorts: Optional[List[Dict[str, Any]]] = None,
+    hidden_fields: Optional[List[str]] = None,
+) -> List[str]:
+    """Confluence Databases の単一ビュー用 <metadata> 行リスト（add_view / add_filter / add_sort）を生成する。"""
+    v_cell = _escape_db_csv_cell(view_name)
+    if layout == "board" and group_by:
+        add_view_line = f"add_view,{v_cell},board,{_escape_db_csv_cell(group_by)}"
+    elif hidden_fields:
+        clean_hidden = [re.sub(r"[\r\n]+", " ", str(hf)).strip() for hf in hidden_fields if str(hf).strip()]
+        if clean_hidden:
+            add_view_line = f"add_view,{v_cell},{layout},,{_escape_db_csv_cell(','.join(clean_hidden))}"
+        else:
+            add_view_line = f"add_view,{v_cell},{layout}"
+    else:
+        add_view_line = f"add_view,{v_cell},{layout}"
+
+    lines = [add_view_line]
+    if filters:
+        dedup_filters: List[Dict[str, Any]] = []
+        seen_f: Set[Tuple[str, str, str]] = set()
+        for f in filters:
+            f_field = str(f.get("field") or "").strip()
+            if not f_field:
+                continue
+            f_op = str(f.get("operator") or "=").strip()
+            f_val = str(f.get("value") if f.get("value") is not None else "")
+            fk = (f_field, f_op, f_val)
+            if fk not in seen_f:
+                seen_f.add(fk)
+                dedup_filters.append({"field": f_field, "operator": f_op, "value": f_val})
+        if dedup_filters:
+            exprs = [
+                f"['{_escape_db_expr_token(f['field'])}' {f['operator']} '{_escape_db_expr_token(f['value'])}']"
+                for f in dedup_filters
+            ]
+            primary_cell = _escape_db_csv_cell(dedup_filters[0]["field"])
+            lines.append(f"add_filter,{v_cell},{primary_cell},{_quote_db_csv_expr(','.join(exprs))}")
+
+    if sorts:
+        seen_sort_fields: Set[str] = set()
+        for s in sorts:
+            s_field = str(s.get("field") or "").strip()
+            if not s_field or s_field in seen_sort_fields:
+                continue
+            seen_sort_fields.add(s_field)
+            direction = "desc" if str(s.get("direction") or "asc").lower() == "desc" else "asc"
+            expr = f"['{_escape_db_expr_token(s_field)}' {direction}]"
+            lines.append(f"add_sort,{v_cell},{_escape_db_csv_cell(s_field)},{_quote_db_csv_expr(expr)}")
+    return lines
+
+
 ATTACHMENT_MIME_MAP = {
     ".pdf": "application/pdf",
     ".ppt": "application/vnd.ms-powerpoint",
@@ -2570,34 +2648,13 @@ class ConfluenceClient:
             if (v.get("name") or "").strip() == norm_view_name:
                 return v
 
-        add_view_line = f"add_view,{view_name},{layout}"
-        if hidden_fields:
-            clean_hidden = [str(hf).strip() for hf in hidden_fields if str(hf).strip()]
-            if clean_hidden:
-                add_view_line = f'add_view,{view_name},{layout},,"{",".join(clean_hidden)}"'
-
-        metadata_lines = [
-            "<metadata>",
-            add_view_line,
-        ]
-        if filters:
-            filter_exprs = []
-            for f in filters:
-                field = f["field"]
-                op = f.get("operator", "=")
-                val = f["value"]
-                filter_exprs.append(f"['{field}' {op} '{val}']")
-            primary_field = filters[0]["field"]
-            combined_expr = ",".join(filter_exprs)
-            metadata_lines.append(f'add_filter,{view_name},{primary_field},"{combined_expr}"')
-
-        if sorts:
-            for s in sorts:
-                field = s["field"]
-                direction = s.get("direction", "asc")
-                metadata_lines.append(f'add_sort,{view_name},{field},"[\'{field}\' {direction}]"')
-
-        metadata_lines.append("</metadata>")
+        metadata_lines = ["<metadata>"] + _build_db_view_metadata_lines(
+            view_name,
+            layout,
+            filters=filters,
+            sorts=sorts,
+            hidden_fields=hidden_fields,
+        ) + ["</metadata>"]
         data_lines = [
             "<data>",
             "operation_type,entry_index",
@@ -4652,6 +4709,8 @@ class ConfluenceImporter:
         id_to_title_map: Optional[Dict[str, str]] = None,
         migration_map: Optional[Dict[str, Dict[str, Any]]] = None,
         relation_props: Optional[Set[str]] = None,
+        select_props: Optional[Set[str]] = None,
+        valid_field_names: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Notion Views API の filter / quick_filters を Confluence add_filter 形式へ変換する。"""
         op_map = {
@@ -4710,17 +4769,31 @@ class ConfluenceImporter:
             if not isinstance(cond_body, dict) or not field_key:
                 return
             field_name = _resolve_field_name(field_key)
+            if str(field_name).startswith("notion://"):
+                return
+            if valid_field_names is not None and field_name not in valid_field_names:
+                return
             is_rel_field = field_name in rel_props or field_key in rel_props
+            sel_set = select_props or set()
             for p_type, spec in cond_body.items():
                 if p_type in ("property", "timestamp") or not isinstance(spec, dict):
                     continue
                 is_relation = (p_type == "relation") or is_rel_field
+                is_select_like = (
+                    p_type in ("select", "multi_select", "status")
+                    or field_name in sel_set
+                    or field_key in sel_set
+                    or field_name in multi_props
+                )
                 for notion_op, val in spec.items():
                     if notion_op == "is_empty" and val is True:
-                        results.append({"field": field_name, "operator": "=", "value": ""})
+                        # Confluence Cloud の select/multi_select/status は空値フィルタを HTTP 400 で拒否する
+                        if not is_select_like:
+                            results.append({"field": field_name, "operator": "=", "value": ""})
                         continue
                     if notion_op == "is_not_empty" and val is True:
-                        results.append({"field": field_name, "operator": "!=", "value": ""})
+                        if not is_select_like:
+                            results.append({"field": field_name, "operator": "!=", "value": ""})
                         continue
                     if notion_op not in op_map or val is None:
                         continue
@@ -4732,12 +4805,14 @@ class ConfluenceImporter:
                         items = val if isinstance(val, list) else [val]
                         for item_val in items:
                             resolved_title = _resolve_relation_value(item_val)
-                            if resolved_title is not None:
+                            if resolved_title is not None and (resolved_title != "" or not is_select_like):
                                 results.append({"field": field_name, "operator": conf_op, "value": resolved_title})
                         continue
                     if isinstance(val, (dict, list)):
                         continue
                     val_str = str(val).lower() if isinstance(val, bool) else str(val)
+                    if is_select_like and val_str == "":
+                        continue
                     results.append({"field": field_name, "operator": conf_op, "value": val_str})
 
         def _walk_filter(node: Any) -> None:
@@ -4798,10 +4873,54 @@ class ConfluenceImporter:
                 if isinstance(cp, dict) and cp.get("property_id") and cp.get("property_name"):
                     prop_id_to_name[str(cp["property_id"])] = str(cp["property_name"])
 
+        sanitize_fn = getattr(self.converter, "_sanitize_db_field_name", None)
+        valid_field_names: Optional[Set[str]] = None
+        select_like_props: Set[str] = set(single_props) | set(multi_props)
+        if schema:
+            valid_field_names = set()
+            for pname, pinfo in schema.items():
+                raw_n = str(pname).strip()
+                if not raw_n:
+                    continue
+                san_n = sanitize_fn(raw_n) if sanitize_fn else raw_n
+                valid_field_names.add(raw_n)
+                if san_n:
+                    valid_field_names.add(san_n)
+                if isinstance(pinfo, dict) and pinfo.get("type") in ("select", "multi_select", "status"):
+                    select_like_props.add(raw_n)
+                    if san_n:
+                        select_like_props.add(san_n)
+            title_col = node.properties.get("title_column")
+            if title_col:
+                raw_tc = str(title_col).strip()
+                valid_field_names.add(raw_tc)
+                if sanitize_fn:
+                    san_tc = sanitize_fn(raw_tc)
+                    if san_tc:
+                        valid_field_names.add(san_tc)
+            valid_field_names.update(single_props)
+            valid_field_names.update(multi_props)
+
         existing_names = {(v.get("name") or "").strip() for v in existing_views if v.get("name")}
         existing_board_names = {(v.get("name") or "").strip() for v in existing_views if v.get("type") == "board"}
+        existing_sort_fields_by_view: Dict[str, Set[str]] = {}
+        for ev in existing_views:
+            ev_name = (ev.get("name") or "").strip()
+            if not ev_name:
+                continue
+            s_set: Set[str] = set()
+            for es in ev.get("sorts") or ev.get("sort") or []:
+                if isinstance(es, dict):
+                    sf = es.get("field") or es.get("fieldName") or es.get("property")
+                    if sf:
+                        s_set.add(str(sf).strip())
+            if s_set:
+                existing_sort_fields_by_view[ev_name] = s_set
         has_gallery_view = any(v.get("type") == "gallery" or "ギャラリー" in v.get("name", "") for v in existing_views)
-        sanitize_fn = getattr(self.converter, "_sanitize_db_field_name", None)
+        skipped_invalid_sorts = 0
+        skipped_dup_sorts = 0
+        pending_batch_views: List[Dict[str, Any]] = []
+        DB_VIEW_BATCH_SIZE = 50
 
         def _record_view_warning(msg: str) -> None:
             logger.warning(msg)
@@ -4815,23 +4934,36 @@ class ConfluenceImporter:
             view_filters: List[Dict[str, Any]],
             view_sorts: List[Dict[str, Any]],
         ) -> None:
-            if not view_filters and not view_sorts:
+            already_sorted = existing_sort_fields_by_view.get(view_name, set())
+            eff_sorts = [s for s in view_sorts if str(s.get("field") or "").strip() not in already_sorted]
+            if not view_filters and not eff_sorts:
                 return
+            v_cell = _escape_db_csv_cell(view_name)
             metadata_lines = ["<metadata>"]
             if view_filters:
-                filter_exprs = []
+                dedup_f: List[Dict[str, Any]] = []
+                seen_fk: Set[Tuple[str, str, str]] = set()
                 for f in view_filters:
-                    field = f["field"]
-                    op = f.get("operator", "=")
-                    val = f["value"]
-                    filter_exprs.append(f"['{field}' {op} '{val}']")
-                primary_field = view_filters[0]["field"]
-                combined_expr = ",".join(filter_exprs)
-                metadata_lines.append(f'add_filter,{view_name},{primary_field},"{combined_expr}"')
-            for s in view_sorts:
-                field = s["field"]
-                direction = s.get("direction", "asc")
-                metadata_lines.append(f'add_sort,{view_name},{field},"[\'{field}\' {direction}]"')
+                    fk = (str(f["field"]), str(f.get("operator", "=")), str(f.get("value", "")))
+                    if fk not in seen_fk:
+                        seen_fk.add(fk)
+                        dedup_f.append(f)
+                filter_exprs = [
+                    f"['{_escape_db_expr_token(f['field'])}' {f.get('operator', '=')} '{_escape_db_expr_token(f['value'])}']"
+                    for f in dedup_f
+                ]
+                metadata_lines.append(
+                    f"add_filter,{v_cell},{_escape_db_csv_cell(dedup_f[0]['field'])},{_quote_db_csv_expr(','.join(filter_exprs))}"
+                )
+            seen_sf: Set[str] = set()
+            for s in eff_sorts:
+                sf = str(s["field"]).strip()
+                if not sf or sf in seen_sf:
+                    continue
+                seen_sf.add(sf)
+                direction = "desc" if s.get("direction") == "desc" else "asc"
+                expr = f"['{_escape_db_expr_token(sf)}' {direction}]"
+                metadata_lines.append(f"add_sort,{v_cell},{_escape_db_csv_cell(sf)},{_quote_db_csv_expr(expr)}")
             metadata_lines.append("</metadata>")
             csv_body = "\n".join(metadata_lines + ["<data>", "operation_type,entry_index", "</data>"])
             if isinstance(self.client, ConfluenceClient):
@@ -4860,15 +4992,37 @@ class ConfluenceImporter:
                     timeout=60,
                 )
             if r_put.ok:
+                existing_sort_fields_by_view.setdefault(view_name, set()).update(seen_sf)
                 logger.info(
                     f"Applied filters/sorts to existing view [{view_name}] on DB [{node.title}] "
-                    f"({confluence_page_id}): filters={view_filters}, sorts={view_sorts}"
+                    f"({confluence_page_id}): filters={view_filters}, sorts={eff_sorts}"
+                )
+            elif "Sort already exists" in (r_put.text or ""):
+                logger.info(
+                    f"Skipped duplicate sort on existing view [{view_name}] on DB [{node.title}] ({confluence_page_id})."
                 )
             else:
                 _record_view_warning(
                     f"DB [{node.title}] ({confluence_page_id}) の既存ビュー [{view_name}] へのフィルタ/ソート適用に失敗しました: "
                     f"HTTP {r_put.status_code} - {r_put.text}"
                 )
+
+        def _is_non_empty_single_prop(field_name: str) -> bool:
+            rows = [
+                ch for ch in (getattr(node, "children", None) or [])
+                if getattr(ch, "node_type", "") == "database_row" and not self.is_empty_database_row(ch)
+            ]
+            if not rows:
+                return True
+            for ch in rows:
+                props = getattr(ch, "properties", None) or {}
+                pobj = props.get(field_name)
+                if not isinstance(pobj, dict):
+                    return False
+                val = pobj.get("value")
+                if val is None or str(val).strip() == "":
+                    return False
+            return True
 
         logger.info(f"Applying {len(views_config)} API view configs for [{node.title}]")
         for vc in views_config:
@@ -4883,16 +5037,33 @@ class ConfluenceImporter:
                 id_to_title_map=getattr(self.converter, "id_to_title_map", None),
                 migration_map=self.migration_map,
                 relation_props=relation_props,
+                select_props=select_like_props,
+                valid_field_names=valid_field_names,
             )
 
             sorts: List[Dict[str, Any]] = []
+            seen_sort_fields: Set[str] = set()
             for s in (vc.get("sorts") or v_cfg.get("sorts") or []):
-                if isinstance(s, dict) and s.get("property"):
-                    f_name = prop_id_to_name.get(str(s["property"]), str(s["property"]))
-                    if sanitize_fn:
-                        f_name = sanitize_fn(f_name) or f_name
-                    direction = "desc" if s.get("direction") == "descending" else "asc"
-                    sorts.append({"field": f_name, "direction": direction})
+                if not isinstance(s, dict):
+                    continue
+                raw_prop = s.get("property_name") or s.get("property")
+                if not raw_prop:
+                    continue
+                f_name = prop_id_to_name.get(str(raw_prop), str(raw_prop))
+                if sanitize_fn:
+                    f_name = sanitize_fn(f_name) or f_name
+                if str(f_name).startswith("notion://"):
+                    skipped_invalid_sorts += 1
+                    continue
+                if valid_field_names is not None and f_name not in valid_field_names:
+                    skipped_invalid_sorts += 1
+                    continue
+                if f_name in seen_sort_fields:
+                    skipped_dup_sorts += 1
+                    continue
+                seen_sort_fields.add(f_name)
+                direction = "desc" if s.get("direction") == "descending" else "asc"
+                sorts.append({"field": f_name, "direction": direction})
 
             hidden_fields: List[str] = []
             for cp in v_cfg.get("properties") or []:
@@ -4900,6 +5071,8 @@ class ConfluenceImporter:
                     raw_pname = cp.get("property_name") or prop_id_to_name.get(str(cp.get("property_id") or ""))
                     if raw_pname:
                         h_name = sanitize_fn(str(raw_pname)) if sanitize_fn else str(raw_pname)
+                        if valid_field_names is not None and h_name not in valid_field_names:
+                            continue
                         if h_name and h_name not in hidden_fields:
                             hidden_fields.append(h_name)
 
@@ -4922,9 +5095,11 @@ class ConfluenceImporter:
                 if gb_field and sanitize_fn:
                     gb_field = sanitize_fn(gb_field) or gb_field
                 if single_props and gb_field not in single_props:
-                    gb_field = single_props[0]
+                    non_empty_single = [sp for sp in single_props if _is_non_empty_single_prop(sp)]
+                    gb_field = (non_empty_single[0] if non_empty_single else single_props[0])
                 elif not gb_field:
-                    gb_field = single_props[0] if single_props else None
+                    non_empty_single = [sp for sp in single_props if _is_non_empty_single_prop(sp)]
+                    gb_field = (non_empty_single[0] if non_empty_single else (single_props[0] if single_props else None))
                 board_view_name = v_name
                 if board_view_name in ("Untitled", "Default view") or (
                     board_view_name in existing_names and board_view_name not in existing_board_names
@@ -4936,44 +5111,70 @@ class ConfluenceImporter:
                     )
                     continue
                 if board_view_name not in existing_board_names:
-                    b_meta = ["<metadata>", f"add_view,{board_view_name},board,{gb_field}"]
-                    if filters:
-                        f_exprs = [f"['{f['field']}' {f.get('operator', '=')} '{f['value']}']" for f in filters]
-                        b_meta.append(f'add_filter,{board_view_name},{filters[0]["field"]},"{",".join(f_exprs)}"')
-                    for s in sorts:
-                        b_meta.append(f'add_sort,{board_view_name},{s["field"]},"[\'{s["field"]}\' {s.get("direction", "asc")}]"')
-                    b_meta.append("</metadata>")
-                    b_csv = "\n".join(b_meta + ["<data>", "operation_type,entry_index", "</data>"])
-                    if isinstance(self.client, ConfluenceClient):
-                        r_put, get_err_status = self.client.put_database_csv_metadata(confluence_page_id, b_csv, timeout=60)
-                    else:
+                    def _put_board_meta(with_filters_sorts: bool):
+                        b_meta = ["<metadata>"] + _build_db_view_metadata_lines(
+                            board_view_name,
+                            "board",
+                            group_by=gb_field,
+                            filters=(filters if with_filters_sorts else None),
+                            sorts=(sorts if with_filters_sorts else None),
+                        ) + ["</metadata>"]
+                        b_csv = "\n".join(b_meta + ["<data>", "operation_type,entry_index", "</data>"])
+                        if isinstance(self.client, ConfluenceClient):
+                            return self.client.put_database_csv_metadata(confluence_page_id, b_csv, timeout=60)
                         url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
                         r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
                         if r_get.ok:
                             cur_v = r_get.json().get("version", {}).get("number", 1)
-                            r_put = _request_db_v2_with_retry(
+                            rp = _request_db_v2_with_retry(
                                 "PUT",
                                 url_get,
                                 auth=self.client._db_put_auth,
                                 json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": b_csv}},
                                 timeout=60,
                             )
-                            get_err_status = None
-                        else:
-                            r_put = None
-                            get_err_status = r_get.status_code
-                    if r_put is not None:
-                        if r_put.ok:
+                            return rp, None
+                        return None, r_get.status_code
+
+                    r_put, get_err_status = _put_board_meta(True)
+                    if r_put is not None and not r_put.ok and (filters or sorts):
+                        logger.warning(
+                            f"Retrying board view [{board_view_name}] on DB [{node.title}] without filters/sorts "
+                            f"(previous HTTP {r_put.status_code}: {r_put.text[:200]})."
+                        )
+                        r_put, get_err_status = _put_board_meta(False)
+                    if r_put is not None and r_put.ok:
+                        existing_names.add(board_view_name)
+                        existing_board_names.add(board_view_name)
+                        logger.info(
+                            f"Created API board view [{board_view_name}] on database [{node.title}] "
+                            f"(filters={filters}, sorts={sorts})"
+                        )
+                    elif r_put is not None and "empty" in (r_put.text or "").lower():
+                        # group_by 列の空値制約で board 作成不可な場合は table ビューへフォールバック
+                        logger.warning(
+                            f"Board view [{board_view_name}] rejected due to empty group_by values on [{gb_field}] "
+                            f"for DB [{node.title}]; falling back to 'table' layout."
+                        )
+                        fb_created = self.client.create_database_view(
+                            confluence_page_id,
+                            view_name=board_view_name,
+                            layout="table",
+                            filters=filters or None,
+                            sorts=sorts or None,
+                            hidden_fields=hidden_fields or None,
+                            return_pending_on_put_ok=True,
+                        )
+                        if fb_created:
                             existing_names.add(board_view_name)
-                            existing_board_names.add(board_view_name)
-                            logger.info(
-                                f"Created API board view [{board_view_name}] on database [{node.title}] "
-                                f"(filters={filters}, sorts={sorts})"
-                            )
                         else:
                             _record_view_warning(
-                                f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました: HTTP {r_put.status_code} - {r_put.text}"
+                                f"DB [{node.title}] のボードビュー [{board_view_name}] 作成および table フォールバックに失敗しました: HTTP {r_put.status_code} - {r_put.text}"
                             )
+                    elif r_put is not None:
+                        _record_view_warning(
+                            f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました: HTTP {r_put.status_code} - {r_put.text}"
+                        )
                     else:
                         _record_view_warning(
                             f"DB [{node.title}] のボードビュー [{board_view_name}] 作成に失敗しました (DB取得 HTTP {get_err_status})"
@@ -4988,30 +5189,32 @@ class ConfluenceImporter:
                 continue
 
             if v_type == "gallery":
-                created_g = self.client.create_database_view(
-                    confluence_page_id,
-                    view_name=v_name,
-                    layout="gallery",
-                    filters=filters or None,
-                    sorts=sorts or None,
-                    hidden_fields=hidden_fields or None,
-                    return_pending_on_put_ok=True,
-                )
-                if created_g:
-                    existing_names.add(v_name)
-                    has_gallery_view = True
-                else:
-                    _record_view_warning(
-                        f"DB [{node.title}] のギャラリービュー [{v_name}] 作成に失敗しました。"
+                target_layout = "gallery"
+            else:
+                target_layout = "table"
+                if v_type != "table":
+                    logger.info(
+                        f"View [{v_name}] on [{node.title}] has Notion type '{v_type}'; falling back to Confluence 'table' layout."
                     )
-                continue
+            existing_names.add(v_name)
+            if target_layout == "gallery":
+                has_gallery_view = True
+            pending_batch_views.append({
+                "view_name": v_name,
+                "v_type": v_type,
+                "layout": target_layout,
+                "filters": filters,
+                "sorts": sorts,
+                "hidden_fields": hidden_fields,
+            })
 
-            # Confluence Databases API は list / calendar / timeline 等に非対応のため table へフォールバック
-            target_layout = "table"
-            if v_type != "table":
-                logger.info(
-                    f"View [{v_name}] on [{node.title}] has Notion type '{v_type}'; falling back to Confluence 'table' layout."
-                )
+        def _create_single_view_with_fallback(spec: Dict[str, Any]) -> None:
+            v_name = spec["view_name"]
+            v_type = spec["v_type"]
+            target_layout = spec["layout"]
+            filters = spec["filters"]
+            sorts = spec["sorts"]
+            hidden_fields = spec["hidden_fields"]
             logger.info(
                 f"Creating Confluence view [{v_name}] on DB [{node.title}] ({confluence_page_id}): "
                 f"layout={target_layout}, filters={filters}, sorts={sorts}, hidden_fields={hidden_fields}"
@@ -5035,10 +5238,9 @@ class ConfluenceImporter:
                     created = {"name": v_name}
                 else:
                     logger.warning(
-                        f"Retrying view [{v_name}] on DB [{node.title}] ({confluence_page_id}) without filters/sorts/hidden_fields "
-                        f"(existing views={[rv.get('name') for rv in refreshed]})."
+                        f"Retrying {target_layout} view [{v_name}] on DB [{node.title}] ({confluence_page_id}) "
+                        f"without filters/sorts/hidden_fields (existing views={len(refreshed)})."
                     )
-                    # フィルタ/ソート演算子がConfluence側で未対応の場合でもビュー自体は作成する
                     created = self.client.create_database_view(
                         confluence_page_id,
                         view_name=v_name,
@@ -5052,13 +5254,81 @@ class ConfluenceImporter:
                                 f"View [{v_name}] on DB [{node.title}] ({confluence_page_id}) confirmed in second /views refresh."
                             )
                             created = {"name": v_name}
-            if created:
-                existing_names.add(v_name)
-            else:
+            if not created:
                 _record_view_warning(
-                    f"DB [{node.title}] ({confluence_page_id}) のビュー [{v_name}] "
+                    f"DB [{node.title}] ({confluence_page_id}) の{'ギャラリー' if target_layout == 'gallery' else ''}ビュー [{v_name}] "
                     f"(Notion type: {v_type} -> {target_layout}, filters={filters}, sorts={sorts}, hidden_fields={hidden_fields}) の作成に失敗しました。"
                 )
+
+        if len(pending_batch_views) == 1:
+            _create_single_view_with_fallback(pending_batch_views[0])
+        elif len(pending_batch_views) > 1:
+            batches = [
+                pending_batch_views[i : i + DB_VIEW_BATCH_SIZE]
+                for i in range(0, len(pending_batch_views), DB_VIEW_BATCH_SIZE)
+            ]
+            total_batches = len(batches)
+            total_pending = len(pending_batch_views)
+            logger.info(
+                f"Batching {total_pending} view(s) for DB [{node.title}] ({confluence_page_id}) "
+                f"into {total_batches} PUT request(s) (batch_size={DB_VIEW_BATCH_SIZE})."
+            )
+            for b_idx, batch in enumerate(batches, start=1):
+                meta_lines = ["<metadata>"]
+                for spec in batch:
+                    meta_lines.extend(
+                        _build_db_view_metadata_lines(
+                            spec["view_name"],
+                            spec["layout"],
+                            filters=spec["filters"] or None,
+                            sorts=spec["sorts"] or None,
+                            hidden_fields=spec["hidden_fields"] or None,
+                        )
+                    )
+                meta_lines.append("</metadata>")
+                csv_body = "\n".join(meta_lines + ["<data>", "operation_type,entry_index", "</data>"])
+                if isinstance(self.client, ConfluenceClient):
+                    r_put, get_err_status = self.client.put_database_csv_metadata(confluence_page_id, csv_body, timeout=60)
+                else:
+                    url_get = f"{self.client._db_put_base_url}/api/v2/databases/{confluence_page_id}"
+                    r_get = _request_db_v2_with_retry("GET", url_get, auth=self.client._db_put_auth, timeout=30)
+                    if r_get.ok:
+                        cur_v = r_get.json().get("version", {}).get("number", 1)
+                        r_put = _request_db_v2_with_retry(
+                            "PUT",
+                            url_get,
+                            auth=self.client._db_put_auth,
+                            json={"id": str(confluence_page_id), "version": {"number": cur_v + 1}, "body": {"representation": "csv", "value": csv_body}},
+                            timeout=60,
+                        )
+                        get_err_status = None
+                    else:
+                        r_put = None
+                        get_err_status = r_get.status_code
+
+                if r_put is not None and r_put.ok:
+                    logger.info(
+                        f"Applied view batch {b_idx}/{total_batches} ({len(batch)} view(s)) "
+                        f"on DB [{node.title}] ({confluence_page_id})."
+                    )
+                else:
+                    err_info = (
+                        f"HTTP {r_put.status_code} - {(r_put.text or '')[:200]}"
+                        if r_put is not None
+                        else f"DB GET HTTP {get_err_status}"
+                    )
+                    logger.warning(
+                        f"View batch {b_idx}/{total_batches} ({len(batch)} view(s)) failed on DB [{node.title}] ({confluence_page_id}): "
+                        f"{err_info}; falling back to per-view creation for this batch."
+                    )
+                    for spec in batch:
+                        _create_single_view_with_fallback(spec)
+
+        if skipped_invalid_sorts or skipped_dup_sorts:
+            logger.info(
+                f"Sanitized sorts for DB [{node.title}] ({confluence_page_id}): "
+                f"skipped_invalid_fields={skipped_invalid_sorts}, skipped_duplicates={skipped_dup_sorts}"
+            )
 
     def _prefetch_resume_remote_verification(self, root_node: PageNode) -> None:
         """--resume 時（verify_resume_remote=True）に pass1_done ノードのサーバー生存確認を並列プリフェッチする。"""

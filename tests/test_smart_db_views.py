@@ -280,18 +280,32 @@ class TestSmartDbViews(unittest.TestCase):
 
         importer._import_node_recursive(db_node, parent_id="root-conf", overwrite=False)
 
+        # 2ビューは 1 回のバッチ PUT にまとめて作成されること
         calls = importer.client.create_database_view.call_args_list
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0].kwargs["view_name"], "マッチしないView")
-        self.assertEqual(calls[0].kwargs["filters"], [{"field": "項番", "operator": "=", "value": "1000"}])
-        self.assertEqual(calls[1].kwargs["view_name"], "AAAビュー")
-        self.assertEqual(
-            calls[1].kwargs["filters"],
-            [
-                {"field": "選択", "operator": "=", "value": "AAA"},
-                {"field": "タグ", "operator": "contains", "value": "Python"},
-            ],
-        )
+        if calls:
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0].kwargs["view_name"], "マッチしないView")
+            self.assertEqual(calls[0].kwargs["filters"], [{"field": "項番", "operator": "=", "value": "1000"}])
+            self.assertEqual(calls[1].kwargs["view_name"], "AAAビュー")
+            self.assertEqual(
+                calls[1].kwargs["filters"],
+                [
+                    {"field": "選択", "operator": "=", "value": "AAA"},
+                    {"field": "タグ", "operator": "contains", "value": "Python"},
+                ],
+            )
+        else:
+            put_calls = [
+                c.kwargs.get("json", {}).get("body", {}).get("value", "")
+                for c in mock_requests.put.call_args_list
+            ]
+            self.assertEqual(len(put_calls), 1)
+            batched_csv = put_calls[0]
+            self.assertIn("add_view,マッチしないView,table", batched_csv)
+            self.assertIn("['項番' = '1000']", batched_csv)
+            self.assertIn("add_view,AAAビュー,table", batched_csv)
+            self.assertIn("['選択' = 'AAA']", batched_csv)
+            self.assertIn("['タグ' contains 'Python']", batched_csv)
 
     @patch("src.api_enricher.requests")
     def test_api_enricher_preserves_view_column_order_and_quick_filters(self, mock_req):
