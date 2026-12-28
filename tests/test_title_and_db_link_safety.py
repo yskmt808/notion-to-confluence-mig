@@ -779,6 +779,149 @@ class TestTitleAndDbLinkSafety(unittest.TestCase):
                 self.assertIn(f"/{expected_db_conf_id}", body_html)
             self.assertEqual(len(seen_db_conf_ids), 3)
 
+    def test_intra_group_links_follow_duplicate_title_suffix_in_pass2(self):
+        """事前重複回避対象外のページが Pass 1 競合解決で '(2)' 付きになった際、
+        同一グループ内で先行作成したページからの link_to_page / mention / href リンクが
+        Pass 2 で '(2)' 付きに更新されること。"""
+        from unittest.mock import MagicMock
+        from src.extractor import PageNode
+        from src.importer import ConfluenceImporter
+
+        tid_hyph = "11111111-2222-3333-4444-555555555555"
+        tid_norm = "11111111222233334444555555555555"
+        src_hyph = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        src_node = PageNode(
+            id=src_hyph,
+            title="Source Page",
+            node_type="page",
+            blocks=[
+                {"id": "b1", "type": "link_to_page", "link_to_page": {"page_id": tid_norm}},
+                {
+                    "id": "b2",
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "mention",
+                                "plain_text": "@Specs",
+                                "mention": {"type": "page", "page": {"id": tid_norm}},
+                            }
+                        ]
+                    },
+                },
+                {
+                    "id": "b3",
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "text",
+                                "text": {"content": "Specs", "link": {"url": f"https://www.notion.so/{tid_norm}"}},
+                                "href": f"https://www.notion.so/{tid_norm}",
+                                "plain_text": "Specs",
+                            }
+                        ]
+                    },
+                },
+            ],
+        )
+        tgt_node = PageNode(
+            id=tid_hyph,
+            title="Specs",
+            node_type="page",
+            blocks=[{"id": "t1", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": "body"}}]}}],
+        )
+        root = PageNode(id="root-1", title="Root", node_type="page", children=[src_node, tgt_node])
+
+        importer = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="user",
+            token="token",
+            space_key="TEST",
+            page_workers=1,
+            metadata_template="",
+        )
+        # スペース内に別グループ製の既存 "Specs" ページが存在する状況を再現
+        pages_by_id = {
+            "999": {"id": "999", "title": "Specs", "version": {"number": 1}, "_links": {"webui": "/spaces/TEST/pages/999"}},
+        }
+        pages_by_title = {"Specs": pages_by_id["999"]}
+        seq = {"p": 100}
+
+        def _create_page(space_key, title, body, parent_id=None):
+            seq["p"] += 1
+            pid = str(seq["p"])
+            obj = {
+                "id": pid,
+                "title": title,
+                "version": {"number": 1},
+                "body": {"storage": {"value": body}},
+                "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"},
+            }
+            pages_by_id[pid] = obj
+            pages_by_title[title] = obj
+            return obj
+
+        def _update_page(page_id, space_key, title, body, current_version, **kwargs):
+            pid = str(page_id)
+            obj = {
+                "id": pid,
+                "title": title,
+                "version": {"number": current_version + 1},
+                "body": {"storage": {"value": body}},
+                "_links": {"webui": f"/spaces/{space_key}/pages/{pid}"},
+            }
+            pages_by_id[pid] = obj
+            pages_by_title[title] = obj
+            return obj
+
+        importer.client = MagicMock()
+        importer.client.base_url = "https://example.atlassian.net/wiki"
+        importer.client.web_url = "https://example.atlassian.net/wiki"
+        importer.client.get_page_by_title.side_effect = lambda space_key, title, **kw: pages_by_title.get(title)
+        importer.client.get_database_by_title.return_value = None
+        importer.client.get_page_by_id.side_effect = lambda pid, **kw: pages_by_id.get(str(pid))
+        importer.client.create_page.side_effect = _create_page
+        importer.client.update_page.side_effect = _update_page
+        # 既存 "Specs" は別グループ管理済みとして上書きさせない
+        importer.external_migration_map = {
+            "other-nid": {"confluence_id": "999", "title": "Specs", "node_type": "page", "space_key": "TEST"},
+        }
+
+        importer.import_tree(root)
+
+        self.assertEqual(importer.migration_map[tid_hyph]["title"], "Specs (2)")
+        src_cid = importer.migration_map[src_hyph]["confluence_id"]
+        src_body = pages_by_id[src_cid]["body"]["storage"]["value"]
+        self.assertEqual(src_body.count('ri:content-title="Specs (2)"'), 3, src_body)
+        self.assertNotIn('ri:content-title="Specs"', src_body)
+
+    def test_converter_prefers_migration_map_title_over_stale_id_to_title_map(self):
+        from src.converter import NotionToConfluenceConverter
+
+        tid_hyph = "11111111-2222-3333-4444-555555555555"
+        tid_norm = "11111111222233334444555555555555"
+        conv = NotionToConfluenceConverter()
+        conv.space_key = "SP"
+        conv.confluence_base_url = "https://example.atlassian.net/wiki"
+        conv.id_to_title_map = {tid_hyph: "Specs", tid_norm: "Specs"}
+        conv.migration_map = {
+            tid_hyph: {"confluence_id": "200", "title": "Specs (2)", "url": "https://example.atlassian.net/wiki/spaces/SP/pages/200", "node_type": "page"},
+        }
+
+        out_ltp = conv.blocks_to_storage_format([
+            {"id": "b1", "type": "link_to_page", "link_to_page": {"page_id": tid_norm}},
+        ])
+        self.assertIn('ri:content-title="Specs (2)"', out_ltp)
+
+        rel_prop = {"type": "relation", "relations": [{"id": tid_norm, "text": "Specs"}]}
+        self.assertEqual(conv._format_prop_for_csv(rel_prop, "Rel", "Row"), "Specs (2)")
+
+        _u, t_info, t_title = conv._resolve_notion_url_target(f"https://www.notion.so/{tid_norm}")
+        self.assertEqual(t_title, "Specs (2)")
+        self.assertEqual(t_info["title"], "Specs (2)")
+
 
 if __name__ == "__main__":
     unittest.main()

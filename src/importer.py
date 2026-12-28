@@ -4686,15 +4686,6 @@ class ConfluenceImporter:
             if not s_val:
                 return None
             norm_val = s_val.replace("-", "").lower()
-            if id_to_title_map:
-                t = id_to_title_map.get(s_val) or id_to_title_map.get(norm_val)
-                if not t:
-                    for k, v in id_to_title_map.items():
-                        if str(k).replace("-", "").lower() == norm_val:
-                            t = v
-                            break
-                if t:
-                    return str(t)
             if migration_map:
                 m = migration_map.get(s_val) or migration_map.get(norm_val)
                 if not m:
@@ -4704,6 +4695,15 @@ class ConfluenceImporter:
                             break
                 if isinstance(m, dict) and m.get("title"):
                     return str(m["title"])
+            if id_to_title_map:
+                t = id_to_title_map.get(s_val) or id_to_title_map.get(norm_val)
+                if not t:
+                    for k, v in id_to_title_map.items():
+                        if str(k).replace("-", "").lower() == norm_val:
+                            t = v
+                            break
+                if t:
+                    return str(t)
             return s_val
 
         def _parse_condition(field_key: str, cond_body: Dict[str, Any]) -> None:
@@ -5513,6 +5513,13 @@ class ConfluenceImporter:
 
             self._populate_consolidated_aliases(root_node)
             self.converter.migration_map = self.migration_map
+            with self._lock:
+                for nid_k, t_val in list(getattr(self, "_node_to_title", {}).items()):
+                    if nid_k and t_val:
+                        self._set_id_to_title_variants(nid_k, t_val)
+                for nid_k, minfo in list(self.migration_map.items()):
+                    if nid_k and isinstance(minfo, dict) and minfo.get("title"):
+                        self._set_id_to_title_variants(nid_k, str(minfo["title"]))
 
             if self.dashboard:
                 self.dashboard.set_main_task("Pass 2: 相互リンク・バックリンク構造を解析中...")
@@ -6308,7 +6315,7 @@ class ConfluenceImporter:
                 source_info = self.migration_map.get(n.id) or {}
                 source_entry = {
                     "id": n.id,
-                    "title": n.title,
+                    "title": source_info.get("title") or n.title,
                     "url": source_info.get("url"),
                 }
                 for ref in ref_norms:
@@ -9485,6 +9492,21 @@ class ConfluenceImporter:
             )
         return renamed_count
 
+    def _set_id_to_title_variants(self, node_id: str, title: str) -> None:
+        """converter.id_to_title_map へ生ID・ハイフン除去ID・ハイフン付きUUIDの全形式で最新タイトルを反映する。"""
+        if not node_id or not title or not hasattr(self, "converter"):
+            return
+        if not hasattr(self.converter, "id_to_title_map") or self.converter.id_to_title_map is None:
+            self.converter.id_to_title_map = {}
+        t_map = self.converter.id_to_title_map
+        t_map[node_id] = title
+        norm_id = normalize_notion_id(node_id)
+        if norm_id:
+            t_map[norm_id] = title
+            if len(norm_id) == 32:
+                hyph = f"{norm_id[:8]}-{norm_id[8:12]}-{norm_id[12:16]}-{norm_id[16:20]}-{norm_id[20:]}"
+                t_map[hyph] = title
+
     def _resolve_unique_page_title(
         self, base_title: str, notion_node_id: str, allow_existing_overwrite: bool = True, is_database: bool = False
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
@@ -9713,8 +9735,7 @@ class ConfluenceImporter:
 
             _reserve_title_both(target_title)
             self._node_to_title[notion_node_id] = target_title
-            if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
-                self.converter.id_to_title_map[notion_node_id] = target_title
+            self._set_id_to_title_variants(notion_node_id, target_title)
             return target_title, existing_item
 
     @staticmethod
@@ -9913,6 +9934,7 @@ class ConfluenceImporter:
                 with self._lock:
                     self._reserved_titles.add(saved_title)
                     self._node_to_title[node.id] = saved_title
+                    self._set_id_to_title_variants(node.id, saved_title)
                 confluence_url = cached.get("url", f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}")
                 logger.info(f"[RESUME] Skipping creation for [{node.title}] (already migrated to ID {confluence_page_id})")
                 if self.dashboard:
@@ -10183,10 +10205,7 @@ class ConfluenceImporter:
                     with self._lock:
                         self._reserved_titles.add(target_title)
                         self._node_to_title[node.id] = target_title
-                        if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
-                            if self.converter.id_to_title_map is None:
-                                self.converter.id_to_title_map = {}
-                            self.converter.id_to_title_map[node.id] = target_title
+                        self._set_id_to_title_variants(node.id, target_title)
                 else:
                     target_title, existing_db = self._resolve_unique_page_title(
                         base_title=db_base_title,
@@ -10345,10 +10364,15 @@ class ConfluenceImporter:
                     if self.checkpoint and self.checkpoint.is_pass1_done(child.id):
                         cached = self.checkpoint.get_node_info(child.id)
                         cid = cached["confluence_id"]
+                        saved_child_title = cached.get("title") or child.title
+                        child.title = saved_child_title
                         with self._lock:
+                            self._reserved_titles.add(saved_child_title)
+                            self._node_to_title[child.id] = saved_child_title
+                            self._set_id_to_title_variants(child.id, saved_child_title)
                             self.migration_map[child.id] = {
                                 "confluence_id": cid,
-                                "title": child.title,
+                                "title": saved_child_title,
                                 "url": cached.get("url", f"{self._web_base_url()}/spaces/{self.space_key}/pages/{cid}"),
                                 "node_type": child.node_type,
                             }
@@ -11053,8 +11077,7 @@ class ConfluenceImporter:
                 self._node_to_title[node.id] = target_title
                 norm_nid = normalize_notion_id(node.id) or node.id
                 self._shell_created_claims[norm_nid] = confluence_page_id
-                if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
-                    self.converter.id_to_title_map[node.id] = target_title
+                self._set_id_to_title_variants(node.id, target_title)
             confluence_url = str(
                 cached.get("url") or f"{self._web_base_url()}/spaces/{self.space_key}/pages/{confluence_page_id}"
             )
@@ -11096,10 +11119,7 @@ class ConfluenceImporter:
                     self._node_to_title[node.id] = target_title
                     norm_nid = normalize_notion_id(node.id) or node.id
                     self._shell_created_claims[norm_nid] = confluence_page_id
-                    if hasattr(self, "converter") and hasattr(self.converter, "id_to_title_map"):
-                        if self.converter.id_to_title_map is None:
-                            self.converter.id_to_title_map = {}
-                        self.converter.id_to_title_map[node.id] = target_title
+                    self._set_id_to_title_variants(node.id, target_title)
             else:
                 target_title, _ = self._resolve_unique_page_title(
                     base_title=node.title,

@@ -604,12 +604,14 @@ class NotionToConfluenceConverter:
             target_info = None
             target_title = None
             for key in (u_norm, f"{u_norm[:8]}-{u_norm[8:12]}-{u_norm[12:16]}-{u_norm[16:20]}-{u_norm[20:]}"):
-                if self.id_to_title_map and key in self.id_to_title_map:
-                    target_title = self.id_to_title_map[key]
                 if not target_info:
                     target_info = self._lookup_migration_entry(key)
-                if target_title or target_info:
-                    return u_norm, target_info, target_title
+                if not target_title and self.id_to_title_map and key in self.id_to_title_map:
+                    target_title = self.id_to_title_map[key]
+            if target_info and target_info.get("title"):
+                target_title = target_info["title"]
+            if target_title or target_info:
+                return u_norm, target_info, target_title
             if self._lookup_skipped_db_row(u_norm):
                 return u_norm, None, None
         return None, None, None
@@ -2313,12 +2315,19 @@ class NotionToConfluenceConverter:
                 elif db_url:
                     output.append(self.generate_database_view_embed(db_url, saved_view_id))
                 else:
-                    target_title = None
-                    if target_page_id and self.id_to_title_map:
+                    target_title = db_info.get("title") if db_info else None
+                    if not target_title and target_page_id and self.id_to_title_map:
                         norm_id = target_page_id.replace("-", "").lower()
-                        target_title = self.id_to_title_map.get(target_page_id) or self.id_to_title_map.get(norm_id)
-                    if not target_title and db_info:
-                        target_title = db_info.get("title")
+                        hyph_id = (
+                            f"{norm_id[:8]}-{norm_id[8:12]}-{norm_id[12:16]}-{norm_id[16:20]}-{norm_id[20:]}"
+                            if len(norm_id) == 32
+                            else ""
+                        )
+                        target_title = (
+                            self.id_to_title_map.get(target_page_id)
+                            or self.id_to_title_map.get(norm_id)
+                            or (self.id_to_title_map.get(hyph_id) if hyph_id else None)
+                        )
                     if target_page_id and not db_info and (skipped_info := self._lookup_skipped_db_row(target_page_id)):
                         output.append(f"<p>{self._render_skipped_db_row_link(skipped_info, label=target_title)}</p>")
                     elif self._is_aggregated_row_entry(db_info):
@@ -3136,16 +3145,20 @@ class NotionToConfluenceConverter:
                 t_id = r.get("id")
                 norm_id = t_id.replace("-", "").lower() if t_id else ""
                 t_title = None
-                if self.id_to_title_map:
-                    t_title = self.id_to_title_map.get(t_id) or self.id_to_title_map.get(norm_id)
-                if not t_title and self.migration_map:
-                    m = self.migration_map.get(t_id) or self.migration_map.get(norm_id)
-                    if m:
-                        t_title = m.get("title")
-                if not t_title and getattr(self, "external_migration_map", None):
-                    em = self.external_migration_map.get(t_id) or self.external_migration_map.get(norm_id)
-                    if em:
-                        t_title = em.get("title")
+                m = self._lookup_migration_entry(t_id) if t_id else None
+                if isinstance(m, dict) and m.get("title"):
+                    t_title = m.get("title")
+                if not t_title and self.id_to_title_map:
+                    hyph_id = (
+                        f"{norm_id[:8]}-{norm_id[8:12]}-{norm_id[12:16]}-{norm_id[16:20]}-{norm_id[20:]}"
+                        if len(norm_id) == 32
+                        else ""
+                    )
+                    t_title = (
+                        self.id_to_title_map.get(t_id)
+                        or self.id_to_title_map.get(norm_id)
+                        or (self.id_to_title_map.get(hyph_id) if hyph_id else None)
+                    )
                 titles.append(t_title if t_title else (r.get("text") or (t_id[:8] if t_id else "")))
             return ", ".join(t for t in titles if t)
         elif p_type == "rollup":
