@@ -456,6 +456,7 @@ def run_api_checks_on_dbs(
     row_threshold: int = DEFAULT_API_ROW_THRESHOLD,
     sample_size: int = DEFAULT_API_SAMPLE_SIZE,
     max_pages_per_db: int = DEFAULT_API_MAX_PAGES_PER_DB,
+    show_progress: bool = False,
 ) -> Dict[str, Any]:
     """レコード数が row_threshold 以上の DB を対象にレベル1・レベル2の軽量 API 検査を実行する。"""
     checked_dbs = 0
@@ -464,10 +465,31 @@ def run_api_checks_on_dbs(
     row_count_mismatch_dbs: List[Dict[str, Any]] = []
     confirmed_missing_html_dbs: List[Dict[str, Any]] = []
 
+    target_dbs = [d for d in db_stats if d["total_rows"] >= row_threshold]
+    target_total = len(target_dbs)
+    target_idx = 0
+    start_ts = time.monotonic()
+    if show_progress:
+        print(
+            f"🔎 Notion API 検査開始: 対象 {target_total}/{len(db_stats)} DB "
+            f"(閾値>={row_threshold}行, サンプル<={sample_size}件)",
+            flush=True,
+        )
+
     for db in db_stats:
         if db["total_rows"] < row_threshold:
             db["api_check"] = {"status": "below_threshold"}
             continue
+
+        target_idx += 1
+        db_t0 = time.monotonic()
+        if show_progress:
+            print(
+                f"  [{target_idx}/{target_total}] {db['title']} "
+                f"(ZIP={db['total_rows']}行, HTMLなし={db['without_html_rows']}行) ...",
+                end=" ",
+                flush=True,
+            )
 
         # レベル1: /query で総件数と ID 集合を突合
         qres = checker.query_database_row_ids(db["db_id"], max_pages=max_pages_per_db)
@@ -487,11 +509,16 @@ def run_api_checks_on_dbs(
         if qres["status"] == "skipped_inaccessible" or qres["status"] == "skipped_invalid_id":
             skipped_dbs += 1
             db["api_check"] = api_entry
+            if show_progress:
+                reason = f"HTTP {qres.get('http_status')}" if qres.get("http_status") else qres["status"]
+                print(f"SKIP ({reason})", flush=True)
             continue
         if qres["status"] == "error":
             error_dbs += 1
             api_entry["error"] = qres.get("error", "")
             db["api_check"] = api_entry
+            if show_progress:
+                print(f"ERROR (HTTP {qres.get('http_status')})", flush=True)
             continue
 
         checked_dbs += 1
@@ -537,6 +564,18 @@ def run_api_checks_on_dbs(
                 })
 
         db["api_check"] = api_entry
+        if show_progress:
+            db_sec = time.monotonic() - db_t0
+            elapsed = time.monotonic() - start_ts
+            conf_cnt = len(api_entry["confirmed_missing_html_rows"])
+            tag = "❌" if (missing_in_zip or conf_cnt) else "OK"
+            trunc_tag = " [truncated]" if api_entry["truncated"] else ""
+            print(
+                f"{tag} (API={len(api_ids)}行{trunc_tag}, ZIP欠落={len(missing_in_zip)}, "
+                f"サンプル={api_entry['sampled_missing_html']}, 本文あり={conf_cnt}) "
+                f"[{db_sec:.1f}s / 累計{elapsed:.1f}s]",
+                flush=True,
+            )
 
     return {
         "row_threshold": row_threshold,
@@ -1016,6 +1055,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 row_threshold=max(1, int(args.api_row_threshold)),
                 sample_size=max(0, int(args.api_sample_size)),
                 max_pages_per_db=max(0, int(args.api_max_pages_per_db)),
+                show_progress=True,
             )
 
     verdict, fails, warns = evaluate_verdict(archive_report, tree_summary or {}, api_summary)
