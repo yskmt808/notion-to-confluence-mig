@@ -8,13 +8,14 @@ Notion API から全件確定チェック＆取得してプロジェクト共通
 - デフォルトは DRY-RUN（/query で対象 DB・欠落行数・DEFERRED_LARGE_DB を確認）。
 - --apply で実際に本文有無チェック・保存を実行（途中中断・再開対応）。
 - 2 回目以降は `meta.json` の `last_edited_time` 比較で変更・新規行のみ取得。
-- `db_triage.csv` の `skip` / `csv_only` / `static_table` / `consolidate` は自動除外。
+- `db_triage.csv` の `skip` / `csv_only` / `consolidate` は自動除外（`static_table` は検査対象に含める）。
 - 欠落行が `--max-full-scan-rows`（既定: 1000）を超える巨大 DB は `DEFERRED_LARGE_DB` として保留。
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import time
@@ -70,6 +71,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         load_dotenv()
     except ImportError:
         pass
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    for noisy in ("urllib3", "httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
     parser = argparse.ArgumentParser(description="フィルタ欠落 DB 行の Notion API 補完・共有キャッシュ収集 (Phase A)")
     parser.add_argument("project_id", help="プロジェクト ID")
@@ -145,7 +153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             db_mode_overrides=db_mode_overrides,
             only_db_queries=args.only_db or None,
         )
-        print(f"[{gid}] 補完候補 DB (詳細HTML欠落行あり・skip/csv_only/static_table/consolidate除く): {len(cands)} 件", flush=True)
+        print(f"[{gid}] 補完候補 DB (詳細HTML欠落行あり・skip/csv_only/consolidate除く, static_tableは対象): {len(cands)} 件", flush=True)
 
         for idx, cand in enumerate(cands, start=1):
             print(
@@ -168,7 +176,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(
                 f"    -> {res['status']} | API={res['api_row_count']}行 | ZIP未一致={res['missing_count']} | "
                 f"キャッシュ済={res['cached_unchanged']} | 要取得={res['to_fetch_count']} | "
-                f"本文あり保存={res['fetched_body_rows']} | 空行={res['fetched_empty_rows']} | エラー={res['error_rows']}",
+                f"本文あり保存={res['fetched_body_rows']} | 空行={res['fetched_empty_rows']} | "
+                f"エラー={res['error_rows']} | 所要={res.get('elapsed_sec', 0.0):.1f}s",
                 flush=True,
             )
 

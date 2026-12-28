@@ -30,7 +30,7 @@ class TestApiBackfill(unittest.TestCase):
             db_skip.id: "skip",
         }
         cands = collect_backfill_candidate_dbs(root, db_mode_overrides=overrides)
-        self.assertEqual([c["title"] for c in cands], ["課題管理"])
+        self.assertEqual([c["title"] for c in cands], ["課題管理", "StaticDB"])
         self.assertEqual(cands[0]["total_rows"], 2)
         self.assertEqual(cands[0]["with_html_rows"], 1)
         self.assertEqual(cands[0]["without_html_rows"], 1)

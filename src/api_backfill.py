@@ -9,7 +9,7 @@ Notion API から補完し、プロジェクト共通ディレクトリ (`projec
   空なら `meta.json` に `has_body: false` のみ保存（`rows/<id>.json` は作らず省容量）。
   本文ありなら最初の 100 ブロックをそのまま利用し、ネスト子ブロックのみ再帰取得する。
 - 2 回目以降は `meta.json` の `last_edited_time` と比較し、未変更行は API 再取得ゼロ。
-- `db_triage.csv` の `skip` / `csv_only` / `static_table` / `consolidate` は自動除外。
+- `db_triage.csv` の `skip` / `csv_only` / `consolidate` は自動除外（`static_table` はフィルタ欠落による誤判定の可能性があるため検査対象に含める）。
 - 巨大 DB（未確認欠落行が `max_full_scan_rows` 超）は `DEFERRED_LARGE_DB` として保留し、
   個別再エクスポートか `--max-full-scan-rows 0` の明示実行を選べるようにする。
 """
@@ -32,9 +32,20 @@ from src.extractor import normalize_notion_id
 BACKFILL_VERSION = 1
 NOTION_API_VERSION = "2022-06-28"
 DEFAULT_MAX_FULL_SCAN_ROWS = 1000
-SKIP_DB_MODES: Set[str] = {"skip", "csv_only", "static_table", "consolidate"}
+SKIP_DB_MODES: Set[str] = {"skip", "csv_only", "consolidate"}
 
 _UUID_32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _fmt_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
 
 
 def format_notion_uuid(raw_id: str) -> Optional[str]:
@@ -156,21 +167,35 @@ class NotionBackfillClient:
                         if retry_after and retry_after.replace(".", "", 1).isdigit()
                         else (1.5 * (attempt + 1))
                     )
+                    print(
+                        f"    ⏳ [429 RateLimit] {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})",
+                        flush=True,
+                    )
                     self.sleep_fn(wait_s)
                     continue
                 if resp.status_code in (500, 502, 503, 504) and attempt < self.max_retries:
-                    self.sleep_fn(1.5 * (attempt + 1))
+                    wait_s = 1.5 * (attempt + 1)
+                    print(
+                        f"    ⏳ [HTTP {resp.status_code}] {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})",
+                        flush=True,
+                    )
+                    self.sleep_fn(wait_s)
                     continue
                 return resp
             except requests.RequestException as exc:
                 last_exc = exc
                 if attempt < self.max_retries:
-                    self.sleep_fn(1.5 * (attempt + 1))
+                    wait_s = 1.5 * (attempt + 1)
+                    print(
+                        f"    ⏳ [通信エラー] {type(exc).__name__}: {wait_s:.1f}s 待機して再試行します ({attempt + 1}/{self.max_retries})",
+                        flush=True,
+                    )
+                    self.sleep_fn(wait_s)
                     continue
                 raise
         raise last_exc or RuntimeError("Notion API request failed")
 
-    def query_database_rows(self, db_id: str) -> Dict[str, Any]:
+    def query_database_rows(self, db_id: str, show_progress: bool = False) -> Dict[str, Any]:
         """POST /v1/databases/{id}/query で全行のメタ情報（id, title, last_edited_time, properties 等）を取得。"""
         fmt_id = format_notion_uuid(db_id)
         if not fmt_id:
@@ -178,6 +203,8 @@ class NotionBackfillClient:
         url = f"https://api.notion.com/v1/databases/{fmt_id}/query"
         rows: List[Dict[str, Any]] = []
         cursor: Optional[str] = None
+        page_num = 0
+        q_t0 = time.monotonic()
         while True:
             payload: Dict[str, Any] = {"page_size": 100}
             if cursor:
@@ -188,6 +215,7 @@ class NotionBackfillClient:
             if resp.status_code != 200:
                 return {"status": "error", "http_status": resp.status_code, "error": resp.text[:300], "rows": []}
             data = resp.json()
+            page_num += 1
             for item in (data.get("results") or []):
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
@@ -207,7 +235,14 @@ class NotionBackfillClient:
                     "cover": item.get("cover"),
                     "properties": props,
                 })
-            if not data.get("has_more"):
+            has_more = bool(data.get("has_more"))
+            if show_progress and (has_more or page_num >= 2):
+                print(
+                    f"    🔎 /query 進捗: page={page_num}, 取得={len(rows)}行"
+                    f"{' (継続中...)' if has_more else ' (完了)'} [{_fmt_duration(time.monotonic() - q_t0)}]",
+                    flush=True,
+                )
+            if not has_more:
                 break
             cursor = data.get("next_cursor")
             if not cursor:
@@ -355,7 +390,8 @@ def backfill_database_rows(
     prev_meta = _read_json_safe(meta_path) or {}
     prev_rows_idx: Dict[str, Dict[str, Any]] = dict(prev_meta.get("rows") or {})
 
-    qres = client.query_database_rows(db_cand["db_id"])
+    db_t0 = time.monotonic()
+    qres = client.query_database_rows(db_cand["db_id"], show_progress=show_progress)
     if qres["status"] != "ok":
         return {
             "db_id": db_cand["db_id"],
@@ -455,6 +491,18 @@ def backfill_database_rows(
 
     if to_fetch:
         os.makedirs(rows_dir, exist_ok=True)
+        if show_progress:
+            min_interval = getattr(client, "min_interval", 0.34) or 0.34
+            est_sec = len(to_fetch) * max(min_interval, 0.33)
+            print(
+                f"    📥 本文確定チェック開始: 対象 {len(to_fetch)} 行 "
+                f"(キャッシュ済={cached_unchanged}行, 最低目安≈{_fmt_duration(est_sec)})",
+                flush=True,
+            )
+    elif show_progress:
+        print(f"    ✅ 要取得行なし (キャッシュ済={cached_unchanged}行)", flush=True)
+    fetch_t0 = time.monotonic()
+    last_progress_ts = fetch_t0
     for idx, r in enumerate(to_fetch, start=1):
         rn = r["norm_id"]
         bres = client.fetch_block_children_recursive(r["id"])
@@ -498,15 +546,23 @@ def backfill_database_rows(
             "has_attachments": has_att,
             "deleted_in_api": False,
         }
+        now_ts = time.monotonic()
         if idx % 20 == 0:
             _save_meta("IN_PROGRESS")
-            if show_progress:
-                print(
-                    f"    ⏳ [{idx}/{len(to_fetch)}] body={result['fetched_body_rows']} empty={result['fetched_empty_rows']} err={result['error_rows']}",
-                    flush=True,
-                )
+        if show_progress and (idx % 20 == 0 or (now_ts - last_progress_ts) >= 10.0 or idx == len(to_fetch)):
+            elapsed = max(0.001, now_ts - fetch_t0)
+            rate = idx / elapsed
+            eta = (len(to_fetch) - idx) / rate if rate > 0 else 0.0
+            print(
+                f"    ⏳ [{idx}/{len(to_fetch)}] body={result['fetched_body_rows']} "
+                f"empty={result['fetched_empty_rows']} err={result['error_rows']} | "
+                f"経過={_fmt_duration(elapsed)} / ETA={_fmt_duration(eta)}",
+                flush=True,
+            )
+            last_progress_ts = now_ts
 
     _save_meta("PARTIAL_ERROR" if result["error_rows"] else "OK")
+    result["elapsed_sec"] = round(time.monotonic() - db_t0, 2)
     return result
 
 
