@@ -242,6 +242,88 @@ class TestListUndefinedLinks(unittest.TestCase):
         self.assertEqual(by_t["ViewOk"]["classification"], "FALSE_POSITIVE_VIEW_OK")
         self.assertEqual(by_t["TrueBroken"]["classification"], "AUTO_FIX_PAGE")
 
+    def test_database_and_registry_base_classification(self):
+        adf_src = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "inlineCard",
+                            "attrs": {"url": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP&title=TaskDB&linkCreation=true&fromPageId=10&unresolvedPageRef=relative"},
+                        },
+                        {
+                            "type": "inlineCard",
+                            "attrs": {"url": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP&title=WrappedDB&linkCreation=true&fromPageId=10&unresolvedPageRef=relative"},
+                        },
+                        {
+                            "type": "inlineCard",
+                            "attrs": {"url": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP&title=RowBase&linkCreation=true&fromPageId=10&unresolvedPageRef=relative"},
+                        },
+                    ],
+                }
+            ],
+        }
+        pages = [
+            {"id": "10", "title": "Src", "_links": {"webui": "/spaces/SP/pages/10"}, "body": {"atlas_doc_format": {"value": json.dumps(adf_src)}}},
+            {"id": "500", "title": "WrappedDB", "_links": {"webui": "/spaces/SP/pages/500"}, "body": {"atlas_doc_format": {"value": "{}"}}},
+        ]
+        # Note: WrappedDB live page title is intentionally different so it doesn't hit FALSE_POSITIVE_EXISTS_LIVE
+        pages[1]["title"] = "WrappedDB Wrapper"
+        reg = [
+            {
+                "notion_id": "db-1",
+                "confluence_id": "901",
+                "title": "TaskDB (2)",
+                "raw_title": "TaskDB",
+                "space_key": "SP",
+                "node_type": "database",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/database/901",
+                "is_agg": False,
+                "aggregated_page_title": "",
+                "wrapper_page_id": "",
+            },
+            {
+                "notion_id": "db-2",
+                "confluence_id": "902",
+                "title": "WrappedDB (DB)",
+                "raw_title": "WrappedDB",
+                "space_key": "SP",
+                "node_type": "database",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/database/902",
+                "is_agg": False,
+                "aggregated_page_title": "",
+                "wrapper_page_id": "500",
+            },
+            {
+                "notion_id": "row-1",
+                "confluence_id": "601",
+                "title": "RowBase (2)",
+                "raw_title": "RowBase (2)",
+                "space_key": "SP",
+                "node_type": "database_row",
+                "url": "https://example.atlassian.net/wiki/spaces/SP/pages/601",
+                "is_agg": False,
+                "aggregated_page_title": "",
+                "wrapper_page_id": "",
+            },
+        ]
+        findings = classify_and_collect_undefined_links(
+            pages,
+            space_key="SP",
+            web_base_url="https://example.atlassian.net/wiki",
+            registry_entries=reg,
+            verify_database_exists=lambda cid: cid in ("901", "902"),
+        )
+        by_t = {r["target_title"]: r for r in findings}
+        self.assertEqual(by_t["TaskDB"]["classification"], "AUTO_FIX_DATABASE")
+        self.assertEqual(by_t["TaskDB"]["fix_url"], "https://example.atlassian.net/wiki/spaces/SP/database/901")
+        self.assertEqual(by_t["WrappedDB"]["classification"], "AUTO_FIX_DATABASE")
+        self.assertEqual(by_t["WrappedDB"]["fix_url"], "https://example.atlassian.net/wiki/spaces/SP/pages/500")
+        self.assertEqual(by_t["RowBase"]["classification"], "CANDIDATE_REGISTRY_BASE")
+
 
 if __name__ == "__main__":
     unittest.main()

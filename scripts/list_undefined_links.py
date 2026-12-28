@@ -18,9 +18,11 @@ Confluence スペース内の全現行ページを REST API v2 (body-format=atla
 
 分類:
 - AUTO_FIX_PAGE            : レジストリ上で同一スペースの非集約ページが 1 件だけ一致し実在確認済み
+- AUTO_FIX_DATABASE        : ページ/集約行一致 0 件かつ、同一スペースの DB 本体が 1 件だけ一致し実在確認済み
 - AUTO_FIX_AGG_ROW         : 非集約一致 0 件かつ、同一スペースの集約 DB 行が 1 件だけ一致
 - AMBIGUOUS                : 候補が 2 件以上（要 redo / 確認）
 - CANDIDATE_LIVE_ONLY      : レジストリ未一致だが同スペースにベース名一致ページが 1 件（目視確認用）
+- CANDIDATE_REGISTRY_BASE  : 完全/raw_title一致なしだが、レジストリにベース名((2)/(DB)等除去)一致が 1 件（目視確認用）
 - NOT_FOUND                : レジストリ・同スペースに候補なし
 - FALSE_POSITIVE_EXISTS_LIVE : createpage.action だが同一タイトルの現行ページが同スペースに実在
 - FALSE_POSITIVE_VIEW_OK   : --verify-view で Confluence 描画(view)上は正常リンクと確認済み
@@ -62,6 +64,7 @@ from src.project_manager import resolve_project_dir
 
 CACHE_VERSION = 1
 _RE_CONFLICT_SUFFIX = re.compile(r"\s+\((\d+|[0-9a-fA-F]{8}(?:-\d+)?)\)$")
+_RE_DB_SUFFIX = re.compile(r"\s+\(DB\)$", re.IGNORECASE)
 _RE_VIEW_CREATELINK = re.compile(
     r'<a\b[^>]*\bclass=["\'][^"\']*\bcreatelink\b[^"\']*["\'][^>]*\bhref=["\']([^"\']*createpage\.action[^"\']*)["\']'
     r'|<a\b[^>]*\bhref=["\']([^"\']*createpage\.action[^"\']*)["\'][^>]*\bclass=["\'][^"\']*\bcreatelink\b[^"\']*["\']',
@@ -74,7 +77,8 @@ def _norm_cf(title: str) -> str:
 
 
 def _base_cf(title: str) -> str:
-    return _norm_cf(_RE_CONFLICT_SUFFIX.sub("", (title or "").strip()).strip())
+    s = _RE_DB_SUFFIX.sub("", (title or "").strip()).strip()
+    return _norm_cf(_RE_CONFLICT_SUFFIX.sub("", s).strip())
 
 
 def _is_aggregated_entry(info: Dict[str, Any]) -> bool:
@@ -475,6 +479,7 @@ def load_registry_entries(paths: List[str], default_space_key: str = "") -> List
                 "url": url,
                 "is_agg": _is_aggregated_entry(info),
                 "aggregated_page_title": str(info.get("aggregated_page_title") or "").strip(),
+                "wrapper_page_id": str(info.get("wrapper_page_id") or "").strip(),
             })
     return entries
 
@@ -486,6 +491,7 @@ def classify_snapshot_undefined_links(
     web_base_url: str,
     registry_entries: Optional[List[Dict[str, Any]]] = None,
     verify_page_exists: Optional[Callable[[str], bool]] = None,
+    verify_database_exists: Optional[Callable[[str], bool]] = None,
     fetch_view_html: Optional[Callable[[str], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
     """軽量スナップショットから UNDEFINED リンクを分類し、誤検知（実在/view解決済み）を除外する。"""
@@ -506,35 +512,46 @@ def classify_snapshot_undefined_links(
     reg_entries = registry_entries or []
     reg_by_space_raw: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     reg_by_space_title: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    reg_by_space_base: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     for e in reg_entries:
-        if e["node_type"] not in ("page", "database_row"):
+        if e["node_type"] not in ("page", "database_row", "database"):
             continue
         sk_cf = e["space_key"].casefold() if e["space_key"] else space_key.casefold()
         if e["raw_title"]:
             reg_by_space_raw[(sk_cf, _norm_cf(e["raw_title"]))].append(e)
+            reg_by_space_base[(sk_cf, _base_cf(e["raw_title"]))].append(e)
         if e["title"]:
             reg_by_space_title[(sk_cf, _norm_cf(e["title"]))].append(e)
+            stripped_db = _RE_DB_SUFFIX.sub("", e["title"]).strip()
+            if stripped_db and stripped_db != e["title"]:
+                reg_by_space_title[(sk_cf, _norm_cf(stripped_db))].append(e)
+            reg_by_space_base[(sk_cf, _base_cf(e["title"]))].append(e)
 
-    exists_cache: Dict[str, bool] = {}
+    exists_cache: Dict[Tuple[str, str], bool] = {}
 
-    def _check_exists(target_sk: str, cid: str) -> bool:
+    def _check_exists(target_sk: str, cid: str, node_type: str = "page") -> bool:
         if not cid:
             return False
-        if target_sk.casefold() == space_key.casefold() and cid in live_pages_by_id:
+        is_db = node_type == "database"
+        if not is_db and target_sk.casefold() == space_key.casefold() and cid in live_pages_by_id:
             return True
-        if cid in exists_cache:
-            return exists_cache[cid]
-        if verify_page_exists is not None:
-            ok = bool(verify_page_exists(cid))
-            exists_cache[cid] = ok
+        ck = ("db" if is_db else "page", cid)
+        if ck in exists_cache:
+            return exists_cache[ck]
+        verifier = verify_database_exists if is_db else verify_page_exists
+        if verifier is not None:
+            ok = bool(verifier(cid))
+            exists_cache[ck] = ok
             return ok
+        if is_db:
+            return True
         return target_sk.casefold() == space_key.casefold() and cid in live_pages_by_id
 
     def _dedup_entries(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
-        seen: Set[Tuple[str, str, bool]] = set()
+        seen: Set[Tuple[str, str, str, bool]] = set()
         for it in items:
-            k = (it["confluence_id"], it["title"], it["is_agg"])
+            k = (it["node_type"], it["confluence_id"], it["title"], it["is_agg"])
             if k not in seen:
                 seen.add(k)
                 out.append(it)
@@ -595,15 +612,25 @@ def classify_snapshot_undefined_links(
 
             standalone_hits = [
                 h for h in all_hits
-                if not h["is_agg"] and h["confluence_id"] and _check_exists(tgt_sk, h["confluence_id"])
+                if h["node_type"] in ("page", "database_row")
+                and not h["is_agg"]
+                and h["confluence_id"]
+                and _check_exists(tgt_sk, h["confluence_id"], "page")
             ]
             agg_hits = [h for h in all_hits if h["is_agg"] and h["url"] and "#" in h["url"]]
+            db_hits = [
+                h for h in all_hits
+                if h["node_type"] == "database"
+                and h["confluence_id"]
+                and _check_exists(tgt_sk, h["confluence_id"], "database")
+            ]
 
             live_suffix_cands = (
                 [c for c in live_titles_by_base.get(_base_cf(tgt_title), []) if _norm_cf(c["title"]) != t_cf]
                 if is_same_space
                 else []
             )
+            base_reg_hits = _dedup_entries(reg_by_space_base.get((sk_cf, _base_cf(tgt_title)), [])) if not all_hits else []
 
             classification = "NOT_FOUND"
             fix_url = ""
@@ -613,32 +640,56 @@ def classify_snapshot_undefined_links(
             note_parts: List[str] = []
             cand_desc: List[str] = []
 
-            if len(standalone_hits) == 1 and len(agg_hits) == 0:
+            if len(standalone_hits) == 1 and len(agg_hits) == 0 and len(db_hits) == 0:
                 h = standalone_hits[0]
                 classification = "AUTO_FIX_PAGE"
                 fix_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{h['confluence_id']}"
                 fix_target_title = h["title"]
                 fix_mode = "page"
                 same_title_match = "yes" if _norm_cf(h["title"]) == t_cf else "no"
-                note_parts.append(f"レジストリ一意一致: pageId={h['confluence_id']} ({h['title']!r})")
+                note_parts.append(f"レジストリ一意一致({h['node_type']}): pageId={h['confluence_id']} ({h['title']!r})")
                 if same_title_match == "yes":
                     note_parts.append("WARN:target_titleと同一タイトル")
-            elif len(standalone_hits) == 0 and len(agg_hits) == 1:
+            elif len(standalone_hits) == 0 and len(agg_hits) == 1 and len(db_hits) == 0:
                 h = agg_hits[0]
                 classification = "AUTO_FIX_AGG_ROW"
                 fix_url = h["url"]
                 fix_target_title = h["title"]
                 fix_mode = "agg_row"
                 note_parts.append(f"集約DB行一意一致: {h['aggregated_page_title'] or h['confluence_id']}")
-            elif len(standalone_hits) + len(agg_hits) >= 2:
+            elif len(standalone_hits) == 0 and len(agg_hits) == 0 and len(db_hits) == 1:
+                h = db_hits[0]
+                classification = "AUTO_FIX_DATABASE"
+                wrapper_id = str(h.get("wrapper_page_id") or "").strip()
+                if wrapper_id and _check_exists(tgt_sk, wrapper_id, "page"):
+                    fix_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{wrapper_id}"
+                    note_parts.append(f"DB一意一致(ラッパーページ優先): pageId={wrapper_id}, dbId={h['confluence_id']} ({h['title']!r})")
+                else:
+                    fix_url = h["url"] or f"{web_base_url}/spaces/{tgt_sk}/database/{h['confluence_id']}"
+                    note_parts.append(f"DB一意一致: dbId={h['confluence_id']} ({h['title']!r})")
+                fix_target_title = h["title"]
+                fix_mode = "database"
+            elif len(standalone_hits) + len(agg_hits) + len(db_hits) >= 2:
                 classification = "AMBIGUOUS"
                 for h in standalone_hits[:5]:
-                    cand_desc.append(f"page:{h['confluence_id']}({h['title']})")
+                    cand_desc.append(f"{h['node_type']}:{h['confluence_id']}({h['title']})")
                 for h in agg_hits[:5]:
                     cand_desc.append(f"agg:{h['confluence_id']}({h['title']})")
-                note_parts.append(f"複数候補(独立={len(standalone_hits)}, 集約={len(agg_hits)})のため要redo/確認")
+                for h in db_hits[:5]:
+                    cand_desc.append(f"db:{h['confluence_id']}({h['title']})")
+                note_parts.append(f"複数候補(独立={len(standalone_hits)}, 集約={len(agg_hits)}, DB={len(db_hits)})のため要redo/確認")
             else:
-                if len(live_suffix_cands) == 1:
+                if len(base_reg_hits) == 1:
+                    bh = base_reg_hits[0]
+                    classification = "CANDIDATE_REGISTRY_BASE"
+                    cand_desc.append(f"{'agg' if bh['is_agg'] else bh['node_type']}:{bh['confluence_id']}({bh['title']})")
+                    note_parts.append("レジストリのベース名((2)/(DB)等除去)一致が1件")
+                elif len(base_reg_hits) >= 2:
+                    classification = "AMBIGUOUS"
+                    for bh in base_reg_hits[:5]:
+                        cand_desc.append(f"{'agg' if bh['is_agg'] else bh['node_type']}:{bh['confluence_id']}({bh['title']})")
+                    note_parts.append(f"レジストリのベース名一致が{len(base_reg_hits)}件")
+                elif len(live_suffix_cands) == 1:
                     classification = "CANDIDATE_LIVE_ONLY"
                     c = live_suffix_cands[0]
                     cand_desc.append(f"live:{c['id']}({c['title']})")
@@ -649,7 +700,7 @@ def classify_snapshot_undefined_links(
                         cand_desc.append(f"live:{c['id']}({c['title']})")
                     note_parts.append(f"同スペースベース名一致が{len(live_suffix_cands)}件")
                 elif all_hits:
-                    stale_cands = [f"{'agg' if h['is_agg'] else 'page'}:{h['confluence_id']}({h['title']})" for h in all_hits[:5]]
+                    stale_cands = [f"{'agg' if h['is_agg'] else h['node_type']}:{h['confluence_id']}({h['title']})" for h in all_hits[:5]]
                     cand_desc.extend(stale_cands)
                     note_parts.append("レジストリ記録ありだがConfluence実在確認不可/URL不足")
 
@@ -677,7 +728,7 @@ def classify_snapshot_undefined_links(
         src_ids_to_verify = sorted({
             r["source_id"]
             for r in findings
-            if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_AGG_ROW") and r["source_id"]
+            if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_DATABASE", "AUTO_FIX_AGG_ROW") and r["source_id"]
         })
         view_createlinks_by_src: Dict[str, Optional[Set[Tuple[str, str]]]] = {}
         for idx, sid in enumerate(src_ids_to_verify, start=1):
@@ -698,7 +749,7 @@ def classify_snapshot_undefined_links(
             print("", file=sys.stderr)
 
         for r in findings:
-            if r["classification"] not in ("AUTO_FIX_PAGE", "AUTO_FIX_AGG_ROW"):
+            if r["classification"] not in ("AUTO_FIX_PAGE", "AUTO_FIX_DATABASE", "AUTO_FIX_AGG_ROW"):
                 continue
             cl_set = view_createlinks_by_src.get(r["source_id"])
             if cl_set is None:
@@ -712,12 +763,14 @@ def classify_snapshot_undefined_links(
 
     cls_order = {
         "AUTO_FIX_PAGE": 0,
-        "AUTO_FIX_AGG_ROW": 1,
-        "AMBIGUOUS": 2,
-        "CANDIDATE_LIVE_ONLY": 3,
-        "NOT_FOUND": 4,
-        "FALSE_POSITIVE_EXISTS_LIVE": 5,
-        "FALSE_POSITIVE_VIEW_OK": 6,
+        "AUTO_FIX_DATABASE": 1,
+        "AUTO_FIX_AGG_ROW": 2,
+        "AMBIGUOUS": 3,
+        "CANDIDATE_REGISTRY_BASE": 4,
+        "CANDIDATE_LIVE_ONLY": 5,
+        "NOT_FOUND": 6,
+        "FALSE_POSITIVE_EXISTS_LIVE": 7,
+        "FALSE_POSITIVE_VIEW_OK": 8,
     }
     findings.sort(
         key=lambda r: (
@@ -737,6 +790,7 @@ def classify_and_collect_undefined_links(
     web_base_url: str,
     registry_entries: Optional[List[Dict[str, Any]]] = None,
     verify_page_exists: Optional[Callable[[str], bool]] = None,
+    verify_database_exists: Optional[Callable[[str], bool]] = None,
     fetch_view_html: Optional[Callable[[str], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
     """テスト・直接呼び出し互換ヘルパー: pages 一覧からスナップショットを作って分類する。"""
@@ -747,6 +801,7 @@ def classify_and_collect_undefined_links(
         web_base_url=web_base_url,
         registry_entries=registry_entries,
         verify_page_exists=verify_page_exists,
+        verify_database_exists=verify_database_exists,
         fetch_view_html=fetch_view_html,
     )
 
@@ -758,11 +813,11 @@ def apply_fixes(
     space_key: str,
     findings: List[Dict[str, Any]],
 ) -> Tuple[int, int]:
-    """AUTO_FIX_PAGE / AUTO_FIX_AGG_ROW を最新 version で安全に ADF PUT 更新する。"""
+    """AUTO_FIX_PAGE / AUTO_FIX_DATABASE / AUTO_FIX_AGG_ROW を最新 version で安全に ADF PUT 更新する。"""
     by_page: Dict[str, Dict[Tuple[str, str], Dict[str, str]]] = defaultdict(dict)
     rows_by_page: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in findings:
-        if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_AGG_ROW") and r.get("fix_url"):
+        if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_DATABASE", "AUTO_FIX_AGG_ROW") and r.get("fix_url"):
             key = (r["target_space_key"].casefold(), _norm_cf(r["target_title"]))
             by_page[r["source_id"]][key] = {
                 "url": r["fix_url"],
@@ -943,6 +998,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             return False
         return str((r.json() or {}).get("status") or "").lower() == "current"
 
+    def _verify_database_exists(cid: str) -> bool:
+        r = _http_request_with_retry(
+            session,
+            "get",
+            f"{base_url}/api/v2/databases/{cid}",
+            auth=auth,
+            timeout=20,
+        )
+        if r.status_code != 200:
+            return False
+        return str((r.json() or {}).get("status") or "current").lower() == "current"
+
     def _fetch_view_html(pid: str) -> Optional[str]:
         r = _http_request_with_retry(
             session,
@@ -963,6 +1030,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         web_base_url=web_base_url,
         registry_entries=reg_entries,
         verify_page_exists=_verify_page_exists,
+        verify_database_exists=_verify_database_exists,
         fetch_view_html=(_fetch_view_html if do_verify_view else None),
     )
 
@@ -985,8 +1053,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     for cls_name in (
         "AUTO_FIX_PAGE",
+        "AUTO_FIX_DATABASE",
         "AUTO_FIX_AGG_ROW",
         "AMBIGUOUS",
+        "CANDIDATE_REGISTRY_BASE",
         "CANDIDATE_LIVE_ONLY",
         "NOT_FOUND",
         "FALSE_POSITIVE_EXISTS_LIVE",
@@ -1001,7 +1071,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if r["classification"].startswith("FALSE_POSITIVE_"):
             continue
         extra = f"  [{r['note']}]" if r["note"] else ""
-        if r["candidates"] and r["classification"] in ("AMBIGUOUS", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
+        if r["candidates"] and r["classification"] in ("AMBIGUOUS", "CANDIDATE_REGISTRY_BASE", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
             extra += f"  cands={r['candidates']}"
         print(
             f"[{r['classification']}] [{r['source_title']}] (ID:{r['source_id']}) -> "
@@ -1012,14 +1082,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not reg_paths:
             print("[ERROR] --apply には --registry または --project が必要です。", file=sys.stderr)
             return 2
-        fixable = [r for r in findings if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_AGG_ROW")]
+        fixable = [r for r in findings if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_DATABASE", "AUTO_FIX_AGG_ROW")]
         if fixable:
             upd_cnt, fail_cnt = apply_fixes(session, base_url, auth, space_key, findings)
             print(f"自動修正完了: 更新ページ={upd_cnt} 件, 失敗={fail_cnt} 件")
             if fail_cnt > 0:
                 return 1
         else:
-            print("自動修正対象（AUTO_FIX_PAGE / AUTO_FIX_AGG_ROW）はありませんでした。")
+            print("自動修正対象（AUTO_FIX_PAGE / AUTO_FIX_DATABASE / AUTO_FIX_AGG_ROW）はありませんでした。")
 
     if args.csv:
         out_dir = os.path.dirname(os.path.abspath(args.csv))
