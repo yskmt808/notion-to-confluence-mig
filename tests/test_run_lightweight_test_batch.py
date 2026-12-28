@@ -18,6 +18,7 @@ class TestRunLightweightTestBatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             rltb.select_target_groups(groups, ["unknown"], [])
 
+        self.assertEqual(rltb.determine_group_status(130, True, None), "INTERRUPTED")
         self.assertEqual(rltb.determine_group_status(1, True, None), "FAILED")
         self.assertEqual(
             rltb.determine_group_status(0, True, {"completed": 1, "pending": 2, "failed": 0, "running": 0}),
@@ -124,6 +125,55 @@ class TestRunLightweightTestBatch(unittest.TestCase):
             self.assertEqual(by_g["g1"]["warnings_count"], 2)
             self.assertEqual(by_g["g2"]["status"], "INCOMPLETE")
             self.assertEqual(by_g["g2"]["split_status"]["pending"], 1)
+
+    def test_interrupt_stops_immediately_saves_partial_summary_and_skips_scan(self):
+        for mode in ("rc130", "sigint"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                proj_dir = init_project("p_int", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+                for gid in ("g1", "g2", "g3"):
+                    zp = os.path.join(tmp, f"{gid}.zip")
+                    with zipfile.ZipFile(zp, "w") as zf:
+                        zf.writestr("index.html", "<html></html>")
+                    add_group(proj_dir, gid, source_type="zip", pre_source_path=zp)
+
+                p1 = get_env_paths(proj_dir, "test", "g1")
+                cmds = []
+
+                def _fake_run(cmd, *args, **kwargs):
+                    cmds.append(list(cmd))
+                    if len(cmds) == 2:
+                        if mode == "sigint":
+                            raise KeyboardInterrupt()
+                        m = MagicMock()
+                        m.returncode = 130
+                        return m
+                    m = MagicMock()
+                    m.returncode = 0
+                    return m
+
+                with patch.object(rltb.subprocess, "run", side_effect=_fake_run):
+                    rc = rltb.main([
+                        "p_int",
+                        "--base-dir", tmp,
+                        "--auto-split",
+                        "--backfill-in-step2",
+                        "--scan-undefined-links",
+                        "--apply",
+                    ])
+
+                self.assertEqual(rc, 130)
+                # g1, g2 のみ実行し、g3 および list_undefined_links へは進まない
+                self.assertEqual(len(cmds), 2)
+                summary_jsons = [n for n in os.listdir(p1["runs_dir"]) if n.startswith("lightweight_test_summary_") and n.endswith(".json")]
+                self.assertEqual(len(summary_jsons), 1)
+                with open(os.path.join(p1["runs_dir"], summary_jsons[0]), "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.assertEqual(data["overall_status"], "INTERRUPTED")
+                self.assertEqual(data["remaining_groups"], ["g2", "g3"])
+                self.assertIsNone(data["undefined_links_scan"])
+                by_g = {g["group_id"]: g for g in data["groups"]}
+                self.assertEqual(by_g["g1"]["status"], "OK")
+                self.assertEqual(by_g["g2"]["status"], "INTERRUPTED")
 
 
 if __name__ == "__main__":

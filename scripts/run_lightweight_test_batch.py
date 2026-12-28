@@ -134,6 +134,8 @@ def determine_group_status(
     apply_flag: bool,
     split_status: Optional[Dict[str, Any]],
 ) -> str:
+    if returncode == 130:
+        return "INTERRUPTED"
     if returncode != 0:
         return "FAILED"
     if apply_flag and split_status:
@@ -170,7 +172,7 @@ def render_markdown_report(summary: Dict[str, Any]) -> str:
             f"{sp_s} | {g['errors_count']} | {g['warnings_count']} |"
         )
 
-    issue_groups = [g for g in summary["groups"] if g["status"] in ("FAILED", "INCOMPLETE") or g["sample_errors"] or g["sample_warnings"]]
+    issue_groups = [g for g in summary["groups"] if g["status"] in ("FAILED", "INCOMPLETE", "INTERRUPTED") or g["sample_errors"] or g["sample_warnings"]]
     if issue_groups:
         lines.extend(["", "## 注意・確認が必要なグループ詳細", ""])
         for g in issue_groups:
@@ -329,6 +331,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     group_results: List[Dict[str, Any]] = []
+    interrupted = False
+    remaining_groups: List[str] = []
     for idx, gid in enumerate(target_groups, start=1):
         paths = get_env_paths(proj_dir, "test", gid)
         runs_dir = paths["runs_dir"]
@@ -336,17 +340,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"\n[{idx}/{len(target_groups)}] 🚀 {gid}: {' '.join(cmd)}", flush=True)
         g_wall_start = time.time()
         g_t0 = time.monotonic()
-        proc = subprocess.run(cmd)
+        try:
+            proc = subprocess.run(cmd)
+            rc = int(proc.returncode)
+        except KeyboardInterrupt:
+            rc = 130
+            interrupted = True
         elapsed = time.monotonic() - g_t0
 
         split_status = inspect_split_status(runs_dir, "test", gid, args.phase)
         metrics = _collect_new_report_metrics(runs_dir, gid, args.phase, g_wall_start)
-        status = determine_group_status(int(proc.returncode), bool(args.apply), split_status)
+        status = determine_group_status(rc, bool(args.apply), split_status)
 
         rec: Dict[str, Any] = {
             "group_id": gid,
             "status": status,
-            "returncode": int(proc.returncode),
+            "returncode": rc,
             "elapsed_sec": round(elapsed, 2),
             "split_status": split_status,
             "errors_count": metrics["errors_count"],
@@ -357,21 +366,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         group_results.append(rec)
         print(
-            f"[{idx}/{len(target_groups)}] 結果 {gid}: {status} (rc={proc.returncode}, "
+            f"[{idx}/{len(target_groups)}] 結果 {gid}: {status} (rc={rc}, "
             f"{elapsed:.1f}s, err={metrics['errors_count']}, warn={metrics['warnings_count']})",
             flush=True,
         )
+        if interrupted or rc == 130:
+            interrupted = True
+            remaining_groups = list(target_groups[idx - 1:])
+            print(f"\n🛑 Ctrl+C (exit 130) を検知したため {gid} で即座に中断しました（次グループへは進みません）。", flush=True)
+            break
         if args.stop_on_error and status in ("FAILED", "INCOMPLETE"):
             print(f"🛑 --stop-on-error により {gid} で中断しました。", flush=True)
             break
 
     ul_scan: Optional[Dict[str, Any]] = None
-    if args.scan_undefined_links and args.apply:
+    if args.scan_undefined_links and args.apply and not interrupted:
         print("\n🔎 UNDEFINED リンク事後スキャンを実行中...", flush=True)
         ul_scan = _run_undefined_links_scan(args.project_id, args.base_dir)
 
     has_issue = any(g["status"] in ("FAILED", "INCOMPLETE") for g in group_results)
-    overall_status = "FAIL" if has_issue else ("OK" if args.apply else "DRY_RUN")
+    if interrupted:
+        overall_status = "INTERRUPTED"
+    elif has_issue:
+        overall_status = "FAIL"
+    else:
+        overall_status = "OK" if args.apply else "DRY_RUN"
     finished_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     total_elapsed = round(time.monotonic() - t_all, 2)
 
@@ -387,6 +406,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "total_elapsed_sec": total_elapsed,
         "overall_status": overall_status,
         "groups": group_results,
+        "remaining_groups": remaining_groups,
         "undefined_links_scan": ul_scan,
     }
 
@@ -404,6 +424,42 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("\n" + md_text)
     print(f"💾 集約レポート (MD)  : {md_path}")
     print(f"💾 集約レポート (JSON): {json_path}")
+
+    if interrupted:
+        resume_parts = [
+            "python scripts/run_lightweight_test_batch.py",
+            args.project_id,
+            "--groups",
+            ",".join(remaining_groups),
+        ]
+        if args.base_dir != "projects":
+            resume_parts.extend(["--base-dir", args.base_dir])
+        if args.phase != "pre":
+            resume_parts.extend(["--phase", args.phase])
+        if args.auto_split:
+            resume_parts.append("--auto-split")
+            if args.split_min_pages is not None:
+                resume_parts.extend(["--split-min-pages", str(args.split_min_pages)])
+            if args.split_max_pages is not None:
+                resume_parts.extend(["--split-max-pages", str(args.split_max_pages)])
+        if args.full:
+            resume_parts.append("--full")
+        if args.backfill_in_step2:
+            resume_parts.append("--backfill-in-step2")
+            if args.backfill_workers is not None:
+                resume_parts.extend(["--backfill-workers", str(args.backfill_workers)])
+            if args.backfill_rate_limit is not None:
+                resume_parts.extend(["--backfill-rate-limit", str(args.backfill_rate_limit)])
+            if args.backfill_max_full_scan_rows is not None:
+                resume_parts.extend(["--backfill-max-full-scan-rows", str(args.backfill_max_full_scan_rows)])
+        if args.scan_undefined_links:
+            resume_parts.append("--scan-undefined-links")
+        if args.stop_on_error:
+            resume_parts.append("--stop-on-error")
+        if args.apply:
+            resume_parts.append("--apply")
+        print(f"\n▶️ 再開コマンド:\n  {' '.join(resume_parts)}")
+        return 130
 
     return 1 if has_issue else 0
 
