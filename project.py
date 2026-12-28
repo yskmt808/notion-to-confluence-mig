@@ -113,7 +113,7 @@ from src.auto_split import (
     save_split_progress,
     summarize_split_progress,
 )
-from src.step1_cache import default_step1_cache_path, load_step1_cache, save_step1_cache
+from src.step1_cache import default_step1_cache_path, load_step1_cache, normalize_subtree_scope, save_step1_cache
 
 load_dotenv()
 
@@ -2191,6 +2191,57 @@ def _wait_for_dns_recovery(hosts: List[str], reason: str, batch_label: str) -> N
         reason = f"socket.getaddrinfo({failing[0]}) failed: {failing[1]}"
 
 
+def _cleanup_batch_enriched_step1_cache(
+    proj_dir: str,
+    group_row: Dict[str, str],
+    phase: str,
+    cli_args: List[str],
+    batch: Dict[str, Any],
+) -> List[str]:
+    """auto-split バッチ完了後に、再利用されないバッチ専用の enriched Step 1 キャッシュ (.pkl) のみ削除する。
+    共有の raw Step 1 キャッシュ (step1_cache_*.pkl) や明示指定の --step1-cache は絶対に削除しない。
+    """
+    if (
+        "--no-step1-cache" in cli_args
+        or "--step1-cache" in cli_args
+        or any(str(a).startswith("--step1-cache=") for a in cli_args)
+    ):
+        return []
+    subtree_scope = normalize_subtree_scope(normalize_subtree_queries(list(batch.get("subtree_ids") or [])))
+    if not subtree_scope:
+        return []
+    try:
+        src_flag, src_path = resolve_group_source(proj_dir, group_row, phase=phase)
+        if src_flag == "--zip":
+            zip_files = [src_path]
+        else:
+            zip_files = sorted(glob.glob(os.path.join(src_path, "*.zip")))
+        if not zip_files:
+            return []
+        zip_files = expand_bundle_zips(zip_files)
+    except Exception:
+        return []
+
+    skip_row_query = "--enrich-skip-row-query" in cli_args
+    exclude_child = bool(batch.get("exclude_child_subtrees"))
+    cand_path = default_step1_cache_path(
+        zip_files,
+        enriched=True,
+        subtree_scope=subtree_scope,
+        exclude_child_subtrees=exclude_child,
+        skip_row_query=skip_row_query,
+    )
+    removed: List[str] = []
+    base = os.path.basename(cand_path)
+    if "step1_enriched_cache_" in base and base.endswith(".pkl") and os.path.isfile(cand_path):
+        try:
+            os.remove(cand_path)
+            removed.append(cand_path)
+        except OSError as e:
+            print(f"⚠️ 一時 Step 1 キャッシュ削除に失敗しました ({cand_path}): {e}")
+    return removed
+
+
 def _run_auto_split(
     args: argparse.Namespace,
     proj_dir: str,
@@ -2449,6 +2500,15 @@ def _run_auto_split(
         b["errors_count"] = b_errors
         b["warnings"] = merged_b_warnings
         save_split_progress(progress_path, progress)
+        removed_pkls = _cleanup_batch_enriched_step1_cache(
+            proj_dir=proj_dir,
+            group_row=group,
+            phase=phase,
+            cli_args=cli_args,
+            batch=b,
+        )
+        for rp in removed_pkls:
+            print(f"🧹 Batch {b['index']}/{total_batches} の一時 Step 1+API補完キャッシュを削除しました: {rp}")
 
         total_elapsed += batch_elapsed
         total_errors += b_errors

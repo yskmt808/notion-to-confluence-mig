@@ -403,6 +403,50 @@ class TestAutoSplit(unittest.TestCase):
                 ])
                 self.assertEqual(rc, 130)
 
+    def test_cleanup_batch_enriched_step1_cache_only_removes_scoped_enriched_pkl(self):
+        import zipfile
+        import project as proj_cli
+        from src.step1_cache import default_step1_cache_path, normalize_subtree_scope
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_dir = os.path.join(tmpdir, "zips")
+            os.makedirs(zip_dir, exist_ok=True)
+            zp = os.path.join(zip_dir, "export.zip")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("index.html", "<html></html>")
+
+            proj = init_project(os.path.join(tmpdir, "p_pkl"), "p_pkl", test_space_key="TESTSP")
+            group = add_group(proj, group_id="G1", group_name="Group 1", source_type="zip_dir", pre_source_path=zip_dir)
+
+            batch = {"index": 1, "subtree_ids": ["aaaaaaaa-1111-2222-3333-444444444444"], "exclude_child_subtrees": True}
+            scope = normalize_subtree_scope(batch["subtree_ids"])
+            raw_pkl = default_step1_cache_path([zp], enriched=False)
+            unscoped_enr_pkl = default_step1_cache_path([zp], enriched=True)
+            scoped_enr_pkl = default_step1_cache_path(
+                [zp],
+                enriched=True,
+                subtree_scope=scope,
+                exclude_child_subtrees=True,
+                skip_row_query=False,
+            )
+            for p in (raw_pkl, unscoped_enr_pkl, scoped_enr_pkl):
+                with open(p, "wb") as f:
+                    f.write(b"dummy")
+
+            # 明示 --step1-cache 指定時は削除しない
+            self.assertEqual(
+                proj_cli._cleanup_batch_enriched_step1_cache(proj, group, "pre", ["--step1-cache", scoped_enr_pkl], batch),
+                [],
+            )
+            self.assertTrue(os.path.exists(scoped_enr_pkl))
+
+            # 通常完了時はバッチ専用 enriched .pkl のみ削除し、raw / unscoped は保持する
+            removed = proj_cli._cleanup_batch_enriched_step1_cache(proj, group, "pre", ["--zip-dir", zip_dir], batch)
+            self.assertEqual(removed, [scoped_enr_pkl])
+            self.assertFalse(os.path.exists(scoped_enr_pkl))
+            self.assertTrue(os.path.exists(raw_pkl))
+            self.assertTrue(os.path.exists(unscoped_enr_pkl))
+
     def test_reorder_split_parent_siblings_best_effort_and_bails_out(self):
         c1 = PageNode(id="c1", title="C1", node_type="page")
         c2 = PageNode(id="c2", title="C2", node_type="database")
