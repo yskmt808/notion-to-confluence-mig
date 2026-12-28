@@ -1481,6 +1481,62 @@ class TestBulkTriageSet(unittest.TestCase):
             "https://example.atlassian.net/wiki/spaces/SP/database/12345?entryId=entry-999",
         )
 
+    def test_export_db_triage_csv_preserves_manual_max_cells_and_consolidate_target(self):
+        import csv
+        import tempfile
+        from src.db_triage import export_db_triage_csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "g1_db_triage.csv")
+            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(
+                    f,
+                    fieldnames=[
+                        "db_id", "db_title", "total_rows", "col_count", "body_rows",
+                        "body_ratio_pct", "total_body_blocks", "embedded_view_count",
+                        "migration_mode", "consolidate_target", "max_db_create_cells", "recommendation",
+                    ],
+                )
+                w.writeheader()
+                w.writerow({
+                    "db_id": "aaaa1111-2222-3333-4444-555555555555",
+                    "db_title": "BigDB",
+                    "total_rows": "500",
+                    "col_count": "15",
+                    "body_rows": "10",
+                    "body_ratio_pct": "2.0",
+                    "total_body_blocks": "50",
+                    "embedded_view_count": "1",
+                    "migration_mode": "aggregated",
+                    "consolidate_target": "bbbb1111222233334444555555555555",
+                    "max_db_create_cells": "3000",
+                    "recommendation": "old",
+                })
+
+            new_rows = [
+                {
+                    "db_id": "aaaa1111222233334444555555555555",
+                    "db_title": "BigDB",
+                    "total_rows": 500,
+                    "col_count": 15,
+                    "body_rows": 10,
+                    "body_ratio_pct": 2.0,
+                    "total_body_blocks": 50,
+                    "embedded_view_count": 1,
+                    "migration_mode": "static_table",
+                    "consolidate_target": "",
+                    "max_db_create_cells": "",
+                    "recommendation": "new",
+                }
+            ]
+            export_db_triage_csv(new_rows, csv_path)
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                out = list(csv.DictReader(f))
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0]["migration_mode"], "static_table")
+            self.assertEqual(out[0]["max_db_create_cells"], "3000")
+            self.assertEqual(out[0]["consolidate_target"], "bbbb1111222233334444555555555555")
+
 
 if __name__ == "__main__":
     unittest.main()

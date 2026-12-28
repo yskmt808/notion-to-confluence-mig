@@ -1,11 +1,14 @@
 """DB移行方式トリアージ（サイジング分析・CSVエクスポート・個別方式上書き読込）モジュール。"""
 
 import csv
+import logging
 import os
 import re
 import tempfile
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+logger = logging.getLogger(__name__)
 
 from src.atomic_io import replace_file_with_retry
 from src.extractor import (
@@ -568,11 +571,32 @@ def collect_db_triage_rows(
     return rows
 
 
-def export_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> str:
-    """トリアージ分析結果を UTF-8-BOM 付き CSV ファイルへ書き出す。"""
+def export_db_triage_csv(rows: List[Dict[str, Any]], output_path: str, preserve_existing: bool = True) -> str:
+    """トリアージ分析結果を UTF-8-BOM 付き CSV ファイルへ書き出す。
+    preserve_existing=True（既定）かつ既存 CSV がある場合、手動設定済みの max_db_create_cells と
+    consolidate_target を db_id 単位で引き継いで上書き消失を防止する。"""
     parent_dir = os.path.dirname(os.path.abspath(output_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
+    preserved_cells: Dict[str, str] = {}
+    preserved_consolidations: Dict[str, str] = {}
+    if preserve_existing and os.path.exists(output_path):
+        try:
+            with open(output_path, "r", encoding="utf-8-sig", newline="") as ef:
+                for er in csv.DictReader(ef):
+                    raw_id = (er.get("db_id") or "").strip()
+                    nid = normalize_notion_id(raw_id) or raw_id
+                    if not nid:
+                        continue
+                    cell_val = (er.get("max_db_create_cells") or "").strip()
+                    if cell_val:
+                        preserved_cells[nid] = cell_val
+                    cons_val = (er.get("consolidate_target") or "").strip()
+                    if cons_val:
+                        preserved_consolidations[nid] = cons_val
+        except Exception as exc:
+            logger.warning(f"既存 db_triage.csv の手動設定引き継ぎに失敗しました ({output_path}): {exc}")
+
     fieldnames = [
         "db_id",
         "db_title",
@@ -587,11 +611,27 @@ def export_db_triage_csv(rows: List[Dict[str, Any]], output_path: str) -> str:
         "max_db_create_cells",
         "recommendation",
     ]
+    preserved_cell_count = 0
+    preserved_cons_count = 0
     with open(output_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for r in rows:
-            writer.writerow({k: r.get(k, "") for k in fieldnames})
+            out_row = {k: r.get(k, "") for k in fieldnames}
+            raw_id = str(out_row.get("db_id") or "").strip()
+            nid = normalize_notion_id(raw_id) or raw_id
+            if not str(out_row.get("max_db_create_cells") or "").strip() and nid in preserved_cells:
+                out_row["max_db_create_cells"] = preserved_cells[nid]
+                preserved_cell_count += 1
+            if not str(out_row.get("consolidate_target") or "").strip() and nid in preserved_consolidations:
+                out_row["consolidate_target"] = preserved_consolidations[nid]
+                preserved_cons_count += 1
+            writer.writerow(out_row)
+    if preserved_cell_count or preserved_cons_count:
+        logger.info(
+            f"[db_triage] 既存 CSV から手動設定を引き継ぎました: "
+            f"max_db_create_cells={preserved_cell_count}件, consolidate_target={preserved_cons_count}件"
+        )
     return output_path
 
 
