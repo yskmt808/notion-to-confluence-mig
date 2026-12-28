@@ -1,34 +1,47 @@
 #!/usr/bin/env python3
 """
 Confluence スペース内の全現行ページを REST API v2 (body-format=atlas_doc_format) で
-軽量 1 パス走査し、UNDEFINED リンク（createpage.action）を 100% 確定検出・分類し、
-確定できるケースのみ安全に自動修正（デフォルトは DRY-RUN、--apply で反映）するスクリプト。
+軽量 1 パス走査（ローカルキャッシュ対応）し、UNDEFINED リンク（createpage.action）を
+検出・分類し、確定できるケースのみ安全に自動修正（既定は DRY-RUN、--apply で反映）するスクリプト。
+
+キャッシュ（33,000+ ページでも数 MB / 1 秒未満で再解析可能）:
+- `--project` + `--env` 指定時は既定で `<project>/<env>/runs/undefined_links_cache_<space_key>.json` を自動利用・作成。
+- `--cache <path>` で任意パスを指定可能。`--refresh-cache` で再取得、`--no-cache` でキャッシュ無効。
+- 格納するのは全ページの `[id, title, webui]` と、`createpage.action` を含むページの抽出済みリンクのみ。
+
+誤検知対策:
+- 同一スペースの現行ページタイトル（NFC+casefold）と一致するものは `FALSE_POSITIVE_EXISTS_LIVE` へ分離し、
+  `AUTO_FIX_PAGE` や `--apply` 対象から除外。
+- `--verify-view`（および `--apply` 時は自動実行）で候補のリンク元ページを `body-format=view` 取得し、
+  `createpage.action` / `class="createlink"` が実際に残っているか検証。解決済みなら
+  `FALSE_POSITIVE_VIEW_OK` へ分離して除外。
 
 分類:
-- AUTO_FIX_PAGE       : レジストリ上で同一スペースの非集約ページが 1 件だけ一致し、
-                        Confluence 実在確認も取れたもの（pageId ベース URL へ確定修正可）
-- AUTO_FIX_AGG_ROW    : 非集約ページ一致 0 件かつ、同一スペースの集約 DB 行が 1 件だけ
-                        一致したもの（集約詳細ページ #anchor URL へ確定修正可）
-- AMBIGUOUS           : 候補が 2 件以上あり Confluence 側だけでは確定不能（要 redo / 調査）
-- CANDIDATE_LIVE_ONLY : レジストリ一致なしだが、同スペースにベース名一致ページが 1 件だけ存在
-                        （目視確認用、--apply では自動変更しない）
-- NOT_FOUND           : レジストリ・同スペースのいずれにも候補なし（未移行/削除/別要因）
+- AUTO_FIX_PAGE            : レジストリ上で同一スペースの非集約ページが 1 件だけ一致し実在確認済み
+- AUTO_FIX_AGG_ROW         : 非集約一致 0 件かつ、同一スペースの集約 DB 行が 1 件だけ一致
+- AMBIGUOUS                : 候補が 2 件以上（要 redo / 確認）
+- CANDIDATE_LIVE_ONLY      : レジストリ未一致だが同スペースにベース名一致ページが 1 件（目視確認用）
+- NOT_FOUND                : レジストリ・同スペースに候補なし
+- FALSE_POSITIVE_EXISTS_LIVE : createpage.action だが同一タイトルの現行ページが同スペースに実在
+- FALSE_POSITIVE_VIEW_OK   : --verify-view で Confluence 描画(view)上は正常リンクと確認済み
 
 例:
-  # 一覧・分類のみ（読み取り専用）
-  python scripts/list_undefined_links.py --space-key MYSPACE --registry path/to/registry.json
+  # 初回（キャッシュ自動作成）
+  python scripts/list_undefined_links.py --project my_proj --env prod --space-key MYSPACE --csv reports/undefined_links.csv
 
-  # CSV 出力（別調査用）
-  python scripts/list_undefined_links.py --project my_proj --env prod --csv reports/undefined_links.csv
+  # 2回目以降（キャッシュから高速再解析 + view 検証）
+  python scripts/list_undefined_links.py --project my_proj --env prod --space-key MYSPACE --verify-view --csv reports/undefined_links.csv
 
-  # 確定ケース（AUTO_FIX_PAGE / AUTO_FIX_AGG_ROW）を自動修正
-  python scripts/list_undefined_links.py --project my_proj --env prod --apply
+  # 確定ケースのみ自動修正（適用前にも view 検証を自動実行）
+  python scripts/list_undefined_links.py --project my_proj --env prod --space-key MYSPACE --apply --csv reports/undefined_links_applied.csv
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import datetime
+import html
 import json
 import os
 import re
@@ -47,7 +60,13 @@ if _REPO_ROOT not in sys.path:
 
 from src.project_manager import resolve_project_dir
 
+CACHE_VERSION = 1
 _RE_CONFLICT_SUFFIX = re.compile(r"\s+\((\d+|[0-9a-fA-F]{8}(?:-\d+)?)\)$")
+_RE_VIEW_CREATELINK = re.compile(
+    r'<a\b[^>]*\bclass=["\'][^"\']*\bcreatelink\b[^"\']*["\'][^>]*\bhref=["\']([^"\']*createpage\.action[^"\']*)["\']'
+    r'|<a\b[^>]*\bhref=["\']([^"\']*createpage\.action[^"\']*)["\'][^>]*\bclass=["\'][^"\']*\bcreatelink\b[^"\']*["\']',
+    re.IGNORECASE,
+)
 
 
 def _norm_cf(title: str) -> str:
@@ -119,6 +138,20 @@ def extract_adf_undefined_links(adf_doc: Any, default_space_key: str = "") -> Li
     return found
 
 
+def extract_view_createlinks(view_html: str, default_space_key: str = "") -> Set[Tuple[str, str]]:
+    """body-format=view HTML から実際に createlink 描画されている (space_key_cf, norm_cf(title)) 集合を返す。"""
+    hits: Set[Tuple[str, str]] = set()
+    if not view_html or "createpage.action" not in view_html:
+        return hits
+    for m in _RE_VIEW_CREATELINK.finditer(view_html):
+        raw_href = html.unescape(m.group(1) or m.group(2) or "")
+        parsed = parse_createpage_url(raw_href)
+        if parsed:
+            sk, title = parsed
+            hits.add(((sk or default_space_key).strip().casefold(), _norm_cf(title)))
+    return hits
+
+
 def patch_adf_undefined_links(
     adf_doc: Any,
     fix_map: Dict[Tuple[str, str], Dict[str, str]],
@@ -152,7 +185,6 @@ def patch_adf_undefined_links(
                 if fix:
                     replaced += 1
                     if fix.get("mode") == "agg_row":
-                        # #anchor 付きジャンプはカード化せず通常リンクにする
                         return {
                             "type": "text",
                             "text": fix.get("label") or title,
@@ -193,6 +225,70 @@ def patch_adf_undefined_links(
         return new_node
 
     return _walk(adf_doc), replaced
+
+
+def build_scan_snapshot(pages: List[Dict[str, Any]], *, space_key: str, space_id: str = "") -> Dict[str, Any]:
+    """API から取得した全ページ一覧を軽量なキャッシュ辞書へ変換する。"""
+    pages_meta: List[List[str]] = []
+    pages_with_refs: List[Dict[str, Any]] = []
+    for p in pages:
+        pid = str(p.get("id") or "")
+        title = str(p.get("title") or "")
+        webui = str((p.get("_links") or {}).get("webui") or "")
+        pages_meta.append([pid, title, webui])
+
+        raw_adf = ((p.get("body") or {}).get("atlas_doc_format") or {}).get("value")
+        if not raw_adf or "createpage.action" not in str(raw_adf):
+            continue
+        try:
+            adf_doc = json.loads(raw_adf) if isinstance(raw_adf, str) else raw_adf
+        except Exception:
+            continue
+        refs = extract_adf_undefined_links(adf_doc, default_space_key=space_key)
+        if refs:
+            pages_with_refs.append({
+                "id": pid,
+                "title": title,
+                "webui": webui,
+                "refs": refs,
+            })
+
+    return {
+        "version": CACHE_VERSION,
+        "space_key": space_key,
+        "space_id": space_id,
+        "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "page_count": len(pages_meta),
+        "pages_meta": pages_meta,
+        "pages_with_createpage": pages_with_refs,
+    }
+
+
+def save_scan_cache(path: str, snapshot: Dict[str, Any]) -> None:
+    out_dir = os.path.dirname(os.path.abspath(path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(snapshot, f, ensure_ascii=False)
+    os.replace(tmp_path, path)
+
+
+def load_scan_cache(path: str, expected_space_key: str = "") -> Optional[Dict[str, Any]]:
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+            return None
+        if expected_space_key and str(data.get("space_key") or "").casefold() != expected_space_key.casefold():
+            return None
+        if not isinstance(data.get("pages_meta"), list) or not isinstance(data.get("pages_with_createpage"), list):
+            return None
+        return data
+    except Exception:
+        return None
 
 
 def _resolve_next_url(base_url: str, next_link: str) -> str:
@@ -250,17 +346,20 @@ def _get_space_id(session: requests.Session, base_url: str, auth: Tuple[str, str
     return str(results[0]["id"]) if results else None
 
 
-def _fetch_space_pages_adf(
+def _fetch_space_snapshot_streaming(
     session: requests.Session,
     base_url: str,
     auth: Tuple[str, str],
     space_id: str,
     *,
+    space_key: str,
     max_pages: Optional[int] = None,
     page_limit: int = 250,
     progress_label: str = "",
-) -> List[Dict[str, Any]]:
-    pages: List[Dict[str, Any]] = []
+) -> Dict[str, Any]:
+    """全ページをストリーミング走査し、メモリを抑えつつ軽量スナップショットを直接構築する。"""
+    pages_meta: List[List[str]] = []
+    pages_with_refs: List[Dict[str, Any]] = []
     next_url: Optional[str] = f"{base_url}/api/v2/spaces/{space_id}/pages"
     first_params: Dict[str, Any] = {
         "status": "current",
@@ -287,18 +386,52 @@ def _fetch_space_pages_adf(
         batch = data.get("results") or []
         if not isinstance(batch, list) or not batch:
             break
-        pages.extend(batch)
+        for p in batch:
+            pid = str(p.get("id") or "")
+            title = str(p.get("title") or "")
+            webui = str((p.get("_links") or {}).get("webui") or "")
+            pages_meta.append([pid, title, webui])
+
+            raw_adf = ((p.get("body") or {}).get("atlas_doc_format") or {}).get("value")
+            if raw_adf and "createpage.action" in str(raw_adf):
+                try:
+                    adf_doc = json.loads(raw_adf) if isinstance(raw_adf, str) else raw_adf
+                    refs = extract_adf_undefined_links(adf_doc, default_space_key=space_key)
+                    if refs:
+                        pages_with_refs.append({
+                            "id": pid,
+                            "title": title,
+                            "webui": webui,
+                            "refs": refs,
+                        })
+                except Exception:
+                    pass
+            if max_pages and len(pages_meta) >= max_pages:
+                break
         if progress_label:
-            print(f"\r[SCAN] {progress_label}: {len(pages)} ページ取得済み...", end="", file=sys.stderr, flush=True)
-        if max_pages and len(pages) >= max_pages:
-            pages = pages[:max_pages]
+            print(
+                f"\r[SCAN] {progress_label}: {len(pages_meta)} ページ取得済み (createpage候補: {len(pages_with_refs)} ページ)...",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+        if max_pages and len(pages_meta) >= max_pages:
             break
         nxt = (data.get("_links") or {}).get("next")
         next_url = _resolve_next_url(base_url, nxt) if nxt else None
 
     if progress_label:
         print("", file=sys.stderr)
-    return pages
+
+    return {
+        "version": CACHE_VERSION,
+        "space_key": space_key,
+        "space_id": space_id,
+        "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "page_count": len(pages_meta),
+        "pages_meta": pages_meta,
+        "pages_with_createpage": pages_with_refs,
+    }
 
 
 def load_registry_entries(paths: List[str], default_space_key: str = "") -> List[Dict[str, Any]]:
@@ -346,26 +479,30 @@ def load_registry_entries(paths: List[str], default_space_key: str = "") -> List
     return entries
 
 
-def classify_and_collect_undefined_links(
-    pages: List[Dict[str, Any]],
+def classify_snapshot_undefined_links(
+    snapshot: Dict[str, Any],
     *,
     space_key: str,
     web_base_url: str,
     registry_entries: Optional[List[Dict[str, Any]]] = None,
     verify_page_exists: Optional[Callable[[str], bool]] = None,
+    fetch_view_html: Optional[Callable[[str], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
-    """取得済みページの ADF 本文から UNDEFINED リンクを抽出し、レジストリ＋実在ページで分類する。"""
-    live_pages_by_id: Dict[str, Dict[str, Any]] = {}
-    live_titles_by_base: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for p in pages:
-        pid = str(p.get("id") or "")
-        title = str(p.get("title") or "").strip()
+    """軽量スナップショットから UNDEFINED リンクを分類し、誤検知（実在/view解決済み）を除外する。"""
+    live_pages_by_id: Dict[str, str] = {}
+    live_titles_cf: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    live_titles_by_base: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for row in snapshot.get("pages_meta") or []:
+        if len(row) < 2:
+            continue
+        pid = str(row[0] or "")
+        title = str(row[1] or "").strip()
         if pid:
-            live_pages_by_id[pid] = p
+            live_pages_by_id[pid] = title
         if title:
+            live_titles_cf[_norm_cf(title)].append({"id": pid, "title": title})
             live_titles_by_base[_base_cf(title)].append({"id": pid, "title": title})
 
-    # レジストリ索引: (space_cf, norm_raw_title_or_base) -> entries
     reg_entries = registry_entries or []
     reg_by_space_raw: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     reg_by_space_title: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
@@ -404,44 +541,64 @@ def classify_and_collect_undefined_links(
         return out
 
     findings: List[Dict[str, Any]] = []
-    for p in pages:
+    for p in snapshot.get("pages_with_createpage") or []:
         src_id = str(p.get("id") or "")
         src_title = str(p.get("title") or "")
-        webui = str((p.get("_links") or {}).get("webui") or "")
+        webui = str(p.get("webui") or "")
         src_url = f"{web_base_url}{webui}" if (web_base_url and webui) else (
             f"{web_base_url}/spaces/{space_key}/pages/{src_id}" if (web_base_url and src_id) else ""
         )
-        raw_adf = ((p.get("body") or {}).get("atlas_doc_format") or {}).get("value")
-        if not raw_adf or "createpage.action" not in str(raw_adf):
-            continue
-        try:
-            adf_doc = json.loads(raw_adf) if isinstance(raw_adf, str) else raw_adf
-        except Exception:
-            continue
-        refs = extract_adf_undefined_links(adf_doc, default_space_key=space_key)
+        refs = p.get("refs") or []
         if not refs:
             continue
 
         grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for ref in refs:
-            gk = (ref["space_key"] or space_key, ref["title"])
-            slot = grouped.setdefault(gk, {"count": 0, "kinds": set()})
+            gk = (ref.get("space_key") or space_key, ref.get("title") or "")
+            if not gk[1]:
+                continue
+            slot = grouped.setdefault(gk, {"count": 0, "kinds": set(), "sample_raw_url": ref.get("raw_url") or ""})
             slot["count"] += 1
-            slot["kinds"].add(ref["kind"])
+            slot["kinds"].add(str(ref.get("kind") or ""))
 
         for (tgt_sk, tgt_title), meta in grouped.items():
             sk_cf = tgt_sk.casefold()
             t_cf = _norm_cf(tgt_title)
             is_same_space = sk_cf == space_key.casefold()
 
+            exact_live_matches = live_titles_cf.get(t_cf, []) if is_same_space else []
+            if exact_live_matches:
+                c_desc = "; ".join(f"live:{m['id']}({m['title']})" for m in exact_live_matches[:5])
+                findings.append({
+                    "classification": "FALSE_POSITIVE_EXISTS_LIVE",
+                    "source_id": src_id,
+                    "source_title": src_title,
+                    "source_url": src_url,
+                    "target_space_key": tgt_sk,
+                    "target_title": tgt_title,
+                    "count": meta["count"],
+                    "adf_node_types": ",".join(sorted(meta["kinds"])),
+                    "fix_mode": "",
+                    "fix_url": "",
+                    "fix_target_title": "",
+                    "same_title_match": "yes",
+                    "candidates": c_desc,
+                    "note": "同一タイトルの現行ページが同スペースに実在するため除外",
+                    "sample_raw_url": meta["sample_raw_url"],
+                    "applied": "",
+                })
+                continue
+
             raw_hits = reg_by_space_raw.get((sk_cf, t_cf), [])
             title_hits = reg_by_space_title.get((sk_cf, t_cf), [])
             all_hits = _dedup_entries(raw_hits + title_hits)
 
-            standalone_hits = [h for h in all_hits if not h["is_agg"] and h["confluence_id"] and _check_exists(tgt_sk, h["confluence_id"])]
+            standalone_hits = [
+                h for h in all_hits
+                if not h["is_agg"] and h["confluence_id"] and _check_exists(tgt_sk, h["confluence_id"])
+            ]
             agg_hits = [h for h in all_hits if h["is_agg"] and h["url"] and "#" in h["url"]]
 
-            # base 名一致の同スペース実ページ（(2) 等）
             live_suffix_cands = (
                 [c for c in live_titles_by_base.get(_base_cf(tgt_title), []) if _norm_cf(c["title"]) != t_cf]
                 if is_same_space
@@ -452,6 +609,7 @@ def classify_and_collect_undefined_links(
             fix_url = ""
             fix_target_title = ""
             fix_mode = ""
+            same_title_match = "no"
             note_parts: List[str] = []
             cand_desc: List[str] = []
 
@@ -461,7 +619,10 @@ def classify_and_collect_undefined_links(
                 fix_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{h['confluence_id']}"
                 fix_target_title = h["title"]
                 fix_mode = "page"
+                same_title_match = "yes" if _norm_cf(h["title"]) == t_cf else "no"
                 note_parts.append(f"レジストリ一意一致: pageId={h['confluence_id']} ({h['title']!r})")
+                if same_title_match == "yes":
+                    note_parts.append("WARN:target_titleと同一タイトル")
             elif len(standalone_hits) == 0 and len(agg_hits) == 1:
                 h = agg_hits[0]
                 classification = "AUTO_FIX_AGG_ROW"
@@ -504,10 +665,50 @@ def classify_and_collect_undefined_links(
                 "fix_mode": fix_mode,
                 "fix_url": fix_url,
                 "fix_target_title": fix_target_title,
+                "same_title_match": same_title_match,
                 "candidates": "; ".join(cand_desc),
                 "note": " / ".join(note_parts),
+                "sample_raw_url": meta["sample_raw_url"],
                 "applied": "",
             })
+
+    # オプション: view HTML で createlink が本当に描画されているか検証（AUTO_FIX_* 対象）
+    if fetch_view_html is not None:
+        src_ids_to_verify = sorted({
+            r["source_id"]
+            for r in findings
+            if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_AGG_ROW") and r["source_id"]
+        })
+        view_createlinks_by_src: Dict[str, Optional[Set[Tuple[str, str]]]] = {}
+        for idx, sid in enumerate(src_ids_to_verify, start=1):
+            if len(src_ids_to_verify) >= 10 and (idx == 1 or idx % 20 == 0 or idx == len(src_ids_to_verify)):
+                print(
+                    f"\r[VERIFY-VIEW] {idx}/{len(src_ids_to_verify)} ページ確認中...",
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            vhtml = fetch_view_html(sid)
+            view_createlinks_by_src[sid] = (
+                extract_view_createlinks(vhtml, default_space_key=space_key)
+                if vhtml is not None
+                else None
+            )
+        if len(src_ids_to_verify) >= 10:
+            print("", file=sys.stderr)
+
+        for r in findings:
+            if r["classification"] not in ("AUTO_FIX_PAGE", "AUTO_FIX_AGG_ROW"):
+                continue
+            cl_set = view_createlinks_by_src.get(r["source_id"])
+            if cl_set is None:
+                continue
+            key = (r["target_space_key"].casefold(), _norm_cf(r["target_title"]))
+            if key not in cl_set:
+                r["classification"] = "FALSE_POSITIVE_VIEW_OK"
+                r["fix_mode"] = ""
+                r["fix_url"] = ""
+                r["note"] = f"view描画上でcreatelinkなし(解決済み/誤検知のため除外) | {r['note']}"
 
     cls_order = {
         "AUTO_FIX_PAGE": 0,
@@ -515,9 +716,39 @@ def classify_and_collect_undefined_links(
         "AMBIGUOUS": 2,
         "CANDIDATE_LIVE_ONLY": 3,
         "NOT_FOUND": 4,
+        "FALSE_POSITIVE_EXISTS_LIVE": 5,
+        "FALSE_POSITIVE_VIEW_OK": 6,
     }
-    findings.sort(key=lambda r: (cls_order.get(r["classification"], 9), r["target_space_key"], r["target_title"].casefold(), r["source_title"].casefold()))
+    findings.sort(
+        key=lambda r: (
+            cls_order.get(r["classification"], 9),
+            r["target_space_key"],
+            r["target_title"].casefold(),
+            r["source_title"].casefold(),
+        )
+    )
     return findings
+
+
+def classify_and_collect_undefined_links(
+    pages: List[Dict[str, Any]],
+    *,
+    space_key: str,
+    web_base_url: str,
+    registry_entries: Optional[List[Dict[str, Any]]] = None,
+    verify_page_exists: Optional[Callable[[str], bool]] = None,
+    fetch_view_html: Optional[Callable[[str], Optional[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """テスト・直接呼び出し互換ヘルパー: pages 一覧からスナップショットを作って分類する。"""
+    snapshot = build_scan_snapshot(pages, space_key=space_key)
+    return classify_snapshot_undefined_links(
+        snapshot,
+        space_key=space_key,
+        web_base_url=web_base_url,
+        registry_entries=registry_entries,
+        verify_page_exists=verify_page_exists,
+        fetch_view_html=fetch_view_html,
+    )
 
 
 def apply_fixes(
@@ -612,12 +843,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     load_dotenv(".env")
     parser = argparse.ArgumentParser(
-        description="Confluence スペース内の UNDEFINED リンクを ADF ベースで確定検出し、一意に確定できるものを修正します。"
+        description="Confluence スペース内の UNDEFINED リンクを ADF ベースで検出し、キャッシュ再利用・誤検知除外の上で修正します。"
     )
     parser.add_argument("--space-key", default=os.environ.get("CONFLUENCE_SPACE_KEY", ""), help="対象スペースキー（既定: .env の CONFLUENCE_SPACE_KEY）")
     parser.add_argument("--registry", action="append", default=[], help="registry.json パス（複数指定可）")
     parser.add_argument("--project", default="", help="プロジェクト名またはディレクトリパス（--env と併用）")
     parser.add_argument("--env", choices=("test", "prod"), default="prod", help="--project 使用時の環境（既定: prod）")
+    parser.add_argument("--cache", default="", help="軽量スキャンキャッシュ JSON パス（--project 指定時は自動設定）")
+    parser.add_argument("--refresh-cache", action="store_true", help="既存キャッシュを無視して Confluence API から再取得・上書きする")
+    parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
+    parser.add_argument("--verify-view", action="store_true", help="AUTO_FIX_* 候補のリンク元ページを body-format=view で再検証する（--apply 時は自動有効）")
     parser.add_argument("--csv", default="", help="結果を出力する CSV ファイルパス")
     parser.add_argument("--max-pages", type=int, default=0, help="デバッグ用: スキャンする最大ページ数（0=全件）")
     parser.add_argument("--apply", action="store_true", help="AUTO_FIX_PAGE / AUTO_FIX_AGG_ROW のリンクを実際に更新する（既定は DRY-RUN）")
@@ -628,11 +863,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--space-key を指定するか .env に CONFLUENCE_SPACE_KEY を設定してください。")
 
     reg_paths: List[str] = list(args.registry)
+    proj_dir = ""
     if args.project:
         proj_dir = resolve_project_dir(args.project)
         p = os.path.join(proj_dir, args.env, "registry.json")
         if p not in reg_paths:
             reg_paths.append(p)
+
+    cache_path = ""
+    if not args.no_cache:
+        if args.cache:
+            cache_path = args.cache
+        elif proj_dir:
+            safe_sk = re.sub(r"[^A-Za-z0-9_.-]+", "_", space_key)
+            cache_path = os.path.join(proj_dir, args.env, "runs", f"undefined_links_cache_{safe_sk}.json")
+        else:
+            safe_sk = re.sub(r"[^A-Za-z0-9_.-]+", "_", space_key)
+            cache_path = os.path.join("reports", f"undefined_links_cache_{safe_sk}.json")
 
     base_url = (os.environ.get("CONFLUENCE_API_URL") or os.environ.get("CONFLUENCE_URL") or "").strip().rstrip("/")
     web_base_url = (os.environ.get("CONFLUENCE_URL") or base_url).strip().rstrip("/")
@@ -650,23 +897,39 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     auth = (username, token)
     session = requests.Session()
-    space_id = _get_space_id(session, base_url, auth, space_key)
-    if not space_id:
-        print(f"[ERROR] スペース {space_key!r} が見つかりませんでした。", file=sys.stderr)
-        return 2
 
     reg_entries = load_registry_entries(reg_paths, default_space_key=space_key) if reg_paths else []
     if reg_paths:
         print(f"[INFO] レジストリ読み込み: {len(reg_entries)} 件 ({', '.join(reg_paths)})", file=sys.stderr)
 
-    pages = _fetch_space_pages_adf(
-        session,
-        base_url,
-        auth,
-        space_id,
-        max_pages=(args.max_pages or None),
-        progress_label=space_key,
-    )
+    snapshot: Optional[Dict[str, Any]] = None
+    if cache_path and not args.refresh_cache and not args.max_pages:
+        snapshot = load_scan_cache(cache_path, expected_space_key=space_key)
+        if snapshot is not None:
+            print(
+                f"[CACHE] キャッシュを読み込みました: {cache_path} "
+                f"({snapshot.get('page_count')} ページ, createpage候補={len(snapshot.get('pages_with_createpage') or [])}, "
+                f"取得日時={snapshot.get('fetched_at')})",
+                file=sys.stderr,
+            )
+
+    if snapshot is None:
+        space_id = _get_space_id(session, base_url, auth, space_key)
+        if not space_id:
+            print(f"[ERROR] スペース {space_key!r} が見つかりませんでした。", file=sys.stderr)
+            return 2
+        snapshot = _fetch_space_snapshot_streaming(
+            session,
+            base_url,
+            auth,
+            space_id,
+            space_key=space_key,
+            max_pages=(args.max_pages or None),
+            progress_label=space_key,
+        )
+        if cache_path and not args.max_pages:
+            save_scan_cache(cache_path, snapshot)
+            print(f"[CACHE] スキャンキャッシュを保存しました: {cache_path}", file=sys.stderr)
 
     def _verify_page_exists(cid: str) -> bool:
         r = _http_request_with_retry(
@@ -680,23 +943,63 @@ def main(argv: Optional[List[str]] = None) -> int:
             return False
         return str((r.json() or {}).get("status") or "").lower() == "current"
 
-    findings = classify_and_collect_undefined_links(
-        pages,
+    def _fetch_view_html(pid: str) -> Optional[str]:
+        r = _http_request_with_retry(
+            session,
+            "get",
+            f"{base_url}/api/v2/pages/{pid}",
+            auth=auth,
+            params={"body-format": "view"},
+            timeout=30,
+        )
+        if r.status_code != 200:
+            return None
+        return str(((r.json() or {}).get("body") or {}).get("view", {}).get("value") or "")
+
+    do_verify_view = bool(args.verify_view or args.apply)
+    findings = classify_snapshot_undefined_links(
+        snapshot,
         space_key=space_key,
         web_base_url=web_base_url,
         registry_entries=reg_entries,
         verify_page_exists=_verify_page_exists,
+        fetch_view_html=(_fetch_view_html if do_verify_view else None),
     )
 
     counts_by_cls: Dict[str, int] = defaultdict(int)
     for r in findings:
         counts_by_cls[r["classification"]] += 1
-    src_pages_cnt = len({r["source_id"] for r in findings})
-    print(f"スキャン完了: {len(pages)} ページ / UNDEFINED リンク: {len(findings)} 件（対象ページ: {src_pages_cnt} 件）")
-    for cls_name in ("AUTO_FIX_PAGE", "AUTO_FIX_AGG_ROW", "AMBIGUOUS", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
-        print(f"  - {cls_name:20s}: {counts_by_cls.get(cls_name, 0)} 件")
+    auto_fix_same_title = sum(
+        1 for r in findings if r["classification"] == "AUTO_FIX_PAGE" and r["same_title_match"] == "yes"
+    )
+    auto_fix_renamed = counts_by_cls.get("AUTO_FIX_PAGE", 0) - auto_fix_same_title
+
+    src_pages_cnt = len({
+        r["source_id"]
+        for r in findings
+        if not r["classification"].startswith("FALSE_POSITIVE_")
+    })
+    print(
+        f"スキャン完了: {snapshot.get('page_count', 0)} ページ / "
+        f"有効 UNDEFINED リンク: {sum(v for k, v in counts_by_cls.items() if not k.startswith('FALSE_POSITIVE_'))} 件（対象ページ: {src_pages_cnt} 件）"
+    )
+    for cls_name in (
+        "AUTO_FIX_PAGE",
+        "AUTO_FIX_AGG_ROW",
+        "AMBIGUOUS",
+        "CANDIDATE_LIVE_ONLY",
+        "NOT_FOUND",
+        "FALSE_POSITIVE_EXISTS_LIVE",
+        "FALSE_POSITIVE_VIEW_OK",
+    ):
+        extra_info = ""
+        if cls_name == "AUTO_FIX_PAGE" and counts_by_cls.get(cls_name, 0):
+            extra_info = f" (リネーム={auto_fix_renamed}, 同一タイトル={auto_fix_same_title})"
+        print(f"  - {cls_name:26s}: {counts_by_cls.get(cls_name, 0)} 件{extra_info}")
 
     for r in findings:
+        if r["classification"].startswith("FALSE_POSITIVE_"):
+            continue
         extra = f"  [{r['note']}]" if r["note"] else ""
         if r["candidates"] and r["classification"] in ("AMBIGUOUS", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
             extra += f"  cands={r['candidates']}"
@@ -737,8 +1040,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "fix_mode",
                     "fix_url",
                     "fix_target_title",
+                    "same_title_match",
                     "candidates",
                     "note",
+                    "sample_raw_url",
                     "applied",
                 ],
             )

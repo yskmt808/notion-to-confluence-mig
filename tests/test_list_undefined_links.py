@@ -1,10 +1,17 @@
 import json
+import os
+import tempfile
 import unittest
 
 from scripts.list_undefined_links import (
+    build_scan_snapshot,
     classify_and_collect_undefined_links,
+    classify_snapshot_undefined_links,
     extract_adf_undefined_links,
+    extract_view_createlinks,
+    load_scan_cache,
     patch_adf_undefined_links,
+    save_scan_cache,
 )
 
 
@@ -161,15 +168,79 @@ class TestListUndefinedLinks(unittest.TestCase):
         patched, cnt = patch_adf_undefined_links(adf_src, fix_map, default_space_key="SP")
         self.assertEqual(cnt, 2)
         elems = patched["content"][0]["content"]
-        # Specs inlineCard stays inlineCard with pageId URL
         self.assertEqual(elems[0]["type"], "inlineCard")
         self.assertEqual(elems[0]["attrs"]["url"], "https://example.atlassian.net/wiki/spaces/SP/pages/20")
-        # AggRow inlineCard converts to text link preserving #anchor
         self.assertEqual(elems[1]["type"], "text")
         self.assertEqual(elems[1]["marks"][0]["attrs"]["href"], "https://example.atlassian.net/wiki/spaces/SP/pages/99#row-agg")
-        # Ambiguous and Unknown remain untouched
         self.assertIn("createpage.action", elems[2]["marks"][0]["attrs"]["href"])
         self.assertIn("createpage.action", elems[3]["marks"][0]["attrs"]["href"])
+
+    def test_cache_roundtrip_and_false_positive_guards(self):
+        adf_src = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "inlineCard",
+                            "attrs": {
+                                "url": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP&title=LivePage&linkCreation=true&fromPageId=10&unresolvedPageRef=relative"
+                            },
+                        },
+                        {
+                            "type": "inlineCard",
+                            "attrs": {
+                                "url": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP&title=ViewOk&linkCreation=true&fromPageId=10&unresolvedPageRef=relative"
+                            },
+                        },
+                        {
+                            "type": "inlineCard",
+                            "attrs": {
+                                "url": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP&title=TrueBroken&linkCreation=true&fromPageId=10&unresolvedPageRef=relative"
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        pages = [
+            {"id": "10", "title": "Src", "_links": {"webui": "/spaces/SP/pages/10"}, "body": {"atlas_doc_format": {"value": json.dumps(adf_src)}}},
+            {"id": "20", "title": "LivePage", "_links": {"webui": "/spaces/SP/pages/20"}, "body": {"atlas_doc_format": {"value": "{}"}}},
+            {"id": "30", "title": "ViewOk (2)", "_links": {"webui": "/spaces/SP/pages/30"}, "body": {"atlas_doc_format": {"value": "{}"}}},
+            {"id": "40", "title": "TrueBroken (2)", "_links": {"webui": "/spaces/SP/pages/40"}, "body": {"atlas_doc_format": {"value": "{}"}}},
+        ]
+        snap = build_scan_snapshot(pages, space_key="SP", space_id="sp-1")
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = os.path.join(tmp, "cache.json")
+            save_scan_cache(cp, snap)
+            loaded = load_scan_cache(cp, expected_space_key="SP")
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["page_count"], 4)
+        self.assertEqual(len(loaded["pages_with_createpage"]), 1)
+
+        reg = [
+            {"notion_id": "n-v", "confluence_id": "30", "title": "ViewOk (2)", "raw_title": "ViewOk", "space_key": "SP", "node_type": "page", "url": "", "is_agg": False, "aggregated_page_title": ""},
+            {"notion_id": "n-t", "confluence_id": "40", "title": "TrueBroken (2)", "raw_title": "TrueBroken", "space_key": "SP", "node_type": "page", "url": "", "is_agg": False, "aggregated_page_title": ""},
+        ]
+        view_html = (
+            '<p><a href="/wiki/spaces/SP/pages/30">ViewOk</a> '
+            '<a class="createlink" href="/wiki/pages/createpage.action?spaceKey=SP&amp;title=TrueBroken&amp;linkCreation=true&amp;fromPageId=10">TrueBroken</a></p>'
+        )
+        self.assertEqual(extract_view_createlinks(view_html, "SP"), {("sp", "truebroken")})
+
+        findings = classify_snapshot_undefined_links(
+            loaded,
+            space_key="SP",
+            web_base_url="https://example.atlassian.net/wiki",
+            registry_entries=reg,
+            fetch_view_html=lambda pid: view_html if pid == "10" else "",
+        )
+        by_t = {r["target_title"]: r for r in findings}
+        self.assertEqual(by_t["LivePage"]["classification"], "FALSE_POSITIVE_EXISTS_LIVE")
+        self.assertEqual(by_t["ViewOk"]["classification"], "FALSE_POSITIVE_VIEW_OK")
+        self.assertEqual(by_t["TrueBroken"]["classification"], "AUTO_FIX_PAGE")
 
 
 if __name__ == "__main__":
