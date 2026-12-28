@@ -496,8 +496,12 @@ def cmd_finalize_titles(args: argparse.Namespace) -> int:
             f"\n   [Space: {sp_label}] グループ={','.join(sp_info.get('group_ids') or [])} | "
             f"総ノード={sp_info.get('total_nodes', 0)} | ユニークタイトル={sp_info.get('unique_titles', 0)} | "
             f"ID付与対象={sp_info.get('flagged_titles_count', 0)} 種 ({sp_info.get('flagged_nodes_count', 0)} ノード) | "
+            f"上位(depth<=1)衝突自動昇格={sp_info.get('root_collision_count', 0)} 種 | "
             f"最上位サフィックス無し保持={sp_info.get('keep_unsuffixed_count', 0)} 種"
         )
+        root_cols = list(sp_info.get("root_collision_titles") or [])
+        if root_cols:
+            print(f"      [閾値未満の上位(depth<=1)衝突 (自動ID付与対象へ昇格)]: {', '.join(root_cols[:20])}" + (f" ... 他 {len(root_cols) - 20} 種" if len(root_cols) > 20 else ""))
         dups = list((sp_info.get("duplicate_titles") or {}).items())[:20]
         for t, cnt in dups:
             print(f"      - {t}: {cnt} 件")

@@ -419,13 +419,27 @@ def aggregate_title_counts_by_space(
 
     spaces_payload: Dict[str, Any] = {}
     for space_key, scounts in sorted(merged_by_space.items()):
+        sp_cands = candidates_by_space.get(space_key, {})
+
+        def _has_shallow_candidate(t_key: str) -> bool:
+            if is_untitled_title_key(t_key):
+                return False
+            return any(int(c.get("depth", 999999)) <= 1 for c in (sp_cands.get(t_key) or []))
+
+        # depth <= 1 (ルートおよび直下ページ＝ルートページ内のリンク) と衝突するタイトルは、
+        # 閾値未満でも flagged に含めて上位側をサフィックス無しで保持し、下位側に 8 桁 Notion ID サフィックスを付与する
+        root_collision_titles = [
+            t
+            for t, c in sorted(scounts.items(), key=lambda kv: (-kv[1], kv[0]))
+            if c >= 2 and c < eff_threshold and _has_shallow_candidate(t)
+        ]
+
         flagged = {
             t: c
             for t, c in sorted(scounts.items(), key=lambda kv: (-kv[1], kv[0]))
-            if c >= eff_threshold
+            if c >= eff_threshold or (c >= 2 and _has_shallow_candidate(t))
         }
         keep_unsuffixed: Dict[str, Dict[str, Any]] = {}
-        sp_cands = candidates_by_space.get(space_key, {})
         for t_key in flagged.keys():
             if is_untitled_title_key(t_key):
                 continue
@@ -458,6 +472,8 @@ def aggregate_title_counts_by_space(
             "unique_titles": len(scounts),
             "flagged_titles_count": len(flagged),
             "flagged_nodes_count": sum(flagged.values()),
+            "root_collision_count": len(root_collision_titles),
+            "root_collision_titles": root_collision_titles,
             "keep_unsuffixed_count": len(keep_unsuffixed),
             "duplicate_titles": flagged,
             "keep_unsuffixed": keep_unsuffixed,

@@ -284,7 +284,7 @@ class TestTitleRulesAndDuplicateResolution(unittest.TestCase):
             # g2 の db_triage.csv で db-skip-1, db-skip-2 を skip にした場合、除外後の集計では閾値未満になることも確認
             triage_csv = os.path.join(proj_dir, "triage", "g2_db_triage.csv")
             with open(triage_csv, "w", encoding="utf-8-sig", newline="") as f:
-                f.write("database_id,database_title,mode\ndb-skip-1,除外DB,skip\ndb-skip-2,除外DB,skip\n")
+                f.write("db_id,db_title,migration_mode\ndb-skip-1,除外DB,skip\ndb-skip-2,除外DB,skip\n")
 
             rc = proj_cli.main(["--base-dir", tmp, "finalize-titles", "p_tr_rules", "--env", "test", "--threshold", "5"])
             self.assertEqual(rc, 0)
@@ -416,6 +416,108 @@ class TestTitleRulesAndDuplicateResolution(unittest.TestCase):
             self.assertEqual(g1_deep_notes[0].title, "議事録")
             self.assertEqual(g1_deep_notes[1].title, "議事録 (aaaa0002)")
             self.assertEqual(g1_deep_notes[2].title, "議事録 (aaaa0003)")
+
+    def test_root_collision_below_threshold_is_flagged_and_keeps_root_unsuffixed(self):
+        import project as proj_cli
+        from src.title_rules import extract_flagged_titles_for_space, extract_keep_unsuffixed_ids_for_space
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_tr_root_col", base_dir=tmp, test_space_key="TESTSP")
+            z1 = os.path.join(tmp, "g1.zip")
+            z2 = os.path.join(tmp, "g2.zip")
+            for zp in (z1, z2):
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr("index.html", "<html></html>")
+            add_group(proj_dir, "g1", source_type="zip", pre_source_path=z1)
+            add_group(proj_dir, "g2", source_type="zip", pre_source_path=z2)
+
+            deep_abc_id = "aaaa1111000000000000000000000001"
+            root_abc_id = "bbbb2222000000000000000000000002"
+            d1_xyz_id = "dddd2222000000000000000000000002"
+            d2_xyz_id = "dddd1111000000000000000000000001"
+            deep_abc = PageNode(id=deep_abc_id, title="ABC", node_type="page")
+            d2_xyz = PageNode(id=d2_xyz_id, title="XYZ", node_type="page")
+            t1 = PageNode(
+                id="00000000000000000000000000000001",
+                title="G1 Root",
+                node_type="page",
+                children=[
+                    PageNode(
+                        id="00000000000000000000000000000002",
+                        title="Folder1",
+                        node_type="page",
+                        children=[
+                            deep_abc,
+                            d2_xyz,
+                            # depth>=2 同士の少数重複(2件 < 閾値5) は昇格しないこと
+                            PageNode(id="cccc1111000000000000000000000001", title="DeepOnly", node_type="page"),
+                        ],
+                    ),
+                ],
+            )
+            d1_xyz = PageNode(id=d1_xyz_id, title="XYZ", node_type="page")
+            root_abc = PageNode(id=root_abc_id, title="ABC", node_type="page")
+            t2 = PageNode(
+                id=root_abc_id,
+                title="ABC",
+                node_type="page",
+                children=[
+                    d1_xyz,
+                    PageNode(
+                        id="00000000000000000000000000000003",
+                        title="Folder2",
+                        node_type="page",
+                        children=[
+                            PageNode(id="cccc2222000000000000000000000002", title="DeepOnly", node_type="page"),
+                        ],
+                    ),
+                ],
+            )
+
+            with open(os.path.join(proj_dir, "triage", "g1_title_counts.json"), "w", encoding="utf-8") as f:
+                json.dump(collect_tree_title_counts(t1), f, ensure_ascii=False)
+            with open(os.path.join(proj_dir, "triage", "g2_title_counts.json"), "w", encoding="utf-8") as f:
+                json.dump(collect_tree_title_counts(t2), f, ensure_ascii=False)
+
+            rc = proj_cli.main(["--base-dir", tmp, "finalize-titles", "p_tr_root_col", "--env", "test", "--threshold", "5"])
+            self.assertEqual(rc, 0)
+
+            rules_path = os.path.join(proj_dir, "test", "title_rules.json")
+            rules = load_title_rules(rules_path)
+            sp_info = rules["spaces"]["TESTSP"]
+
+            # 閾値5未満でも depth<=1 と衝突する ABC / XYZ は昇格され、depth>=2 同士の DeepOnly は昇格されない
+            self.assertEqual(sp_info["duplicate_titles"].get("ABC"), 2)
+            self.assertEqual(sp_info["duplicate_titles"].get("XYZ"), 2)
+            self.assertNotIn("DeepOnly", sp_info["duplicate_titles"])
+            self.assertEqual(set(sp_info["root_collision_titles"]), {"ABC", "XYZ"})
+            self.assertEqual(sp_info["root_collision_count"], 2)
+            # 後行グループ(g2)でも depth=0 の root_abc_id / depth=1 の d1_xyz_id がサフィックス無しで保持される
+            self.assertEqual(sp_info["keep_unsuffixed"]["ABC"]["notion_id"], root_abc_id)
+            self.assertEqual(sp_info["keep_unsuffixed"]["ABC"]["depth"], 0)
+            self.assertEqual(sp_info["keep_unsuffixed"]["ABC"]["group_id"], "g2")
+            self.assertEqual(sp_info["keep_unsuffixed"]["XYZ"]["notion_id"], d1_xyz_id)
+            self.assertEqual(sp_info["keep_unsuffixed"]["XYZ"]["depth"], 1)
+            self.assertEqual(sp_info["keep_unsuffixed"]["XYZ"]["group_id"], "g2")
+
+            flagged = extract_flagged_titles_for_space(rules, space_key="TESTSP")
+            keep_ids = extract_keep_unsuffixed_ids_for_space(rules, space_key="TESTSP")
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net",
+                username="u",
+                token="t",
+                space_key="TESTSP",
+                flagged_duplicate_titles=flagged,
+                keep_unsuffixed_ids=keep_ids,
+                duplicate_title_threshold=0,
+            )
+            imp._pre_resolve_duplicate_titles(t1)
+            imp._pre_resolve_duplicate_titles(t2)
+            self.assertEqual(deep_abc.title, "ABC (aaaa1111)")
+            self.assertEqual(d2_xyz.title, "XYZ (dddd1111)")
+            self.assertEqual(t2.title, "ABC")
+            self.assertEqual(d1_xyz.title, "XYZ")
+            self.assertEqual(root_abc.title, "ABC")
 
     def test_pre_resolve_local_threshold_keeps_shallowest_non_untitled_page(self):
         imp = ConfluenceImporter(
