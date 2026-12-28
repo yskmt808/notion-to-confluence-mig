@@ -229,7 +229,7 @@ def analyze_extracted_tree(
                     rnorm = normalize_notion_id(rid)
                     if rnorm:
                         row_ids.append(rnorm)
-                    if getattr(ch, "_source_html_path", None):
+                    if getattr(ch, "_source_html_path", None) or getattr(ch, "_api_backfilled", False):
                         with_html += 1
                     else:
                         without_html_rows.append({
@@ -997,6 +997,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Notion エクスポート ZIP の正常性・欠損チェッカー")
     parser.add_argument("--zip", action="append", default=[], help="検査対象 ZIP パス（複数指定可）")
     parser.add_argument("--zip-dir", default="", help="検査対象 ZIP を格納したディレクトリ")
+    parser.add_argument("--api-backfill-dir", default="", help="api_backfill 共有キャッシュディレクトリ（指定時はオーバーレイ後のツリーを検査）")
     parser.add_argument("--subtree", action="append", default=[], help="検査対象サブツリー（Notion ID または一意タイトル、複数指定可。指定時はその配下のみ未取り込み判定）")
     parser.add_argument("--find", action="append", default=[], help="ツリー内でタイトル部分一致/Notion ID一致するノードの階層・件数・HTMLパスを表示（複数指定可）")
     parser.add_argument("--registry", default="", help="既存レジストリ JSON（他グループ既知ページ/DBの除外に使用）")
@@ -1046,6 +1047,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.subtree:
                 target_root, _ = extract_subtrees_container(full_root_node, args.subtree)
                 scope_dirs_nfc = collect_scope_dirs_for_subtree(target_root)
+            if args.api_backfill_dir and os.path.isdir(args.api_backfill_dir):
+                from src.api_backfill import overlay_backfill_onto_tree
+                ov = overlay_backfill_onto_tree(target_root, args.api_backfill_dir)
+                print(
+                    f"🩹 api_backfill オーバーレイ適用: DB={ov['dbs_applied']}件, "
+                    f"実UUID置換={ov['rows_replaced_id']}行, 本文補完={ov['rows_hydrated_body']}行",
+                    flush=True,
+                )
             db_stats, tree_summary = analyze_extracted_tree(target_root, registry_path=args.registry or None)
             unconsumed_info = find_unconsumed_zip_htmls(
                 archive_report["expanded_zip_paths"],

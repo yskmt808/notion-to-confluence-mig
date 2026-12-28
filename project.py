@@ -203,6 +203,10 @@ def _extract_group_tree(project_dir: str, group_row: Dict[str, str], phase: str)
                     and not getattr(ch, "children", None)
                     and not subtree_contains_database(ch)
                 ]
+    backfill_dir_abs = os.path.join(project_dir, "api_backfill")
+    if os.path.isdir(os.path.join(backfill_dir_abs, "dbs")):
+        from src.api_backfill import overlay_backfill_onto_tree
+        overlay_backfill_onto_tree(tree, backfill_dir_abs)
     return tree
 
 

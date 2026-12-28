@@ -1377,6 +1377,7 @@ _RESUMABLE_CLI_OPTIONS = (
     "fallback_db_view_table",
     "backward_resolve_scope",
     "skip_attachments",
+    "api_backfill_dir",
     "verbose",
 )
 
@@ -2051,6 +2052,12 @@ def _main_cli():
         help="最終差分移行等でスキップする未変更 Notion ID 一覧ファイル (JSON配列または改行区切り) のパス",
     )
     parser.add_argument(
+        "--api-backfill-dir",
+        type=str,
+        default=None,
+        help="scripts/backfill_missing_db_rows.py が生成した api_backfill 共有キャッシュディレクトリ（API呼び出しゼロで仮ID・欠落本文をオーバーレイ）",
+    )
+    parser.add_argument(
         "--skip-attachments",
         action="store_true",
         help="軽量移行試験モード: 添付ファイル・画像・動画・音声・カバー画像・数式画像のアップロードを省略し、安全なプレースホルダで出力する（DBのCSV添付は維持、--hydrate-missing-attachments-via-api は自動無効化）",
@@ -2626,6 +2633,16 @@ def _main_cli():
                     print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
             if exclude_child_subtrees_flag and not already_pruned_child_subtrees:
                 _apply_exclude_child_subtrees(tree)
+            backfill_dir_arg = (getattr(args, "api_backfill_dir", None) or "").strip()
+            if backfill_dir_arg and os.path.isdir(backfill_dir_arg):
+                from src.api_backfill import overlay_backfill_onto_tree
+                ov_stats = overlay_backfill_onto_tree(tree, backfill_dir_arg)
+                if ov_stats["dbs_applied"] > 0 or ov_stats["rows_replaced_id"] > 0:
+                    print(
+                        f"🩹 api_backfill オーバーレイ適用 ({backfill_dir_arg}): "
+                        f"DB={ov_stats['dbs_applied']}件, 実UUID置換={ov_stats['rows_replaced_id']}行, "
+                        f"本文補完={ov_stats['rows_hydrated_body']}行"
+                    )
         except Exception as e:
             logging.error(f"HTMLエクスポート解析エラー: {e}", exc_info=args.verbose)
             print(f"❌ [ERROR] HTMLエクスポート解析エラー: {e}")

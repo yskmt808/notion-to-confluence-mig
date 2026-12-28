@@ -434,6 +434,11 @@ def build_migrate_cli_args(
     else:
         if os.path.exists(triage_abs):
             args.extend(["--import-db-triage", triage_abs])
+        backfill_dir_abs = os.path.join(project_dir, "api_backfill")
+        if os.path.isdir(os.path.join(backfill_dir_abs, "dbs")) and (
+            not extra_args or "--api-backfill-dir" not in extra_args
+        ):
+            args.extend(["--api-backfill-dir", backfill_dir_abs])
         title_rules_abs = paths.get("title_rules")
         if title_rules_abs and os.path.exists(title_rules_abs):
             args.extend(["--title-rules-file", title_rules_abs])
