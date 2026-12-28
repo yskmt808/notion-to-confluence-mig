@@ -92,6 +92,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         help=f"1DBあたりの未確認欠落行チェック上限（超過DBは DEFERRED_LARGE_DB として保留。0で無制限、既定: {DEFAULT_MAX_FULL_SCAN_ROWS}）",
     )
     parser.add_argument("--rate-limit", type=float, default=3.0, help="Notion API レート上限 req/s（既定: 3.0）")
+    parser.add_argument("--workers", type=int, default=4, help="行・子ページ取得の並行ワーカー数（既定: 4、1で直列）")
     parser.add_argument("--fetch-comments", action="store_true", help="本文あり行のコメントも取得する")
     parser.add_argument("--notion-token", default="", help="Notion API トークン（未指定時は環境変数 NOTION_TOKEN）")
     parser.add_argument("--apply", action="store_true", help="実際に本文有無チェック・キャッシュ保存を実行する（省略時は DRY-RUN）")
@@ -116,6 +117,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(
         f"🚀 api_backfill 開始: project={args.project_id} | mode={'APPLY' if args.apply else 'DRY-RUN'} | "
+        f"workers={max(1, int(args.workers))} | rate={args.rate_limit}/s | "
         f"max_full_scan_rows={args.max_full_scan_rows} | groups={len(groups)}件 | 保存先={backfill_dir}",
         flush=True,
     )
@@ -160,23 +162,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"  [{idx}/{len(cands)}] {cand['title']} (ZIP={cand['total_rows']}行, HTMLなし={cand['without_html_rows']}行) ...",
                 flush=True,
             )
-            res = backfill_database_rows(
-                cand,
-                backfill_dir=backfill_dir,
-                client=client,
-                max_full_scan_rows=max(0, int(args.max_full_scan_rows)),
-                dry_run=not args.apply,
-                fetch_comments=bool(args.fetch_comments),
-                show_progress=True,
-            )
+            try:
+                res = backfill_database_rows(
+                    cand,
+                    backfill_dir=backfill_dir,
+                    client=client,
+                    max_full_scan_rows=max(0, int(args.max_full_scan_rows)),
+                    dry_run=not args.apply,
+                    fetch_comments=bool(args.fetch_comments),
+                    show_progress=True,
+                    workers=max(1, int(args.workers)),
+                )
+            except KeyboardInterrupt:
+                print("\n🛑 Ctrl+C で中断しました。保存済み進捗があるため、同じコマンドを再実行すると続きから再開できます。", flush=True)
+                return 130
             res["group_id"] = gid
             all_results.append(res)
             if res["status"] == "DEFERRED_LARGE_DB":
                 deferred_dbs.append(res)
             print(
                 f"    -> {res['status']} | API={res['api_row_count']}行 | ZIP未一致={res['missing_count']} | "
-                f"キャッシュ済={res['cached_unchanged']} | 要取得={res['to_fetch_count']} | "
-                f"本文あり保存={res['fetched_body_rows']} | 空行={res['fetched_empty_rows']} | "
+                f"キャッシュ済={res['cached_unchanged']} | 子補完={res.get('children_backfill_count', 0)} | "
+                f"要取得={res['to_fetch_count']} | 本文あり保存={res['fetched_body_rows']} | "
+                f"子ノード保存={res.get('fetched_child_nodes', 0)} | 空行={res['fetched_empty_rows']} | "
                 f"エラー={res['error_rows']} | 所要={res.get('elapsed_sec', 0.0):.1f}s",
                 flush=True,
             )

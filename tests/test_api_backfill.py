@@ -69,6 +69,7 @@ class TestApiBackfill(unittest.TestCase):
                 if rid == row_body_id
                 else {"status": "ok", "has_body": False, "blocks": []}
             )
+            client.fetch_child_nodes_recursive.return_value = []
 
             # 閾値超過時は DEFERRED_LARGE_DB（ブロック取得なし）
             res_def = backfill_database_rows(cand, tmp, client, max_full_scan_rows=1)
@@ -144,6 +145,151 @@ class TestApiBackfill(unittest.TestCase):
                 args_with = build_migrate_cli_args(proj_dir, "g1", env=env_name, phase="pre")
                 self.assertIn("--api-backfill-dir", args_with)
                 self.assertEqual(args_with[args_with.index("--api-backfill-dir") + 1], bf_dir)
+
+    def test_backfill_resumes_legacy_row_children_only_and_overlays_child_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_id = "aaaa1111-1111-1111-1111-111111111111"
+            db_norm = db_id.replace("-", "")
+            row_id = "22222222-2222-2222-2222-222222222222"
+            row_norm = row_id.replace("-", "")
+            child_id = "44444444-4444-4444-4444-444444444444"
+
+            db_dir = os.path.join(tmp, "dbs", db_norm)
+            rows_dir = os.path.join(db_dir, "rows")
+            os.makedirs(rows_dir, exist_ok=True)
+            # 旧版キャッシュ（children_fetched なし・child_page 参照あり）
+            with open(os.path.join(rows_dir, f"{row_norm}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "id": row_id,
+                        "norm_id": row_norm,
+                        "title": "ParentRow",
+                        "last_edited_time": "2026-12-01T00:00:00.000Z",
+                        "blocks": [{"id": child_id, "type": "child_page", "child_page": {"title": "SubPage"}}],
+                        "comments": [],
+                    },
+                    f,
+                )
+            with open(os.path.join(db_dir, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": 1,
+                        "db_id": db_id,
+                        "norm_id": db_norm,
+                        "title": "DB",
+                        "rows": {
+                            row_norm: {
+                                "id": row_id,
+                                "title": "ParentRow",
+                                "last_edited_time": "2026-12-01T00:00:00.000Z",
+                                "has_body": True,
+                            }
+                        },
+                    },
+                    f,
+                )
+
+            cand = {
+                "db_id": db_id,
+                "norm_id": db_norm,
+                "title": "DB",
+                "total_rows": 1,
+                "with_html_rows": 0,
+                "without_html_rows": 1,
+                "real_uuid_ids": set(),
+            }
+            client = MagicMock(spec=NotionBackfillClient)
+            client.query_database_rows.return_value = {
+                "status": "ok",
+                "rows": [
+                    {
+                        "id": row_id,
+                        "norm_id": row_norm,
+                        "title": "ParentRow",
+                        "last_edited_time": "2026-12-01T00:00:00.000Z",
+                        "properties": {},
+                    }
+                ],
+            }
+            client.fetch_child_nodes_recursive.return_value = [
+                {
+                    "id": child_id,
+                    "norm_id": child_id.replace("-", ""),
+                    "title": "SubPage",
+                    "node_type": "page",
+                    "blocks": [{"id": "cb1", "type": "paragraph"}],
+                    "comments": [],
+                    "children": [],
+                    "has_attachments": False,
+                }
+            ]
+
+            res = backfill_database_rows(cand, tmp, client, max_full_scan_rows=100)
+            # 親ブロックは再取得されず、子ノードのみ補完されること
+            client.fetch_block_children_recursive.assert_not_called()
+            client.fetch_child_nodes_recursive.assert_called_once()
+            self.assertEqual(res["children_backfill_count"], 1)
+            self.assertEqual(res["fetched_child_nodes"], 1)
+            self.assertEqual(res["to_fetch_count"], 0)
+
+            # 再実行時は children_fetched=True のため API 呼び出し 0 回
+            client.fetch_child_nodes_recursive.reset_mock()
+            res2 = backfill_database_rows(cand, tmp, client, max_full_scan_rows=100)
+            client.fetch_child_nodes_recursive.assert_not_called()
+            self.assertEqual(res2["cached_unchanged"], 1)
+
+            # オーバーレイで子ページ PageNode が復元されること
+            synth = PageNode(id=f"{db_id}_row_0", title="ParentRow", node_type="database_row", blocks=[])
+            db_node = PageNode(id=db_id, title="DB", node_type="database", children=[synth])
+            ov = overlay_backfill_onto_tree(db_node, tmp)
+            self.assertEqual(ov["children_restored"], 1)
+            self.assertEqual(len(synth.children), 1)
+            self.assertEqual(synth.children[0].id, child_id)
+            self.assertEqual(synth.children[0].title, "SubPage")
+            self.assertTrue(getattr(synth.children[0], "_api_backfilled", False))
+
+    def test_backfill_database_rows_supports_parallel_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_id = "aaaa1111-1111-1111-1111-111111111111"
+            db_norm = db_id.replace("-", "")
+            api_rows = [
+                {
+                    "id": f"{i+1:08x}-1111-1111-1111-111111111111",
+                    "norm_id": f"{i+1:08x}111111111111111111111111",
+                    "title": f"Row{i+1}",
+                    "last_edited_time": "2026-12-01T00:00:00.000Z",
+                    "properties": {},
+                }
+                for i in range(10)
+            ]
+            cand = {
+                "db_id": db_id,
+                "norm_id": db_norm,
+                "title": "ParallelDB",
+                "total_rows": 10,
+                "with_html_rows": 0,
+                "without_html_rows": 10,
+                "real_uuid_ids": set(),
+            }
+            client = MagicMock(spec=NotionBackfillClient)
+            client.min_interval = 0.0
+            client.query_database_rows.return_value = {"status": "ok", "rows": api_rows}
+            client.fetch_block_children_recursive.side_effect = lambda rid: (
+                {"status": "ok", "has_body": True, "blocks": [{"id": f"b-{rid[:8]}", "type": "paragraph"}]}
+                if int(rid[:8], 16) % 2 == 0
+                else {"status": "ok", "has_body": False, "blocks": []}
+            )
+            client.fetch_child_nodes_recursive.return_value = []
+
+            res = backfill_database_rows(cand, tmp, client, max_full_scan_rows=100, workers=4)
+            self.assertEqual(res["status"], "OK")
+            self.assertEqual(res["fetched_body_rows"], 5)
+            self.assertEqual(res["fetched_empty_rows"], 5)
+            self.assertEqual(res["error_rows"], 0)
+            with open(os.path.join(tmp, "dbs", db_norm, "meta.json"), "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual(len(meta["rows"]), 10)
+            self.assertTrue(all(v.get("children_fetched") for v in meta["rows"].values()))
 
 
 if __name__ == "__main__":
