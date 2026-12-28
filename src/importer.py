@@ -608,6 +608,7 @@ class ConfluenceClient:
         self._batch_db_version_cache: Dict[str, int] = {}
         self._prefer_v2_content_read: bool = False
         self._prefer_v2_page_update: bool = False
+        self._update_tls = threading.local()
         self._prefer_v2_page_create: bool = False
         self._prefer_v2_comment_create: bool = False
         self._prefer_v2_space_read: bool = False
@@ -1470,6 +1471,9 @@ class ConfluenceClient:
         max_retries = 7
         need_version_refresh = False
         parent_dropped = False
+        _tls = getattr(self, "_update_tls", None)
+        if _tls is not None:
+            _tls.last_parent_drop_warning = None
         for attempt in range(max_retries):
             if need_version_refresh:
                 try:
@@ -1511,10 +1515,13 @@ class ConfluenceClient:
                 dropped_pid = payload.get("parentId")
                 payload = {k: v for k, v in payload.items() if k != "parentId"}
                 parent_dropped = True
-                logger.warning(
-                    f"[v2 400 parentId] Retrying update_page_v2 for [{title}] ({page_id}) "
-                    f"without parentId={dropped_pid}: {(res.text or '')[:200]}"
+                drop_msg = (
+                    f"HTTP 400 while moving page [{title}] ({page_id}) under parent {dropped_pid}; "
+                    f"updated body without moving: {(res.text or '')[:200]}"
                 )
+                if _tls is not None:
+                    _tls.last_parent_drop_warning = drop_msg
+                logger.warning(f"[v2 400 parentId] Retrying update_page_v2 without parentId: {drop_msg}")
                 continue
             elif (
                 res.status_code in (409, 429, 500, 502, 503, 504)
@@ -1542,6 +1549,15 @@ class ConfluenceClient:
                 err_msg = f"Failed to update page [{title}] ({page_id}) via v2: {res.status_code} - {res.text}{diag}"
                 logger.error(err_msg)
                 raise RuntimeError(err_msg)
+
+    def consume_last_parent_drop_warning(self) -> Optional[str]:
+        """直前の update_page_v2 で HTTP 400 により parentId を外して更新した場合の警告文を一度だけ返す。"""
+        tls = getattr(self, "_update_tls", None)
+        if tls is None:
+            return None
+        msg = getattr(tls, "last_parent_drop_warning", None)
+        tls.last_parent_drop_warning = None
+        return msg if isinstance(msg, str) and msg else None
 
     def update_page(
         self,
@@ -7971,15 +7987,61 @@ class ConfluenceImporter:
                 latest = self.client.get_page_by_id(p_conf_id, expand="version")
                 if latest:
                     current_ver = latest.get("version", {}).get("number", 1)
-                    self.client.update_page(
-                        page_id=p_conf_id,
-                        space_key=self.space_key,
-                        title=p_title,
-                        body=agg_body,
-                        current_version=current_ver,
-                        parent_id=db_conf_id,
-                    )
-                    logger.info(f"Pass 2 updated aggregated detail page [{p_title}] (ID: {p_conf_id}, parent={db_conf_id}, v{current_ver + 1})")
+                    move_skip_warning: Optional[str] = None
+                    try:
+                        self.client.update_page(
+                            page_id=p_conf_id,
+                            space_key=self.space_key,
+                            title=p_title,
+                            body=agg_body,
+                            current_version=current_ver,
+                            parent_id=db_conf_id,
+                        )
+                        consume_fn = getattr(self.client, "consume_last_parent_drop_warning", None)
+                        if callable(consume_fn):
+                            dropped_warn = consume_fn()
+                            if isinstance(dropped_warn, str) and dropped_warn:
+                                move_skip_warning = (
+                                    f"詳細レコード集約ページ [{p_title}] (ID: {p_conf_id}) の親DB (ID: {db_conf_id}) への移動で "
+                                    f"HTTP 400 が発生したため、現在位置のまま本文のみ更新しました（レポート記録のみ）: {dropped_warn[:300]}"
+                                )
+                    except Exception as move_err:
+                        err_resp_status = getattr(getattr(move_err, "response", None), "status_code", None)
+                        err_text = str(move_err)
+                        is_http_400 = (err_resp_status == 400) or bool(
+                            re.search(r"(?::\s*400\s*-|\bHTTP\s+400\b|\bstatus[_\s]?code[=:\s]+400\b)", err_text, re.IGNORECASE)
+                        )
+                        if not is_http_400:
+                            raise
+                        # サブツリー規模超過等の移動 HTTP 400 は、親変更なしで本文更新のみ再試行してバッチ継続する
+                        retry_ver = current_ver
+                        try:
+                            latest_retry = self.client.get_page_by_id(p_conf_id, expand="version")
+                            if isinstance(latest_retry, dict) and (latest_retry.get("version") or {}).get("number") is not None:
+                                retry_ver = int(latest_retry["version"]["number"])
+                        except Exception:
+                            pass
+                        self.client.update_page(
+                            page_id=p_conf_id,
+                            space_key=self.space_key,
+                            title=p_title,
+                            body=agg_body,
+                            current_version=retry_ver,
+                            parent_id=None,
+                        )
+                        move_skip_warning = (
+                            f"詳細レコード集約ページ [{p_title}] (ID: {p_conf_id}) の親DB (ID: {db_conf_id}) への移動で "
+                            f"HTTP 400 が発生したため、現在位置のまま本文のみ更新しました（レポート記録のみ）: {err_text[:300]}"
+                        )
+
+                    if move_skip_warning:
+                        logger.warning(f"Pass 2 warning: {move_skip_warning}")
+                        if self.telemetry:
+                            self.telemetry.record_warning(move_skip_warning)
+                        if self.dashboard:
+                            self.dashboard.record_warning(f"Aggregated detail move skipped (HTTP 400): {p_title}")
+                    else:
+                        logger.info(f"Pass 2 updated aggregated detail page [{p_title}] (ID: {p_conf_id}, parent={db_conf_id}, v{current_ver + 1})")
                     if self.checkpoint:
                         self.checkpoint.record_pass2(p_node_id)
                     if self.dashboard:

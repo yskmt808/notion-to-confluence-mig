@@ -846,6 +846,146 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
             self.assertEqual(len(tel.errors), 1)
             self.assertFalse(cp.is_pass2_done("db-err__details"))
 
+    def test_pass2_aggregated_detail_move_http_400_warns_without_failing_batch(self):
+        """Pass 2 の集約詳細ページの親DB移動が HTTP 400 で失敗しても、本文のみ更新して警告レポートに留めバッチを継続すること。"""
+        import tempfile
+        from src.checkpoint import MigrationCheckpoint
+        from src.telemetry import SanitizedTelemetry
+
+        row = PageNode(
+            id="r-400-1",
+            title="Row400",
+            node_type="database_row",
+            properties={"名前": {"type": "title", "value": "Row400"}},
+            blocks=[{"id": "b-400-1", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "body"}]}}],
+        )
+        db = PageNode(
+            id="db-400",
+            title="巨大サブツリーDB",
+            node_type="database",
+            properties={"schema": {"名前": {"type": "title"}}},
+            children=[row],
+        )
+        root = PageNode(id="root-400", title="Root", node_type="page", children=[db])
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "space-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.get_database_views.return_value = [{"id": "v-1", "name": "すべてのデータ", "type": "table"}]
+        mock_client.get_database_entries.return_value = []
+        mock_client.consume_last_parent_drop_warning.return_value = None
+        pid_counter = [300]
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            pid_counter[0] += 1
+            pid = str(pid_counter[0])
+            return {"id": pid, "_links": {"webui": f"/spaces/TEST/pages/{pid}"}}
+
+        mock_client.create_page.side_effect = fake_create_page
+        mock_client.create_database.return_value = {"id": "db-conf-400", "_links": {"webui": "/spaces/TEST/database/db-conf-400"}}
+        mock_client.get_page_by_id.return_value = {"id": "302", "version": {"number": 1}}
+
+        update_calls = []
+
+        def fake_update(page_id, space_key, title, body, current_version, parent_id=None):
+            update_calls.append((title, parent_id))
+            if "詳細ページ一覧" in title and parent_id is not None:
+                raise RuntimeError("Failed to update page [巨大サブツリーDB - 詳細ページ一覧] (302): 400 - Subtree too large to move")
+            return {"id": page_id}
+
+        mock_client.update_page.side_effect = fake_update
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"))
+            tel = SanitizedTelemetry()
+            importer = ConfluenceImporter(
+                "https://example.atlassian.net",
+                "u",
+                "t",
+                "TEST",
+                checkpoint=cp,
+                telemetry=tel,
+                page_workers=1,
+            )
+            importer.client = mock_client
+            importer.import_tree(root, parent_id="parent-0", overwrite=False)
+
+            self.assertEqual(importer.pass2_errors, [])
+            self.assertEqual(tel.errors, [])
+            self.assertTrue(any("HTTP 400" in w and "巨大サブツリーDB - 詳細ページ一覧" in w for w in tel.raw_warnings))
+            self.assertTrue(cp.is_pass2_done("db-400__details"))
+            agg_calls = [(t, p) for t, p in update_calls if "詳細ページ一覧" in t]
+            self.assertEqual(agg_calls, [("巨大サブツリーDB - 詳細ページ一覧", "db-conf-400"), ("巨大サブツリーDB - 詳細ページ一覧", None)])
+
+    def test_pass2_aggregated_detail_body_400_still_records_error(self):
+        """parent_id なしの本文更新まで HTTP 400 で失敗する場合は通常どおり pass2_errors に記録すること。"""
+        import tempfile
+        from src.checkpoint import MigrationCheckpoint
+        from src.telemetry import SanitizedTelemetry
+
+        row = PageNode(
+            id="r-400b-1",
+            title="Row400b",
+            node_type="database_row",
+            properties={"名前": {"type": "title", "value": "Row400b"}},
+            blocks=[{"id": "b-400b-1", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "body"}]}}],
+        )
+        db = PageNode(
+            id="db-400b",
+            title="本文エラーDB",
+            node_type="database",
+            properties={"schema": {"名前": {"type": "title"}}},
+            children=[row],
+        )
+        root = PageNode(id="root-400b", title="Root", node_type="page", children=[db])
+
+        mock_client = MagicMock()
+        mock_client.base_url = "https://example.atlassian.net/wiki"
+        mock_client.get_space_id.return_value = "space-1"
+        mock_client.get_page_by_title.return_value = None
+        mock_client.get_database_by_title.return_value = None
+        mock_client.get_database_views.return_value = [{"id": "v-1", "name": "すべてのデータ", "type": "table"}]
+        mock_client.get_database_entries.return_value = []
+        mock_client.consume_last_parent_drop_warning.return_value = None
+        pid_counter = [400]
+
+        def fake_create_page(space_key, title, body, parent_id=None):
+            pid_counter[0] += 1
+            pid = str(pid_counter[0])
+            return {"id": pid, "_links": {"webui": f"/spaces/TEST/pages/{pid}"}}
+
+        mock_client.create_page.side_effect = fake_create_page
+        mock_client.create_database.return_value = {"id": "db-conf-400b", "_links": {"webui": "/spaces/TEST/database/db-conf-400b"}}
+        mock_client.get_page_by_id.return_value = {"id": "402", "version": {"number": 1}}
+
+        def fake_update(page_id, space_key, title, body, current_version, parent_id=None):
+            if "詳細ページ一覧" in title:
+                raise RuntimeError("Failed to update page [本文エラーDB - 詳細ページ一覧] (402): 400 - Invalid body")
+            return {"id": page_id}
+
+        mock_client.update_page.side_effect = fake_update
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp = MigrationCheckpoint(os.path.join(tmpdir, "cp.json"))
+            tel = SanitizedTelemetry()
+            importer = ConfluenceImporter(
+                "https://example.atlassian.net",
+                "u",
+                "t",
+                "TEST",
+                checkpoint=cp,
+                telemetry=tel,
+                page_workers=1,
+            )
+            importer.client = mock_client
+            importer.import_tree(root, parent_id="parent-0", overwrite=False)
+
+            self.assertEqual(len(importer.pass2_errors), 1)
+            self.assertEqual(len(tel.errors), 1)
+            self.assertFalse(cp.is_pass2_done("db-400b__details"))
+
     def test_aggregated_row_direct_links_resolve_to_detail_page_anchor(self):
         """集約子ページになっているDB行への単独ページリンク(link_to_page/mention/inline/relation)が集約詳細ページ+アンカーに接続されること"""
         conv = NotionToConfluenceConverter()
