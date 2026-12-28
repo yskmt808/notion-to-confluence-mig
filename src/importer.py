@@ -10062,11 +10062,13 @@ class ConfluenceImporter:
             for child in (db_node.children or []):
                 if skip_only_bodyless and database_row_has_substantive_body(child):
                     continue
+                entry_id = getattr(child, "entry_id", None)
+                target_url = f"{db_url}?entryId={entry_id}" if (db_url and entry_id and "/database/" in str(db_url)) else db_url
                 info = {
                     "title": child.title,
                     "db_id": db_node.id,
                     "db_title": db_node.title,
-                    "url": db_url,
+                    "url": target_url,
                 }
                 self.converter.skipped_db_rows[child.id] = info
                 norm_id = str(child.id).replace("-", "").lower()

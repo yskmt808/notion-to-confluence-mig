@@ -1402,6 +1402,85 @@ class TestBulkTriageSet(unittest.TestCase):
                 rows_script = {r["db_id"]: r for r in csv.DictReader(f)}
             self.assertEqual(rows_script[ids["active"]]["migration_mode"], "static_table")
 
+    def test_bodyless_db_with_row_link_excluded_from_static_table_and_uses_entry_id_link(self):
+        from src.db_triage import collect_static_table_candidate_ids, collect_db_triage_rows
+        from src.extractor import PageNode
+        from src.importer import ConfluenceImporter
+
+        linked_row_id = "aaaa1111-2222-3333-4444-555555555555"
+        linked_row_norm = "aaaa1111222233334444555555555555"
+        db_linked = PageNode(
+            id="db-linked-1",
+            title="Master Codes",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}, "Code": {"type": "rich_text"}}},
+            children=[
+                PageNode(
+                    id=linked_row_id,
+                    title="CODE-A",
+                    node_type="database_row",
+                    properties={"Code": {"type": "rich_text", "value": "A01"}},
+                    blocks=[],
+                )
+            ],
+        )
+        db_unlinked = PageNode(
+            id="db-unlinked-1",
+            title="Plain Small DB",
+            node_type="database",
+            properties={"schema": {"Name": {"type": "title"}, "Memo": {"type": "rich_text"}}},
+            children=[
+                PageNode(
+                    id="bbbb1111-2222-3333-4444-555555555555",
+                    title="Row B",
+                    node_type="database_row",
+                    properties={"Memo": {"type": "rich_text", "value": "m"}},
+                    blocks=[],
+                )
+            ],
+        )
+        linker_page = PageNode(
+            id="p-linker",
+            title="Spec Page",
+            node_type="page",
+            blocks=[
+                {
+                    "id": "b1",
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "mention",
+                                "plain_text": "@CODE-A",
+                                "mention": {"type": "page", "page": {"id": linked_row_norm}},
+                            }
+                        ]
+                    },
+                }
+            ],
+        )
+        root = PageNode(id="root-a", title="Root", node_type="page", children=[db_linked, db_unlinked, linker_page])
+
+        cands = collect_static_table_candidate_ids(root)
+        self.assertNotIn("dblinked1", cands)
+        self.assertIn("dbunlinked1", cands)
+
+        t_rows = {r["db_id"]: r for r in collect_db_triage_rows(root, auto_static_table=True)}
+        self.assertEqual(t_rows["dblinked1"]["migration_mode"], "aggregated")
+        self.assertIn("行への直接リンクあり", t_rows["dblinked1"]["recommendation"])
+        self.assertEqual(t_rows["dbunlinked1"]["migration_mode"], "static_table")
+
+        # _register_skipped_db_rows uses ?entryId= when native DB URL and entry_id are present
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki", username="u", token="t", space_key="SP"
+        )
+        db_linked.children[0].entry_id = "entry-999"
+        imp._register_skipped_db_rows(db_linked, "https://example.atlassian.net/wiki/spaces/SP/database/12345")
+        self.assertEqual(
+            imp.converter.skipped_db_rows[linked_row_norm]["url"],
+            "https://example.atlassian.net/wiki/spaces/SP/database/12345?entryId=entry-999",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -115,18 +115,116 @@ def count_db_refs_in_blocks(blocks: List[Dict[str, Any]], target_db_ids: Set[str
     return counts
 
 
+def _collect_row_linked_db_ids(root_node: Any) -> Set[str]:
+    """
+    ツリー内の他ページ/他行から link_to_page・mention.page・rich_text href UUID・url プロパティ等で
+    行（database_row）へ直接リンクされている親データベースの正規化 ID 集合を返す。
+    """
+    if not root_node:
+        return set()
+    uuid_re = re.compile(
+        r"(?<![0-9a-fA-F])([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})(?![0-9a-fA-F])"
+    )
+    row_to_db: Dict[str, str] = {}
+
+    def _index_rows(node: Any, cur_db_id: str = "") -> None:
+        if node is None:
+            return
+        ntype = getattr(node, "node_type", "")
+        nid = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
+        next_db = cur_db_id
+        if ntype == "database" and nid:
+            next_db = nid
+        elif ntype == "database_row" and nid and cur_db_id and not is_empty_database_row(node):
+            row_to_db[nid] = cur_db_id
+        for ch in (getattr(node, "children", None) or []):
+            _index_rows(ch, next_db)
+
+    _index_rows(root_node)
+    if not row_to_db:
+        return set()
+
+    linked_db_ids: Set[str] = set()
+
+    def _record_ref(raw_id_or_url: Any, self_norm_id: str) -> None:
+        if not raw_id_or_url or not isinstance(raw_id_or_url, str):
+            return
+        for m in uuid_re.findall(raw_id_or_url):
+            rn = normalize_notion_id(m)
+            if rn and rn != self_norm_id and rn in row_to_db:
+                linked_db_ids.add(row_to_db[rn])
+
+    def _scan_rich_text(rt_list: Any, self_norm_id: str) -> None:
+        if not isinstance(rt_list, list):
+            return
+        for item in rt_list:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "mention":
+                m_obj = item.get("mention") or {}
+                if isinstance(m_obj, dict) and m_obj.get("type") == "page":
+                    pid = (m_obj.get("page") or {}).get("id")
+                    _record_ref(str(pid or ""), self_norm_id)
+            href = item.get("href") or ((item.get("text") or {}).get("link") or {}).get("url")
+            if href:
+                _record_ref(str(href), self_norm_id)
+
+    def _scan_blocks(blocks: Any, self_norm_id: str) -> None:
+        if not isinstance(blocks, list):
+            return
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type") or ""
+            if bt == "link_to_page":
+                lp = b.get("link_to_page") or {}
+                _record_ref(str(lp.get("page_id") or ""), self_norm_id)
+            elif bt == "child_page":
+                _record_ref(str(b.get("id") or ""), self_norm_id)
+            body_obj = b.get(bt)
+            if isinstance(body_obj, dict) and body_obj.get("rich_text"):
+                _scan_rich_text(body_obj.get("rich_text"), self_norm_id)
+            if b.get("children_blocks"):
+                _scan_blocks(b["children_blocks"], self_norm_id)
+
+    def _walk_refs(node: Any) -> None:
+        if node is None:
+            return
+        self_norm = normalize_notion_id(getattr(node, "id", "") or "") or ""
+        blks = getattr(node, "blocks", None)
+        if blks:
+            _scan_blocks(blks, self_norm)
+        props = getattr(node, "properties", None)
+        if isinstance(props, dict):
+            for p_name, p_val in props.items():
+                if p_name == "schema" or not isinstance(p_val, dict):
+                    continue
+                pt = p_val.get("type")
+                if pt == "url":
+                    _record_ref(str(p_val.get("value") or p_val.get("url") or ""), self_norm)
+                elif pt in ("rich_text", "title") and p_val.get("rich_text"):
+                    _scan_rich_text(p_val.get("rich_text"), self_norm)
+        for ch in (getattr(node, "children", None) or []):
+            _walk_refs(ch)
+
+    _walk_refs(root_node)
+    return linked_db_ids
+
+
 def is_static_table_candidate(
     total_rows: int,
     col_count: int,
     embedded_view_count: int = 0,
     has_column_ref: bool = False,
     has_rich_views: bool = False,
+    has_row_link_ref: bool = False,
     max_rows: int = DEFAULT_STATIC_TABLE_MAX_ROWS,
     max_cols: int = DEFAULT_STATIC_TABLE_MAX_COLS,
     max_embedded_views: int = DEFAULT_STATIC_TABLE_MAX_EMBEDDED_VIEWS,
 ) -> bool:
-    """小規模・単純テーブル構成で埋め込みビューが閾値以下（既定: 1件以下、link_to_page除く）の DB か判定する。"""
-    if embedded_view_count > max(0, int(max_embedded_views)) or has_column_ref or has_rich_views:
+    """小規模・単純テーブル構成で埋め込みビューが閾値以下（既定: 1件以下、link_to_page除く）の DB か判定する。
+    has_row_link_ref=True（本文なし行への直接リンクあり）の場合はネイティブ DB（?entryId= リンク）を優先するため除外する。"""
+    if embedded_view_count > max(0, int(max_embedded_views)) or has_column_ref or has_rich_views or has_row_link_ref:
         return False
     if max_rows > 0 and total_rows > max_rows:
         return False
@@ -148,6 +246,7 @@ def collect_static_table_candidate_ids(
     # link_to_page（単なるページリンク）は除外し、実際の child_database 埋め込みビュー数のみで判定する
     actual_embedded_counts = _count_embedded_db_views(root_node, include_page_links=False)
     referenced_db_ids = _collect_column_referenced_db_ids(root_node)
+    row_linked_db_ids = _collect_row_linked_db_ids(root_node)
     candidates: Set[str] = set()
 
     def _walk(node: Any) -> None:
@@ -156,12 +255,14 @@ def collect_static_table_candidate_ids(
             if nid:
                 stats = analyze_database_child_page_stats(node)
                 col_count = _count_db_columns(node)
+                has_bodyless_row_link = (nid in row_linked_db_ids) and (stats["body_rows"] == 0)
                 if is_static_table_candidate(
                     total_rows=stats["total_rows"],
                     col_count=col_count,
                     embedded_view_count=actual_embedded_counts.get(nid, 0),
                     has_column_ref=(nid in referenced_db_ids),
                     has_rich_views=_database_has_rich_views(node),
+                    has_row_link_ref=has_bodyless_row_link,
                     max_rows=max_rows,
                     max_cols=max_cols,
                     max_embedded_views=max_embedded_views,
@@ -384,6 +485,7 @@ def collect_db_triage_rows(
     embedded_counts = _count_embedded_db_views(root_node, include_page_links=True)
     actual_embedded_counts = _count_embedded_db_views(root_node, include_page_links=False)
     referenced_db_ids = _collect_column_referenced_db_ids(root_node)
+    row_linked_db_ids = _collect_row_linked_db_ids(root_node)
 
     def _walk(node: Any):
         ntype = getattr(node, "node_type", "")
@@ -400,6 +502,7 @@ def collect_db_triage_rows(
             emb_cnt = embedded_counts.get(norm_id, 0)
             actual_emb_cnt = actual_embedded_counts.get(norm_id, 0)
             has_col_ref = norm_id in referenced_db_ids
+            has_bodyless_row_link = (norm_id in row_linked_db_ids) and (stats["body_rows"] == 0)
             col_cnt = _count_db_columns(node)
             has_rich = _database_has_rich_views(node)
             is_static_cand = is_static_table_candidate(
@@ -408,6 +511,7 @@ def collect_db_triage_rows(
                 embedded_view_count=actual_emb_cnt,
                 has_column_ref=has_col_ref,
                 has_rich_views=has_rich,
+                has_row_link_ref=has_bodyless_row_link,
                 max_rows=static_table_max_rows,
                 max_cols=static_table_max_cols,
             )
@@ -426,7 +530,9 @@ def collect_db_triage_rows(
                 total_body_blocks,
                 has_column_ref=has_col_ref,
             )
-            if auto_static_table and mode == "static_table":
+            if has_bodyless_row_link and mode == "aggregated":
+                rec = "🔗 行への直接リンクあり (ネイティブDB推奨・詳細ページ不要)"
+            elif auto_static_table and mode == "static_table":
                 if actual_emb_cnt == 0:
                     rec = "⚡ 小規模独立DB (static_table自動選択)"
                 else:
