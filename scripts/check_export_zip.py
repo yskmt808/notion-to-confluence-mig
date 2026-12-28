@@ -37,6 +37,7 @@ if _REPO_ROOT not in sys.path:
 
 from src.extractor import (  # noqa: E402
     collect_unresolved_external_dbs_from_blocks,
+    extract_subtrees_container,
     get_node_missing_zip_attachments,
     get_node_unresolved_external_pages,
     mark_unresolved_external_references,
@@ -551,12 +552,18 @@ def run_api_checks_on_dbs(
 def find_unconsumed_zip_htmls(
     expanded_zip_paths: List[str],
     root_node: Any,
+    scope_dirs_nfc: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     ZIP 内に実在する .html のうち、抽出済み PageNode ツリーに取り込まれなかったものを検出する。
     さらに、1つの親 HTML の dir_candidates が複数の非空フォルダに同時ヒットしている箇所
     （例: `Root abcd-1234/` と `Root/` の併存）も検知する。
+    scope_dirs_nfc が指定されている場合、そのフォルダ配下のみを未取り込み・フォルダ併存判定の対象にする。
     """
+    def _in_scope(path_nfc: str) -> bool:
+        if not scope_dirs_nfc:
+            return True
+        return any(path_nfc.startswith(sd) for sd in scope_dirs_nfc)
     consumed_paths_nfc: Set[str] = set()
     tree_node_ids: Set[str] = set()
 
@@ -599,6 +606,8 @@ def find_unconsumed_zip_htmls(
 
                 for hpath in html_entries:
                     h_nfc = unicodedata.normalize("NFC", hpath).lstrip("/")
+                    if not _in_scope(h_nfc):
+                        continue
                     cands = HtmlZipExtractor._compute_child_dir_candidates(hpath)
                     hit_dirs = []
                     for c in cands:
@@ -670,6 +679,81 @@ def find_unconsumed_zip_htmls(
         "unconsumed_non_uuid_samples": unconsumed_non_uuid_htmls[:20],
         "split_dir_conflicts": split_dir_conflicts,
     }
+
+
+def collect_scope_dirs_for_subtree(subtree_root: Any) -> List[str]:
+    """--subtree 指定時のルートノードに対応する ZIP 内ディレクトリプレフィックス群（NFC正規化）を返す。"""
+    dirs: Set[str] = set()
+
+    def _add_node(node: Any) -> None:
+        if node is None:
+            return
+        if getattr(node, "_is_virtual_container", False):
+            for ch in (getattr(node, "children", None) or []):
+                _add_node(ch)
+            return
+        src_p = getattr(node, "_source_html_path", None)
+        if src_p:
+            for c in HtmlZipExtractor._compute_child_dir_candidates(str(src_p)):
+                dirs.add(unicodedata.normalize("NFC", c).lstrip("/"))
+
+    _add_node(subtree_root)
+    return sorted(dirs)
+
+
+def find_nodes_in_tree(root_node: Any, queries: List[str], limit: int = 30) -> List[Dict[str, Any]]:
+    """ツリー内からタイトル部分一致またはNotion ID一致するノードを詳細情報付きで返す。"""
+    q_norms = [(q.strip(), normalize_notion_id(q)) for q in queries if q and q.strip()]
+    if not q_norms:
+        return []
+
+    def _count_descendants(node: Any) -> int:
+        cnt = 0
+        stack = list(getattr(node, "children", None) or [])
+        while stack:
+            cur = stack.pop()
+            cnt += 1
+            chs = getattr(cur, "children", None) or []
+            if chs:
+                stack.extend(chs)
+        return cnt
+
+    hits: List[Dict[str, Any]] = []
+
+    def _walk(node: Any, depth: int, parent_path: str) -> None:
+        if node is None:
+            return
+        if getattr(node, "_is_virtual_container", False):
+            for ch in (getattr(node, "children", None) or []):
+                _walk(ch, depth, parent_path)
+            return
+        title = str(getattr(node, "title", "") or "(無題)")
+        nid = str(getattr(node, "id", "") or "")
+        nid_norm = normalize_notion_id(nid)
+        cur_path = f"{parent_path} / {title}" if parent_path else title
+        matched = False
+        for q_raw, q_id in q_norms:
+            if (q_id and nid_norm and q_id == nid_norm) or (q_raw.casefold() in title.casefold()):
+                matched = True
+                break
+        if matched:
+            children = getattr(node, "children", None) or []
+            hits.append({
+                "id": nid,
+                "node_type": str(getattr(node, "node_type", "page") or "page"),
+                "title": title,
+                "depth": depth,
+                "path": cur_path,
+                "direct_children": len(children),
+                "descendants": _count_descendants(node),
+                "source_html_path": getattr(node, "_source_html_path", None) or "",
+            })
+        for ch in (getattr(node, "children", None) or []):
+            _walk(ch, depth + 1, cur_path)
+
+    _walk(root_node, 0, "")
+    hits.sort(key=lambda h: (h["depth"], -h["descendants"], h["path"]))
+    return hits[:limit]
 
 
 def evaluate_verdict(
@@ -851,6 +935,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Notion エクスポート ZIP の正常性・欠損チェッカー")
     parser.add_argument("--zip", action="append", default=[], help="検査対象 ZIP パス（複数指定可）")
     parser.add_argument("--zip-dir", default="", help="検査対象 ZIP を格納したディレクトリ")
+    parser.add_argument("--subtree", action="append", default=[], help="検査対象サブツリー（Notion ID または一意タイトル、複数指定可。指定時はその配下のみ未取り込み判定）")
+    parser.add_argument("--find", action="append", default=[], help="ツリー内でタイトル部分一致/Notion ID一致するノードの階層・件数・HTMLパスを表示（複数指定可）")
     parser.add_argument("--registry", default="", help="既存レジストリ JSON（他グループ既知ページ/DBの除外に使用）")
     parser.add_argument("--crc", action="store_true", help="zipfile.testzip() による CRC 破損検査も実行（巨大ZIPでは低速）")
     parser.add_argument("--check-notion-api", action="store_true", help="閾値以上の DB に軽量 Notion API 検査を実行")
@@ -892,10 +978,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not archive_report["corrupt_zips"] and archive_report["expanded_zip_paths"]:
         try:
             extractor = MultiZipExtractor(archive_report["expanded_zip_paths"], max_workers=args.workers)
-            root_node = extractor.extract_tree()
-            db_stats, tree_summary = analyze_extracted_tree(root_node, registry_path=args.registry or None)
-            unconsumed_info = find_unconsumed_zip_htmls(archive_report["expanded_zip_paths"], root_node)
+            full_root_node = extractor.extract_tree()
+            target_root = full_root_node
+            scope_dirs_nfc: Optional[List[str]] = None
+            if args.subtree:
+                target_root, _ = extract_subtrees_container(full_root_node, args.subtree)
+                scope_dirs_nfc = collect_scope_dirs_for_subtree(target_root)
+            db_stats, tree_summary = analyze_extracted_tree(target_root, registry_path=args.registry or None)
+            unconsumed_info = find_unconsumed_zip_htmls(
+                archive_report["expanded_zip_paths"],
+                full_root_node,
+                scope_dirs_nfc=scope_dirs_nfc,
+            )
             tree_summary.update(unconsumed_info)
+            if args.find:
+                find_hits = find_nodes_in_tree(target_root, args.find)
+                print(f"\n🔎 --find 検索結果 ({len(find_hits)} 件): {', '.join(args.find)}")
+                for h in find_hits:
+                    print(
+                        f"  - [{h['node_type']}] depth={h['depth']} | 子={h['direct_children']}/子孫={h['descendants']} | "
+                        f"id={h['id']} | {h['path']}"
+                    )
+                    if h["source_html_path"]:
+                        print(f"      html={h['source_html_path']}")
         finally:
             close_cached_zip_handles()
 

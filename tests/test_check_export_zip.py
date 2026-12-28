@@ -254,6 +254,30 @@ class TestCheckExportZip(unittest.TestCase):
             self.assertTrue(any("未取り込み" in f for f in fails))
             self.assertTrue(any("複数の子フォルダ候補" in w for w in warns))
 
+            # scope_dirs_nfc で別ルート配下を指定すれば対象外 HTML は未取り込みカウントされない
+            info_scoped = cez.find_unconsumed_zip_htmls([zp], root, scope_dirs_nfc=["OtherRoot/"])
+            self.assertEqual(info_scoped["unconsumed_uuid_count"], 0)
+            self.assertEqual(info_scoped["split_dir_conflicts"], [])
+
+    def test_find_nodes_in_tree_and_scope_dirs(self):
+        child = PageNode(id="22222222-2222-2222-2222-222222222222", title="課題", node_type="page")
+        setattr(child, "_source_html_path", "Root/課題 22222222222222222222222222222222.html")
+        grand = PageNode(id="33333333-3333-3333-3333-333333333333", title="SubItem", node_type="page")
+        child.children = [grand]
+        root = PageNode(id="00000000-0000-0000-0000-000000000001", title="TargetRoot", node_type="page", children=[child])
+        setattr(root, "_source_html_path", "TargetRoot 00000000000000000000000000000001.html")
+
+        dirs = cez.collect_scope_dirs_for_subtree(root)
+        self.assertIn("TargetRoot/", dirs)
+        self.assertIn("TargetRoot 0000-0001/", dirs)
+
+        hits = cez.find_nodes_in_tree(root, ["課題"])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["depth"], 1)
+        self.assertEqual(hits[0]["direct_children"], 1)
+        self.assertEqual(hits[0]["descendants"], 1)
+        self.assertEqual(hits[0]["path"], "TargetRoot / 課題")
+
 
 if __name__ == "__main__":
     unittest.main()
