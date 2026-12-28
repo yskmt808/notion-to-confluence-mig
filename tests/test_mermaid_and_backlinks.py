@@ -130,6 +130,67 @@ class TestIncomingLinksBacklinks(unittest.TestCase):
         self.assertEqual(len(inc_map[node_b_id]), 1)
         self.assertEqual(inc_map[node_b_id][0]["title"], "Source Page A")
 
+    def test_build_incoming_links_map_skips_unresolved_and_resolves_norm_and_skipped_rows(self):
+        importer = ConfluenceImporter(
+            url="https://mock.atlassian.net",
+            username="test@example.com",
+            token="dummy",
+            space_key="TEST",
+        )
+        node_target_id = "bbbbbbbb-1111-2222-3333-444444444444"
+        node_target = PageNode(id=node_target_id, title="Target", node_type="page", blocks=[])
+
+        def _link_block(target_id: str):
+            return [
+                {
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [
+                            {
+                                "type": "text",
+                                "text": {"content": "ref", "link": {"url": f"https://notion.so/{target_id}"}},
+                            }
+                        ]
+                    },
+                }
+            ]
+
+        src_missing = PageNode(id="11111111-1111-2222-3333-444444444444", title="Missing", node_type="page", blocks=_link_block(node_target_id))
+        src_no_url = PageNode(id="22222222-1111-2222-3333-444444444444", title="NoURL", node_type="page", blocks=_link_block(node_target_id))
+        src_norm = PageNode(id="33333333-1111-2222-3333-444444444444", title="NormRaw", node_type="page", blocks=_link_block(node_target_id))
+        src_skipped = PageNode(id="44444444-1111-2222-3333-444444444444", title="DBRow", node_type="database_row", blocks=_link_block(node_target_id))
+
+        root = PageNode(
+            id="root-node-id",
+            title="Root",
+            node_type="page",
+            children=[node_target, src_missing, src_no_url, src_norm, src_skipped],
+        )
+        importer.migration_map = {
+            src_no_url.id: {"confluence_id": "2002", "title": "NoURL (2)", "url": None},
+            src_norm.id.replace("-", "").lower(): {
+                "confluence_id": "3003",
+                "title": "NormResolved (2)",
+                "url": "https://mock.atlassian.net/wiki/spaces/TEST/pages/3003",
+                "space_key": "TEST",
+            },
+        }
+        importer.converter.skipped_db_rows = {
+            src_skipped.id.replace("-", "").lower(): {
+                "title": "DBRow",
+                "url": "https://mock.atlassian.net/wiki/spaces/TEST/database/999?entryId=e1",
+            }
+        }
+
+        inc_map = importer._build_incoming_links_map(root)
+        self.assertEqual(len(inc_map[node_target_id]), 2)
+        by_id = {e["id"]: e for e in inc_map[node_target_id]}
+        self.assertNotIn(src_missing.id, by_id)
+        self.assertNotIn(src_no_url.id, by_id)
+        self.assertEqual(by_id[src_norm.id]["title"], "NormResolved (2)")
+        self.assertEqual(by_id[src_norm.id]["url"], "https://mock.atlassian.net/wiki/spaces/TEST/pages/3003")
+        self.assertEqual(by_id[src_skipped.id]["url"], "https://mock.atlassian.net/wiki/spaces/TEST/database/999?entryId=e1")
+
     def test_generate_page_content_with_incoming_links(self):
         node = PageNode(
             id="test-node-id",

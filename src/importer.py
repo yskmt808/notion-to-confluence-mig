@@ -6579,26 +6579,56 @@ class ConfluenceImporter:
                 _index_node_ids(c)
         _index_node_ids(root_node)
 
+        skipped_rows = getattr(self.converter, "skipped_db_rows", None) or {}
+        ext_map = getattr(self, "external_migration_map", None) or {}
+
+        def _resolve_source_entry(n: PageNode) -> Optional[Dict[str, Any]]:
+            norm_id = n.id.replace("-", "").lower()
+            source_info = (
+                self.migration_map.get(n.id)
+                or self.migration_map.get(norm_id)
+                or ext_map.get(n.id)
+                or ext_map.get(norm_id)
+                or {}
+            )
+            source_url = source_info.get("url")
+            source_title = source_info.get("title") or n.title
+            if not source_url:
+                skipped_info = skipped_rows.get(n.id) or skipped_rows.get(norm_id) or {}
+                if skipped_info.get("url"):
+                    source_url = skipped_info.get("url")
+                    source_title = skipped_info.get("title") or source_title
+            if not source_url:
+                # URL 未解決のノードをそのまま入れると <ri:page> タイトル解決になり UNDEFINED リンク化するため除外する
+                return None
+            entry: Dict[str, Any] = {
+                "id": n.id,
+                "title": source_title,
+                "url": source_url,
+            }
+            if source_info.get("confluence_id"):
+                entry["confluence_id"] = source_info["confluence_id"]
+            if source_info.get("space_key"):
+                entry["space_key"] = source_info["space_key"]
+            return entry
+
         def _traverse(n: PageNode):
             if n.blocks:
                 ref_norms = self._extract_referenced_node_ids(n.blocks)
-                source_info = self.migration_map.get(n.id) or {}
-                source_entry = {
-                    "id": n.id,
-                    "title": source_info.get("title") or n.title,
-                    "url": source_info.get("url"),
-                }
-                for ref in ref_norms:
-                    target_id = norm_to_node_id.get(ref)
-                    if target_id and target_id != n.id:
-                        src_set = seen_sources.get(target_id)
-                        if src_set is None:
-                            src_set = set()
-                            seen_sources[target_id] = src_set
-                            incoming_map[target_id] = []
-                        if n.id not in src_set:
-                            src_set.add(n.id)
-                            incoming_map[target_id].append(source_entry)
+                if ref_norms:
+                    source_entry = _resolve_source_entry(n)
+                    if source_entry is not None:
+                        for ref in ref_norms:
+                            target_id = norm_to_node_id.get(ref)
+                            if target_id and target_id != n.id:
+                                src_set = seen_sources.get(target_id)
+                                if src_set is None:
+                                    src_set = set()
+                                    seen_sources[target_id] = src_set
+                                    incoming_map[target_id] = []
+                                if n.id not in src_set:
+                                    src_set.add(n.id)
+                                    incoming_map[target_id].append(source_entry)
 
             for c in n.children:
                 _traverse(c)
