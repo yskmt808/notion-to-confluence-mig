@@ -3163,6 +3163,8 @@ def _main_cli():
             verifier_kwargs["row_subpage_max_blocks"] = int(getattr(args, "row_subpage_max_blocks", 50) or 50)
         if (getattr(args, "only_unmigrated", False) or skip_notion_ids_explicit) and skip_notion_id_map:
             verifier_kwargs["skip_notion_ids"] = skip_notion_id_map
+        if getattr(args, "skip_attachments", False):
+            verifier_kwargs["skip_attachments"] = True
         verifier = MigrationVerifier(
             confluence_client,
             **verifier_kwargs,

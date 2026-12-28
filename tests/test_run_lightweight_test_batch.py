@@ -110,6 +110,10 @@ class TestRunLightweightTestBatch(unittest.TestCase):
             self.assertIn("--skip-attachments", cmds[2])
             self.assertIn("--backfill-in-step2", cmds[2])
             self.assertIn("list_undefined_links.py", cmds[3][1])
+            self.assertNotIn("--base-dir", cmds[3])
+            self.assertIn("--space-key", cmds[3])
+            self.assertEqual(cmds[3][cmds[3].index("--space-key") + 1], "TESTSP")
+            self.assertEqual(cmds[3][cmds[3].index("--project") + 1], proj_dir)
 
             summary_jsons = [n for n in os.listdir(p1["runs_dir"]) if n.startswith("lightweight_test_summary_") and n.endswith(".json")]
             summary_mds = [n for n in os.listdir(p1["runs_dir"]) if n.startswith("lightweight_test_summary_") and n.endswith(".md")]
@@ -174,6 +178,29 @@ class TestRunLightweightTestBatch(unittest.TestCase):
                 by_g = {g["group_id"]: g for g in data["groups"]}
                 self.assertEqual(by_g["g1"]["status"], "OK")
                 self.assertEqual(by_g["g2"]["status"], "INTERRUPTED")
+
+    def test_undefined_links_scan_surfaces_stderr_on_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_ul", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+            mock_proc = MagicMock(returncode=2, stdout="", stderr="error: something broke\n")
+            with patch.object(rltb.subprocess, "run", return_value=mock_proc):
+                res = rltb._run_undefined_links_scan("p_ul", tmp, proj_dir=proj_dir)
+            self.assertEqual(res["returncode"], 2)
+            self.assertTrue(any("something broke" in ln for ln in res["summary_lines"]))
+            md = rltb.render_markdown_report({
+                "project_id": "p_ul",
+                "apply": True,
+                "phase": "pre",
+                "auto_split": False,
+                "started_at": "t0",
+                "finished_at": "t1",
+                "total_elapsed_sec": 0.1,
+                "overall_status": "OK",
+                "groups": [],
+                "undefined_links_scan": res,
+            })
+            self.assertIn("(**失敗**)", md)
+            self.assertIn("something broke", md)
 
 
 if __name__ == "__main__":

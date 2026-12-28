@@ -27,7 +27,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from src.auto_split import get_split_progress_path, load_split_progress  # noqa: E402
-from src.project_manager import get_env_paths, load_groups, resolve_project_dir  # noqa: E402
+from src.project_manager import get_env_paths, load_groups, load_project_config, resolve_project_dir  # noqa: E402
 
 
 def _parse_group_csv_arg(raw: str) -> List[str]:
@@ -190,10 +190,12 @@ def render_markdown_report(summary: Dict[str, Any]) -> str:
 
     ul = summary.get("undefined_links_scan")
     if ul is not None:
+        ul_rc = ul.get("returncode")
+        rc_note = f"`{ul_rc}`" if ul_rc == 0 else f"`{ul_rc}` (**失敗**)"
         lines.extend([
             "## UNDEFINED リンク事後スキャン",
             "",
-            f"- 終了コード: `{ul.get('returncode')}`",
+            f"- 終了コード: {rc_note}",
         ])
         if ul.get("summary_lines"):
             for s in ul["summary_lines"]:
@@ -203,27 +205,37 @@ def render_markdown_report(summary: Dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _run_undefined_links_scan(project_id: str, base_dir: str) -> Dict[str, Any]:
+def _run_undefined_links_scan(project_id: str, base_dir: str, proj_dir: str = "") -> Dict[str, Any]:
     script_path = os.path.join(_REPO_ROOT, "scripts", "list_undefined_links.py")
+    target_proj = proj_dir or resolve_project_dir(project_id, base_dir=base_dir)
     cmd = [
         sys.executable,
         script_path,
         "--project",
-        project_id,
+        target_proj,
         "--env",
         "test",
-        "--base-dir",
-        base_dir,
         "--refresh-cache",
     ]
+    try:
+        cfg = load_project_config(target_proj)
+        test_space = str(((cfg.get("environments") or {}).get("test") or {}).get("confluence_space_key") or "").strip()
+        if test_space:
+            cmd.extend(["--space-key", test_space])
+    except Exception:
+        pass
     proc = subprocess.run(cmd, capture_output=True, text=True)
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    rc = int(proc.returncode)
     summary_lines = [
         line.strip()
         for line in combined.splitlines()
         if any(k in line for k in ("有効 UNDEFINED リンク", "AUTO_FIX_", "AMBIGUOUS", "CANDIDATE_", "NOT_FOUND", "FALSE_POSITIVE_"))
     ][:20]
-    return {"returncode": int(proc.returncode), "summary_lines": summary_lines}
+    if rc != 0 and not summary_lines:
+        err_lines = [line.strip() for line in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines() if line.strip()]
+        summary_lines = err_lines[-10:]
+    return {"returncode": rc, "summary_lines": summary_lines}
 
 
 def _build_project_run_cmd(
@@ -382,7 +394,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ul_scan: Optional[Dict[str, Any]] = None
     if args.scan_undefined_links and args.apply and not interrupted:
         print("\n🔎 UNDEFINED リンク事後スキャンを実行中...", flush=True)
-        ul_scan = _run_undefined_links_scan(args.project_id, args.base_dir)
+        ul_scan = _run_undefined_links_scan(args.project_id, args.base_dir, proj_dir=proj_dir)
 
     has_issue = any(g["status"] in ("FAILED", "INCOMPLETE") for g in group_results)
     if interrupted:

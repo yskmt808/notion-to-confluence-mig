@@ -173,6 +173,34 @@ class TestSkipAttachments(unittest.TestCase):
             self.assertIn("--skip-attachments", captured_cmds[0])
             self.assertNotIn("--hydrate-missing-attachments-via-api", captured_cmds[0])
 
+    def test_verifier_skips_missing_cover_issue_when_skip_attachments(self):
+        from src.verifier import MigrationVerifier
+
+        mock_client = MagicMock()
+        mock_client.get_page_by_id.return_value = {
+            "id": "101",
+            "title": "Covered Page",
+            "body": {"storage": {"value": "<p>hello</p>"}, "view": {"value": "<p>hello</p>"}},
+            "ancestors": [],
+        }
+        mock_client.get_page_property.return_value = None
+
+        node = PageNode(
+            id="p-cov",
+            title="Covered Page",
+            node_type="page",
+            blocks=[{"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "plain_text": "hello"}]}}],
+            cover={"type": "file", "file": {"url": "c.jpg"}, "_filename": "c.jpg"},
+        )
+
+        # 通常モードではカバー画像未設定エラーが出る
+        res_normal = MigrationVerifier(mock_client, skip_attachments=False).verify_page_node(node, "101")
+        self.assertTrue(any("Cover image detected in Notion" in iss for iss in res_normal["issues"]))
+
+        # 軽量移行モード (--skip-attachments) ではカバー画像未設定エラーを除外する
+        res_skip = MigrationVerifier(mock_client, skip_attachments=True).verify_page_node(node, "101")
+        self.assertFalse(any("Cover image detected in Notion" in iss for iss in res_skip["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,8 +42,10 @@ class MigrationVerifier:
         aggregate_row_subpages: bool = False,
         row_subpage_max_blocks: int = 50,
         skip_notion_ids: Optional[Dict[str, str]] = None,
+        skip_attachments: bool = False,
     ):
         self.client = confluence_client
+        self.skip_attachments: bool = bool(skip_attachments)
         self.db_mode_overrides: Dict[str, str] = dict(db_mode_overrides) if db_mode_overrides else {}
         self.individual_db_child_threshold: Optional[int] = individual_db_child_threshold
         self.db_consolidations: Dict[str, str] = dict(db_consolidations) if db_consolidations else {}
@@ -177,7 +179,7 @@ class MigrationVerifier:
         extracted_text = soup.get_text()
 
         # カバー画像の検証 (Confluenceネイティブ cover-picture-id-published プロパティ または レガシー本文 <ac:image>)
-        if getattr(node, "cover", None):
+        if getattr(node, "cover", None) and not self.skip_attachments:
             cover_file = getattr(node, "_cover_filename", None) or f"cover_{node.id.replace('-', '')[:8]}"
             cover_prefix = cover_file.rsplit(".", 1)[0]
             has_native_cover = bool(getattr(node, "_native_cover_set", False) or getattr(node, "_cover_uploaded", False))
