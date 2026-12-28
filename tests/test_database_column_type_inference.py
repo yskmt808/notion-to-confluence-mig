@@ -675,6 +675,47 @@ class TestDatabaseColumnTypeInference(unittest.TestCase):
         self.assertIn("Row 1,2026-03-09", raw_csv_out)
         self.assertNotIn("03/09/2026", raw_csv_out)
 
+    def test_date_dict_from_api_enricher_and_backfill_never_stringified(self):
+        """api_enricher の空 date dict や api_backfill 由来の生 Notion API date dict が文字列化されないこと"""
+        conv = NotionToConfluenceConverter()
+        empty_prop = {"type": "date", "date": {"start": None}, "start": None, "value": None}
+        raw_api_prop = {"id": "p1", "type": "date", "date": {"start": "2026-12-28", "end": None}}
+
+        # CSV出力
+        self.assertEqual(conv._format_prop_for_csv(empty_prop, "期日", "t", preserve_time=False), "")
+        self.assertEqual(conv._format_prop_for_csv(raw_api_prop, "期日", "t", preserve_time=False), "2026-12-28")
+
+        # プロパティ表HTML出力
+        self.assertEqual(conv.format_property_for_confluence(empty_prop), "-")
+        self.assertIn('<time datetime="2026-12-28" />', conv.format_property_for_confluence(raw_api_prop))
+
+        # DB全体CSV生成でも {'start': ...} が混入しないこと
+        db_node = PageNode(
+            id="db-api-date",
+            title="API Date DB",
+            node_type="database",
+            properties={"title_column": "名前", "schema": {"名前": {"type": "title"}, "期日": {"type": "date"}}},
+            children=[
+                PageNode(
+                    id="r1",
+                    title="EmptyRow",
+                    node_type="database_row",
+                    properties={"名前": {"type": "title", "value": "EmptyRow"}, "期日": empty_prop},
+                ),
+                PageNode(
+                    id="r2",
+                    title="RawRow",
+                    node_type="database_row",
+                    properties={"名前": {"type": "title", "value": "RawRow"}, "期日": raw_api_prop},
+                ),
+            ],
+        )
+        csv_out = conv.generate_database_csv(db_node, {}, use_text_title=True)
+        self.assertIn("期日,date,", csv_out)
+        self.assertIn("EmptyRow,\"\"", csv_out)
+        self.assertIn("RawRow,2026-12-28", csv_out)
+        self.assertNotIn("{'start':", csv_out)
+
 
 if __name__ == "__main__":
     unittest.main()

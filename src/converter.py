@@ -875,8 +875,17 @@ class NotionToConfluenceConverter:
             return " ".join(badges) if badges else "-"
 
         elif p_type in ("date", "created_time", "last_edited_time"):
-            start = prop.get("start") or prop.get(p_type) or (prop.get("date") or {}).get("start") or prop.get("value")
-            end = prop.get("end") or (prop.get("date") or {}).get("end")
+            date_obj = prop.get("date") if isinstance(prop.get("date"), dict) else {}
+            raw_typed = prop.get(p_type)
+            start = (
+                prop.get("start")
+                or date_obj.get("start")
+                or (raw_typed if not isinstance(raw_typed, dict) else None)
+                or prop.get("value")
+            )
+            if isinstance(start, dict):
+                start = start.get("start")
+            end = prop.get("end") or date_obj.get("end")
             if not start:
                 return "-"
             from src.timezone_util import format_iso_datetime
@@ -3118,7 +3127,15 @@ class NotionToConfluenceConverter:
             return "|".join(vals) if vals else ""
         elif p_type in ("date", "created_time", "last_edited_time"):
             date_obj = prop.get("date") if isinstance(prop.get("date"), dict) else {}
-            start = prop.get("start") or prop.get(p_type) or date_obj.get("start") or prop.get("value")
+            raw_typed = prop.get(p_type)
+            start = (
+                prop.get("start")
+                or date_obj.get("start")
+                or (raw_typed if not isinstance(raw_typed, dict) else None)
+                or prop.get("value")
+            )
+            if isinstance(start, dict):
+                start = start.get("start")
             end = prop.get("end") or date_obj.get("end")
             if not start:
                 return ""
