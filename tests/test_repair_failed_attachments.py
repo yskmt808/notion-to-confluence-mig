@@ -132,6 +132,137 @@ class TestRepairFailedAttachments(unittest.TestCase):
             self.assertEqual(summary["counts"]["ALREADY_EXISTS"], 1)
             self.assertEqual(summary["counts"]["RECOVERED_PATCHED"], 1)
 
+    def test_patch_matches_s3_url_uuid_anchor_sanitized_stem_and_plain_pdf(self):
+        file_uuid = "99999999-8888-7777-6666-555555555555"
+        ws_uuid = "11111111-2222-3333-4444-555555555555"
+        bid = "abcdef12-3456-7890-abcd-ef1234567890"
+        bid_norm = bid.replace("-", "")
+
+        # 1. URL UUID 一致（汎用名 image.png でも誤爆しない）
+        body_uuid = (
+            f'<p><ac:image><ri:url ri:value="https://prod-files-secure.s3.us-west-2.amazonaws.com/{ws_uuid}/aaaa0000-0000-0000-0000-000000000000/image.png?sig=1" /></ac:image></p>'
+            f'<p><ac:image><ri:url ri:value="https://prod-files-secure.s3.us-west-2.amazonaws.com/{ws_uuid}/{file_uuid}/image.png?sig=2" /></ac:image></p>'
+        )
+        patched_u, st_u = rfa.patch_page_body_for_attachment(
+            body_uuid,
+            block_type="image",
+            target_filename="image_abcdef12.png",
+            actual_filename="image_abcdef12.png",
+            source_url=f"https://prod-files-secure.s3.us-west-2.amazonaws.com/{ws_uuid}/{file_uuid}/image.png?sig=old",
+        )
+        self.assertEqual(st_u, "patched")
+        self.assertIn("aaaa0000-0000-0000-0000-000000000000/image.png", patched_u)
+        self.assertIn('<ac:image><ri:attachment ri:filename="image_abcdef12.png" /></ac:image>', patched_u)
+
+        # 2. block_id アンカー一致（アンカーを保持しつつ <ac:image> を置換）
+        body_anc = (
+            f'<p><ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">{bid_norm}</ac:parameter></ac:structured-macro>'
+            '<ac:image><ri:url ri:value="https://other.example/x.png" /></ac:image></p>'
+        )
+        patched_a, st_a = rfa.patch_page_body_for_attachment(
+            body_anc,
+            block_type="image",
+            target_filename="renamed_abcdef12.png",
+            actual_filename="renamed_abcdef12.png",
+            block_id=bid,
+        )
+        self.assertEqual(st_a, "patched")
+        self.assertIn(f'<ac:parameter ac:name="">{bid_norm}</ac:parameter>', patched_a)
+        self.assertIn('<ac:image><ri:attachment ri:filename="renamed_abcdef12.png" /></ac:image>', patched_a)
+
+        # 3. converter の sanitized '<stem>_<id8>.png' が URL エンコード済みスペース名に一致
+        body_stem = (
+            '<p><ac:image><ri:url ri:value="https://example.com/%E3%82%B9%E3%82%AF%E3%83%AA%E3%83%BC%E3%83%B3%E3%82%B7%E3%83%A7%E3%83%83%E3%83%88%202026-12-29.png?sig=x" /></ac:image></p>'
+        )
+        patched_s, st_s = rfa.patch_page_body_for_attachment(
+            body_stem,
+            block_type="image",
+            target_filename="スクリーンショット_2026-12-29_abcdef12.png",
+            actual_filename="スクリーンショット_2026-12-29_abcdef12.png",
+        )
+        self.assertEqual(st_s, "patched")
+        self.assertIn('ri:filename="スクリーンショット_2026-12-29_abcdef12.png"', patched_s)
+
+        # 4. pdf の URL なしフォールバック (<p>📄 filename</p>)
+        patched_p, st_p = rfa.patch_page_body_for_attachment(
+            "<p>📄 design_spec.pdf</p>",
+            block_type="pdf",
+            target_filename="design_spec.pdf",
+            actual_filename="design_spec.pdf",
+        )
+        self.assertEqual(st_p, "patched")
+        self.assertIn('<ac:structured-macro ac:name="viewpdf">', patched_p)
+
+    def test_already_uploaded_attachment_still_patches_body_without_reupload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_att2", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+            rep_dir = os.path.join(proj_dir, "prod", "runs", "20261229_G1_pre_reports")
+            os.makedirs(rep_dir, exist_ok=True)
+            with open(os.path.join(rep_dir, "migration_issues_20261229.md"), "w", encoding="utf-8") as f:
+                f.write("- Failed to upload attachment [chart_abcdef12.png] to page 9001: UNEXPECTED_EOF_WHILE_READING\n")
+
+            r1 = "11111111111111111111111111111111"
+            file_uuid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+            save_registry_file(
+                os.path.join(proj_dir, "prod", "registry.json"),
+                {"version": 1, "nodes": {r1: {"confluence_id": "9001", "node_type": "page", "title": "P1"}}},
+            )
+            bf_rows_dir = os.path.join(proj_dir, "api_backfill", "dbs", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "rows")
+            os.makedirs(bf_rows_dir, exist_ok=True)
+            with open(os.path.join(bf_rows_dir, f"{r1}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "id": r1,
+                        "norm_id": r1,
+                        "title": "P1",
+                        "blocks": [
+                            {
+                                "id": "abcdef12-3456-7890-abcd-ef1234567890",
+                                "type": "image",
+                                "image": {
+                                    "type": "file",
+                                    "file": {"url": f"https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/{file_uuid}/chart.png?old=1"},
+                                },
+                            }
+                        ],
+                        "children": [],
+                    },
+                    f,
+                )
+
+            mock_client = MagicMock()
+            mock_client.get_page_attachments.return_value = [{"title": "chart_abcdef12.png"}]
+            mock_client.get_page_by_id.return_value = {
+                "id": "9001",
+                "title": "P1",
+                "version": {"number": 2},
+                "space": {"key": "PRODSP"},
+                "body": {
+                    "storage": {
+                        "value": f'<p><ac:image><ri:url ri:value="https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/{file_uuid}/chart.png?mig=1" /></ac:image></p>'
+                    }
+                },
+            }
+
+            with patch.object(rfa, "_build_confluence_clients", return_value=(mock_client, mock_client)), \
+                 patch.dict(os.environ, {"CONFLUENCE_URL": "https://ex/wiki", "CONFLUENCE_USERNAME": "u", "CONFLUENCE_API_TOKEN": "t"}, clear=False):
+                out_dry = os.path.join(tmp, "dry.json")
+                rc_dry = rfa.main(["p_att2", "--env", "prod", "--base-dir", tmp, "--no-zip", "--out-json", out_dry])
+                self.assertEqual(rc_dry, 0)
+                with open(out_dry, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["counts"]["READY_TO_PATCH_BODY"], 1)
+                mock_client.upload_attachment.assert_not_called()
+                mock_client.update_page.assert_not_called()
+
+                out_app = os.path.join(tmp, "app.json")
+                rc_app = rfa.main(["p_att2", "--env", "prod", "--base-dir", tmp, "--no-zip", "--out-json", out_app, "--apply"])
+                self.assertEqual(rc_app, 0)
+                with open(out_app, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["counts"]["RECOVERED_PATCHED"], 1)
+                mock_client.upload_attachment.assert_not_called()
+                mock_client.update_page.assert_called_once()
+                self.assertIn('ri:filename="chart_abcdef12.png"', mock_client.update_page.call_args.kwargs["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

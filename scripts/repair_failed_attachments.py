@@ -200,12 +200,153 @@ def build_attachment_replacement_html(block_type: str, actual_filename: str) -> 
     )
 
 
+_UUID_SEGMENT_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_GENERIC_STEMS = {
+    "image", "img", "file", "attachment", "pdf", "video", "audio",
+    "untitled", "screenshot", "スクリーンショット", "picture", "photo", "doc", "document",
+}
+_SANITIZED_SUFFIX_RE = re.compile(r"^(.+?)_([0-9a-fA-F]{8})(\.[^.]+)?$")
+
+
+def _normalize_match_text(s: str) -> str:
+    return unicodedata.normalize("NFC", html.unescape(str(s or ""))).casefold()
+
+
+def _extract_url_uuid_tokens(url: str) -> List[str]:
+    """Notion S3 署名付き URL のパス部分に含まれる UUID（ファイル固有ID等）を抽出する。"""
+    if not url:
+        return []
+    try:
+        path = urllib.parse.unquote(urllib.parse.urlparse(url).path or "")
+    except Exception:
+        path = str(url)
+    tokens: List[str] = []
+    for seg in path.split("/"):
+        if _UUID_SEGMENT_RE.fullmatch(seg.strip()):
+            tok = seg.strip().casefold()
+            if tok not in tokens:
+                tokens.append(tok)
+    return tokens
+
+
+def _extract_url_basename(url: str) -> str:
+    if not url:
+        return ""
+    try:
+        base = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path or ""))
+        return unicodedata.normalize("NFC", base.strip())
+    except Exception:
+        return ""
+
+
+def _build_sanitized_stem_candidates(names: Set[str]) -> List[str]:
+    """converter._get_attachment_filename() が生成する '<stem30>_<id8>.<ext>' から、
+    誤爆しない具体的な stem（10文字以上・汎用名除外）だけを抽出する。"""
+    stems: List[str] = []
+    for raw in names:
+        n = unicodedata.normalize("NFC", str(raw or "").strip())
+        if not n:
+            continue
+        m = _SANITIZED_SUFFIX_RE.match(n)
+        if not m:
+            continue
+        stem = (m.group(1) or "").strip("._- ")
+        if len(stem) < 10:
+            continue
+        if stem.casefold() in _GENERIC_STEMS:
+            continue
+        norm_stem = re.sub(r"[^\w\-_.]", "_", stem).casefold()
+        if norm_stem not in stems:
+            stems.append(norm_stem)
+    return stems
+
+
+def _fragment_matches_attachment(
+    frag: str,
+    *,
+    exact_needles: List[str],
+    url_uuid_tokens: List[str],
+    sanitized_stems: List[str],
+) -> Tuple[bool, bool]:
+    """Returns (matched, is_fuzzy_stem_match)."""
+    raw_unesc = html.unescape(frag)
+    decoded = _normalize_match_text(urllib.parse.unquote(raw_unesc))
+    decoded_plus = _normalize_match_text(urllib.parse.unquote_plus(raw_unesc))
+    raw_norm = _normalize_match_text(raw_unesc)
+
+    # 1. URL 中のファイル固有 UUID (Notion S3 URL で最優先・誤爆なし)
+    # 先頭セグメントは workspace_id のことがあるため末尾側の file_uuid を優先して全体一致させる
+    if url_uuid_tokens:
+        file_tok = url_uuid_tokens[-1]
+        if file_tok in decoded or file_tok in raw_norm:
+            return True, False
+
+    # 2. 完全一致候補（NFC / casefold / URLデコード済み）
+    for needle in exact_needles:
+        if not needle:
+            continue
+        if needle in decoded or needle in decoded_plus or needle in raw_norm:
+            return True, False
+
+    # 3. '<stem30>_<id8>.<ext>' の stem 部分一致（URL/ラベル上のスペース・記号差異吸収）
+    if sanitized_stems:
+        san_decoded = re.sub(r"[^\w\-_.]", "_", decoded)
+        for stem in sanitized_stems:
+            if stem and stem in san_decoded:
+                return True, True
+
+    return False, False
+
+
+def _summarize_unmatched_body(
+    cur_body: str,
+    *,
+    block_type: str,
+    block_id: str,
+    source_url: str,
+    candidate_filenames: Set[str],
+) -> str:
+    """本文差し替え位置が未検出だった時の短い診断サマリを返す。"""
+    body = cur_body or ""
+    n_ri_url = len(re.findall(r"<ri:url\b", body, re.IGNORECASE))
+    n_ac_img = len(re.findall(r"<ac:image\b", body, re.IGNORECASE))
+    n_note = len(re.findall(r'ac:name="note"', body, re.IGNORECASE))
+    n_links = len(re.findall(r"<a\b[^>]*href=", body, re.IGNORECASE))
+    parts = [
+        f"type={block_type}",
+        f"block_id={block_id or '-'}",
+        f"ri:url={n_ri_url}",
+        f"ac:image={n_ac_img}",
+        f"note={n_note}",
+        f"a={n_links}",
+    ]
+    if source_url:
+        bname = _extract_url_basename(source_url)
+        if bname:
+            parts.append(f"src_base={bname[:40]}")
+    elif candidate_filenames:
+        sample = sorted(candidate_filenames)[0]
+        parts.append(f"cand={sample[:40]}")
+    if n_ri_url > 0:
+        m_u = re.search(r'<ri:url\b[^>]*ri:value="([^"]+)"', body, re.IGNORECASE)
+        if m_u:
+            u_base = _extract_url_basename(html.unescape(m_u.group(1)))
+            if u_base:
+                parts.append(f"body_ri_url_base={u_base[:40]}")
+    return ", ".join(parts)
+
+
 def patch_page_body_for_attachment(
     storage_body: str,
     *,
     block_type: str,
     target_filename: str,
     actual_filename: str,
+    block_id: str = "",
+    candidate_filenames: Optional[Set[str]] = None,
+    source_url: str = "",
 ) -> Tuple[str, str]:
     """
     ライブページの Storage Format 本文から対象ファイルの失敗プレースホルダのみを
@@ -218,55 +359,153 @@ def patch_page_body_for_attachment(
         return body, "already_linked"
 
     replacement = build_attachment_replacement_html(block_type, actual_filename)
-    esc_target = html.escape(target_filename)
-    needles = list(dict.fromkeys([esc_target, target_filename, urllib.parse.quote(target_filename)]))
 
-    # 1. image: <ac:image><ri:url ri:value="...filename..." /></ac:image>
-    if block_type == "image":
-        def _rep_img(match: re.Match) -> str:
-            frag = match.group(0)
-            if any(n and n in frag for n in needles):
-                return replacement
-            return frag
-
-        new_body, n_sub = re.subn(
+    # 1. image: block_id のアンカーマクロ直後にある <ac:image><ri:url .../></ac:image> を最優先で置換
+    norm_bid = normalize_notion_id(block_id) if block_id else ""
+    if block_type == "image" and norm_bid:
+        anchor_img_re = re.compile(
+            r'(<ac:structured-macro\b[^>]*ac:name="anchor"[^>]*>\s*'
+            r'<ac:parameter\b[^>]*>\s*' + re.escape(norm_bid) + r'\s*</ac:parameter>\s*'
+            r'</ac:structured-macro>\s*)'
             r'<ac:image\b[^>]*>\s*<ri:url\b[^>]*/>\s*</ac:image>',
-            _rep_img,
-            body,
-            count=0,
-            flags=re.IGNORECASE,
+            re.IGNORECASE | re.DOTALL,
         )
+        new_body, n_sub = anchor_img_re.subn(lambda m: m.group(1) + replacement, body, count=1)
         if n_sub > 0 and new_body != body:
             return new_body, "patched"
 
-    # 2. note マクロ（未収録の画像 / 未収録のPDF / 未収録の添付ファイル 等）
-    def _rep_note(match: re.Match) -> str:
-        frag = match.group(0)
-        if any(n and n in frag for n in needles) and any(
-            kw in frag for kw in ("未収録", "取り込め", "表示できません", "展開できません", "添付")
-        ):
-            return f"<p>{replacement}</p>" if block_type in ("image", "file") and not actual_filename.lower().endswith((".ppt", ".pptx")) else replacement
-        return frag
+    # 候補名・URL由来トークンを構築
+    all_names: Set[str] = set()
+    for raw in (target_filename, actual_filename):
+        if raw:
+            all_names.add(unicodedata.normalize("NFC", str(raw).strip()))
+    for c in (candidate_filenames or ()):
+        if c:
+            all_names.add(unicodedata.normalize("NFC", str(c).strip()))
+    src_base = _extract_url_basename(source_url)
+    if src_base:
+        all_names.add(src_base)
 
-    new_body, _ = _NOTE_MACRO_RE.subn(_rep_note, body)
-    if new_body != body:
-        return new_body, "patched"
+    exact_needles: List[str] = []
+    for n in sorted(all_names, key=len, reverse=True):
+        norm_n = _normalize_match_text(n)
+        if norm_n and norm_n not in exact_needles:
+            exact_needles.append(norm_n)
+        esc_n = _normalize_match_text(html.escape(n))
+        if esc_n and esc_n not in exact_needles:
+            exact_needles.append(esc_n)
 
-    # 3. 添付ファイルフォールバックリンク (<a href="...">添付ファイルを開く: filename</a>)
-    def _rep_link(match: re.Match) -> str:
-        frag = match.group(0)
-        if any(n and n in frag for n in needles):
-            return replacement
-        return frag
+    url_uuid_tokens = _extract_url_uuid_tokens(source_url)
+    sanitized_stems = _build_sanitized_stem_candidates(all_names)
 
-    new_body, _ = re.subn(
-        r'<a\b[^>]*>[^<]*(?:添付ファイルを開く|PDF|画像|動画|音声)[^<]*</a>',
-        _rep_link,
-        body,
-        flags=re.IGNORECASE,
+    def _apply_pattern(pattern: re.Pattern, repl_builder: Callable[[str], str], text: str) -> Tuple[str, bool]:
+        # 優先順位を厳密に分離:
+        # 1) URL中のファイル固有 UUID（誤爆なし）
+        # 2) NFC/URLデコード済みの完全一致候補
+        # 3) '<stem30>_<id8>.<ext>' の stem 部分一致（1件のみ）
+        tiers = [
+            (url_uuid_tokens, [], [], True),
+            ([], exact_needles, [], False),
+            ([], [], sanitized_stems, True),
+        ]
+        for t_uuids, t_exact, t_stems, single_only in tiers:
+            if not (t_uuids or t_exact or t_stems):
+                continue
+            replaced = False
+
+            def _sub(match: re.Match) -> str:
+                nonlocal replaced
+                if single_only and replaced:
+                    return match.group(0)
+                frag = match.group(0)
+                matched, _ = _fragment_matches_attachment(
+                    frag,
+                    exact_needles=t_exact,
+                    url_uuid_tokens=t_uuids,
+                    sanitized_stems=t_stems,
+                )
+                if matched:
+                    replaced = True
+                    return repl_builder(frag)
+                return frag
+
+            out = pattern.sub(_sub, text)
+            if replaced and out != text:
+                return out, True
+        return text, False
+
+    # 2. image: <ac:image><ri:url ri:value="..."/></ac:image>
+    if block_type == "image":
+        img_re = re.compile(r'<ac:image\b[^>]*>\s*<ri:url\b[^>]*/>\s*</ac:image>', re.IGNORECASE | re.DOTALL)
+        new_body, ok = _apply_pattern(img_re, lambda _frag: replacement, body)
+        if ok:
+            return new_body, "patched"
+
+    # 3. note マクロ（未収録の画像 / 未収録のPDF / 未収録の添付ファイル / 未対応ページ要素 等）
+    def _rep_note_body(_frag: str) -> str:
+        return (
+            f"<p>{replacement}</p>"
+            if block_type in ("image", "file") and not actual_filename.lower().endswith((".ppt", ".pptx"))
+            else replacement
+        )
+
+    note_re = re.compile(
+        r'<ac:structured-macro\b[^>]*ac:name="note"[^>]*>.*?</ac:structured-macro>',
+        re.DOTALL | re.IGNORECASE,
     )
-    if new_body != body:
+    def _apply_note(text: str) -> Tuple[str, bool]:
+        tiers = [
+            (url_uuid_tokens, [], [], True),
+            ([], exact_needles, [], False),
+            ([], [], sanitized_stems, True),
+        ]
+        for t_uuids, t_exact, t_stems, single_only in tiers:
+            if not (t_uuids or t_exact or t_stems):
+                continue
+            changed = False
+
+            def _sub(match: re.Match) -> str:
+                nonlocal changed
+                if single_only and changed:
+                    return match.group(0)
+                frag = match.group(0)
+                if not any(kw in frag for kw in ("未収録", "取り込め", "表示できません", "展開できません", "添付", "未対応")):
+                    return frag
+                matched, _ = _fragment_matches_attachment(
+                    frag,
+                    exact_needles=t_exact,
+                    url_uuid_tokens=t_uuids,
+                    sanitized_stems=t_stems,
+                )
+                if matched:
+                    changed = True
+                    return _rep_note_body(frag)
+                return frag
+
+            out = note_re.sub(_sub, text)
+            if changed and out != text:
+                return out, True
+        return text, False
+
+    new_body, ok = _apply_note(body)
+    if ok:
         return new_body, "patched"
+
+    # 4. 添付ファイルフォールバックリンク (<a href="...">添付ファイルを開く / PDF文書を開く / 動画を再生 ...</a>)
+    link_re = re.compile(
+        r'<a\b[^>]*>[^<]*(?:添付ファイルを開く|PDF文書を開く|動画を再生|音声ファイルを再生|PDF|画像|動画|音声)[^<]*</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    new_body, ok = _apply_pattern(link_re, lambda _frag: replacement, body)
+    if ok:
+        return new_body, "patched"
+
+    # 5. pdf: ローカル添付あり・URLなしフォールバック (<p>📄 filename</p>)
+    if block_type == "pdf":
+        p_pdf_re = re.compile(r'<p>\s*📄\s*[^<]+</p>', re.IGNORECASE | re.DOTALL)
+        new_body, ok = _apply_pattern(p_pdf_re, lambda _frag: replacement, body)
+        if ok:
+            return new_body, "patched"
 
     return body, "not_found"
 
@@ -353,6 +592,14 @@ def _load_group_tree_index(proj_dir: str, group_row: Dict[str, str], phase: str)
     return idx
 
 
+def _extract_block_source_url(block: Dict[str, Any]) -> str:
+    b_type = str(block.get("type") or "")
+    b_obj = block.get(b_type) if isinstance(block.get(b_type), dict) else {}
+    if isinstance(b_obj, dict):
+        return str(((b_obj.get("file") or {}).get("url") or (b_obj.get("external") or {}).get("url") or "")).strip()
+    return ""
+
+
 def _find_candidate_source_for_item(
     *,
     notion_ids: List[str],
@@ -377,7 +624,13 @@ def _find_candidate_source_for_item(
                     continue
                 cands = _extract_block_candidate_filenames(b, conv)
                 if _match_filename_loose(filename, cands) and b.get("id"):
-                    return {"source": "api_block", "block_id": str(b["id"]), "block_type": str(b["type"])}
+                    return {
+                        "source": "api_block",
+                        "block_id": str(b["id"]),
+                        "block_type": str(b["type"]),
+                        "candidate_filenames": cands,
+                        "source_url": _extract_block_source_url(b),
+                    }
 
     # 2. 見つからなければローカル ZIP ツリーを遅延ロードして検索
     zip_idx = zip_node_loader()
@@ -399,9 +652,22 @@ def _find_candidate_source_for_item(
                 if not _match_filename_loose(filename, cands):
                     continue
                 if b.get("_attachment_bytes") is not None:
-                    return {"source": "zip_bytes", "bytes": b["_attachment_bytes"], "block_type": str(b["type"])}
+                    return {
+                        "source": "zip_bytes",
+                        "bytes": b["_attachment_bytes"],
+                        "block_type": str(b["type"]),
+                        "block_id": str(b.get("id") or ""),
+                        "candidate_filenames": cands,
+                        "source_url": _extract_block_source_url(b),
+                    }
                 if b.get("id"):
-                    return {"source": "api_block", "block_id": str(b["id"]), "block_type": str(b["type"])}
+                    return {
+                        "source": "api_block",
+                        "block_id": str(b["id"]),
+                        "block_type": str(b["type"]),
+                        "candidate_filenames": cands,
+                        "source_url": _extract_block_source_url(b),
+                    }
     return None
 
 
@@ -514,6 +780,67 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "is_aggregated_page": is_agg_page,
             }
             if fn in existing_names:
+                if _is_cover_failure(fn, reason):
+                    rec["status"] = "ALREADY_EXISTS"
+                    counts["ALREADY_EXISTS"] += 1
+                    results.append(rec)
+                    print(f"  ⏭️ [ALREADY_EXISTS] {page_label} | {fn}")
+                    continue
+                if body_cache is None:
+                    body_cache = client.get_page_by_id(page_id, expand="space,body.storage,version,title") or {}
+                cur_body = (((body_cache.get("body") or {}).get("storage") or {}).get("value")) or ""
+                esc_fn = html.escape(fn)
+                if f'ri:filename="{esc_fn}"' in cur_body or f'ri:filename="{fn}"' in cur_body:
+                    rec["status"] = "ALREADY_EXISTS"
+                    counts["ALREADY_EXISTS"] += 1
+                    results.append(rec)
+                    print(f"  ⏭️ [ALREADY_EXISTS] {page_label} | {fn}")
+                    continue
+                src_exist = _find_candidate_source_for_item(
+                    notion_ids=notion_ids,
+                    filename=fn,
+                    reason=reason,
+                    backfill_idx=backfill_idx,
+                    zip_node_loader=_get_zip_idx,
+                    conv=conv,
+                )
+                if src_exist:
+                    new_body, p_status = patch_page_body_for_attachment(
+                        cur_body,
+                        block_type=src_exist["block_type"],
+                        target_filename=fn,
+                        actual_filename=fn,
+                        block_id=src_exist.get("block_id", ""),
+                        candidate_filenames=src_exist.get("candidate_filenames"),
+                        source_url=src_exist.get("source_url", ""),
+                    )
+                    if p_status == "patched":
+                        if not args.apply:
+                            rec["status"] = "READY_TO_PATCH_BODY"
+                            counts["READY_TO_PATCH_BODY"] += 1
+                            results.append(rec)
+                            print(f"  🔍 [DRY-RUN READY_TO_PATCH_BODY] {page_label} | {fn} (添付済み・本文のみ差し替え予定)")
+                        else:
+                            body_cache.setdefault("body", {}).setdefault("storage", {})["value"] = new_body
+                            body_dirty = True
+                            rec["status"] = "RECOVERED_PATCHED"
+                            counts["RECOVERED_PATCHED"] += 1
+                            results.append(rec)
+                            print(f"  ✅ [RECOVERED_PATCHED] {page_label} | {fn} (既存添付を再利用・本文差し替え)")
+                        continue
+                    diag = _summarize_unmatched_body(
+                        cur_body,
+                        block_type=src_exist["block_type"],
+                        block_id=src_exist.get("block_id", ""),
+                        source_url=src_exist.get("source_url", ""),
+                        candidate_filenames=src_exist.get("candidate_filenames") or set(),
+                    )
+                    rec["status"] = "ALREADY_EXISTS_NO_PLACEHOLDER"
+                    rec["diag"] = diag
+                    counts["ALREADY_EXISTS_NO_PLACEHOLDER"] += 1
+                    results.append(rec)
+                    print(f"  ⚠️ [ALREADY_EXISTS_NO_PLACEHOLDER] {page_label} | {fn} ({diag})")
+                    continue
                 rec["status"] = "ALREADY_EXISTS"
                 counts["ALREADY_EXISTS"] += 1
                 results.append(rec)
@@ -601,6 +928,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 block_type=src["block_type"],
                 target_filename=fn,
                 actual_filename=actual_fn,
+                block_id=src.get("block_id", ""),
+                candidate_filenames=src.get("candidate_filenames"),
+                source_url=src.get("source_url", ""),
             )
             if p_status == "patched":
                 body_cache.setdefault("body", {}).setdefault("storage", {})["value"] = new_body
@@ -613,9 +943,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 counts["RECOVERED_ALREADY_LINKED"] += 1
                 print(f"  ✅ [RECOVERED_ALREADY_LINKED] {page_label} | {actual_fn}")
             else:
+                diag = _summarize_unmatched_body(
+                    cur_body,
+                    block_type=src["block_type"],
+                    block_id=src.get("block_id", ""),
+                    source_url=src.get("source_url", ""),
+                    candidate_filenames=src.get("candidate_filenames") or set(),
+                )
                 rec["status"] = "UPLOADED_NO_PLACEHOLDER"
+                rec["diag"] = diag
                 counts["UPLOADED_NO_PLACEHOLDER"] += 1
-                print(f"  ⚠️ [UPLOADED_NO_PLACEHOLDER] {page_label} | {actual_fn} (添付完了・本文差し替え位置未検出)")
+                print(f"  ⚠️ [UPLOADED_NO_PLACEHOLDER] {page_label} | {actual_fn} (添付完了・本文差し替え位置未検出: {diag})")
             results.append(rec)
 
         if args.apply and body_dirty and body_cache:
