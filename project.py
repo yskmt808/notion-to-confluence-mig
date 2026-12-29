@@ -423,6 +423,8 @@ def _collect_migrate_extra_args(args: argparse.Namespace) -> List[str]:
         extra_args.extend(["--backfill-rate-limit", str(args.backfill_rate_limit)])
     if getattr(args, "backfill_max_full_scan_rows", None) is not None and "--backfill-max-full-scan-rows" not in extra_args:
         extra_args.extend(["--backfill-max-full-scan-rows", str(args.backfill_max_full_scan_rows)])
+    if getattr(args, "page_workers", None) is not None and "--page-workers" not in extra_args:
+        extra_args.extend(["--page-workers", str(max(1, int(args.page_workers)))])
     return extra_args
 
 
@@ -1108,7 +1110,8 @@ def _run_via_api_inner(
             merged_db_mode_overrides[nk] = v_mode
 
     defaults_cfg_imp = cfg.get("defaults") or {}
-    via_api_page_workers = max(1, int(defaults_cfg_imp.get("page_workers") or 4))
+    cli_pw = getattr(args, "page_workers", None)
+    via_api_page_workers = max(1, int(cli_pw if cli_pw is not None else (defaults_cfg_imp.get("page_workers") or 4)))
     via_api_agg_row_subpages = str(defaults_cfg_imp.get("aggregate_row_subpages", True)).strip().lower() not in ("false", "0", "no")
     via_api_row_sub_max_blocks = int(defaults_cfg_imp.get("row_subpage_max_blocks") or 50)
 
@@ -2921,7 +2924,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 node_by_id_after = _index_nodes_by_id(final_tree)
                 prev_nodes_after = (prev_snapshot or {}).get("nodes") or {}
                 defaults_cfg = cfg.get("defaults") or {}
-                zip_page_workers = max(1, int(defaults_cfg.get("page_workers") or 4))
+                cli_pw = getattr(args, "page_workers", None)
+                zip_page_workers = max(1, int(cli_pw if cli_pw is not None else (defaults_cfg.get("page_workers") or 4)))
                 agg_row_subpages = str(defaults_cfg.get("aggregate_row_subpages", True)).strip().lower() not in ("false", "0", "no")
                 row_sub_max_blocks = int(defaults_cfg.get("row_subpage_max_blocks") or 50)
                 imp_delta = ConfluenceImporter(
@@ -4206,6 +4210,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="--backfill-in-step2 時の全件スキャン上限行数（migrate.py 既定: 1000）",
+    )
+    p_run.add_argument(
+        "--page-workers",
+        type=int,
+        default=None,
+        help="ページ並列ワーカー数（省略時は groups.csv / project.json の設定値）",
     )
     _add_enrich_override_args(p_run)
     p_run.set_defaults(func=cmd_run)

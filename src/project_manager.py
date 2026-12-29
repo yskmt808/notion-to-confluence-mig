@@ -458,9 +458,11 @@ def build_migrate_cli_args(
     if use_enrich:
         args.append("--enrich-via-api")
 
-    workers_str = (group.get("page_workers") or "").strip()
-    workers = int(workers_str) if workers_str.isdigit() else int(defaults.get("page_workers") or 6)
-    args.extend(["--page-workers", str(workers)])
+    has_pw_override = any(a == "--page-workers" or a.startswith("--page-workers=") for a in (extra_args or []))
+    if not has_pw_override:
+        workers_str = (group.get("page_workers") or "").strip()
+        workers = int(workers_str) if workers_str.isdigit() else int(defaults.get("page_workers") or 6)
+        args.extend(["--page-workers", str(workers)])
 
     cells_str = (group.get("max_db_create_cells") or "").strip()
     cells = int(cells_str) if cells_str.isdigit() else int(defaults.get("max_db_create_cells") or 7500)

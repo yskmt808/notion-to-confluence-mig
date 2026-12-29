@@ -181,6 +181,71 @@ class TestRunProdBatch(unittest.TestCase):
                 self.assertIn("--via-api", c)
                 self.assertEqual(c[c.index("--phase") + 1], "final")
 
+    def test_forwards_page_workers_and_preserves_in_resume_cmd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _setup_prod_project(tmp, [("g1", "PRODDEF")])
+            cmds = []
+            with patch.object(
+                rpb.subprocess,
+                "run",
+                side_effect=lambda c, *a, **kw: (cmds.append(list(c)), MagicMock(returncode=0, stdout="", stderr=""))[1],
+            ):
+                rc = rpb.main([
+                    "p_prod",
+                    "--base-dir", tmp,
+                    "--page-workers", "3",
+                    "--apply",
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(cmds), 1)
+            self.assertIn("--page-workers", cmds[0])
+            self.assertEqual(cmds[0][cmds[0].index("--page-workers") + 1], "3")
+
+            import argparse
+            ns = argparse.Namespace(
+                project_id="p_prod",
+                groups="",
+                skip_groups="",
+                planned_date="",
+                base_dir=tmp,
+                phase="pre",
+                full=False,
+                via_api=False,
+                page_workers=3,
+                auto_split=True,
+                split_min_pages=None,
+                split_max_pages=None,
+                backfill_in_step2=False,
+                backfill_workers=None,
+                backfill_rate_limit=None,
+                backfill_max_full_scan_rows=None,
+                scan_undefined_links=False,
+                continue_on_error=False,
+                apply=True,
+            )
+            resume_cmd = rpb._build_resume_cmd(ns)
+            self.assertIn("--page-workers 3", resume_cmd)
+
+            with self.assertRaises(SystemExit) as cm:
+                rpb.main(["p_prod", "--base-dir", tmp, "--page-workers", "0"])
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_project_manager_does_not_duplicate_page_workers_when_overridden(self):
+        import argparse
+        import project as proj_cli
+        from src.project_manager import build_migrate_cli_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = _setup_prod_project(tmp, [("g1", "PRODDEF")])
+
+            extra = proj_cli._collect_migrate_extra_args(argparse.Namespace(page_workers=2))
+            self.assertEqual(extra, ["--page-workers", "2"])
+
+            m_args = build_migrate_cli_args(proj_dir, "g1", env="prod", phase="pre", extra_args=extra)
+            self.assertEqual(m_args.count("--page-workers"), 1)
+            self.assertEqual(m_args[m_args.index("--page-workers") + 1], "2")
+
 
 if __name__ == "__main__":
     unittest.main()

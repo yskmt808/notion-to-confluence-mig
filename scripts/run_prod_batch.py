@@ -107,6 +107,8 @@ def _build_project_prod_run_cmd(
         cmd.append("--full")
     if args.via_api:
         cmd.append("--via-api")
+    if args.page_workers is not None:
+        cmd.extend(["--page-workers", str(args.page_workers)])
     if args.auto_split:
         cmd.append("--auto-split")
         if args.split_min_pages is not None:
@@ -145,6 +147,8 @@ def _build_resume_cmd(args: argparse.Namespace) -> str:
         parts.append("--full")
     if args.via_api:
         parts.append("--via-api")
+    if args.page_workers is not None:
+        parts.extend(["--page-workers", str(args.page_workers)])
     if args.auto_split:
         parts.append("--auto-split")
         if args.split_min_pages is not None:
@@ -275,6 +279,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--split-max-pages", type=int, default=None, help="--auto-split 最大目標ページ数")
     parser.add_argument("--full", action="store_true", help="--full を付けて全件フル転送を実行")
     parser.add_argument("--via-api", action="store_true", help="--via-api を付けて Notion API 差分転送を実行（主に final 用）")
+    parser.add_argument("--page-workers", type=int, default=None, help="ページ並列ワーカー数（project.py / migrate.py へ転送、省略時はプロジェクト/グループ設定値）")
     parser.add_argument("--backfill-in-step2", action="store_true", help="--backfill-in-step2 を付けて Step 2 並列パイプラインで未キャッシュ欠落行を補完")
     parser.add_argument("--backfill-workers", type=int, default=None, help="--backfill-in-step2 時の並列ワーカー数（migrate.py 既定: 4）")
     parser.add_argument("--backfill-rate-limit", type=float, default=None, help="--backfill-in-step2 時の Notion API レート上限 req/s（migrate.py 既定: 3.0）")
@@ -286,6 +291,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--apply", action="store_true", help="実際に本番環境へ転送する（省略時は DRY-RUN）")
     parser.add_argument("--out-dir", default="", help="集約レポート出力ディレクトリ（既定: <project>/prod/runs）")
     args = parser.parse_args(argv)
+    if args.page_workers is not None and args.page_workers < 1:
+        parser.error("--page-workers must be >= 1")
 
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
     cfg = load_project_config(proj_dir)
@@ -317,9 +324,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_all = time.monotonic()
 
     # 事前確認サマリー（移行先スペースを必ず明示）
+    pw_info = f" | page_workers={args.page_workers}" if args.page_workers is not None else ""
     print(
         f"🚢 本番移行バッチ開始: project={args.project_id} | env=prod | phase={args.phase} | "
-        f"apply={bool(args.apply)} | groups={len(target_groups)}件",
+        f"apply={bool(args.apply)} | groups={len(target_groups)}件{pw_info}",
         flush=True,
     )
     for gid in target_groups:
