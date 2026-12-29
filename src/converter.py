@@ -1147,20 +1147,43 @@ class NotionToConfluenceConverter:
                         continue
 
                     escaped_title = html.escape(target_title)
-                    if item.get("_is_unresolved_external_page") and not target_info:
+                    if (
+                        not target_info
+                        and (
+                            item.get("_is_unresolved_external_page")
+                            or (
+                                getattr(self, "emit_unresolved_markers", False)
+                                and norm_id
+                                and norm_id != str(getattr(self, "current_node_id", "") or "").replace("-", "").lower()
+                            )
+                        )
+                    ):
                         m_href = (item.get("href") or "").strip()
-                        if m_href.startswith(("http://", "https://")):
-                            ext_url = m_href
-                        elif m_href.startswith("/"):
-                            ext_url = f"https://www.notion.so{m_href}"
-                        elif norm_id and len(norm_id) == 32:
-                            ext_url = f"https://www.notion.so/{norm_id}"
+                        if item.get("_is_unresolved_external_page"):
+                            if m_href.startswith(("http://", "https://")):
+                                ext_url = m_href
+                            elif m_href.startswith("/"):
+                                ext_url = f"https://www.notion.so{m_href}"
+                            elif norm_id and len(norm_id) == 32:
+                                ext_url = f"https://www.notion.so/{norm_id}"
+                            else:
+                                ext_url = ""
+                            if ext_url:
+                                ph = f'<a href="{html.escape(ext_url)}">{escaped_title}</a>（⚠️ 移行対象外ページ）'
+                            else:
+                                ph = f'<span>{escaped_title}（⚠️ 移行対象外ページ）</span>'
                         else:
-                            ext_url = ""
-                        if ext_url:
-                            ph = f'<a href="{html.escape(ext_url)}">{escaped_title}</a>（⚠️ 移行対象外ページ）'
-                        else:
-                            ph = f'<span>{escaped_title}（⚠️ 移行対象外ページ）</span>'
+                            ri_page_xml = format_ri_page(
+                                target_title,
+                                target_info=None,
+                                current_space_key=getattr(self, "space_key", ""),
+                            )
+                            ph = (
+                                f'<ac:link ac:card-appearance="inline">'
+                                f'{ri_page_xml}'
+                                f'<ac:link-body>{escaped_title}</ac:link-body>'
+                                f'</ac:link>'
+                            )
                         result.append(
                             self._wrap_unresolved_marker(
                                 "mention",
@@ -1220,6 +1243,16 @@ class NotionToConfluenceConverter:
                             f'<ac:link-body>{escaped_title}</ac:link-body>'
                             f'</ac:link>'
                         )
+                        if not target_info and getattr(self, "emit_unresolved_markers", False) and norm_id:
+                            link_html = self._wrap_unresolved_marker(
+                                "mention",
+                                link_html,
+                                {
+                                    "target_notion_id": norm_id,
+                                    "target_raw_title": target_title,
+                                    "link_label": target_title,
+                                },
+                            )
                     result.append(link_html)
                     continue
 
@@ -1460,6 +1493,22 @@ class NotionToConfluenceConverter:
                         f'<ac:link-body>{escaped}</ac:link-body>'
                         f'</ac:link>'
                     )
+                    if (
+                        not target_info
+                        and not is_self_page
+                        and getattr(self, "emit_unresolved_markers", False)
+                        and (target_uuid or candidate_uuids)
+                    ):
+                        escaped = self._wrap_unresolved_marker(
+                            "page_link",
+                            escaped,
+                            {
+                                "target_notion_id": target_uuid or candidate_uuids[0],
+                                "target_raw_title": clean_plain or disp_title or "",
+                                "link_label": clean_plain or disp_title or "",
+                                "anchor": anchor_name or "",
+                            },
+                        )
                 elif item.get("_is_unresolved_external_page") and not target_info:
                     raw_label = re.sub(r"<[^>]+>", "", (item.get("plain_text") or (item.get("text") or {}).get("content", ""))).strip()
                     if href and href.startswith(("http://", "https://")):
@@ -2349,20 +2398,7 @@ class NotionToConfluenceConverter:
                         output.append(
                             f"<p>{self._render_aggregated_row_link(db_info, label=target_title or db_info.get('title'), current_space_key=getattr(self, 'space_key', ''))}</p>"
                         )
-                    elif target_title:
-                        escaped_title = html.escape(target_title)
-                        ri_page_xml = format_ri_page(
-                            target_title,
-                            target_info=db_info,
-                            current_space_key=getattr(self, "space_key", ""),
-                        )
-                        output.append(
-                            f'<p><ac:link ac:card-appearance="inline">'
-                            f'{ri_page_xml}'
-                            f'<ac:link-body>{escaped_title}</ac:link-body>'
-                            f'</ac:link></p>'
-                        )
-                    elif b.get("_is_unresolved_external_db"):
+                    elif not db_info and b.get("_is_unresolved_external_db"):
                         norm_target_id = str(target_page_id or "").replace("-", "").strip().lower()
                         note_html = self._render_warning_note_macro(
                             f"未展開の外部データベース: {target_page_id}",
@@ -2374,10 +2410,37 @@ class NotionToConfluenceConverter:
                                 note_html,
                                 {
                                     "target_notion_id": norm_target_id,
-                                    "target_raw_title": str(target_title or target_page_id or ""),
+                                    "target_raw_title": target_title or str(target_page_id),
+                                    "link_label": target_title or str(target_page_id),
+                                    "is_simple_link": True,
                                 },
                             )
                         )
+                    elif target_title:
+                        escaped_title = html.escape(target_title)
+                        ri_page_xml = format_ri_page(
+                            target_title,
+                            target_info=db_info,
+                            current_space_key=getattr(self, "space_key", ""),
+                        )
+                        link_p = (
+                            f'<p><ac:link ac:card-appearance="inline">'
+                            f'{ri_page_xml}'
+                            f'<ac:link-body>{escaped_title}</ac:link-body>'
+                            f'</ac:link></p>'
+                        )
+                        if not db_info and getattr(self, "emit_unresolved_markers", False) and target_page_id:
+                            norm_target_id = str(target_page_id or "").replace("-", "").strip().lower()
+                            link_p = self._wrap_unresolved_marker(
+                                "link_to_page",
+                                link_p,
+                                {
+                                    "target_notion_id": norm_target_id,
+                                    "target_raw_title": target_title,
+                                    "link_label": target_title,
+                                },
+                            )
+                        output.append(link_p)
                     elif b.get("_is_unresolved_external_page"):
                         norm_target_id = str(target_page_id or "").replace("-", "").strip().lower()
                         note_html = self._render_warning_note_macro(

@@ -6338,7 +6338,7 @@ class ConfluenceImporter:
             saved_vid = next(iter(conf_views.values()), None) if conf_views else None
             return self.converter.generate_database_view_embed(db_url, saved_vid)
 
-        if ref_type == "link_to_page" and target_info.get("node_type") == "database" and hasattr(self, "converter"):
+        if ref_type in ("link_to_page", "mention", "page_link") and target_info.get("node_type") == "database" and hasattr(self, "converter"):
             simple_html = self.converter._render_database_simple_link(
                 target_info,
                 candidate_ids=[ref.get("target_notion_id")] if ref.get("target_notion_id") else None,
@@ -6346,7 +6346,7 @@ class ConfluenceImporter:
                 current_space_key=src_space_key,
             )
             if simple_html:
-                return f"<p>{simple_html}</p>"
+                return f"<p>{simple_html}</p>" if ref_type == "link_to_page" else simple_html
 
         if hasattr(self, "converter") and self.converter._is_aggregated_row_entry(target_info):
             agg_html = self.converter._render_aggregated_row_link(

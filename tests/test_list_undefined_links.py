@@ -175,6 +175,97 @@ class TestListUndefinedLinks(unittest.TestCase):
         self.assertIn("createpage.action", elems[2]["marks"][0]["attrs"]["href"])
         self.assertIn("createpage.action", elems[3]["marks"][0]["attrs"]["href"])
 
+    def test_cross_space_fallback_resolves_unique_and_flags_ambiguous(self):
+        adf_src = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "CrossAgg",
+                            "marks": [{"type": "link", "attrs": {"href": "/wiki/pages/createpage.action?spaceKey=SP_A&title=CrossAgg"}}],
+                        },
+                        {
+                            "type": "text",
+                            "text": "CrossDB",
+                            "marks": [{"type": "link", "attrs": {"href": "/wiki/pages/createpage.action?spaceKey=SP_A&title=CrossDB"}}],
+                        },
+                        {
+                            "type": "text",
+                            "text": "CrossDup",
+                            "marks": [{"type": "link", "attrs": {"href": "/wiki/pages/createpage.action?spaceKey=SP_A&title=CrossDup"}}],
+                        },
+                    ],
+                }
+            ],
+        }
+        pages = [{"id": "10", "title": "Agg Source", "body": {"atlas_doc_format": {"value": json.dumps(adf_src)}}}]
+        registry_entries = [
+            {
+                "notion_id": "n-cagg",
+                "confluence_id": "201",
+                "title": "CrossAgg",
+                "raw_title": "CrossAgg",
+                "space_key": "SP_B",
+                "node_type": "database_row",
+                "url": "https://example.atlassian.net/wiki/spaces/SP_B/pages/201#row-cagg",
+                "is_agg": True,
+                "aggregated_page_title": "DB B - 詳細ページ一覧",
+            },
+            {
+                "notion_id": "n-cdb",
+                "confluence_id": "301",
+                "title": "CrossDB",
+                "raw_title": "CrossDB",
+                "space_key": "SP_C",
+                "node_type": "database",
+                "url": "https://example.atlassian.net/wiki/spaces/SP_C/database/301",
+                "is_agg": False,
+                "aggregated_page_title": "",
+            },
+            {
+                "notion_id": "n-dup-b",
+                "confluence_id": "401",
+                "title": "CrossDup",
+                "raw_title": "CrossDup",
+                "space_key": "SP_B",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP_B/pages/401",
+                "is_agg": False,
+                "aggregated_page_title": "",
+            },
+            {
+                "notion_id": "n-dup-c",
+                "confluence_id": "402",
+                "title": "CrossDup",
+                "raw_title": "CrossDup",
+                "space_key": "SP_C",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP_C/pages/402",
+                "is_agg": False,
+                "aggregated_page_title": "",
+            },
+        ]
+        findings = classify_and_collect_undefined_links(
+            pages,
+            space_key="SP_A",
+            web_base_url="https://example.atlassian.net/wiki",
+            registry_entries=registry_entries,
+            verify_page_exists=lambda _cid: True,
+            verify_database_exists=lambda _cid: True,
+        )
+        by_t = {r["target_title"]: r for r in findings}
+        self.assertEqual(by_t["CrossAgg"]["classification"], "AUTO_FIX_AGG_ROW")
+        self.assertEqual(by_t["CrossAgg"]["fix_url"], "https://example.atlassian.net/wiki/spaces/SP_B/pages/201#row-cagg")
+        self.assertIn("CROSS_SPACE:SP_B", by_t["CrossAgg"]["note"])
+        self.assertEqual(by_t["CrossDB"]["classification"], "AUTO_FIX_DATABASE")
+        self.assertEqual(by_t["CrossDB"]["fix_url"], "https://example.atlassian.net/wiki/spaces/SP_C/database/301")
+        self.assertIn("CROSS_SPACE:SP_C", by_t["CrossDB"]["note"])
+        self.assertEqual(by_t["CrossDup"]["classification"], "AMBIGUOUS")
+
     def test_cache_roundtrip_and_false_positive_guards(self):
         adf_src = {
             "type": "doc",

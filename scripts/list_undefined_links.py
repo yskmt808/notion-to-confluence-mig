@@ -513,18 +513,26 @@ def classify_snapshot_undefined_links(
     reg_by_space_raw: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     reg_by_space_title: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     reg_by_space_base: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    reg_by_all_raw: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    reg_by_all_title: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for e in reg_entries:
         if e["node_type"] not in ("page", "database_row", "database"):
             continue
         sk_cf = e["space_key"].casefold() if e["space_key"] else space_key.casefold()
         if e["raw_title"]:
-            reg_by_space_raw[(sk_cf, _norm_cf(e["raw_title"]))].append(e)
+            nr = _norm_cf(e["raw_title"])
+            reg_by_space_raw[(sk_cf, nr)].append(e)
             reg_by_space_base[(sk_cf, _base_cf(e["raw_title"]))].append(e)
+            reg_by_all_raw[nr].append(e)
         if e["title"]:
-            reg_by_space_title[(sk_cf, _norm_cf(e["title"]))].append(e)
+            nt = _norm_cf(e["title"])
+            reg_by_space_title[(sk_cf, nt)].append(e)
+            reg_by_all_title[nt].append(e)
             stripped_db = _RE_DB_SUFFIX.sub("", e["title"]).strip()
             if stripped_db and stripped_db != e["title"]:
-                reg_by_space_title[(sk_cf, _norm_cf(stripped_db))].append(e)
+                ns = _norm_cf(stripped_db)
+                reg_by_space_title[(sk_cf, ns)].append(e)
+                reg_by_all_title[ns].append(e)
             reg_by_space_base[(sk_cf, _base_cf(e["title"]))].append(e)
 
     exists_cache: Dict[Tuple[str, str], bool] = {}
@@ -609,20 +617,31 @@ def classify_snapshot_undefined_links(
             raw_hits = reg_by_space_raw.get((sk_cf, t_cf), [])
             title_hits = reg_by_space_title.get((sk_cf, t_cf), [])
             all_hits = _dedup_entries(raw_hits + title_hits)
+            cross_space_fallback = False
+            if not all_hits:
+                cross_hits = _dedup_entries(
+                    [
+                        h for h in (reg_by_all_raw.get(t_cf, []) + reg_by_all_title.get(t_cf, []))
+                        if (h["space_key"] or space_key).casefold() != sk_cf
+                    ]
+                )
+                if cross_hits:
+                    all_hits = cross_hits
+                    cross_space_fallback = True
 
             standalone_hits = [
                 h for h in all_hits
                 if h["node_type"] in ("page", "database_row")
                 and not h["is_agg"]
                 and h["confluence_id"]
-                and _check_exists(tgt_sk, h["confluence_id"], "page")
+                and _check_exists(h["space_key"] or tgt_sk, h["confluence_id"], "page")
             ]
             agg_hits = [h for h in all_hits if h["is_agg"] and h["url"] and "#" in h["url"]]
             db_hits = [
                 h for h in all_hits
                 if h["node_type"] == "database"
                 and h["confluence_id"]
-                and _check_exists(tgt_sk, h["confluence_id"], "database")
+                and _check_exists(h["space_key"] or tgt_sk, h["confluence_id"], "database")
             ]
 
             live_suffix_cands = (
@@ -642,31 +661,40 @@ def classify_snapshot_undefined_links(
 
             if len(standalone_hits) == 1 and len(agg_hits) == 0 and len(db_hits) == 0:
                 h = standalone_hits[0]
+                eff_sk = h["space_key"] or tgt_sk
                 classification = "AUTO_FIX_PAGE"
-                fix_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{h['confluence_id']}"
+                fix_url = f"{web_base_url}/spaces/{eff_sk}/pages/{h['confluence_id']}"
                 fix_target_title = h["title"]
                 fix_mode = "page"
                 same_title_match = "yes" if _norm_cf(h["title"]) == t_cf else "no"
                 note_parts.append(f"レジストリ一意一致({h['node_type']}): pageId={h['confluence_id']} ({h['title']!r})")
+                if cross_space_fallback:
+                    note_parts.append(f"CROSS_SPACE:{eff_sk}")
                 if same_title_match == "yes":
                     note_parts.append("WARN:target_titleと同一タイトル")
             elif len(standalone_hits) == 0 and len(agg_hits) == 1 and len(db_hits) == 0:
                 h = agg_hits[0]
+                eff_sk = h["space_key"] or tgt_sk
                 classification = "AUTO_FIX_AGG_ROW"
                 fix_url = h["url"]
                 fix_target_title = h["title"]
                 fix_mode = "agg_row"
                 note_parts.append(f"集約DB行一意一致: {h['aggregated_page_title'] or h['confluence_id']}")
+                if cross_space_fallback:
+                    note_parts.append(f"CROSS_SPACE:{eff_sk}")
             elif len(standalone_hits) == 0 and len(agg_hits) == 0 and len(db_hits) == 1:
                 h = db_hits[0]
+                eff_sk = h["space_key"] or tgt_sk
                 classification = "AUTO_FIX_DATABASE"
                 wrapper_id = str(h.get("wrapper_page_id") or "").strip()
-                if wrapper_id and _check_exists(tgt_sk, wrapper_id, "page"):
-                    fix_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{wrapper_id}"
+                if wrapper_id and _check_exists(eff_sk, wrapper_id, "page"):
+                    fix_url = f"{web_base_url}/spaces/{eff_sk}/pages/{wrapper_id}"
                     note_parts.append(f"DB一意一致(ラッパーページ優先): pageId={wrapper_id}, dbId={h['confluence_id']} ({h['title']!r})")
                 else:
-                    fix_url = h["url"] or f"{web_base_url}/spaces/{tgt_sk}/database/{h['confluence_id']}"
+                    fix_url = h["url"] or f"{web_base_url}/spaces/{eff_sk}/database/{h['confluence_id']}"
                     note_parts.append(f"DB一意一致: dbId={h['confluence_id']} ({h['title']!r})")
+                if cross_space_fallback:
+                    note_parts.append(f"CROSS_SPACE:{eff_sk}")
                 fix_target_title = h["title"]
                 fix_mode = "database"
             elif len(standalone_hits) + len(agg_hits) + len(db_hits) >= 2:

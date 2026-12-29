@@ -494,6 +494,72 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
                 self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="DB A - 詳細ページ一覧" />', out_stale)
                 self.assertNotIn("notion.so", out_stale)
 
+    def test_unmigrated_cross_group_refs_emit_unresolved_markers_and_resolve_inline_db(self):
+        conv = NotionToConfluenceConverter()
+        conv.emit_unresolved_markers = True
+        conv.space_key = "SPACEA"
+        conv.current_node_id = "11111111111111111111111111111111"
+        conv.current_page_title = "Source Page"
+        conv.id_to_title_map = {
+            "22222222222222222222222222222222": "Future Agg Row",
+            "33333333333333333333333333333333": "Future DB",
+            "44444444444444444444444444444444": "Future Inline Link",
+            "55555555555555555555555555555555": "Future LTP Target",
+        }
+        # 1. mention page (unmigrated)
+        m_page = conv.convert_rich_text([{
+            "type": "mention",
+            "mention": {"type": "page", "page": {"id": "22222222-2222-2222-2222-222222222222"}},
+            "plain_text": "@Future Agg Row",
+        }])
+        self.assertIn("unresolved-start:", m_page)
+        # 2. mention database (unmigrated)
+        m_db = conv.convert_rich_text([{
+            "type": "mention",
+            "mention": {"type": "database", "database": {"id": "33333333-3333-3333-3333-333333333333"}},
+            "plain_text": "@Future DB",
+        }])
+        self.assertIn("unresolved-start:", m_db)
+        # 3. inline page link (unmigrated)
+        p_link = conv.convert_rich_text([{
+            "type": "text",
+            "text": {"content": "Future Inline Link", "link": {"url": "https://www.notion.so/44444444444444444444444444444444"}},
+            "plain_text": "Future Inline Link",
+        }])
+        self.assertIn("unresolved-start:", p_link)
+        # 4. link_to_page block (unmigrated)
+        ltp_html = conv.blocks_to_storage_format([{
+            "id": "ltp-u1",
+            "type": "link_to_page",
+            "link_to_page": {"page_id": "55555555-5555-5555-5555-555555555555"},
+        }])
+        self.assertIn("unresolved-start:", ltp_html)
+
+        # 5. _render_resolved_reference_html for inline mention pointing to DB omits <p> wrapper
+        with patch("src.importer.ConfluenceClient") as mock_cls:
+            client = mock_cls.return_value
+            client.base_url = "https://example.atlassian.net/wiki"
+            client.web_url = "https://example.atlassian.net/wiki"
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SPACEA",
+            )
+            rendered = imp._render_resolved_reference_html(
+                {"ref_type": "mention", "target_notion_id": "33333333333333333333333333333333", "link_label": "Future DB"},
+                {
+                    "confluence_id": "901",
+                    "title": "Future DB",
+                    "node_type": "database",
+                    "space_key": "SPACEB",
+                    "url": "https://example.atlassian.net/wiki/spaces/SPACEB/database/901",
+                },
+                source_space_key="SPACEA",
+            )
+            self.assertNotIn("<p>", rendered)
+            self.assertIn("https://example.atlassian.net/wiki/spaces/SPACEB/database/901", rendered)
+
     def test_load_external_mapping_preserves_space_and_aggregated_fields(self):
         row_id = "eeee2222333344445555666677778888"
         with tempfile.TemporaryDirectory() as tmpdir:
