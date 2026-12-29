@@ -438,16 +438,27 @@ def _fetch_space_snapshot_streaming(
     }
 
 
-_RE_DETAIL_PAGE_TITLE = re.compile(r"^(?P<db>.+?)\s*-\s*詳細ページ一覧(?:\s*[\(（].*[\)）])?$")
+_RE_DETAIL_PAGE_TITLE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?(?P<db>.+?)\s*-\s*詳細ページ一覧(?:\s*(?:[\(（][^)）]*[\)）]|\d+/\d+))?\s*$"
+)
+_RE_LEADING_TEST_PREFIX = re.compile(r"^\[[^\]]+\]\s*")
+
+
+def _strip_test_prefix(title: str) -> str:
+    return _RE_LEADING_TEST_PREFIX.sub("", (title or "").strip()).strip()
 
 
 def build_detail_page_to_parent_db_map(
     registry_paths: List[str],
     default_space_key: str = "",
-) -> Dict[str, Dict[str, Dict[str, str]]]:
-    """registry.json の database ノードから、詳細ページ一覧の confluence_id / title -> 親DB情報マップを構築する。"""
+) -> Dict[str, Any]:
+    """registry.json の database ノードから、詳細ページ一覧の confluence_id / title / DB名 -> 親DB情報マップを構築する。"""
     by_id: Dict[str, Dict[str, str]] = {}
     by_title: Dict[str, Dict[str, str]] = {}
+    db_by_base_space: Dict[Tuple[str, str], List[Dict[str, str]]] = defaultdict(list)
+    db_by_base_any: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    def_sk_cf = (default_space_key or "").strip().casefold()
+
     for p in registry_paths:
         if not p or not os.path.isfile(p):
             continue
@@ -463,18 +474,30 @@ def build_detail_page_to_parent_db_map(
         for k, info in nodes.items():
             if not isinstance(info, dict) or str(info.get("node_type") or "") != "database":
                 continue
+            sk = str(info.get("space_key") or default_space_key).strip()
             db_meta = {
                 "db_notion_id": str(info.get("notion_id") or k).strip(),
                 "db_confluence_id": str(info.get("confluence_id") or "").strip(),
                 "db_title": str(info.get("title") or info.get("raw_title") or k).strip(),
-                "space_key": str(info.get("space_key") or default_space_key).strip(),
+                "space_key": sk,
             }
+            for raw_t in (info.get("title"), info.get("raw_title")):
+                stripped_t = _strip_test_prefix(str(raw_t or ""))
+                b_key = _base_cf(stripped_t)
+                if b_key:
+                    sk_cf = sk.casefold()
+                    if not any(x["db_notion_id"] == db_meta["db_notion_id"] for x in db_by_base_space[(sk_cf, b_key)]):
+                        db_by_base_space[(sk_cf, b_key)].append(db_meta)
+                    if not any(x["db_notion_id"] == db_meta["db_notion_id"] for x in db_by_base_any[b_key]):
+                        db_by_base_any[b_key].append(db_meta)
+
             first_cid = str(info.get("aggregated_detail_page_id") or "").strip()
             if first_cid:
                 by_id[first_cid] = db_meta
             first_title = str(info.get("aggregated_detail_page_title") or "").strip()
             if first_title:
                 by_title[_norm_cf(first_title)] = db_meta
+                by_title[_norm_cf(_strip_test_prefix(first_title))] = db_meta
             for pm in (info.get("aggregated_detail_pages") or []):
                 if not isinstance(pm, dict):
                     continue
@@ -484,16 +507,26 @@ def build_detail_page_to_parent_db_map(
                 ptitle = str(pm.get("title") or "").strip()
                 if ptitle:
                     by_title[_norm_cf(ptitle)] = db_meta
-    return {"by_id": by_id, "by_title": by_title}
+                    by_title[_norm_cf(_strip_test_prefix(ptitle))] = db_meta
+    return {
+        "by_id": by_id,
+        "by_title": by_title,
+        "db_by_base_space": dict(db_by_base_space),
+        "db_by_base_any": dict(db_by_base_any),
+        "default_space_key_cf": def_sk_cf,
+    }
 
 
 def aggregate_findings_by_parent_db(
     findings: List[Dict[str, Any]],
-    detail_to_db_map: Dict[str, Dict[str, Dict[str, str]]],
+    detail_to_db_map: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     """有効な UNDEFINED リンク一覧を詳細ページ一覧の親DB単位に集約して返す。"""
     by_id = detail_to_db_map.get("by_id") or {}
     by_title = detail_to_db_map.get("by_title") or {}
+    db_by_base_space = detail_to_db_map.get("db_by_base_space") or {}
+    db_by_base_any = detail_to_db_map.get("db_by_base_any") or {}
+    def_sk_cf = str(detail_to_db_map.get("default_space_key_cf") or "")
     buckets: Dict[Tuple[bool, str, str], Dict[str, Any]] = {}
 
     for r in findings:
@@ -502,7 +535,18 @@ def aggregate_findings_by_parent_db(
             continue
         src_id = str(r.get("source_id") or "").strip()
         src_title = str(r.get("source_title") or "").strip()
-        meta = by_id.get(src_id) or by_title.get(_norm_cf(src_title))
+        stripped_src = _strip_test_prefix(src_title)
+        meta = by_id.get(src_id) or by_title.get(_norm_cf(src_title)) or by_title.get(_norm_cf(stripped_src))
+        if not meta:
+            m_det = _RE_DETAIL_PAGE_TITLE.match(src_title)
+            if m_det:
+                inferred_db = m_det.group("db").strip()
+                b_key = _base_cf(inferred_db)
+                cands = db_by_base_space.get((def_sk_cf, b_key)) if def_sk_cf else None
+                if not cands:
+                    cands = db_by_base_any.get(b_key)
+                if cands and len(cands) == 1:
+                    meta = cands[0]
         if meta:
             is_other = False
             key = (False, meta["db_notion_id"] or meta["db_title"], meta["db_confluence_id"])

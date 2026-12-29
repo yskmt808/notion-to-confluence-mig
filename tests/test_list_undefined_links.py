@@ -442,7 +442,15 @@ class TestListUndefinedLinks(unittest.TestCase):
                                     {"confluence_id": "1001", "title": "Tasks - 詳細ページ一覧 (1/2)"},
                                     {"confluence_id": "1002", "title": "Tasks - 詳細ページ一覧 (2/2)"},
                                 ],
-                            }
+                            },
+                            "db-legacy": {
+                                "notion_id": "db-legacy",
+                                "confluence_id": "950",
+                                "title": "LegacyDB (DB)",
+                                "raw_title": "LegacyDB",
+                                "node_type": "database",
+                                "space_key": "SP",
+                            },
                         }
                     },
                     f,
@@ -451,7 +459,7 @@ class TestListUndefinedLinks(unittest.TestCase):
             findings = [
                 {"classification": "NOT_FOUND", "source_id": "1001", "source_title": "Tasks - 詳細ページ一覧 (1/2)", "target_title": "Ext A", "count": 2},
                 {"classification": "AUTO_FIX_AGG_ROW", "source_id": "1002", "source_title": "Tasks - 詳細ページ一覧 (2/2)", "target_title": "Row 1", "count": 1},
-                {"classification": "NOT_FOUND", "source_id": "2001", "source_title": "LegacyDB - 詳細ページ一覧 (1/3)", "target_title": "Untitled", "count": 3},
+                {"classification": "NOT_FOUND", "source_id": "2001", "source_title": "[TEST] LegacyDB - 詳細ページ一覧 (1/3)", "target_title": "Untitled", "count": 3},
                 {"classification": "NOT_FOUND", "source_id": "3001", "source_title": "Standalone Page", "target_title": "Ext B", "count": 1},
                 {"classification": "FALSE_POSITIVE_VIEW_OK", "source_id": "1001", "source_title": "Tasks - 詳細ページ一覧 (1/2)", "target_title": "Ignored", "count": 5},
             ]
@@ -463,7 +471,9 @@ class TestListUndefinedLinks(unittest.TestCase):
             self.assertEqual(grouped[0]["total_occurrences"], 3)
             self.assertEqual(grouped[0]["source_page_count"], 2)
             self.assertEqual(grouped[0]["counts_by_cls"], {"NOT_FOUND": 1, "AUTO_FIX_AGG_ROW": 1})
-            self.assertEqual(grouped[1]["db_title"], "LegacyDB")
+            self.assertEqual(grouped[1]["db_title"], "LegacyDB (DB)")
+            self.assertEqual(grouped[1]["db_notion_id"], "db-legacy")
+            self.assertEqual(grouped[1]["db_confluence_id"], "950")
             self.assertEqual(grouped[2]["is_other"], True)
             self.assertEqual(grouped[2]["db_title"], "(非詳細ページ / その他)")
 
