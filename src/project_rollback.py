@@ -38,11 +38,13 @@ def rollback_group(
     confluence_client: Optional[Any] = None,
     notion_token: Optional[str] = None,
     delete_interval_sec: Optional[float] = None,
+    skip_confluence_delete: bool = False,
 ) -> Dict[str, Any]:
     """
     指定環境・グループの移行を取り消す（デフォルトは DRY-RUN）。
     - phase="final": 最終移行演習で付与した Notion コールアウト/DB説明のみ取り消し、Confluence側の差分転送結果は維持する
     - phase="all": 当該グループの全フェーズ（pre + final）で作成した Confluence ノード・Notion コールアウト・レジストリ登録・スナップショットを取り消し
+    - skip_confluence_delete=True: Confluence 側のページ/DB削除と参照差し戻しAPIをスキップし、ローカル状態（レジストリ・チェックポイント・auto-split進捗・スナップショット・groups.csv）のみ取り消す（テストスペース作り直し向け）
     """
     group = get_group(project_dir, group_id)
     paths = get_env_paths(project_dir, env, group_id)
@@ -81,10 +83,16 @@ def rollback_group(
         )
         notion_summary = marker.unmark_group(group_id, dry_run=(not apply))
 
-    # 3. Confluence 削除実行（apply=True 時のみ）
+    # 3. Confluence 削除実行（apply=True かつ skip_confluence_delete=False 時のみ）
     conf_deleted: List[Dict[str, Any]] = []
     conf_failed: List[Dict[str, Any]] = []
-    if apply and conf_targets:
+    if skip_confluence_delete and conf_targets:
+        print(
+            f"⏭️ --skip-confluence-delete 指定のため Confluence 削除をスキップします "
+            f"(対象={len(conf_targets)} 件, ローカル状態のみ整理)",
+            flush=True,
+        )
+    elif apply and conf_targets:
         if confluence_client is None:
             raise ValueError("apply=True で Confluence ノードを削除するには confluence_client が必要です。")
         if delete_interval_sec is not None:
@@ -174,7 +182,7 @@ def rollback_group(
                 reg_data=reg,
                 rollback_nids=rolled_back_notion_ids,
                 deleted_conf_ids=seen_conf_ids,
-                confluence_client=confluence_client,
+                confluence_client=(None if skip_confluence_delete else confluence_client),
                 default_space_key=(group.get("confluence_space_key") or ""),
                 deleted_titles=deleted_titles,
                 deleted_urls=deleted_urls,
@@ -193,6 +201,21 @@ def rollback_group(
             if os.path.exists(paths["snapshot"]):
                 os.remove(paths["snapshot"])
                 removed_files.append(paths["snapshot"])
+            if skip_confluence_delete:
+                import glob as _glob
+                cp_dir = os.path.dirname(os.path.abspath(paths["checkpoint"])) if paths.get("checkpoint") else ""
+                if cp_dir and os.path.isdir(cp_dir):
+                    for pat in (f"{group_id}_checkpoint*.json", f"{group_id}_retry_*.json"):
+                        for p in sorted(_glob.glob(os.path.join(cp_dir, pat))):
+                            if p not in removed_files and os.path.isfile(p):
+                                os.remove(p)
+                                removed_files.append(p)
+                runs_dir = paths.get("runs_dir") or ""
+                if runs_dir and os.path.isdir(runs_dir):
+                    for p in sorted(_glob.glob(os.path.join(runs_dir, f"auto_split_progress_{env}_{group_id}_*.json"))):
+                        if p not in removed_files and os.path.isfile(p):
+                            os.remove(p)
+                            removed_files.append(p)
 
         cur_status = group.get("phase_status") or "planned"
         if phase == "final" and cur_status == "finalized":
@@ -212,6 +235,7 @@ def rollback_group(
         "confluence_planned": len(conf_targets),
         "confluence_deleted": len(conf_deleted),
         "confluence_failed": conf_failed,
+        "skip_confluence_delete": bool(skip_confluence_delete),
         "notion_unmark": notion_summary,
         "registry_removed_count": registry_removed_count,
         "registry_backup_path": registry_backup_path,

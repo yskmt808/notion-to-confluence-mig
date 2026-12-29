@@ -3439,7 +3439,8 @@ def cmd_mark_notion(args: argparse.Namespace) -> int:
 def cmd_rollback(args: argparse.Namespace) -> int:
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
     apply_flag = bool(args.apply)
-    conf_client = _build_confluence_client_from_env() if apply_flag else None
+    skip_conf_del = bool(getattr(args, "skip_confluence_delete", False))
+    conf_client = _build_confluence_client_from_env() if (apply_flag and not skip_conf_del) else None
     notion_token = os.getenv("NOTION_TOKEN", "").strip() if apply_flag else ""
 
     res = rollback_group(
@@ -3450,14 +3451,18 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         apply=apply_flag,
         confluence_client=conf_client,
         notion_token=notion_token,
+        skip_confluence_delete=skip_conf_del,
     )
     mode_label = "DRY-RUN (確認のみ)" if res["dry_run"] else "APPLY (実行完了)"
     print(f"↩️ ロールバック [{mode_label}] project={args.project_id} group={args.group_id} env={args.env} phase={args.phase}")
     print(f"   対象マニフェスト数: {res['manifests_matched']}")
-    print(
-        f"   Confluence削除: 対象={res['confluence_planned']}, "
-        f"削除済={res['confluence_deleted']}, 失敗={len(res['confluence_failed'])}"
-    )
+    if res.get("skip_confluence_delete"):
+        print(f"   Confluence削除: スキップ (--skip-confluence-delete, 対象参考={res['confluence_planned']}件)")
+    else:
+        print(
+            f"   Confluence削除: 対象={res['confluence_planned']}, "
+            f"削除済={res['confluence_deleted']}, 失敗={len(res['confluence_failed'])}"
+        )
     if res["confluence_failed"]:
         for cf in res["confluence_failed"][:20]:
             print(f"     ⚠️ 削除失敗: [{cf.get('node_type')}] {cf.get('title')} (ID: {cf.get('confluence_id')})")
@@ -4230,6 +4235,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("group_id", help="グループID")
     p_rb.add_argument("--env", choices=["test", "prod"], required=True, help="対象環境")
     p_rb.add_argument("--phase", choices=["final", "all"], default="all", help="取り消し対象フェーズ")
+    p_rb.add_argument(
+        "--skip-confluence-delete",
+        action="store_true",
+        help="Confluence 側のページ/DB削除と参照差し戻しAPIをスキップし、ローカル状態のみ初期化する（テストスペース作り直し向け）",
+    )
     p_rb.add_argument("--apply", action="store_true", help="実際に削除・復元を実行する（省略時はDRY-RUN）")
     p_rb.set_defaults(func=cmd_rollback)
 
