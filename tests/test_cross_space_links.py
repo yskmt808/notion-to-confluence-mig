@@ -513,6 +513,9 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
             "plain_text": "@Future Agg Row",
         }])
         self.assertIn("unresolved-start:", m_page)
+        self.assertIn("（⚠️ 移行対象外ページ）", m_page)
+        self.assertIn("https://www.notion.so/22222222222222222222222222222222", m_page)
+        self.assertNotIn("<ri:page", m_page)
         # 2. mention database (unmigrated)
         m_db = conv.convert_rich_text([{
             "type": "mention",
@@ -520,6 +523,9 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
             "plain_text": "@Future DB",
         }])
         self.assertIn("unresolved-start:", m_db)
+        self.assertIn("（⚠️ 移行対象外ページ）", m_db)
+        self.assertIn("https://www.notion.so/33333333333333333333333333333333", m_db)
+        self.assertNotIn("<ri:page", m_db)
         # 3. inline page link (unmigrated)
         p_link = conv.convert_rich_text([{
             "type": "text",
@@ -527,6 +533,9 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
             "plain_text": "Future Inline Link",
         }])
         self.assertIn("unresolved-start:", p_link)
+        self.assertIn("（⚠️ 移行対象外ページ）", p_link)
+        self.assertIn("https://www.notion.so/44444444444444444444444444444444", p_link)
+        self.assertNotIn("<ri:page", p_link)
         # 4. link_to_page block (unmigrated)
         ltp_html = conv.blocks_to_storage_format([{
             "id": "ltp-u1",
@@ -534,6 +543,9 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
             "link_to_page": {"page_id": "55555555-5555-5555-5555-555555555555"},
         }])
         self.assertIn("unresolved-start:", ltp_html)
+        self.assertIn("（⚠️ 移行対象外ページ）", ltp_html)
+        self.assertIn("https://www.notion.so/55555555555555555555555555555555", ltp_html)
+        self.assertNotIn("<ri:page", ltp_html)
 
         # 5. _render_resolved_reference_html for inline mention pointing to DB omits <p> wrapper
         with patch("src.importer.ConfluenceClient") as mock_cls:
