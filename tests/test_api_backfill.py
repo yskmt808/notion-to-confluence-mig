@@ -458,6 +458,68 @@ class TestApiBackfill(unittest.TestCase):
         self.assertEqual(fn2, "bad.pdf")
         self.assertIn("after 3 attempts", err2)
 
+    def test_extract_subtrees_after_overlay_finds_backfilled_page_and_child_db(self):
+        """overlay_backfill_onto_tree 後に extract_subtrees_container / find_subtree_with_parent が
+        backfill 済みの実UUID行・復元子ページ・復元子DBを特定できること"""
+        from src.extractor import extract_subtrees_container, find_subtree_with_parent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_id = "aaaa1111-1111-1111-1111-111111111111"
+            db_norm = db_id.replace("-", "")
+            row_id = "22222222-2222-2222-2222-222222222222"
+            row_norm = row_id.replace("-", "")
+            sub_page_id = "33333333-3333-3333-3333-333333333333"
+            sub_db_id = "44444444-4444-4444-4444-444444444444"
+
+            rows_dir = os.path.join(tmp, "dbs", db_norm, "rows")
+            os.makedirs(rows_dir, exist_ok=True)
+            with open(os.path.join(rows_dir, f"{row_norm}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "id": row_id,
+                        "norm_id": row_norm,
+                        "title": "BfRow",
+                        "blocks": [{"id": "b1", "type": "paragraph"}],
+                        "children": [
+                            {"id": sub_page_id, "norm_id": sub_page_id.replace("-", ""), "title": "BfChildPage", "node_type": "page", "blocks": [], "children": []},
+                            {"id": sub_db_id, "norm_id": sub_db_id.replace("-", ""), "title": "BfChildDB", "node_type": "database", "properties": {}, "blocks": [], "children": []},
+                        ],
+                    },
+                    f,
+                )
+            with open(os.path.join(tmp, "dbs", db_norm, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": 1,
+                        "db_id": db_id,
+                        "norm_id": db_norm,
+                        "title": "ParentDB",
+                        "rows": {row_norm: {"id": row_id, "title": "BfRow", "has_body": True, "children_fetched": True}},
+                    },
+                    f,
+                )
+
+            synth = PageNode(id=f"{db_id}_row_0", title="BfRow", node_type="database_row", blocks=[])
+            db_node = PageNode(id=db_id, title="ParentDB", node_type="database", children=[synth])
+            root = PageNode(id="root-1", title="Root", node_type="page", children=[db_node])
+
+            # overlay 前は未検出
+            with self.assertRaises(ValueError):
+                extract_subtrees_container(root, [sub_db_id])
+
+            overlay_backfill_onto_tree(root, tmp)
+
+            # overlay 後は実UUID行・復元子ページ・復元子DBすべて抽出可能
+            t_row, _ = extract_subtrees_container(root, [row_id])
+            self.assertEqual(t_row.id, row_id)
+            t_page, p_page = find_subtree_with_parent(root, sub_page_id)
+            self.assertEqual(t_page.title, "BfChildPage")
+            self.assertEqual(p_page.id, row_id)
+            t_db, p_db = find_subtree_with_parent(root, sub_db_id)
+            self.assertEqual(t_db.node_type, "database")
+            self.assertEqual(t_db.title, "BfChildDB")
+            self.assertEqual(p_db.id, row_id)
+
 
 if __name__ == "__main__":
     unittest.main()

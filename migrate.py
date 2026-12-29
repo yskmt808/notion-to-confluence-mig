@@ -2472,6 +2472,25 @@ def _main_cli():
             tree = None
             already_extracted_subtree = False
             already_pruned_child_subtrees = False
+            backfill_dir_arg = (getattr(args, "api_backfill_dir", None) or "").strip()
+            backfill_overlaid = False
+
+            def _maybe_overlay_backfill(target_tree: Any) -> None:
+                nonlocal backfill_overlaid
+                if backfill_overlaid or target_tree is None:
+                    return
+                if not (backfill_dir_arg and os.path.isdir(backfill_dir_arg)):
+                    return
+                from src.api_backfill import overlay_backfill_onto_tree
+                ov_stats = overlay_backfill_onto_tree(target_tree, backfill_dir_arg)
+                backfill_overlaid = True
+                if ov_stats["dbs_applied"] > 0 or ov_stats["rows_replaced_id"] > 0 or ov_stats.get("children_restored", 0) > 0:
+                    print(
+                        f"🩹 api_backfill オーバーレイ適用 ({backfill_dir_arg}): "
+                        f"DB={ov_stats['dbs_applied']}件, 実UUID置換={ov_stats['rows_replaced_id']}行, "
+                        f"本文補完={ov_stats['rows_hydrated_body']}行, "
+                        f"子ノード復元={ov_stats.get('children_restored', 0)}件"
+                    )
 
             def _apply_exclude_child_subtrees(target_tree: PageNode) -> None:
                 target_roots = list(target_tree.children) if getattr(target_tree, "_is_virtual_container", False) else [target_tree]
@@ -2590,6 +2609,7 @@ def _main_cli():
                         if raw_cache_path and raw_cache_path != enriched_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
                             print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
                     if subtree_queries:
+                        _maybe_overlay_backfill(tree)
                         tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
                         if subtree_parent_node is not None and not getattr(tree, "_is_virtual_container", False):
                             setattr(tree, "_subtree_parent_node", subtree_parent_node)
@@ -2658,6 +2678,7 @@ def _main_cli():
                     if raw_cache_path and save_step1_cache(raw_cache_path, zip_files, tree):
                         print(f"💾 Step 1 解析結果をキャッシュに保存しました: {raw_cache_path}")
             if subtree_queries and not already_extracted_subtree:
+                _maybe_overlay_backfill(tree)
                 tree, subtree_parent_node = extract_subtrees_container(tree, subtree_queries)
                 if getattr(tree, "_is_virtual_container", False):
                     roots_desc = ", ".join(f"[{c.title}] (ID: {c.id}, type: {c.node_type})" for c in tree.children)
@@ -2666,16 +2687,7 @@ def _main_cli():
                     print(f"🌿 サブツリー抽出 (--subtree-id={subtree_queries[0]}): ルート=[{tree.title}] (ID: {tree.id}, type: {tree.node_type})")
             if exclude_child_subtrees_flag and not already_pruned_child_subtrees:
                 _apply_exclude_child_subtrees(tree)
-            backfill_dir_arg = (getattr(args, "api_backfill_dir", None) or "").strip()
-            if backfill_dir_arg and os.path.isdir(backfill_dir_arg):
-                from src.api_backfill import overlay_backfill_onto_tree
-                ov_stats = overlay_backfill_onto_tree(tree, backfill_dir_arg)
-                if ov_stats["dbs_applied"] > 0 or ov_stats["rows_replaced_id"] > 0:
-                    print(
-                        f"🩹 api_backfill オーバーレイ適用 ({backfill_dir_arg}): "
-                        f"DB={ov_stats['dbs_applied']}件, 実UUID置換={ov_stats['rows_replaced_id']}行, "
-                        f"本文補完={ov_stats['rows_hydrated_body']}行"
-                    )
+            _maybe_overlay_backfill(tree)
         except Exception as e:
             logging.error(f"HTMLエクスポート解析エラー: {e}", exc_info=args.verbose)
             print(f"❌ [ERROR] HTMLエクスポート解析エラー: {e}")
