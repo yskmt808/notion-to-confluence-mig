@@ -3912,7 +3912,10 @@ def cmd_redo_subtree(args: argparse.Namespace) -> int:
                 recreated_id_map[old_aux] = (new_aux, aux_url)
                 recreated_new_cids.add(new_aux)
 
-    if recreated_id_map:
+    skip_ref_refresh = bool(getattr(args, "skip_ref_refresh", False))
+    if skip_ref_refresh:
+        print("⏭️ --skip-ref-refresh 指定のため、旧ID→新ID の参照張り替えをスキップします。")
+    elif recreated_id_map:
         conf_url = os.getenv("CONFLUENCE_URL", "").strip()
         conf_api_url = os.getenv("CONFLUENCE_API_URL", "").strip()
         scoped_user = os.getenv("CONFLUENCE_SCOPED_USERNAME", "").strip()
@@ -3945,6 +3948,7 @@ def cmd_redo_subtree(args: argparse.Namespace) -> int:
                 ref_upd_cnt = imp_ref._refresh_recreated_db_references_on_skipped_pages(
                     updated_in_pass2_cids=recreated_new_cids,
                     root_node=group_tree,
+                    progress_callback=lambda msg: print(f"   {msg}", flush=True),
                 )
                 print(
                     f"🔗 旧ID→新ID の参照張り替え完了: {ref_upd_cnt} ページ更新 "
@@ -4278,6 +4282,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-snapshot-sync",
         action="store_true",
         help="再移行後の pre_snapshot.json インプロセス同期をスキップする",
+    )
+    p_redo.add_argument(
+        "--skip-ref-refresh",
+        action="store_true",
+        help="再移行後の旧ID→新ID 参照張り替え（CQL検索＋ページ本文更新）をスキップする",
     )
     p_redo.add_argument("--apply", action="store_true", help="実際に削除・再移行・スナップショット同期を実行する（省略時はDRY-RUN）")
     _add_enrich_override_args(p_redo)

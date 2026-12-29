@@ -8298,8 +8298,9 @@ class ConfluenceImporter:
         self,
         updated_in_pass2_cids: Optional[Set[str]] = None,
         root_node: Optional[PageNode] = None,
+        progress_callback: Optional[Callable[[str], None]] = None,
     ) -> int:
-        """差分移行等で再作成された DB の旧 ID を、未変更（スキップ済み）ページ本文内の参照リンクからも新 ID へ張り替える。"""
+        """差分移行等で再作成された DB/ページの旧 ID を、未変更（スキップ済み）ページ本文内の参照リンクからも新 ID へ一括張り替えする。"""
         with self._lock:
             recreated_items = list(self._recreated_db_id_map.items())
             recreated_nids = set(self._recreated_db_notion_ids)
@@ -8308,7 +8309,33 @@ class ConfluenceImporter:
         if not hasattr(self.client, "get_page_by_id") or not hasattr(self.client, "update_page"):
             return 0
 
-        skip_cids = set(updated_in_pass2_cids or ())
+        def _emit(msg: str) -> None:
+            logger.info(msg)
+            if progress_callback is not None:
+                try:
+                    progress_callback(msg)
+                except Exception:
+                    pass
+
+        active_items: List[Tuple[str, str, str]] = [
+            (str(old_id).strip(), str(new_id).strip(), str(new_url or "").strip())
+            for old_id, (new_id, new_url) in recreated_items
+            if old_id and new_id and str(old_id).strip() != str(new_id).strip()
+        ]
+        if not active_items:
+            return 0
+
+        digit_map: Dict[str, Tuple[str, str]] = {}
+        non_digit_items: List[Tuple[str, str, str]] = []
+        for old_id, new_id, new_url in active_items:
+            if old_id.isdigit():
+                digit_map[old_id] = (new_id, new_url)
+            else:
+                non_digit_items.append((old_id, new_id, new_url))
+        non_digit_items.sort(key=lambda x: -len(x[0]))
+        digit_ref_re = re.compile(r"(/(?:database|pages)/)?(?<!\d)(\d+)(?!\d)") if digit_map else None
+
+        skip_cids = {str(c).strip() for c in (updated_in_pass2_cids or ()) if str(c).strip()}
         project_spaces: List[str] = []
         if self.space_key:
             project_spaces.append(self.space_key)
@@ -8350,74 +8377,124 @@ class ConfluenceImporter:
                     if isinstance(pm, dict) and pm.get("confluence_id"):
                         meta_ref_cids.add(str(pm["confluence_id"]))
 
-        updated_count = 0
-        for old_db_id, (new_db_id, new_db_url) in recreated_items:
-            if not old_db_id or not new_db_id or old_db_id == new_db_id:
-                continue
-            cand_pids: List[str] = []
-            seen_cand: Set[str] = set()
+        cand_pids: List[str] = []
+        seen_cand: Set[str] = set()
 
-            def _add_cand(raw_id: Any) -> None:
-                s_id = str(raw_id or "").strip()
-                if s_id and s_id not in seen_cand:
-                    seen_cand.add(s_id)
-                    cand_pids.append(s_id)
+        def _add_cand(raw_id: Any) -> None:
+            s_id = str(raw_id or "").strip()
+            if s_id and s_id not in seen_cand:
+                seen_cand.add(s_id)
+                cand_pids.append(s_id)
 
-            if hasattr(self.client, "search_pages_containing_text"):
+        for extra_pid in (*sorted(tree_ref_cids), *sorted(meta_ref_cids)):
+            _add_cand(extra_pid)
+
+        t_start = time.monotonic()
+        _emit(
+            f"[RefRefresh] 開始: 対象旧ID={len(active_items)}件, "
+            f"事前候補ページ={len(cand_pids)}件 (spaces={project_spaces})"
+        )
+
+        # Phase 1: CQL 検索で候補ページIDを収集（本文取得は Phase 2 でページ単位に1回のみ行う）
+        if hasattr(self.client, "search_pages_containing_text"):
+            last_log_t = t_start
+            total_ids = len(active_items)
+            for idx, (old_id, _new_id, _new_url) in enumerate(active_items, start=1):
                 try:
                     for found_pid in self.client.search_pages_containing_text(
                         self.space_key,
-                        old_db_id,
+                        old_id,
                         space_keys=project_spaces or None,
                     ) or []:
                         _add_cand(found_pid)
                 except Exception as e:
-                    logger.warning(f"Failed searching pages referencing recreated DB {old_db_id}: {e}")
+                    logger.warning(f"Failed searching pages referencing recreated DB {old_id}: {e}")
+                now_t = time.monotonic()
+                if idx == total_ids or idx % 10 == 0 or (now_t - last_log_t) >= 3.0:
+                    last_log_t = now_t
+                    _emit(
+                        f"[RefRefresh] CQL検索進捗: {idx}/{total_ids} | "
+                        f"候補ページ={len(cand_pids)}件 | 経過={now_t - t_start:.1f}s"
+                    )
 
-            for extra_pid in (*tree_ref_cids, *meta_ref_cids):
-                _add_cand(extra_pid)
-
-            old_id_pat = (
-                re.compile(rf"(?<!\d){re.escape(old_db_id)}(?!\d)")
-                if old_db_id.isdigit()
-                else None
-            )
-            for ref_pid in cand_pids:
-                if not ref_pid or ref_pid in skip_cids or ref_pid == new_db_id:
-                    continue
-                try:
-                    p_obj = self.client.get_page_by_id(ref_pid, expand="space,body.storage,version,title")
-                    p_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
-                    if old_db_id not in p_body:
-                        continue
+        # Phase 2: 候補ページごとに1回だけ get_page_by_id し、該当する全旧IDを単一パスで一括置換
+        scan_pids = [pid for pid in cand_pids if pid and pid not in skip_cids]
+        total_scan = len(scan_pids)
+        updated_count = 0
+        last_log_t = time.monotonic()
+        for idx, ref_pid in enumerate(scan_pids, start=1):
+            try:
+                p_obj = self.client.get_page_by_id(ref_pid, expand="space,body.storage,version,title")
+                p_body = (((p_obj or {}).get("body") or {}).get("storage") or {}).get("value") or ""
+                if p_body:
                     new_body = p_body
-                    if "/pages/" in (new_db_url or ""):
-                        new_body = new_body.replace(f"/database/{old_db_id}", f"/pages/{new_db_id}")
-                    elif "/database/" in (new_db_url or ""):
-                        new_body = new_body.replace(f"/pages/{old_db_id}", f"/database/{new_db_id}")
-                    if old_id_pat is not None:
-                        new_body = old_id_pat.sub(new_db_id, new_body)
-                    else:
-                        new_body = new_body.replace(old_db_id, new_db_id)
-                    if new_body == p_body:
-                        continue
-                    cur_v = ((p_obj or {}).get("version") or {}).get("number") or 1
-                    p_title = str((p_obj or {}).get("title") or "")
-                    ref_space_key = str(((p_obj or {}).get("space") or {}).get("key") or self.space_key).strip() or self.space_key
-                    self.client.update_page(
-                        page_id=ref_pid,
-                        space_key=ref_space_key,
-                        title=p_title,
-                        body=new_body,
-                        current_version=cur_v,
-                    )
-                    updated_count += 1
-                    logger.info(
-                        f"Updated recreated DB reference {old_db_id} -> {new_db_id} "
-                        f"in existing page [{p_title}] (ID: {ref_pid})"
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to update recreated DB reference {old_db_id} -> {new_db_id} on page {ref_pid}: {e}")
+                    replaced_pairs: List[str] = []
+                    seen_pair: Set[str] = set()
+
+                    if digit_ref_re is not None:
+                        def _sub_digit(m: re.Match) -> str:
+                            prefix = m.group(1) or ""
+                            old_d = m.group(2)
+                            tgt = digit_map.get(old_d)
+                            if tgt is None:
+                                return m.group(0)
+                            new_d, new_u = tgt
+                            if ref_pid == new_d:
+                                return m.group(0)
+                            out_prefix = prefix
+                            if prefix == "/database/" and "/pages/" in new_u:
+                                out_prefix = "/pages/"
+                            elif prefix == "/pages/" and "/database/" in new_u:
+                                out_prefix = "/database/"
+                            pk = f"{old_d}->{new_d}"
+                            if pk not in seen_pair:
+                                seen_pair.add(pk)
+                                replaced_pairs.append(pk)
+                            return f"{out_prefix}{new_d}"
+
+                        new_body = digit_ref_re.sub(_sub_digit, new_body)
+
+                    for old_id, new_id, new_url in non_digit_items:
+                        if ref_pid == new_id or old_id not in new_body:
+                            continue
+                        prev_b = new_body
+                        if "/pages/" in new_url:
+                            new_body = new_body.replace(f"/database/{old_id}", f"/pages/{new_id}")
+                        elif "/database/" in new_url:
+                            new_body = new_body.replace(f"/pages/{old_id}", f"/database/{new_id}")
+                        new_body = new_body.replace(old_id, new_id)
+                        if new_body != prev_b:
+                            pk = f"{old_id}->{new_id}"
+                            if pk not in seen_pair:
+                                seen_pair.add(pk)
+                                replaced_pairs.append(pk)
+
+                    if new_body != p_body:
+                        cur_v = ((p_obj or {}).get("version") or {}).get("number") or 1
+                        p_title = str((p_obj or {}).get("title") or "")
+                        ref_space_key = str(((p_obj or {}).get("space") or {}).get("key") or self.space_key).strip() or self.space_key
+                        self.client.update_page(
+                            page_id=ref_pid,
+                            space_key=ref_space_key,
+                            title=p_title,
+                            body=new_body,
+                            current_version=cur_v,
+                        )
+                        updated_count += 1
+                        logger.info(
+                            f"Updated recreated DB reference(s) [{', '.join(replaced_pairs[:10])}] "
+                            f"in existing page [{p_title}] (ID: {ref_pid})"
+                        )
+            except Exception as e:
+                logger.warning(f"Failed to update recreated DB references on page {ref_pid}: {e}")
+
+            now_t = time.monotonic()
+            if idx == total_scan or idx % 10 == 0 or (now_t - last_log_t) >= 3.0:
+                last_log_t = now_t
+                _emit(
+                    f"[RefRefresh] ページ確認進捗: {idx}/{total_scan} | "
+                    f"更新={updated_count}件 | 経過={now_t - t_start:.1f}s"
+                )
         return updated_count
 
     @staticmethod

@@ -2844,6 +2844,63 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
             self.assertIn("/database/123456", new_body)
             self.assertNotIn("/database/1234\"", new_body)
 
+    def test_refresh_recreated_db_references_batches_page_fetch_avoids_chaining_and_reports_progress(self):
+        """複数旧IDがあっても候補ページごとの get_page_by_id/update_page は各1回のみで、連鎖置換せず進捗を通知すること"""
+        from src.importer import ConfluenceImporter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "reg.json")
+            save_registry_file(reg_path, {"version": 1, "nodes": {}})
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP",
+                checkpoint=MagicMock(),
+                cancel_manager=MagicMock(),
+                telemetry=MagicMock(),
+                registry_path=reg_path,
+            )
+            imp.client = MagicMock()
+            imp.client.search_pages_containing_text.side_effect = lambda _sp, txt, space_keys=None: ["2001"]
+            imp._recreated_db_id_map = {
+                "1234": ("5678", "https://example.atlassian.net/wiki/spaces/SP/pages/5678"),
+                "5678": ("9999", "https://example.atlassian.net/wiki/spaces/SP/database/9999"),
+            }
+            imp.client.get_page_by_id.return_value = {
+                "id": "2001",
+                "title": "RefPage",
+                "space": {"key": "SP"},
+                "version": {"number": 3},
+                "body": {
+                    "storage": {
+                        "value": (
+                            '<p><a href="https://example.atlassian.net/wiki/spaces/SP/database/1234">A</a> '
+                            '<a href="https://example.atlassian.net/wiki/spaces/SP/pages/5678">B</a> '
+                            '<a href="https://example.atlassian.net/wiki/spaces/SP/database/12345">Keep</a></p>'
+                        )
+                    }
+                },
+            }
+            imp.client.update_page.return_value = {"id": "2001", "version": {"number": 4}}
+            logs = []
+            updated = imp._refresh_recreated_db_references_on_skipped_pages(
+                updated_in_pass2_cids=set(),
+                root_node=None,
+                progress_callback=logs.append,
+            )
+            self.assertEqual(updated, 1)
+            self.assertEqual(imp.client.get_page_by_id.call_count, 1)
+            self.assertEqual(imp.client.update_page.call_count, 1)
+            new_body = imp.client.update_page.call_args.kwargs["body"]
+            # 1234 -> /pages/5678（9999へ連鎖しないこと）、5678 -> /database/9999、12345 は不変
+            self.assertIn("/pages/5678", new_body)
+            self.assertIn("/database/9999", new_body)
+            self.assertIn("/database/12345", new_body)
+            self.assertTrue(any("開始" in m for m in logs))
+            self.assertTrue(any("CQL検索進捗" in m for m in logs))
+            self.assertTrue(any("ページ確認進捗" in m for m in logs))
+
     def test_cleanup_obsolete_aggregated_detail_pages_deletes_children_and_evacuates_protected(self):
         from src.importer import ConfluenceImporter
 
@@ -5421,11 +5478,32 @@ class TestProjectRollbackAndCLI(unittest.TestCase):
                 ])
 
             self.assertEqual(rc, 0)
-            self.assertEqual(mock_client.update_page.call_count, 2)
+            self.assertEqual(mock_client.get_page_by_id.call_count, 1)
+            self.assertEqual(mock_client.update_page.call_count, 1)
             self.assertIn("/pages/800008", page_state["body"])
             self.assertIn("/database/900009", page_state["body"])
             self.assertNotIn("300003", page_state["body"])
             self.assertNotIn("400004", page_state["body"])
+
+            # --skip-ref-refresh 指定時は Step 4 の検索・更新を一切実行しないこと
+            mock_client.reset_mock()
+            with patch.dict(os.environ, env_vars), \
+                 patch.object(project_cli, "_extract_group_tree", return_value=tree), \
+                 patch.object(project_cli, "rollback_subtree_migration", return_value={"delete_targets": [], "deleted_count": 0, "failed_deletes": [], "revert_pages_count": 0, "reverted_refs_count": 0, "cleaned_checkpoints": []}), \
+                 patch.object(project_cli, "_build_nonscope_confluence_client_from_env", return_value=mock_client), \
+                 patch.object(project_cli.subprocess, "run", side_effect=_fake_subprocess):
+                rc_skip = project_cli.main([
+                    "--base-dir", tmp,
+                    "redo-subtree", "p_redo_ref", "g1",
+                    "--env", "prod",
+                    "--subtree-id", page_id, db_id,
+                    "--skip-ref-refresh",
+                    "--apply",
+                ])
+            self.assertEqual(rc_skip, 0)
+            mock_client.search_pages_containing_text.assert_not_called()
+            mock_client.get_page_by_id.assert_not_called()
+            mock_client.update_page.assert_not_called()
 
     def test_defer_notion_mark_and_mark_notion_cli_and_ledger_merge(self):
         from src.delta_planner import ApiDeltaResult, save_snapshot
