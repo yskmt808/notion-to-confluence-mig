@@ -520,6 +520,60 @@ class TestApiBackfill(unittest.TestCase):
             self.assertEqual(t_db.title, "BfChildDB")
             self.assertEqual(p_db.id, row_id)
 
+    def test_on_demand_duplicate_filenames_disambiguate_instead_of_swapping(self):
+        from unittest.mock import MagicMock, patch
+        from src.importer import ConfluenceImporter
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="TEST",
+            notion_token="ntn_dummy",
+        )
+        imp.client = MagicMock()
+        imp.client.upload_attachment.side_effect = lambda **kw: {"results": [{"id": f"att_{kw['filename']}", "title": kw["filename"]}]}
+
+        blocks = [
+            {
+                "id": "11111111-aaaa-bbbb-cccc-000000000001",
+                "type": "image",
+                "image": {"type": "file", "file": {"url": "https://old/a"}},
+                "_needs_notion_api_attachment": True,
+            },
+            {
+                "id": "22222222-aaaa-bbbb-cccc-000000000002",
+                "type": "image",
+                "image": {"type": "file", "file": {"url": "https://old/b"}},
+                "_needs_notion_api_attachment": True,
+            },
+        ]
+
+        def _fake_get(url, headers=None, timeout=None):
+            m = MagicMock()
+            m.status_code = 200
+            if "11111111" in url:
+                m.json.return_value = {"type": "image", "image": {"type": "file", "file": {"url": "https://s3/a"}, "name": "image.png"}}
+            elif "22222222" in url:
+                m.json.return_value = {"type": "image", "image": {"type": "file", "file": {"url": "https://s3/b"}, "name": "image.png"}}
+            elif url.endswith("/a"):
+                m.content = b"IMG_A"
+            else:
+                m.content = b"IMG_B"
+            return m
+
+        with patch("src.importer.requests.get", side_effect=_fake_get):
+            imp._process_attachments(blocks, "page-200")
+
+        self.assertEqual(imp.client.upload_attachment.call_count, 2)
+        fn1 = blocks[0]["_attachment_filename"]
+        fn2 = blocks[1]["_attachment_filename"]
+        self.assertNotEqual(fn1, fn2)
+        self.assertEqual(fn1, "image.png")
+        self.assertEqual(fn2, "image_22222222.png")
+        self.assertEqual(imp.client.upload_attachment.call_args_list[0].kwargs["file_bytes"], b"IMG_A")
+        self.assertEqual(imp.client.upload_attachment.call_args_list[1].kwargs["file_bytes"], b"IMG_B")
+
 
 if __name__ == "__main__":
     unittest.main()

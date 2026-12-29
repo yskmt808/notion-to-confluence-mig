@@ -341,6 +341,37 @@ class TestRepairFailedAttachments(unittest.TestCase):
                 with open(out2, "r", encoding="utf-8") as f:
                     self.assertEqual(json.load(f)["counts"]["RECOVERED_ALREADY_LINKED"], 1)
 
+    def test_generic_image_basename_never_overwrites_other_blocks(self):
+        # 別UUIDの image.png 2箇所があるページで、UUID不一致時に image.png 文字列へフォールバックしないこと
+        body = (
+            '<p><ac:image><ri:url ri:value="https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/aaaa0000-0000-0000-0000-000000000000/image.png?sig=1" /></ac:image></p>'
+            '<p><ac:image><ri:url ri:value="https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/bbbb0000-0000-0000-0000-000000000000/image.png?sig=2" /></ac:image></p>'
+        )
+        out, st = rfa.patch_page_body_for_attachment(
+            body,
+            block_type="image",
+            target_filename="image_1c8d73dd.png",
+            actual_filename="image_1c8d73dd.png",
+            source_url="https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/cccc0000-0000-0000-0000-000000000000/image.png?sig=old",
+        )
+        self.assertEqual(st, "not_found")
+        self.assertEqual(out, body)
+
+        # 具体的なファイル名でも Tier 2 は最大1件のみ置換すること
+        body2 = (
+            '<p><ac:image><ri:url ri:value="https://s3.example/monthly_report_q4.png?sig=1" /></ac:image></p>'
+            '<p><ac:image><ri:url ri:value="https://s3.example/monthly_report_q4.png?sig=2" /></ac:image></p>'
+        )
+        out2, st2 = rfa.patch_page_body_for_attachment(
+            body2,
+            block_type="image",
+            target_filename="monthly_report_q4.png",
+            actual_filename="monthly_report_q4.png",
+        )
+        self.assertEqual(st2, "patched")
+        self.assertEqual(out2.count('ri:filename="monthly_report_q4.png"'), 1)
+        self.assertEqual(out2.count("<ri:url "), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

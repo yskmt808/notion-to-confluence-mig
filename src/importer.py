@@ -10080,13 +10080,25 @@ class ConfluenceImporter:
                     fallback_filename=fallback_fn,
                 )
                 filename = resolved_fn or fallback_fn
-                b["_attachment_filename"] = filename
                 if raw_bytes is None:
+                    b["_attachment_filename"] = filename
                     b["_attachment_uploaded"] = False
                     self._record_attachment_warning(page_id, filename, err_reason or "on-demand Notion API attachment fetch failed")
-                elif filename in uploaded_filenames:
-                    b["_attachment_uploaded"] = True
                 else:
+                    if filename in uploaded_filenames:
+                        b_id_short = re.sub(r"[^0-9a-fA-F]", "", str(b.get("id") or ""))[:8] or "dup"
+                        stem, ext = os.path.splitext(filename)
+                        candidate = unicodedata.normalize("NFC", self.converter._sanitize_attachment_filename(f"{stem}_{b_id_short}{ext}"))
+                        suffix = 2
+                        while candidate in uploaded_filenames:
+                            candidate = unicodedata.normalize("NFC", self.converter._sanitize_attachment_filename(f"{stem}_{b_id_short}_{suffix}{ext}"))
+                            suffix += 1
+                        logger.info(
+                            f"Disambiguated duplicate on-demand Notion API attachment filename on page {page_id}: "
+                            f"{filename} -> {candidate} (block_id={b.get('id')})"
+                        )
+                        filename = candidate
+                    b["_attachment_filename"] = filename
                     try:
                         mime_type = detect_attachment_mime_type(filename)
                         upload_res = self.client.upload_attachment(

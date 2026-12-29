@@ -241,6 +241,15 @@ def _extract_url_basename(url: str) -> str:
         return ""
 
 
+def _is_generic_filename(name: str) -> bool:
+    """'image.png' / 'untitled.png' / 'file.pdf' のように別ブロックと衝突しやすい汎用ファイル名かを判定する。"""
+    n = unicodedata.normalize("NFC", str(name or "").strip())
+    if not n:
+        return True
+    stem, _ext = os.path.splitext(n)
+    return stem.strip("._- ").casefold() in _GENERIC_STEMS
+
+
 def _build_sanitized_stem_candidates(names: Set[str]) -> List[str]:
     """converter._get_attachment_filename() が生成する '<stem30>_<id8>.<ext>' から、
     誤爆しない具体的な stem（10文字以上・汎用名除外）だけを抽出する。"""
@@ -383,11 +392,13 @@ def patch_page_body_for_attachment(
         if c:
             all_names.add(unicodedata.normalize("NFC", str(c).strip()))
     src_base = _extract_url_basename(source_url)
-    if src_base:
+    if src_base and not _is_generic_filename(src_base):
         all_names.add(src_base)
 
     exact_needles: List[str] = []
     for n in sorted(all_names, key=len, reverse=True):
+        if _is_generic_filename(n):
+            continue
         norm_n = _normalize_match_text(n)
         if norm_n and norm_n not in exact_needles:
             exact_needles.append(norm_n)
@@ -399,13 +410,13 @@ def patch_page_body_for_attachment(
     sanitized_stems = _build_sanitized_stem_candidates(all_names)
 
     def _apply_pattern(pattern: re.Pattern, repl_builder: Callable[[str], str], text: str) -> Tuple[str, bool]:
-        # 優先順位を厳密に分離:
+        # 優先順位を厳密に分離（すべて最大1件のみ置換して別ブロック誤爆を防ぐ）:
         # 1) URL中のファイル固有 UUID（誤爆なし）
-        # 2) NFC/URLデコード済みの完全一致候補
-        # 3) '<stem30>_<id8>.<ext>' の stem 部分一致（1件のみ）
+        # 2) NFC/URLデコード済みの具体的な完全一致候補（汎用名 image.png 等は除外）
+        # 3) '<stem30>_<id8>.<ext>' の stem 部分一致（10文字以上・非汎用のみ）
         tiers = [
             (url_uuid_tokens, [], [], True),
-            ([], exact_needles, [], False),
+            ([], exact_needles, [], True),
             ([], [], sanitized_stems, True),
         ]
         for t_uuids, t_exact, t_stems, single_only in tiers:
@@ -456,7 +467,7 @@ def patch_page_body_for_attachment(
     def _apply_note(text: str) -> Tuple[str, bool]:
         tiers = [
             (url_uuid_tokens, [], [], True),
-            ([], exact_needles, [], False),
+            ([], exact_needles, [], True),
             ([], [], sanitized_stems, True),
         ]
         for t_uuids, t_exact, t_stems, single_only in tiers:
