@@ -124,6 +124,9 @@ class InPageLinkRepairer:
             if clean_text == clean_target_text:
                 url = ((item.get("text") or {}).get("link") or {}).get("url") or item.get("href")
                 if url and "#" in url:
+                    from src.converter import _is_external_non_notion_http_url
+                    if _is_external_non_notion_http_url(url):
+                        continue
                     anchor = urllib.parse.unquote(url.split("#", 1)[1].strip())
                     if anchor:
                         return anchor.replace("-", "").lower()
@@ -168,6 +171,10 @@ class InPageLinkRepairer:
 
             resolved_anchors_for_page: Dict[str, str] = {}
             for cand in page_candidates:
+                from src.converter import _is_external_non_notion_http_url
+                if _is_external_non_notion_http_url(cand.get("href")):
+                    cand["status"] = "skipped_external_url"
+                    continue
                 block_id = cand.get("block_id")
                 link_text = cand.get("link_text")
                 if not block_id:

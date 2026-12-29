@@ -78,6 +78,25 @@ def make_aggregated_row_anchor_id(row_id: Optional[str], title: Optional[str] = 
     return "row-untitled"
 
 
+def _is_external_non_notion_http_url(url: Optional[str]) -> bool:
+    """http/https の外部URLで、ホストが Notion ドメイン以外かを厳密判定する。"""
+    if not url:
+        return False
+    s = str(url).strip()
+    if not s.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        host = (urllib.parse.urlparse(s).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    for d in ("notion.so", "notion.site", "notion.com"):
+        if host == d or host.endswith(f".{d}"):
+            return False
+    return True
+
+
 def extract_uuids(text: str) -> List[str]:
     """URLエンコードされた文字列等から安全に32桁UUIDを抽出する。"""
     if not text:
@@ -1322,25 +1341,21 @@ class NotionToConfluenceConverter:
             text_obj = item.get("text") or {}
             link_obj = text_obj.get("link") or {}
             href = link_obj.get("url") if isinstance(link_obj, dict) else None
-            if not href and item.get("href"):
-                href = item.get("href")
+            if (not href or href.strip() == "#") and item.get("href"):
+                if not href or _is_external_non_notion_http_url(item.get("href")):
+                    href = item.get("href")
             item_page_id = item.get("page_id")
             if href or item_page_id:
+                is_external_http_non_notion = _is_external_non_notion_http_url(href)
+                if is_external_http_non_notion and not item.get("_is_unresolved_external_page"):
+                    result.append(f'<a href="{html.escape(href)}">{escaped}</a>')
+                    continue
+
                 # Notion内部リンク / クロスブロックリンク（UUID検出）
                 target_uuid = None
                 target_title = None
                 target_info = None
                 anchor_name = None
-
-                is_external_http_non_notion = False
-                if href:
-                    href_low = href.strip().lower()
-                    if (
-                        href_low.startswith(("http://", "https://"))
-                        and "notion.so" not in href_low
-                        and "notion.site" not in href_low
-                    ):
-                        is_external_http_non_notion = True
 
                 if href and "#" in href and not is_external_http_non_notion:
                     anchor_part = urllib.parse.unquote(href.split("#", 1)[1].strip())
@@ -1357,7 +1372,7 @@ class NotionToConfluenceConverter:
                 candidate_uuids = []
                 if item_page_id:
                     candidate_uuids.append(item_page_id.replace("-", "").lower())
-                if href:
+                if href and not is_external_http_non_notion:
                     for u in extract_uuids(href):
                         u_norm = u.replace("-", "").lower()
                         if u_norm not in candidate_uuids:
@@ -1622,7 +1637,7 @@ class NotionToConfluenceConverter:
                 url = link_obj.get("url") if isinstance(link_obj, dict) else None
                 if not url and rt.get("href"):
                     url = rt.get("href")
-                if url and "#" in url:
+                if url and "#" in url and not _is_external_non_notion_http_url(url):
                     anchor = urllib.parse.unquote(url.split("#", 1)[1].strip())
                     if anchor:
                         self.referenced_anchors.add(anchor)

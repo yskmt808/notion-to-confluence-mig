@@ -606,6 +606,40 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
         }])
         self.assertEqual(out_self, '<ac:link ac:anchor="heading-1"><ac:link-body>Jump</ac:link-body></ac:link>')
 
+        # Lucidchart URL with UUID + query (even containing notion.so) + trailing '#'
+        lucid_url = "https://lucid.app/lucidchart/11111111-1111-1111-1111-111111111111/edit?from=notion.so&paramB=moge#"
+        out_lucid = conv.convert_rich_text([{
+            "type": "text",
+            "text": {"content": "Lucid", "link": {"url": lucid_url}},
+            "plain_text": "Lucid",
+        }])
+        self.assertEqual(
+            out_lucid,
+            '<a href="https://lucid.app/lucidchart/11111111-1111-1111-1111-111111111111/edit?from=notion.so&amp;paramB=moge#">Lucid</a>',
+        )
+        self.assertNotIn("<ri:page", out_lucid)
+        self.assertEqual(conv.inpage_repair_candidates, [])
+
+        # Even if stale item page_id == current_node_id or text.link.url == "#" with external item["href"]
+        out_lucid_pid = conv.convert_rich_text([{
+            "type": "text",
+            "text": {"content": "Lucid PID", "link": {"url": lucid_url}},
+            "plain_text": "Lucid PID",
+            "page_id": conv.current_node_id,
+        }])
+        self.assertIn('<a href="https://lucid.app/lucidchart/', out_lucid_pid)
+        self.assertNotIn("<ri:page", out_lucid_pid)
+
+        out_lucid_href = conv.convert_rich_text([{
+            "type": "text",
+            "text": {"content": "Lucid Href", "link": {"url": "#"}},
+            "plain_text": "Lucid Href",
+            "href": lucid_url,
+        }])
+        self.assertIn('<a href="https://lucid.app/lucidchart/', out_lucid_href)
+        self.assertNotIn("<ri:page", out_lucid_href)
+        self.assertEqual(conv.inpage_repair_candidates, [])
+
     def test_load_external_mapping_preserves_space_and_aggregated_fields(self):
         row_id = "eeee2222333344445555666677778888"
         with tempfile.TemporaryDirectory() as tmpdir:
