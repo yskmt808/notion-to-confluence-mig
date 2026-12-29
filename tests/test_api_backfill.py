@@ -389,6 +389,75 @@ class TestApiBackfill(unittest.TestCase):
             imp.client.upload_attachment.assert_called_once()
             self.assertEqual(imp.client.upload_attachment.call_args.kwargs["file_bytes"], b"FRESH_PNG")
 
+    def test_on_demand_download_retries_transient_s3_ssl_eof_and_falls_back_gracefully(self):
+        from unittest.mock import patch
+        import requests
+        from src.importer import ConfluenceImporter
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u",
+            token="t",
+            space_key="SP",
+            notion_token="ntn_dummy",
+        )
+        dl_attempts = []
+
+        def _fake_get_recover(url, headers=None, timeout=None):
+            m = MagicMock()
+            if "api.notion.com/v1/blocks/" in url:
+                m.status_code = 200
+                m.json.return_value = {
+                    "type": "file",
+                    "file": {"type": "file", "file": {"url": "https://fresh.s3.example/doc.pdf"}, "name": "doc.pdf"},
+                }
+                return m
+            dl_attempts.append(headers)
+            if len(dl_attempts) == 1:
+                raise requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING")
+            m.status_code = 200
+            m.content = b"PDFDATA"
+            return m
+
+        with patch("src.importer.requests.get", side_effect=_fake_get_recover), \
+             patch("src.importer._sleep_cancelable") as mock_sleep:
+            raw, fn, err = imp._fetch_notion_api_file_bytes(
+                block_id="55555555-5555-5555-5555-555555555555",
+                block_type="file",
+                fallback_filename="doc.pdf",
+            )
+
+        self.assertIsNone(err)
+        self.assertEqual(raw, b"PDFDATA")
+        self.assertEqual(fn, "doc.pdf")
+        self.assertEqual(len(dl_attempts), 2)
+        self.assertEqual(dl_attempts[1], {"Connection": "close"})
+        mock_sleep.assert_called()
+
+        # 3回連続失敗しても例外を投げずエラー理由文字列を返すこと
+        def _fake_get_fail(url, headers=None, timeout=None):
+            if "api.notion.com/v1/blocks/" in url:
+                m = MagicMock()
+                m.status_code = 200
+                m.json.return_value = {
+                    "type": "file",
+                    "file": {"type": "file", "file": {"url": "https://fresh.s3.example/bad.pdf"}, "name": "bad.pdf"},
+                }
+                return m
+            raise requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING")
+
+        with patch("src.importer.requests.get", side_effect=_fake_get_fail), \
+             patch("src.importer._sleep_cancelable"):
+            raw2, fn2, err2 = imp._fetch_notion_api_file_bytes(
+                block_id="55555555-5555-5555-5555-555555555555",
+                block_type="file",
+                fallback_filename="bad.pdf",
+            )
+
+        self.assertIsNone(raw2)
+        self.assertEqual(fn2, "bad.pdf")
+        self.assertIn("after 3 attempts", err2)
+
 
 if __name__ == "__main__":
     unittest.main()

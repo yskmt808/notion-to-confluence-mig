@@ -716,6 +716,39 @@ class TestDatabaseColumnTypeInference(unittest.TestCase):
         self.assertIn("RawRow,2026-12-28", csv_out)
         self.assertNotIn("{'start':", csv_out)
 
+    def test_raw_api_url_column_falls_back_to_text_when_non_http(self):
+        """api_backfill 等の生 Notion API url プロパティ (value キーなし・url キーのみ) でも非HTTP値で text へフォールバックすること"""
+        db_node = PageNode(
+            id="db-api-url",
+            title="API URL DB",
+            node_type="database",
+            properties={"title_column": "名前", "schema": {"名前": {"type": "title"}, "リンク": {"type": "url"}}},
+            children=[
+                PageNode(
+                    id="r1",
+                    title="ShareRow",
+                    node_type="database_row",
+                    properties={
+                        "名前": {"type": "title", "value": "ShareRow"},
+                        "リンク": {"id": "u1", "type": "url", "url": r"\\fileserver\share\doc.xlsx"},
+                    },
+                ),
+                PageNode(
+                    id="r2",
+                    title="SpaceUrlRow",
+                    node_type="database_row",
+                    properties={
+                        "名前": {"type": "title", "value": "SpaceUrlRow"},
+                        "リンク": {"id": "u2", "type": "url", "url": "https://example.com/a b"},
+                    },
+                ),
+            ],
+        )
+        conv = NotionToConfluenceConverter()
+        self.assertTrue(conv.column_requires_text_for_url(db_node, "リンク"))
+        csv_out = conv.generate_database_csv(db_node, {}, use_text_title=True)
+        self.assertIn("リンク,text,", csv_out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8696,13 +8696,47 @@ class ConfluenceImporter:
             "Authorization": f"Bearer {self.notion_token}",
             "Notion-Version": "2022-06-28",
         }
-        try:
-            meta_resp = requests.get(api_url, headers=headers, timeout=30)
-            if meta_resp.status_code != 200:
+        max_retries = 3
+        meta = None
+        last_meta_err = ""
+        for attempt in range(max_retries):
+            try:
+                req_headers = dict(headers)
+                if attempt > 0:
+                    req_headers["Connection"] = "close"
+                meta_resp = requests.get(api_url, headers=req_headers, timeout=30)
+                if meta_resp.status_code == 200:
+                    meta = meta_resp.json()
+                    break
+                if meta_resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                    retry_after = meta_resp.headers.get("Retry-After") if hasattr(meta_resp, "headers") else None
+                    wait_s = (
+                        float(retry_after)
+                        if isinstance(retry_after, str) and retry_after.replace(".", "", 1).isdigit()
+                        else float(2 ** attempt)
+                    )
+                    logger.warning(
+                        f"Retrying Notion API metadata fetch for {fmt_id} (HTTP {meta_resp.status_code}, "
+                        f"attempt {attempt + 1}/{max_retries}, wait={wait_s:.1f}s)"
+                    )
+                    _sleep_cancelable(wait_s, self.cancel_manager)
+                    continue
                 return None, fallback_filename, f"Notion API metadata fetch failed (HTTP {meta_resp.status_code})"
-            meta = meta_resp.json()
-        except Exception as exc:
-            return None, fallback_filename, f"Notion API metadata error: {exc}"
+            except _TRANSIENT_HTTP_ERRORS as exc:
+                last_meta_err = f"Notion API metadata error: {exc}"
+                if attempt < max_retries - 1:
+                    wait_s = float(2 ** attempt)
+                    logger.warning(
+                        f"Transient error fetching Notion API metadata for {fmt_id} "
+                        f"(attempt {attempt + 1}/{max_retries}, wait={wait_s:.1f}s): {exc}"
+                    )
+                    _sleep_cancelable(wait_s, self.cancel_manager)
+                    continue
+                return None, fallback_filename, last_meta_err
+            except Exception as exc:
+                return None, fallback_filename, f"Notion API metadata error: {exc}"
+        if meta is None:
+            return None, fallback_filename, last_meta_err or "Notion API metadata fetch failed"
 
         fresh_url = ""
         fresh_name = ""
@@ -8734,13 +8768,41 @@ class ConfluenceImporter:
         if not filename:
             filename = f"{block_type or 'file'}_{norm[:8]}"
 
-        try:
-            dl_resp = requests.get(fresh_url, timeout=60)
-            if dl_resp.status_code != 200:
+        dl_retries = 3
+        for attempt in range(dl_retries):
+            try:
+                if attempt > 0:
+                    dl_resp = requests.get(fresh_url, headers={"Connection": "close"}, timeout=60)
+                else:
+                    dl_resp = requests.get(fresh_url, timeout=60)
+                if dl_resp.status_code == 200:
+                    return dl_resp.content, filename, None
+                if dl_resp.status_code in (429, 500, 502, 503, 504) and attempt < dl_retries - 1:
+                    retry_after = dl_resp.headers.get("Retry-After") if hasattr(dl_resp, "headers") else None
+                    wait_s = (
+                        float(retry_after)
+                        if isinstance(retry_after, str) and retry_after.replace(".", "", 1).isdigit()
+                        else float(2 ** attempt)
+                    )
+                    logger.warning(
+                        f"Retrying attachment download [{filename}] (HTTP {dl_resp.status_code}, "
+                        f"attempt {attempt + 1}/{dl_retries}, wait={wait_s:.1f}s)"
+                    )
+                    _sleep_cancelable(wait_s, self.cancel_manager)
+                    continue
                 return None, filename, f"attachment download failed (HTTP {dl_resp.status_code})"
-            return dl_resp.content, filename, None
-        except Exception as exc:
-            return None, filename, f"attachment download error: {exc}"
+            except _TRANSIENT_HTTP_ERRORS as exc:
+                if attempt < dl_retries - 1:
+                    wait_s = float(2 ** attempt)
+                    logger.warning(
+                        f"Transient TLS/network error downloading attachment [{filename}] "
+                        f"(attempt {attempt + 1}/{dl_retries}, wait={wait_s:.1f}s): {exc}"
+                    )
+                    _sleep_cancelable(wait_s, self.cancel_manager)
+                    continue
+                return None, filename, f"attachment download error (after {dl_retries} attempts): {exc}"
+            except Exception as exc:
+                return None, filename, f"attachment download error: {exc}"
 
     def _process_cover(self, node: PageNode, page_id: str):
         """ページのカバー画像をConfluenceへ添付アップロードし、ネイティブカバー画像プロパティ（cover-picture-id-published / draft）を設定する。"""

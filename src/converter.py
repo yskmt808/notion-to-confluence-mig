@@ -3003,7 +3003,14 @@ class NotionToConfluenceConverter:
             prop = (getattr(child, "properties", None) or {}).get(col_name)
             if prop is None:
                 continue
-            raw_val = prop.get("value") if isinstance(prop, dict) else prop
+            if isinstance(prop, dict):
+                raw_val = prop.get("value")
+                if raw_val is None:
+                    raw_val = prop.get("url")
+                if isinstance(raw_val, dict):
+                    raw_val = raw_val.get("url") or raw_val.get("value")
+            else:
+                raw_val = prop
             if raw_val is None:
                 continue
             s_val = str(raw_val).strip()
@@ -3233,15 +3240,19 @@ class NotionToConfluenceConverter:
                     return ""
             return "true" if val else "false"
         elif p_type == "url":
-            val = prop.get("value") or prop.get("url")
+            val = prop.get("value")
+            if val is None:
+                val = prop.get("url")
+            if isinstance(val, dict):
+                val = val.get("url") or val.get("value")
             if not val:
                 return ""
-            s_val = str(val)
+            s_val = str(val).strip()
             _, target_info, _ = self._resolve_notion_url_target(s_val)
             if isinstance(target_info, dict):
                 resolved_url = target_info.get("web_url") or target_info.get("url")
                 if resolved_url:
-                    return str(resolved_url)
+                    return str(resolved_url).strip()
             return s_val
         elif p_type == "number":
             val = prop.get("value") if prop.get("value") is not None else prop.get("number")
