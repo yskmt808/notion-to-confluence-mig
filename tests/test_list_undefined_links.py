@@ -415,6 +415,58 @@ class TestListUndefinedLinks(unittest.TestCase):
         self.assertEqual(by_t["WrappedDB"]["fix_url"], "https://example.atlassian.net/wiki/spaces/SP/pages/500")
         self.assertEqual(by_t["RowBase"]["classification"], "CANDIDATE_REGISTRY_BASE")
 
+    def test_group_by_parent_db_aggregates_detail_chunks_and_skips_false_positives(self):
+        import json
+        import os
+        import tempfile
+        from scripts.list_undefined_links import (
+            aggregate_findings_by_parent_db,
+            build_detail_page_to_parent_db_map,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "registry.json")
+            with open(reg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "nodes": {
+                            "db-aaa": {
+                                "notion_id": "db-aaa",
+                                "confluence_id": "900",
+                                "title": "Tasks",
+                                "node_type": "database",
+                                "space_key": "SP",
+                                "aggregated_detail_page_id": "1001",
+                                "aggregated_detail_page_title": "Tasks - 詳細ページ一覧 (1/2)",
+                                "aggregated_detail_pages": [
+                                    {"confluence_id": "1001", "title": "Tasks - 詳細ページ一覧 (1/2)"},
+                                    {"confluence_id": "1002", "title": "Tasks - 詳細ページ一覧 (2/2)"},
+                                ],
+                            }
+                        }
+                    },
+                    f,
+                )
+            dmap = build_detail_page_to_parent_db_map([reg_path], default_space_key="SP")
+            findings = [
+                {"classification": "NOT_FOUND", "source_id": "1001", "source_title": "Tasks - 詳細ページ一覧 (1/2)", "target_title": "Ext A", "count": 2},
+                {"classification": "AUTO_FIX_AGG_ROW", "source_id": "1002", "source_title": "Tasks - 詳細ページ一覧 (2/2)", "target_title": "Row 1", "count": 1},
+                {"classification": "NOT_FOUND", "source_id": "2001", "source_title": "LegacyDB - 詳細ページ一覧 (1/3)", "target_title": "Untitled", "count": 3},
+                {"classification": "NOT_FOUND", "source_id": "3001", "source_title": "Standalone Page", "target_title": "Ext B", "count": 1},
+                {"classification": "FALSE_POSITIVE_VIEW_OK", "source_id": "1001", "source_title": "Tasks - 詳細ページ一覧 (1/2)", "target_title": "Ignored", "count": 5},
+            ]
+            grouped = aggregate_findings_by_parent_db(findings, dmap)
+            self.assertEqual(len(grouped), 3)
+            self.assertEqual(grouped[0]["db_title"], "Tasks")
+            self.assertEqual(grouped[0]["db_notion_id"], "db-aaa")
+            self.assertEqual(grouped[0]["total_links"], 2)
+            self.assertEqual(grouped[0]["total_occurrences"], 3)
+            self.assertEqual(grouped[0]["source_page_count"], 2)
+            self.assertEqual(grouped[0]["counts_by_cls"], {"NOT_FOUND": 1, "AUTO_FIX_AGG_ROW": 1})
+            self.assertEqual(grouped[1]["db_title"], "LegacyDB")
+            self.assertEqual(grouped[2]["is_other"], True)
+            self.assertEqual(grouped[2]["db_title"], "(非詳細ページ / その他)")
+
 
 if __name__ == "__main__":
     unittest.main()

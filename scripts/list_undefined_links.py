@@ -438,6 +438,136 @@ def _fetch_space_snapshot_streaming(
     }
 
 
+_RE_DETAIL_PAGE_TITLE = re.compile(r"^(?P<db>.+?)\s*-\s*詳細ページ一覧(?:\s*[\(（].*[\)）])?$")
+
+
+def build_detail_page_to_parent_db_map(
+    registry_paths: List[str],
+    default_space_key: str = "",
+) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """registry.json の database ノードから、詳細ページ一覧の confluence_id / title -> 親DB情報マップを構築する。"""
+    by_id: Dict[str, Dict[str, str]] = {}
+    by_title: Dict[str, Dict[str, str]] = {}
+    for p in registry_paths:
+        if not p or not os.path.isfile(p):
+            continue
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            continue
+        nodes = data.get("nodes")
+        if not isinstance(nodes, dict):
+            nodes = data.get("mapping") if isinstance(data.get("mapping"), dict) else {}
+        if not isinstance(nodes, dict):
+            continue
+        for k, info in nodes.items():
+            if not isinstance(info, dict) or str(info.get("node_type") or "") != "database":
+                continue
+            db_meta = {
+                "db_notion_id": str(info.get("notion_id") or k).strip(),
+                "db_confluence_id": str(info.get("confluence_id") or "").strip(),
+                "db_title": str(info.get("title") or info.get("raw_title") or k).strip(),
+                "space_key": str(info.get("space_key") or default_space_key).strip(),
+            }
+            first_cid = str(info.get("aggregated_detail_page_id") or "").strip()
+            if first_cid:
+                by_id[first_cid] = db_meta
+            first_title = str(info.get("aggregated_detail_page_title") or "").strip()
+            if first_title:
+                by_title[_norm_cf(first_title)] = db_meta
+            for pm in (info.get("aggregated_detail_pages") or []):
+                if not isinstance(pm, dict):
+                    continue
+                pcid = str(pm.get("confluence_id") or "").strip()
+                if pcid:
+                    by_id[pcid] = db_meta
+                ptitle = str(pm.get("title") or "").strip()
+                if ptitle:
+                    by_title[_norm_cf(ptitle)] = db_meta
+    return {"by_id": by_id, "by_title": by_title}
+
+
+def aggregate_findings_by_parent_db(
+    findings: List[Dict[str, Any]],
+    detail_to_db_map: Dict[str, Dict[str, Dict[str, str]]],
+) -> List[Dict[str, Any]]:
+    """有効な UNDEFINED リンク一覧を詳細ページ一覧の親DB単位に集約して返す。"""
+    by_id = detail_to_db_map.get("by_id") or {}
+    by_title = detail_to_db_map.get("by_title") or {}
+    buckets: Dict[Tuple[bool, str, str], Dict[str, Any]] = {}
+
+    for r in findings:
+        cls_name = str(r.get("classification") or "")
+        if cls_name.startswith("FALSE_POSITIVE_"):
+            continue
+        src_id = str(r.get("source_id") or "").strip()
+        src_title = str(r.get("source_title") or "").strip()
+        meta = by_id.get(src_id) or by_title.get(_norm_cf(src_title))
+        if meta:
+            is_other = False
+            key = (False, meta["db_notion_id"] or meta["db_title"], meta["db_confluence_id"])
+            db_title = meta["db_title"]
+            db_notion_id = meta["db_notion_id"]
+            db_conf_id = meta["db_confluence_id"]
+        else:
+            m_det = _RE_DETAIL_PAGE_TITLE.match(src_title)
+            if m_det:
+                inferred_db = m_det.group("db").strip()
+                is_other = False
+                key = (False, f"__title__:{_norm_cf(inferred_db)}", "")
+                db_title = inferred_db
+                db_notion_id = ""
+                db_conf_id = ""
+            else:
+                is_other = True
+                key = (True, "__other__", "")
+                db_title = "(非詳細ページ / その他)"
+                db_notion_id = ""
+                db_conf_id = ""
+
+        b = buckets.get(key)
+        if b is None:
+            b = {
+                "is_other": is_other,
+                "db_title": db_title,
+                "db_notion_id": db_notion_id,
+                "db_confluence_id": db_conf_id,
+                "total_links": 0,
+                "total_occurrences": 0,
+                "source_pages": {},
+                "counts_by_cls": defaultdict(int),
+                "target_counts": defaultdict(int),
+            }
+            buckets[key] = b
+        b["total_links"] += 1
+        b["total_occurrences"] += int(r.get("count") or 1)
+        if src_id:
+            b["source_pages"][src_id] = src_title
+        b["counts_by_cls"][cls_name] += 1
+        tgt_label = str(r.get("target_title") or "").strip() or "(empty)"
+        b["target_counts"][tgt_label] += int(r.get("count") or 1)
+
+    rows: List[Dict[str, Any]] = []
+    for b in buckets.values():
+        sample_targets = [
+            f"{t!r}(x{cnt})"
+            for t, cnt in sorted(b["target_counts"].items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        ]
+        rows.append({
+            "is_other": b["is_other"],
+            "db_title": b["db_title"],
+            "db_notion_id": b["db_notion_id"],
+            "db_confluence_id": b["db_confluence_id"],
+            "total_links": b["total_links"],
+            "total_occurrences": b["total_occurrences"],
+            "source_page_count": len(b["source_pages"]),
+            "counts_by_cls": dict(b["counts_by_cls"]),
+            "sample_targets": sample_targets,
+        })
+    rows.sort(key=lambda x: (x["is_other"], -x["total_links"], -x["total_occurrences"], x["db_title"]))
+    return rows
+
+
 def load_registry_entries(paths: List[str], default_space_key: str = "") -> List[Dict[str, Any]]:
     entries: List[Dict[str, Any]] = []
     seen_keys: Set[Tuple[str, str]] = set()
@@ -936,6 +1066,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--refresh-cache", action="store_true", help="既存キャッシュを無視して Confluence API から再取得・上書きする")
     parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
     parser.add_argument("--verify-view", action="store_true", help="AUTO_FIX_* 候補のリンク元ページを body-format=view で再検証する（--apply 時は自動有効）")
+    parser.add_argument("--group-by-db", action="store_true", help="詳細ページ一覧の親DBごとに UNDEFINED リンクを集約して一覧表示する")
     parser.add_argument("--csv", default="", help="結果を出力する CSV ファイルパス")
     parser.add_argument("--max-pages", type=int, default=0, help="デバッグ用: スキャンする最大ページ数（0=全件）")
     parser.add_argument("--apply", action="store_true", help="AUTO_FIX_PAGE / AUTO_FIX_AGG_ROW のリンクを実際に更新する（既定は DRY-RUN）")
@@ -1095,16 +1226,35 @@ def main(argv: Optional[List[str]] = None) -> int:
             extra_info = f" (リネーム={auto_fix_renamed}, 同一タイトル={auto_fix_same_title})"
         print(f"  - {cls_name:26s}: {counts_by_cls.get(cls_name, 0)} 件{extra_info}")
 
-    for r in findings:
-        if r["classification"].startswith("FALSE_POSITIVE_"):
-            continue
-        extra = f"  [{r['note']}]" if r["note"] else ""
-        if r["candidates"] and r["classification"] in ("AMBIGUOUS", "CANDIDATE_REGISTRY_BASE", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
-            extra += f"  cands={r['candidates']}"
-        print(
-            f"[{r['classification']}] [{r['source_title']}] (ID:{r['source_id']}) -> "
-            f"space={r['target_space_key']} title={r['target_title']!r} (x{r['count']}){extra}"
-        )
+    if args.group_by_db:
+        detail_to_db = build_detail_page_to_parent_db_map(reg_paths, default_space_key=space_key)
+        grouped = aggregate_findings_by_parent_db(findings, detail_to_db)
+        print(f"\n=== 親DB別 集約一覧 ({len(grouped)} グループ) ===")
+        for idx, g in enumerate(grouped, start=1):
+            cls_summary = ", ".join(f"{k}={v}" for k, v in sorted(g["counts_by_cls"].items()))
+            id_parts = []
+            if g["db_notion_id"]:
+                id_parts.append(f"notion_id={g['db_notion_id']}")
+            if g["db_confluence_id"]:
+                id_parts.append(f"db_id={g['db_confluence_id']}")
+            id_disp = f" ({', '.join(id_parts)})" if id_parts else ""
+            print(
+                f"[{idx}] {g['db_title']}{id_disp} | "
+                f"リンク={g['total_links']}件 (延べx{g['total_occurrences']}, 対象ページ={g['source_page_count']}枚) | {cls_summary}"
+            )
+            if g["sample_targets"]:
+                print(f"    例: {', '.join(g['sample_targets'])}")
+    else:
+        for r in findings:
+            if r["classification"].startswith("FALSE_POSITIVE_"):
+                continue
+            extra = f"  [{r['note']}]" if r["note"] else ""
+            if r["candidates"] and r["classification"] in ("AMBIGUOUS", "CANDIDATE_REGISTRY_BASE", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
+                extra += f"  cands={r['candidates']}"
+            print(
+                f"[{r['classification']}] [{r['source_title']}] (ID:{r['source_id']}) -> "
+                f"space={r['target_space_key']} title={r['target_title']!r} (x{r['count']}){extra}"
+            )
 
     if args.apply:
         if not reg_paths:
