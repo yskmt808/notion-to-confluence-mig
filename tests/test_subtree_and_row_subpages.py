@@ -200,6 +200,39 @@ class TestConverterAggregatedRowSubpages(unittest.TestCase):
         self.assertIn("目次に戻る", agg_html)
         self.assertEqual(agg_html.count("レコードページへ戻る"), 2)
 
+        # parent_url / _subpages_agg_page_url がある場合は <ri:page> ではなくページIDベース <a> を優先
+        agg_url_html = conv.generate_row_subpage_aggregation_html(
+            row_node=row,
+            parent_title="Tasks - 詳細ページ一覧",
+            parent_url="https://example.atlassian.net/wiki/spaces/SP/pages/777",
+            parent_anchor="row-row-5678",
+        )
+        self.assertIn(
+            '<a href="https://example.atlassian.net/wiki/spaces/SP/pages/777#row-row-5678">Row A</a>',
+            agg_url_html,
+        )
+        self.assertNotIn("<ri:page", agg_url_html)
+
+        row._subpages_agg_page_title = "Row With Subpages - 子ページまとめ"
+        row._subpages_agg_page_url = "https://example.atlassian.net/wiki/spaces/SP/pages/888"
+        row_detail_html = conv._generate_database_row_content(row)
+        self.assertIn(
+            '<a href="https://example.atlassian.net/wiki/spaces/SP/pages/888">Row With Subpages - 子ページまとめ</a>',
+            row_detail_html,
+        )
+        self.assertNotIn("<ri:page", row_detail_html)
+
+        agg_db_html = conv.generate_aggregated_database_details_html(
+            db_node=PageNode(id="db-1", title="Tasks", node_type="database", children=[row]),
+            db_web_url="https://example.atlassian.net/wiki/spaces/SP/database/100",
+            row_entries=[(row, "entry-99")],
+        )
+        self.assertIn(
+            '<a href="https://example.atlassian.net/wiki/spaces/SP/pages/888">Row With Subpages - 子ページまとめ</a>',
+            agg_db_html,
+        )
+        self.assertNotIn("<ri:page", agg_db_html)
+
 
 class TestImporterAndVerifierRowSubpageAggregation(unittest.TestCase):
     def _make_mock_importer(self, individual_threshold: int = 10) -> ConfluenceImporter:

@@ -619,10 +619,10 @@ class NotionToConfluenceConverter:
 
     @staticmethod
     def _is_aggregated_row_entry(target_info: Optional[Dict[str, Any]]) -> bool:
-        """migration_map エントリが集約詳細ページ内のDB行アンカー参照かどうかを判定する。"""
+        """migration_map エントリが集約詳細ページ内のDB行・集約子ページアンカー参照かどうかを判定する。"""
         if not isinstance(target_info, dict):
             return False
-        if target_info.get("aggregated_page_title"):
+        if target_info.get("aggregated_page_title") or target_info.get("aggregated_anchor"):
             return True
         return (
             target_info.get("node_type") == "database_row"
@@ -635,13 +635,19 @@ class NotionToConfluenceConverter:
         label: Optional[str] = None,
         current_space_key: str = "",
     ) -> str:
-        """集約詳細ページ内のDB行への参照を、詳細ページ＋見出しアンカーへのリンクへ変換する。"""
+        """集約詳細ページ内のDB行・集約子ページへの参照を、ページIDベースURL＋アンカーの <a> リンクへ優先変換する。"""
         disp = label or target_info.get("title") or "Page"
         escaped_disp = html.escape(disp)
+        row_url = str(target_info.get("url") or "").strip()
+        agg_anchor = str(target_info.get("aggregated_anchor") or "").strip()
+        if row_url:
+            if agg_anchor and "#" not in row_url:
+                row_url = f"{row_url}#{urllib.parse.quote(agg_anchor, safe='')}"
+            return f'<a href="{html.escape(row_url)}">{escaped_disp}</a>'
         agg_page_title = target_info.get("aggregated_page_title")
-        agg_anchor = target_info.get("aggregated_anchor") or target_info.get("title") or ""
         if agg_page_title:
-            anchor_attr = f' ac:anchor="{html.escape(agg_anchor)}"' if agg_anchor else ""
+            anchor_val = agg_anchor or target_info.get("title") or ""
+            anchor_attr = f' ac:anchor="{html.escape(anchor_val)}"' if anchor_val else ""
             ri_page_xml = format_ri_page(agg_page_title, target_info=target_info, current_space_key=current_space_key)
             return (
                 f'<ac:link{anchor_attr}>'
@@ -649,9 +655,6 @@ class NotionToConfluenceConverter:
                 f'<ac:link-body>{escaped_disp}</ac:link-body>'
                 f'</ac:link>'
             )
-        row_url = target_info.get("url")
-        if row_url:
-            return f'<a href="{html.escape(row_url)}">{escaped_disp}</a>'
         return f'<span>{escaped_disp}</span>'
 
     @staticmethod
@@ -4143,17 +4146,21 @@ class NotionToConfluenceConverter:
             parts.append('<h2>📄 レコード詳細本文</h2>')
             parts.append(self.blocks_to_storage_format(row_node.blocks))
         subpages_link_title = getattr(row_node, "_subpages_agg_page_title", None)
-        if subpages_link_title:
+        subpages_link_url = str(getattr(row_node, "_subpages_agg_page_url", None) or "").strip()
+        if subpages_link_title or subpages_link_url:
             if not row_node.blocks:
                 parts.append('<hr />')
-            escaped_st = html.escape(subpages_link_title)
-            parts.append(
-                f'<h3>📂 子ページまとめ</h3>'
-                f'<p><ac:link ac:card-appearance="inline">'
-                f'<ri:page ri:content-title="{escaped_st}" />'
-                f'<ac:link-body>{escaped_st}</ac:link-body>'
-                f'</ac:link></p>'
-            )
+            escaped_st = html.escape(subpages_link_title or "子ページまとめ")
+            if subpages_link_url:
+                sp_link_html = f'<a href="{html.escape(subpages_link_url)}">{escaped_st}</a>'
+            else:
+                sp_link_html = (
+                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ri:page ri:content-title="{escaped_st}" />'
+                    f'<ac:link-body>{escaped_st}</ac:link-body>'
+                    f'</ac:link>'
+                )
+            parts.append(f'<h3>📂 子ページまとめ</h3><p>{sp_link_html}</p>')
         else:
             subpages_html = self._render_aggregated_row_subpages_html(row_node)
             if subpages_html:
@@ -4235,7 +4242,15 @@ class NotionToConfluenceConverter:
         parts: List[str] = []
         row_label = row_node.title or "(無題)"
         back_links: List[str] = []
-        if parent_title:
+        if parent_url:
+            eff_parent_url = str(parent_url).strip()
+            if parent_anchor and "#" not in eff_parent_url:
+                eff_parent_url = f"{eff_parent_url}#{urllib.parse.quote(str(parent_anchor), safe='')}"
+            back_links.append(
+                f'⬅️ <strong>レコードページへ戻る</strong>: '
+                f'<a href="{html.escape(eff_parent_url)}">{html.escape(row_label)}</a>'
+            )
+        elif parent_title:
             esc_pt = html.escape(parent_title)
             esc_lbl = html.escape(row_label)
             if parent_anchor:
@@ -4255,11 +4270,6 @@ class NotionToConfluenceConverter:
                     f'<ac:link-body>{esc_lbl}</ac:link-body>'
                     f'</ac:link>'
                 )
-        elif parent_url:
-            back_links.append(
-                f'⬅️ <strong>レコードページへ戻る</strong>: '
-                f'<a href="{html.escape(parent_url)}">{html.escape(row_label)}</a>'
-            )
 
         db_url = getattr(row_node, "parent_db_url", None)
         entry_id = getattr(row_node, "entry_id", None)
@@ -4406,15 +4416,19 @@ class NotionToConfluenceConverter:
             if row_node.blocks:
                 parts.append(self.blocks_to_storage_format(row_node.blocks))
             subpages_link_title = getattr(row_node, "_subpages_agg_page_title", None)
-            if subpages_link_title:
-                escaped_st = html.escape(subpages_link_title)
-                parts.append(
-                    f'<p>📂 <strong>子ページまとめ</strong>: '
-                    f'<ac:link ac:card-appearance="inline">'
-                    f'<ri:page ri:content-title="{escaped_st}" />'
-                    f'<ac:link-body>{escaped_st}</ac:link-body>'
-                    f'</ac:link></p>'
-                )
+            subpages_link_url = str(getattr(row_node, "_subpages_agg_page_url", None) or "").strip()
+            if subpages_link_title or subpages_link_url:
+                escaped_st = html.escape(subpages_link_title or "子ページまとめ")
+                if subpages_link_url:
+                    sp_link_html = f'<a href="{html.escape(subpages_link_url)}">{escaped_st}</a>'
+                else:
+                    sp_link_html = (
+                        f'<ac:link ac:card-appearance="inline">'
+                        f'<ri:page ri:content-title="{escaped_st}" />'
+                        f'<ac:link-body>{escaped_st}</ac:link-body>'
+                        f'</ac:link>'
+                    )
+                parts.append(f'<p>📂 <strong>子ページまとめ</strong>: {sp_link_html}</p>')
             else:
                 subpages_html = self._render_aggregated_row_subpages_html(row_node)
                 if subpages_html:

@@ -223,7 +223,7 @@ class TestConverterCrossSpaceLinks(unittest.TestCase):
         ])
         self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote DB" />', out_db_mention)
 
-        # 6. Aggregated row link in another space
+        # 6. Aggregated row link in another space (prefers pageId-based URL + anchor over ri:page)
         out_agg = conv.convert_rich_text([
             {
                 "type": "text",
@@ -232,8 +232,10 @@ class TestConverterCrossSpaceLinks(unittest.TestCase):
                 "annotations": {},
             }
         ])
-        self.assertIn('ac:anchor="row-dddd"', out_agg)
-        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Remote Agg Details" />', out_agg)
+        self.assertEqual(
+            out_agg,
+            '<a href="https://example.atlassian.net/wiki/spaces/SPACEA/pages/40#row-dddd">Row Ref</a>',
+        )
 
     def test_properties_blocks_and_backlinks_cross_space(self):
         conv = self._make_converter()
@@ -476,9 +478,10 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
 
                 # 3. Converter renders cross-space anchor link (NOT raw Notion URL)
                 out_html = imp.converter.convert_rich_text([rt])
-                self.assertIn(f'ac:anchor="row-{row_id}"', out_html)
-                self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="DB A - 詳細ページ一覧" />', out_html)
-                self.assertIn("<ac:link-body>Open Record</ac:link-body>", out_html)
+                self.assertEqual(
+                    out_html,
+                    f'<a href="https://example.atlassian.net/wiki/spaces/SPACEA/pages/500#row-{row_id}">Open Record</a>',
+                )
                 self.assertNotIn("notion.so", out_html)
 
                 # 4. Even if stale _is_unresolved_external_page=True remains, resolved target_info still renders cross-space link
@@ -490,8 +493,10 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
                         "_is_unresolved_external_page": True,
                     }
                 ])
-                self.assertIn(f'ac:anchor="row-{row_id}"', out_stale)
-                self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="DB A - 詳細ページ一覧" />', out_stale)
+                self.assertEqual(
+                    out_stale,
+                    f'<a href="https://example.atlassian.net/wiki/spaces/SPACEA/pages/500#row-{row_id}">Stale Flag Record</a>',
+                )
                 self.assertNotIn("notion.so", out_stale)
 
     def test_unmigrated_cross_group_refs_emit_unresolved_markers_and_resolve_inline_db(self):

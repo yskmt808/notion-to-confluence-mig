@@ -1044,15 +1044,12 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
 
         storage_xml = conv.generate_page_content(page)
         expected_anchor_link = (
-            '<ac:link ac:anchor="raw6">'
-            '<ri:page ri:content-title="同じ名前 - 詳細ページ一覧" />'
-            '<ac:link-body>raw6</ac:link-body>'
-            '</ac:link>'
+            '<a href="https://example.atlassian.net/wiki/spaces/TEST/pages/7143589#%5B20261119%5Draw6">raw6</a>'
         )
         self.assertIn(f"<p>{expected_anchor_link}</p>", storage_xml)
         self.assertIn(expected_anchor_link, storage_xml)
         self.assertIn(
-            '<ac:link ac:anchor="raw6"><ri:page ri:content-title="同じ名前 - 詳細ページ一覧" /><ac:link-body>raw6へのリンク</ac:link-body></ac:link>',
+            '<a href="https://example.atlassian.net/wiki/spaces/TEST/pages/7143589#%5B20261119%5Draw6">raw6へのリンク</a>',
             storage_xml,
         )
         self.assertIn(
@@ -1142,10 +1139,7 @@ class TestDbChildPageSkipAndRateWarning(unittest.TestCase):
         conv = NotionToConfluenceConverter(id_to_title_map={row_id: "集約行A"})
         conv.migration_map = migration_map
         expected_anchor_link = (
-            '<ac:link ac:anchor="集約行A">'
-            '<ri:page ri:content-title="DB詳細（1）" />'
-            '<ac:link-body>集約行A</ac:link-body>'
-            '</ac:link>'
+            '<a href="https://example.atlassian.net/wiki/spaces/S/pages/900#集約行A">集約行A</a>'
         )
 
         # 1. プロパティ描画: rich_text / text カラム内のページメンション・リンク
