@@ -433,8 +433,19 @@ class TestListUndefinedLinks(unittest.TestCase):
                 json.dump(
                     {
                         "group_id": "G1",
-                        "created_nodes": [{"confluence_id": "1001", "notion_id": "db-aaa"}],
+                        # auto-split再開で G1 の run_manifest に G2 の DB が混入したケースを再現
+                        "created_nodes": [
+                            {"confluence_id": "1001", "notion_id": "db-aaa"},
+                            {"confluence_id": "950", "notion_id": "db-legacy"},
+                        ],
                     },
+                    f,
+                )
+            snap_dir = os.path.join(tmp, "test", "snapshots")
+            os.makedirs(snap_dir, exist_ok=True)
+            with open(os.path.join(snap_dir, "G2_pre_snapshot.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {"nodes": {"db-legacy": {"notion_id": "db-legacy", "confluence_id": "950", "node_type": "database"}}},
                     f,
                 )
             triage_dir = os.path.join(tmp, "triage")

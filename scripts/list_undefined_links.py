@@ -565,23 +565,83 @@ def build_node_to_group_map(
     env: str = "prod",
     space_key: str = "",
 ) -> Dict[str, Any]:
-    """run_manifest.json / snapshots / db_triage.csv から confluence_id / notion_id -> group_id マップを構築する。
-    優先度: run_manifest.json (最新) > snapshots > db_triage.csv (skip/consolidate除外・スペース一致限定)。
+    """snapshots / db_triage.csv / run_manifest.json から confluence_id / notion_id -> group_id マップを構築する。
+    優先度: snapshots (グループ自ツリー由来で最も正確) > db_triage.csv (skip/consolidate除外・スペース一致限定) > run_manifest.json (auto-split再開で他グループ混入し得るため最終フォールバック)。
     """
     import glob as _glob
 
-    by_cid: Dict[str, str] = {}
-    by_nid: Dict[str, str] = {}
+    snap_by_cid: Dict[str, str] = {}
+    snap_by_nid: Dict[str, str] = {}
     triage_by_nid: Dict[str, Set[str]] = defaultdict(set)
+    manifest_by_cid: Dict[str, str] = {}
+    manifest_by_nid: Dict[str, str] = {}
     if not proj_dir or not os.path.isdir(proj_dir):
-        return {"by_cid": by_cid, "by_nid": by_nid, "triage_by_nid": {}}
+        return {
+            "snap_by_cid": snap_by_cid,
+            "snap_by_nid": snap_by_nid,
+            "triage_by_nid": {},
+            "manifest_by_cid": manifest_by_cid,
+            "manifest_by_nid": manifest_by_nid,
+        }
 
     allowed_groups = _resolve_allowed_groups_for_space(proj_dir, env, space_key)
 
     def _is_allowed(gid: str) -> bool:
         return bool(gid) and (allowed_groups is None or gid in allowed_groups)
 
-    # 1. run_manifest.json（実作成実績・新しい順で上書き）
+    # 1. snapshots（各グループの Notion ツリー走査から生成されるため他グループ混入なし）
+    snaps_dir = os.path.join(proj_dir, env, "snapshots")
+    if os.path.isdir(snaps_dir):
+        for sp in sorted(_glob.glob(os.path.join(snaps_dir, "*.json"))):
+            base = os.path.basename(sp)
+            m_g = re.match(r"^(?P<gid>.+?)_(?:pre|final)_snapshot\.json$", base)
+            gid = m_g.group("gid").strip() if m_g else ""
+            if not _is_allowed(gid):
+                continue
+            try:
+                with open(sp, "r", encoding="utf-8") as f:
+                    sdata = json.load(f) or {}
+            except Exception:
+                continue
+            raw_nodes = sdata.get("nodes")
+            if isinstance(raw_nodes, dict):
+                items_iter = raw_nodes.items()
+            elif isinstance(raw_nodes, list):
+                items_iter = [(None, n) for n in raw_nodes]
+            else:
+                items_iter = []
+            for raw_k, node in items_iter:
+                if not isinstance(node, dict):
+                    continue
+                cid = str(node.get("confluence_id") or "").strip()
+                if cid:
+                    snap_by_cid[cid] = gid
+                nid = _normalize_group_notion_id(node.get("notion_id") or node.get("id") or raw_k)
+                if nid:
+                    snap_by_nid[nid] = gid
+
+    # 2. db_triage.csv（各グループの Notion ツリー由来: skip/consolidate除外、複数候補は集合保持）
+    triage_dir = os.path.join(proj_dir, "triage")
+    if os.path.isdir(triage_dir):
+        for tp in sorted(_glob.glob(os.path.join(triage_dir, "*_db_triage.csv"))):
+            base = os.path.basename(tp)
+            gid = base[: -len("_db_triage.csv")].strip()
+            if not _is_allowed(gid):
+                continue
+            try:
+                with open(tp, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        mode = str((row or {}).get("migration_mode") or "").strip().lower()
+                        if mode in ("skip", "consolidate", "external"):
+                            continue
+                        raw_id = _normalize_group_notion_id((row or {}).get("db_id"))
+                        if raw_id:
+                            triage_by_nid[raw_id].add(gid)
+            except Exception:
+                continue
+
+    # 3. run_manifest.json（最終フォールバック: auto-split再開で他グループノードが混入し得るため優先度最低）
     runs_dir = os.path.join(proj_dir, env, "runs")
     if os.path.isdir(runs_dir):
         manifest_entries: List[Tuple[str, Dict[str, Any]]] = []
@@ -604,59 +664,19 @@ def build_node_to_group_map(
                 if not isinstance(node, dict):
                     continue
                 cid = str(node.get("confluence_id") or "").strip()
-                if cid:
-                    by_cid[cid] = gid
+                if cid and cid not in manifest_by_cid:
+                    manifest_by_cid[cid] = gid
                 nid = _normalize_group_notion_id(node.get("notion_id"))
-                if nid:
-                    by_nid[nid] = gid
+                if nid and nid not in manifest_by_nid:
+                    manifest_by_nid[nid] = gid
 
-    # 2. snapshots（manifest で欠けた分を補完）
-    snaps_dir = os.path.join(proj_dir, env, "snapshots")
-    if os.path.isdir(snaps_dir):
-        for sp in sorted(_glob.glob(os.path.join(snaps_dir, "*.json"))):
-            base = os.path.basename(sp)
-            m_g = re.match(r"^(?P<gid>.+?)_(?:pre|final)_snapshot\.json$", base)
-            gid = m_g.group("gid").strip() if m_g else ""
-            if not _is_allowed(gid):
-                continue
-            try:
-                with open(sp, "r", encoding="utf-8") as f:
-                    sdata = json.load(f) or {}
-            except Exception:
-                continue
-            raw_nodes = sdata.get("nodes")
-            iter_nodes = raw_nodes.values() if isinstance(raw_nodes, dict) else (raw_nodes if isinstance(raw_nodes, list) else [])
-            for node in iter_nodes:
-                if not isinstance(node, dict):
-                    continue
-                cid = str(node.get("confluence_id") or "").strip()
-                if cid and cid not in by_cid:
-                    by_cid[cid] = gid
-                nid = _normalize_group_notion_id(node.get("notion_id") or node.get("id"))
-                if nid and nid not in by_nid:
-                    by_nid[nid] = gid
-
-    # 3. db_triage.csv（補助フォールバック: skip/consolidate除外、複数候補は集合保持）
-    triage_dir = os.path.join(proj_dir, "triage")
-    if os.path.isdir(triage_dir):
-        for tp in sorted(_glob.glob(os.path.join(triage_dir, "*_db_triage.csv"))):
-            base = os.path.basename(tp)
-            gid = base[: -len("_db_triage.csv")].strip()
-            if not _is_allowed(gid):
-                continue
-            try:
-                with open(tp, "r", encoding="utf-8-sig", newline="") as f:
-                    reader = csv.DictReader(f)
-                    for row in reader:
-                        mode = str((row or {}).get("migration_mode") or "").strip().lower()
-                        if mode in ("skip", "consolidate", "external"):
-                            continue
-                        raw_id = _normalize_group_notion_id((row or {}).get("db_id"))
-                        if raw_id:
-                            triage_by_nid[raw_id].add(gid)
-            except Exception:
-                continue
-    return {"by_cid": by_cid, "by_nid": by_nid, "triage_by_nid": dict(triage_by_nid)}
+    return {
+        "snap_by_cid": snap_by_cid,
+        "snap_by_nid": snap_by_nid,
+        "triage_by_nid": dict(triage_by_nid),
+        "manifest_by_cid": manifest_by_cid,
+        "manifest_by_nid": manifest_by_nid,
+    }
 
 
 def aggregate_findings_by_parent_db(
@@ -670,9 +690,11 @@ def aggregate_findings_by_parent_db(
     db_by_base_space = detail_to_db_map.get("db_by_base_space") or {}
     db_by_base_any = detail_to_db_map.get("db_by_base_any") or {}
     def_sk_cf = str(detail_to_db_map.get("default_space_key_cf") or "")
-    grp_by_cid = (node_to_group_map or {}).get("by_cid") or {}
-    grp_by_nid = (node_to_group_map or {}).get("by_nid") or {}
-    grp_triage_by_nid = (node_to_group_map or {}).get("triage_by_nid") or {}
+    snap_by_cid = (node_to_group_map or {}).get("snap_by_cid") or {}
+    snap_by_nid = (node_to_group_map or {}).get("snap_by_nid") or {}
+    triage_by_nid = (node_to_group_map or {}).get("triage_by_nid") or {}
+    manifest_by_cid = (node_to_group_map or {}).get("manifest_by_cid") or {}
+    manifest_by_nid = (node_to_group_map or {}).get("manifest_by_nid") or {}
     buckets: Dict[Tuple[bool, str, str], Dict[str, Any]] = {}
 
     for r in findings:
@@ -731,15 +753,23 @@ def aggregate_findings_by_parent_db(
             }
             buckets[key] = b
         norm_db_nid = _normalize_group_notion_id(db_notion_id) if db_notion_id else ""
-        gid_hit = (
-            grp_by_cid.get(src_id)
-            or (grp_by_cid.get(db_conf_id) if db_conf_id else None)
-            or (grp_by_nid.get(norm_db_nid) if norm_db_nid else None)
+        gid_snap = (
+            (snap_by_nid.get(norm_db_nid) if norm_db_nid else None)
+            or (snap_by_cid.get(db_conf_id) if db_conf_id else None)
+            or snap_by_cid.get(src_id)
         )
-        if gid_hit:
-            b["group_ids"].add(gid_hit)
-        elif norm_db_nid and grp_triage_by_nid.get(norm_db_nid):
-            b["group_ids"].update(grp_triage_by_nid[norm_db_nid])
+        if gid_snap:
+            b["group_ids"].add(gid_snap)
+        elif norm_db_nid and triage_by_nid.get(norm_db_nid):
+            b["group_ids"].update(triage_by_nid[norm_db_nid])
+        else:
+            gid_man = (
+                (manifest_by_nid.get(norm_db_nid) if norm_db_nid else None)
+                or (manifest_by_cid.get(db_conf_id) if db_conf_id else None)
+                or manifest_by_cid.get(src_id)
+            )
+            if gid_man:
+                b["group_ids"].add(gid_man)
         b["total_links"] += 1
         b["total_occurrences"] += int(r.get("count") or 1)
         if src_id:
