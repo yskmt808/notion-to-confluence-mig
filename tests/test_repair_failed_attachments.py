@@ -101,7 +101,7 @@ class TestRepairFailedAttachments(unittest.TestCase):
                 "title": "DB - 詳細ページ一覧",
                 "version": {"number": 3},
                 "space": {"key": "PRODSP"},
-                "body": {"storage": {"value": '<p><ac:image><ri:url ri:value="https://s3.example/chart.png" /></ac:image></p><p>keep</p>'}},
+                "body": {"storage": {"value": '<p><ac:image><ri:attachment ri:filename="done.png" /></ac:image></p><p><ac:image><ri:url ri:value="https://s3.example/chart.png" /></ac:image></p><p>keep</p>'}},
             }
 
             def _fake_get(url, headers=None, timeout=None):
@@ -262,6 +262,84 @@ class TestRepairFailedAttachments(unittest.TestCase):
                 mock_client.upload_attachment.assert_not_called()
                 mock_client.update_page.assert_called_once()
                 self.assertIn('ri:filename="chart_abcdef12.png"', mock_client.update_page.call_args.kwargs["body"])
+
+    def test_empty_existing_and_force_reupload_replace_existing_attachment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_att3", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+            rep_dir = os.path.join(proj_dir, "prod", "runs", "20261229_G1_pre_reports")
+            os.makedirs(rep_dir, exist_ok=True)
+            with open(os.path.join(rep_dir, "migration_issues_20261229.md"), "w", encoding="utf-8") as f:
+                f.write("- Failed to upload attachment [broken.png] to page 9001: UNEXPECTED_EOF_WHILE_READING\n")
+
+            r1 = "11111111111111111111111111111111"
+            save_registry_file(
+                os.path.join(proj_dir, "prod", "registry.json"),
+                {"version": 1, "nodes": {r1: {"confluence_id": "9001", "node_type": "page", "title": "P1"}}},
+            )
+            bf_rows_dir = os.path.join(proj_dir, "api_backfill", "dbs", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "rows")
+            os.makedirs(bf_rows_dir, exist_ok=True)
+            with open(os.path.join(bf_rows_dir, f"{r1}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "id": r1,
+                        "norm_id": r1,
+                        "title": "P1",
+                        "blocks": [{"id": "55555555-5555-5555-5555-555555555555", "type": "image", "image": {"type": "file", "file": {"url": "https://old.s3/broken.png"}}}],
+                        "children": [],
+                    },
+                    f,
+                )
+
+            def _fake_get(url, headers=None, timeout=None):
+                m = MagicMock()
+                m.status_code = 200
+                if "api.notion.com" in url:
+                    m.json.return_value = {"type": "image", "image": {"type": "file", "file": {"url": "https://fresh.s3/broken.png"}}}
+                else:
+                    m.content = b"NEWPNG"
+                return m
+
+            # 1) size=0B は --force-reupload なしでも自動再アップロード
+            mock_c1 = MagicMock()
+            mock_c1.get_page_attachments.return_value = [{"id": "att1", "title": "broken.png", "extensions": {"fileSize": 0, "mediaType": "image/png"}}]
+            mock_c1.upload_attachment.return_value = {"results": [{"id": "att1", "title": "broken.png"}]}
+            mock_c1.get_page_by_id.return_value = {
+                "id": "9001",
+                "title": "P1",
+                "version": {"number": 1},
+                "space": {"key": "PRODSP"},
+                "body": {"storage": {"value": '<p><ac:image><ri:attachment ri:filename="broken.png" /></ac:image></p>'}},
+            }
+            with patch.object(rfa, "_build_confluence_clients", return_value=(mock_c1, mock_c1)), \
+                 patch("src.importer.requests.get", side_effect=_fake_get), \
+                 patch.dict(os.environ, {"CONFLUENCE_URL": "https://ex/wiki", "CONFLUENCE_USERNAME": "u", "CONFLUENCE_API_TOKEN": "t", "NOTION_TOKEN": "ntn"}, clear=False):
+                out1 = os.path.join(tmp, "out1.json")
+                rc1 = rfa.main(["p_att3", "--env", "prod", "--base-dir", tmp, "--no-zip", "--out-json", out1, "--apply"])
+                self.assertEqual(rc1, 0)
+                mock_c1.upload_attachment.assert_called_once_with("9001", "broken.png", b"NEWPNG")
+                with open(out1, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["counts"]["RECOVERED_ALREADY_LINKED"], 1)
+
+            # 2) size>0 でも --force-reupload 指定で上書き再アップロード
+            mock_c2 = MagicMock()
+            mock_c2.get_page_attachments.return_value = [{"id": "att1", "title": "broken.png", "extensions": {"fileSize": 123, "mediaType": "image/png"}}]
+            mock_c2.upload_attachment.return_value = {"results": [{"id": "att1", "title": "broken.png"}]}
+            mock_c2.get_page_by_id.return_value = {
+                "id": "9001",
+                "title": "P1",
+                "version": {"number": 1},
+                "space": {"key": "PRODSP"},
+                "body": {"storage": {"value": '<p><ac:image><ri:attachment ri:filename="broken.png" /></ac:image></p>'}},
+            }
+            with patch.object(rfa, "_build_confluence_clients", return_value=(mock_c2, mock_c2)), \
+                 patch("src.importer.requests.get", side_effect=_fake_get), \
+                 patch.dict(os.environ, {"CONFLUENCE_URL": "https://ex/wiki", "CONFLUENCE_USERNAME": "u", "CONFLUENCE_API_TOKEN": "t", "NOTION_TOKEN": "ntn"}, clear=False):
+                out2 = os.path.join(tmp, "out2.json")
+                rc2 = rfa.main(["p_att3", "--env", "prod", "--base-dir", tmp, "--no-zip", "--force-reupload", "--out-json", out2, "--apply"])
+                self.assertEqual(rc2, 0)
+                mock_c2.upload_attachment.assert_called_once_with("9001", "broken.png", b"NEWPNG")
+                with open(out2, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["counts"]["RECOVERED_ALREADY_LINKED"], 1)
 
 
 if __name__ == "__main__":

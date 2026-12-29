@@ -549,17 +549,38 @@ def _build_confluence_clients() -> Tuple[ConfluenceClient, ConfluenceClient]:
     return client, client
 
 
-def _resolve_existing_attachment_names(client: ConfluenceClient, page_id: str) -> Set[str]:
-    names: Set[str] = set()
+def _resolve_existing_attachments_meta(client: ConfluenceClient, page_id: str) -> Dict[str, Dict[str, Any]]:
+    meta: Dict[str, Dict[str, Any]] = {}
     try:
         atts = client.get_page_attachments(page_id) or []
         for a in atts:
-            t = (a or {}).get("title")
-            if t:
-                names.add(unicodedata.normalize("NFC", str(t)))
+            if not isinstance(a, dict):
+                continue
+            t = a.get("title")
+            if not t:
+                continue
+            nt = unicodedata.normalize("NFC", str(t))
+            ext = a.get("extensions") if isinstance(a.get("extensions"), dict) else {}
+            raw_size = a.get("fileSize") if a.get("fileSize") is not None else ext.get("fileSize")
+            file_size: Optional[int] = None
+            if raw_size is not None:
+                try:
+                    file_size = int(raw_size)
+                except (TypeError, ValueError):
+                    file_size = None
+            media_type = str(a.get("mediaType") or ext.get("mediaType") or "").strip()
+            meta[nt] = {
+                "id": str(a.get("id") or ""),
+                "file_size": file_size,
+                "media_type": media_type,
+            }
     except Exception:
         pass
-    return names
+    return meta
+
+
+def _resolve_existing_attachment_names(client: ConfluenceClient, page_id: str) -> Set[str]:
+    return set(_resolve_existing_attachments_meta(client, page_id).keys())
 
 
 def _load_group_tree_index(proj_dir: str, group_row: Dict[str, str], phase: str) -> Dict[str, Any]:
@@ -681,6 +702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--group", default="", help="ZIP フォールバック探索に使用するグループID（省略時は全グループを遅延ロード）")
     parser.add_argument("--phase", choices=["pre", "final"], default="pre", help="ZIP ソース参照フェーズ（既定: pre）")
     parser.add_argument("--no-zip", action="store_true", help="ローカル ZIP を参照せず api_backfill / Notion API のみでリカバリする")
+    parser.add_argument("--force-reupload", action="store_true", help="すでに Confluence 上に同名添付が存在しても再取得・上書きアップロードする（プレビュー不可・破損添付の修復用）")
     parser.add_argument("--out-json", default="", help="実行結果 JSON 保存先パス")
     parser.add_argument("--apply", action="store_true", help="実際にアップロード・本文差し替えを実行する（省略時は DRY-RUN）")
     args = parser.parse_args(argv)
@@ -763,7 +785,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     counts: Dict[str, int] = defaultdict(int)
 
     for page_id, items in sorted(by_page.items()):
-        existing_names = _resolve_existing_attachment_names(client, page_id)
+        existing_meta = _resolve_existing_attachments_meta(client, page_id)
+        existing_names = set(existing_meta.keys())
         notion_ids = cid_to_notion_ids.get(page_id, [])
         is_agg_page = len(notion_ids) > 1
         page_label = f"page={page_id}" + (f" (集約ノード={len(notion_ids)}件)" if is_agg_page else "")
@@ -779,12 +802,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "reason": reason,
                 "is_aggregated_page": is_agg_page,
             }
-            if fn in existing_names:
+            ex_info = existing_meta.get(fn)
+            ex_size = ex_info.get("file_size") if isinstance(ex_info, dict) else None
+            ex_mime = ex_info.get("media_type") if isinstance(ex_info, dict) else ""
+            is_empty_existing = (ex_size == 0)
+            if fn in existing_names and not args.force_reupload and not is_empty_existing:
+                size_disp = f"{ex_size}B" if ex_size is not None else "?"
+                mime_disp = ex_mime or "?"
+                meta_disp = f"size={size_disp}, mime={mime_disp}"
+                rec["existing_file_size"] = ex_size
+                rec["existing_media_type"] = ex_mime
                 if _is_cover_failure(fn, reason):
                     rec["status"] = "ALREADY_EXISTS"
                     counts["ALREADY_EXISTS"] += 1
                     results.append(rec)
-                    print(f"  ⏭️ [ALREADY_EXISTS] {page_label} | {fn}")
+                    print(f"  ⏭️ [ALREADY_EXISTS] {page_label} | {fn} (cover, {meta_disp})")
                     continue
                 if body_cache is None:
                     body_cache = client.get_page_by_id(page_id, expand="space,body.storage,version,title") or {}
@@ -792,9 +824,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 esc_fn = html.escape(fn)
                 if f'ri:filename="{esc_fn}"' in cur_body or f'ri:filename="{fn}"' in cur_body:
                     rec["status"] = "ALREADY_EXISTS"
+                    rec["linked_in_body"] = True
                     counts["ALREADY_EXISTS"] += 1
                     results.append(rec)
-                    print(f"  ⏭️ [ALREADY_EXISTS] {page_label} | {fn}")
+                    print(f"  ⏭️ [ALREADY_EXISTS] {page_label} | {fn} (linked=yes, {meta_disp})")
                     continue
                 src_exist = _find_candidate_source_for_item(
                     notion_ids=notion_ids,
@@ -836,16 +869,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                         candidate_filenames=src_exist.get("candidate_filenames") or set(),
                     )
                     rec["status"] = "ALREADY_EXISTS_NO_PLACEHOLDER"
-                    rec["diag"] = diag
+                    rec["diag"] = f"linked=no, {meta_disp}, {diag}"
                     counts["ALREADY_EXISTS_NO_PLACEHOLDER"] += 1
                     results.append(rec)
-                    print(f"  ⚠️ [ALREADY_EXISTS_NO_PLACEHOLDER] {page_label} | {fn} ({diag})")
+                    print(f"  ⚠️ [ALREADY_EXISTS_NO_PLACEHOLDER] {page_label} | {fn} ({rec['diag']})")
                     continue
-                rec["status"] = "ALREADY_EXISTS"
-                counts["ALREADY_EXISTS"] += 1
+                rec["status"] = "ALREADY_EXISTS_NO_PLACEHOLDER"
+                rec["linked_in_body"] = False
+                rec["diag"] = f"linked=no, src=none, {meta_disp}"
+                counts["ALREADY_EXISTS_NO_PLACEHOLDER"] += 1
                 results.append(rec)
-                print(f"  ⏭️ [ALREADY_EXISTS] {page_label} | {fn}")
+                print(f"  ⚠️ [ALREADY_EXISTS_NO_PLACEHOLDER] {page_label} | {fn} ({rec['diag']})")
                 continue
+            elif is_empty_existing:
+                print(f"  🩹 [EMPTY_EXISTING] {page_label} | {fn} (size=0B の破損添付を検出・再アップロード対象)")
 
             src = _find_candidate_source_for_item(
                 notion_ids=notion_ids,
