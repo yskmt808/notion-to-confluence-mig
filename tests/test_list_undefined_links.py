@@ -422,10 +422,25 @@ class TestListUndefinedLinks(unittest.TestCase):
         from scripts.list_undefined_links import (
             aggregate_findings_by_parent_db,
             build_detail_page_to_parent_db_map,
+            build_node_to_group_map,
         )
 
         with tempfile.TemporaryDirectory() as tmp:
             reg_path = os.path.join(tmp, "registry.json")
+            run_dir = os.path.join(tmp, "test", "runs", "20261229_G1_pre")
+            os.makedirs(run_dir, exist_ok=True)
+            with open(os.path.join(run_dir, "run_manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "group_id": "G1",
+                        "created_nodes": [{"confluence_id": "1001", "notion_id": "db-aaa"}],
+                    },
+                    f,
+                )
+            triage_dir = os.path.join(tmp, "triage")
+            os.makedirs(triage_dir, exist_ok=True)
+            with open(os.path.join(triage_dir, "G2_db_triage.csv"), "w", encoding="utf-8") as f:
+                f.write("db_id,migration_mode\ndb-legacy,native\n")
             with open(reg_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
@@ -456,6 +471,7 @@ class TestListUndefinedLinks(unittest.TestCase):
                     f,
                 )
             dmap = build_detail_page_to_parent_db_map([reg_path], default_space_key="SP")
+            gmap = build_node_to_group_map(tmp, env="test")
             findings = [
                 {"classification": "NOT_FOUND", "source_id": "1001", "source_title": "Tasks - 詳細ページ一覧 (1/2)", "target_title": "Ext A", "count": 2},
                 {"classification": "AUTO_FIX_AGG_ROW", "source_id": "1002", "source_title": "Tasks - 詳細ページ一覧 (2/2)", "target_title": "Row 1", "count": 1},
@@ -463,15 +479,17 @@ class TestListUndefinedLinks(unittest.TestCase):
                 {"classification": "NOT_FOUND", "source_id": "3001", "source_title": "Standalone Page", "target_title": "Ext B", "count": 1},
                 {"classification": "FALSE_POSITIVE_VIEW_OK", "source_id": "1001", "source_title": "Tasks - 詳細ページ一覧 (1/2)", "target_title": "Ignored", "count": 5},
             ]
-            grouped = aggregate_findings_by_parent_db(findings, dmap)
+            grouped = aggregate_findings_by_parent_db(findings, dmap, node_to_group_map=gmap)
             self.assertEqual(len(grouped), 3)
             self.assertEqual(grouped[0]["db_title"], "Tasks")
+            self.assertEqual(grouped[0]["group_ids"], ["G1"])
             self.assertEqual(grouped[0]["db_notion_id"], "db-aaa")
             self.assertEqual(grouped[0]["total_links"], 2)
             self.assertEqual(grouped[0]["total_occurrences"], 3)
             self.assertEqual(grouped[0]["source_page_count"], 2)
             self.assertEqual(grouped[0]["counts_by_cls"], {"NOT_FOUND": 1, "AUTO_FIX_AGG_ROW": 1})
             self.assertEqual(grouped[1]["db_title"], "LegacyDB (DB)")
+            self.assertEqual(grouped[1]["group_ids"], ["G2"])
             self.assertEqual(grouped[1]["db_notion_id"], "db-legacy")
             self.assertEqual(grouped[1]["db_confluence_id"], "950")
             self.assertEqual(grouped[2]["is_other"], True)

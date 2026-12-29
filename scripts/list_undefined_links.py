@@ -517,9 +517,59 @@ def build_detail_page_to_parent_db_map(
     }
 
 
+def build_node_to_group_map(proj_dir: str, env: str = "prod") -> Dict[str, Dict[str, str]]:
+    """run_manifest.json 群と db_triage.csv 群から confluence_id / notion_id -> group_id マップを構築する。"""
+    import glob as _glob
+
+    by_cid: Dict[str, str] = {}
+    by_nid: Dict[str, str] = {}
+    if not proj_dir or not os.path.isdir(proj_dir):
+        return {"by_cid": by_cid, "by_nid": by_nid}
+
+    runs_dir = os.path.join(proj_dir, env, "runs")
+    if os.path.isdir(runs_dir):
+        for mp in sorted(_glob.glob(os.path.join(runs_dir, "*", "run_manifest.json"))):
+            try:
+                with open(mp, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                continue
+            gid = str((data or {}).get("group_id") or "").strip()
+            if not gid:
+                continue
+            for node in ((data or {}).get("created_nodes") or []):
+                if not isinstance(node, dict):
+                    continue
+                cid = str(node.get("confluence_id") or "").strip()
+                if cid:
+                    by_cid[cid] = gid
+                nid = str(node.get("notion_id") or "").replace("-", "").strip().lower()
+                if nid:
+                    by_nid[nid] = gid
+
+    triage_dir = os.path.join(proj_dir, "triage")
+    if os.path.isdir(triage_dir):
+        for tp in sorted(_glob.glob(os.path.join(triage_dir, "*_db_triage.csv"))):
+            base = os.path.basename(tp)
+            gid = base[: -len("_db_triage.csv")].strip()
+            if not gid:
+                continue
+            try:
+                with open(tp, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        raw_id = str((row or {}).get("db_id") or "").replace("-", "").strip().lower()
+                        if raw_id and raw_id not in by_nid:
+                            by_nid[raw_id] = gid
+            except Exception:
+                continue
+    return {"by_cid": by_cid, "by_nid": by_nid}
+
+
 def aggregate_findings_by_parent_db(
     findings: List[Dict[str, Any]],
     detail_to_db_map: Dict[str, Any],
+    node_to_group_map: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> List[Dict[str, Any]]:
     """有効な UNDEFINED リンク一覧を詳細ページ一覧の親DB単位に集約して返す。"""
     by_id = detail_to_db_map.get("by_id") or {}
@@ -527,6 +577,8 @@ def aggregate_findings_by_parent_db(
     db_by_base_space = detail_to_db_map.get("db_by_base_space") or {}
     db_by_base_any = detail_to_db_map.get("db_by_base_any") or {}
     def_sk_cf = str(detail_to_db_map.get("default_space_key_cf") or "")
+    grp_by_cid = (node_to_group_map or {}).get("by_cid") or {}
+    grp_by_nid = (node_to_group_map or {}).get("by_nid") or {}
     buckets: Dict[Tuple[bool, str, str], Dict[str, Any]] = {}
 
     for r in findings:
@@ -576,6 +628,7 @@ def aggregate_findings_by_parent_db(
                 "db_title": db_title,
                 "db_notion_id": db_notion_id,
                 "db_confluence_id": db_conf_id,
+                "group_ids": set(),
                 "total_links": 0,
                 "total_occurrences": 0,
                 "source_pages": {},
@@ -583,6 +636,13 @@ def aggregate_findings_by_parent_db(
                 "target_counts": defaultdict(int),
             }
             buckets[key] = b
+        gid_hit = (
+            grp_by_cid.get(src_id)
+            or (grp_by_cid.get(db_conf_id) if db_conf_id else None)
+            or (grp_by_nid.get(db_notion_id.replace("-", "").strip().lower()) if db_notion_id else None)
+        )
+        if gid_hit:
+            b["group_ids"].add(gid_hit)
         b["total_links"] += 1
         b["total_occurrences"] += int(r.get("count") or 1)
         if src_id:
@@ -602,6 +662,7 @@ def aggregate_findings_by_parent_db(
             "db_title": b["db_title"],
             "db_notion_id": b["db_notion_id"],
             "db_confluence_id": b["db_confluence_id"],
+            "group_ids": sorted(b["group_ids"]),
             "total_links": b["total_links"],
             "total_occurrences": b["total_occurrences"],
             "source_page_count": len(b["source_pages"]),
@@ -1272,11 +1333,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.group_by_db:
         detail_to_db = build_detail_page_to_parent_db_map(reg_paths, default_space_key=space_key)
-        grouped = aggregate_findings_by_parent_db(findings, detail_to_db)
+        node_to_grp = build_node_to_group_map(proj_dir, env=args.env) if proj_dir else None
+        grouped = aggregate_findings_by_parent_db(findings, detail_to_db, node_to_group_map=node_to_grp)
         print(f"\n=== 親DB別 集約一覧 ({len(grouped)} グループ) ===")
         for idx, g in enumerate(grouped, start=1):
             cls_summary = ", ".join(f"{k}={v}" for k, v in sorted(g["counts_by_cls"].items()))
             id_parts = []
+            if g.get("group_ids"):
+                id_parts.append(f"group={','.join(g['group_ids'])}")
             if g["db_notion_id"]:
                 id_parts.append(f"notion_id={g['db_notion_id']}")
             if g["db_confluence_id"]:
@@ -1286,8 +1350,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"[{idx}] {g['db_title']}{id_disp} | "
                 f"リンク={g['total_links']}件 (延べx{g['total_occurrences']}, 対象ページ={g['source_page_count']}枚) | {cls_summary}"
             )
-            if g["sample_targets"]:
-                print(f"    例: {', '.join(g['sample_targets'])}")
     else:
         for r in findings:
             if r["classification"].startswith("FALSE_POSITIVE_"):
