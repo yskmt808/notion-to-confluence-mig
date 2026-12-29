@@ -439,8 +439,19 @@ class TestListUndefinedLinks(unittest.TestCase):
                 )
             triage_dir = os.path.join(tmp, "triage")
             os.makedirs(triage_dir, exist_ok=True)
+            with open(os.path.join(triage_dir, "G1_db_triage.csv"), "w", encoding="utf-8") as f:
+                f.write("db_id,migration_mode\ndb-legacy,skip\n")
             with open(os.path.join(triage_dir, "G2_db_triage.csv"), "w", encoding="utf-8") as f:
                 f.write("db_id,migration_mode\ndb-legacy,native\n")
+            with open(os.path.join(triage_dir, "G9_OTHER_db_triage.csv"), "w", encoding="utf-8") as f:
+                f.write("db_id,migration_mode\ndb-legacy,native\n")
+            with open(os.path.join(tmp, "groups.csv"), "w", encoding="utf-8") as f:
+                f.write(
+                    "group_id,test_confluence_space_key\n"
+                    "G1,SP\n"
+                    "G2,SP\n"
+                    "G9_OTHER,OTHER_SP\n"
+                )
             with open(reg_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
@@ -471,7 +482,7 @@ class TestListUndefinedLinks(unittest.TestCase):
                     f,
                 )
             dmap = build_detail_page_to_parent_db_map([reg_path], default_space_key="SP")
-            gmap = build_node_to_group_map(tmp, env="test")
+            gmap = build_node_to_group_map(tmp, env="test", space_key="SP")
             findings = [
                 {"classification": "NOT_FOUND", "source_id": "1001", "source_title": "Tasks - 詳細ページ一覧 (1/2)", "target_title": "Ext A", "count": 2},
                 {"classification": "AUTO_FIX_AGG_ROW", "source_id": "1002", "source_title": "Tasks - 詳細ページ一覧 (2/2)", "target_title": "Row 1", "count": 1},

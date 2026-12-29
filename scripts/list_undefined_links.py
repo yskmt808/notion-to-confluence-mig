@@ -517,59 +517,152 @@ def build_detail_page_to_parent_db_map(
     }
 
 
-def build_node_to_group_map(proj_dir: str, env: str = "prod") -> Dict[str, Dict[str, str]]:
-    """run_manifest.json 群と db_triage.csv 群から confluence_id / notion_id -> group_id マップを構築する。"""
+def _normalize_group_notion_id(raw_id: Any) -> str:
+    s = str(raw_id or "").strip().lower()
+    for suf in ("__details", "__wrapper", "__subpages"):
+        if s.endswith(suf):
+            s = s[: -len(suf)]
+            break
+    s = re.sub(r"__details_\d+$", "", s)
+    return s.replace("-", "").strip()
+
+
+def _resolve_allowed_groups_for_space(proj_dir: str, env: str, space_key: str) -> Optional[Set[str]]:
+    """groups.csv + project.json から指定スペースに属する group_id 集合を返す（未構成なら None）。"""
+    sk_cf = (space_key or "").strip().casefold()
+    if not sk_cf or not proj_dir:
+        return None
+    groups_path = os.path.join(proj_dir, "groups.csv")
+    if not os.path.isfile(groups_path):
+        return None
+    default_sk = ""
+    cfg_path = os.path.join(proj_dir, "project.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f) or {}
+            default_sk = str(((cfg.get("environments") or {}).get(env) or {}).get("confluence_space_key") or "").strip()
+        except Exception:
+            default_sk = ""
+    col = "test_confluence_space_key" if env == "test" else "confluence_space_key"
+    allowed: Set[str] = set()
+    try:
+        with open(groups_path, "r", encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                gid = str((row or {}).get("group_id") or "").strip()
+                if not gid:
+                    continue
+                g_sk = str((row or {}).get(col) or default_sk or "").strip().casefold()
+                if g_sk == sk_cf:
+                    allowed.add(gid)
+    except Exception:
+        return None
+    return allowed or None
+
+
+def build_node_to_group_map(
+    proj_dir: str,
+    env: str = "prod",
+    space_key: str = "",
+) -> Dict[str, Any]:
+    """run_manifest.json / snapshots / db_triage.csv から confluence_id / notion_id -> group_id マップを構築する。
+    優先度: run_manifest.json (最新) > snapshots > db_triage.csv (skip/consolidate除外・スペース一致限定)。
+    """
     import glob as _glob
 
     by_cid: Dict[str, str] = {}
     by_nid: Dict[str, str] = {}
+    triage_by_nid: Dict[str, Set[str]] = defaultdict(set)
     if not proj_dir or not os.path.isdir(proj_dir):
-        return {"by_cid": by_cid, "by_nid": by_nid}
+        return {"by_cid": by_cid, "by_nid": by_nid, "triage_by_nid": {}}
 
+    allowed_groups = _resolve_allowed_groups_for_space(proj_dir, env, space_key)
+
+    def _is_allowed(gid: str) -> bool:
+        return bool(gid) and (allowed_groups is None or gid in allowed_groups)
+
+    # 1. run_manifest.json（実作成実績・新しい順で上書き）
     runs_dir = os.path.join(proj_dir, env, "runs")
     if os.path.isdir(runs_dir):
+        manifest_entries: List[Tuple[str, Dict[str, Any]]] = []
         for mp in sorted(_glob.glob(os.path.join(runs_dir, "*", "run_manifest.json"))):
             try:
                 with open(mp, "r", encoding="utf-8") as f:
                     data = json.load(f)
             except Exception:
                 continue
-            gid = str((data or {}).get("group_id") or "").strip()
-            if not gid:
+            if not isinstance(data, dict):
                 continue
-            for node in ((data or {}).get("created_nodes") or []):
+            sort_key = str(data.get("executed_at") or os.path.basename(os.path.dirname(mp)))
+            manifest_entries.append((sort_key, data))
+        manifest_entries.sort(key=lambda kv: kv[0])
+        for _sk, data in manifest_entries:
+            gid = str(data.get("group_id") or "").strip()
+            if not _is_allowed(gid):
+                continue
+            for node in (data.get("created_nodes") or []):
                 if not isinstance(node, dict):
                     continue
                 cid = str(node.get("confluence_id") or "").strip()
                 if cid:
                     by_cid[cid] = gid
-                nid = str(node.get("notion_id") or "").replace("-", "").strip().lower()
+                nid = _normalize_group_notion_id(node.get("notion_id"))
                 if nid:
                     by_nid[nid] = gid
 
+    # 2. snapshots（manifest で欠けた分を補完）
+    snaps_dir = os.path.join(proj_dir, env, "snapshots")
+    if os.path.isdir(snaps_dir):
+        for sp in sorted(_glob.glob(os.path.join(snaps_dir, "*.json"))):
+            base = os.path.basename(sp)
+            m_g = re.match(r"^(?P<gid>.+?)_(?:pre|final)_snapshot\.json$", base)
+            gid = m_g.group("gid").strip() if m_g else ""
+            if not _is_allowed(gid):
+                continue
+            try:
+                with open(sp, "r", encoding="utf-8") as f:
+                    sdata = json.load(f) or {}
+            except Exception:
+                continue
+            raw_nodes = sdata.get("nodes")
+            iter_nodes = raw_nodes.values() if isinstance(raw_nodes, dict) else (raw_nodes if isinstance(raw_nodes, list) else [])
+            for node in iter_nodes:
+                if not isinstance(node, dict):
+                    continue
+                cid = str(node.get("confluence_id") or "").strip()
+                if cid and cid not in by_cid:
+                    by_cid[cid] = gid
+                nid = _normalize_group_notion_id(node.get("notion_id") or node.get("id"))
+                if nid and nid not in by_nid:
+                    by_nid[nid] = gid
+
+    # 3. db_triage.csv（補助フォールバック: skip/consolidate除外、複数候補は集合保持）
     triage_dir = os.path.join(proj_dir, "triage")
     if os.path.isdir(triage_dir):
         for tp in sorted(_glob.glob(os.path.join(triage_dir, "*_db_triage.csv"))):
             base = os.path.basename(tp)
             gid = base[: -len("_db_triage.csv")].strip()
-            if not gid:
+            if not _is_allowed(gid):
                 continue
             try:
                 with open(tp, "r", encoding="utf-8-sig", newline="") as f:
                     reader = csv.DictReader(f)
                     for row in reader:
-                        raw_id = str((row or {}).get("db_id") or "").replace("-", "").strip().lower()
-                        if raw_id and raw_id not in by_nid:
-                            by_nid[raw_id] = gid
+                        mode = str((row or {}).get("migration_mode") or "").strip().lower()
+                        if mode in ("skip", "consolidate", "external"):
+                            continue
+                        raw_id = _normalize_group_notion_id((row or {}).get("db_id"))
+                        if raw_id:
+                            triage_by_nid[raw_id].add(gid)
             except Exception:
                 continue
-    return {"by_cid": by_cid, "by_nid": by_nid}
+    return {"by_cid": by_cid, "by_nid": by_nid, "triage_by_nid": dict(triage_by_nid)}
 
 
 def aggregate_findings_by_parent_db(
     findings: List[Dict[str, Any]],
     detail_to_db_map: Dict[str, Any],
-    node_to_group_map: Optional[Dict[str, Dict[str, str]]] = None,
+    node_to_group_map: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """有効な UNDEFINED リンク一覧を詳細ページ一覧の親DB単位に集約して返す。"""
     by_id = detail_to_db_map.get("by_id") or {}
@@ -579,6 +672,7 @@ def aggregate_findings_by_parent_db(
     def_sk_cf = str(detail_to_db_map.get("default_space_key_cf") or "")
     grp_by_cid = (node_to_group_map or {}).get("by_cid") or {}
     grp_by_nid = (node_to_group_map or {}).get("by_nid") or {}
+    grp_triage_by_nid = (node_to_group_map or {}).get("triage_by_nid") or {}
     buckets: Dict[Tuple[bool, str, str], Dict[str, Any]] = {}
 
     for r in findings:
@@ -636,13 +730,16 @@ def aggregate_findings_by_parent_db(
                 "target_counts": defaultdict(int),
             }
             buckets[key] = b
+        norm_db_nid = _normalize_group_notion_id(db_notion_id) if db_notion_id else ""
         gid_hit = (
             grp_by_cid.get(src_id)
             or (grp_by_cid.get(db_conf_id) if db_conf_id else None)
-            or (grp_by_nid.get(db_notion_id.replace("-", "").strip().lower()) if db_notion_id else None)
+            or (grp_by_nid.get(norm_db_nid) if norm_db_nid else None)
         )
         if gid_hit:
             b["group_ids"].add(gid_hit)
+        elif norm_db_nid and grp_triage_by_nid.get(norm_db_nid):
+            b["group_ids"].update(grp_triage_by_nid[norm_db_nid])
         b["total_links"] += 1
         b["total_occurrences"] += int(r.get("count") or 1)
         if src_id:
@@ -1333,7 +1430,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.group_by_db:
         detail_to_db = build_detail_page_to_parent_db_map(reg_paths, default_space_key=space_key)
-        node_to_grp = build_node_to_group_map(proj_dir, env=args.env) if proj_dir else None
+        node_to_grp = build_node_to_group_map(proj_dir, env=args.env, space_key=space_key) if proj_dir else None
         grouped = aggregate_findings_by_parent_db(findings, detail_to_db, node_to_group_map=node_to_grp)
         print(f"\n=== 親DB別 集約一覧 ({len(grouped)} グループ) ===")
         for idx, g in enumerate(grouped, start=1):
