@@ -577,6 +577,35 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
             self.assertNotIn("<p>", rendered)
             self.assertIn("https://example.atlassian.net/wiki/spaces/SPACEB/database/901", rendered)
 
+    def test_external_urls_with_hash_fragment_stay_external_links_not_ri_page(self):
+        conv = NotionToConfluenceConverter()
+        conv.space_key = "SPACEA"
+        conv.current_node_id = "11111111111111111111111111111111"
+        conv.current_page_title = "Row With Same Title"
+
+        out_lw = conv.convert_rich_text([{
+            "type": "text",
+            "text": {"content": "LINE WORKS", "link": {"url": "https://talk.worksmobile.com/#"}},
+            "plain_text": "LINE WORKS",
+        }])
+        self.assertEqual(out_lw, '<a href="https://talk.worksmobile.com/#">LINE WORKS</a>')
+        self.assertNotIn("<ri:page", out_lw)
+
+        out_doc = conv.convert_rich_text([{
+            "type": "text",
+            "text": {"content": "Docs Sec", "link": {"url": "https://example.com/docs#section-1"}},
+            "plain_text": "Docs Sec",
+        }])
+        self.assertEqual(out_doc, '<a href="https://example.com/docs#section-1">Docs Sec</a>')
+        self.assertNotIn("<ri:page", out_doc)
+
+        out_self = conv.convert_rich_text([{
+            "type": "text",
+            "text": {"content": "Jump", "link": {"url": "#heading-1"}},
+            "plain_text": "Jump",
+        }])
+        self.assertEqual(out_self, '<ac:link ac:anchor="heading-1"><ac:link-body>Jump</ac:link-body></ac:link>')
+
     def test_load_external_mapping_preserves_space_and_aggregated_fields(self):
         row_id = "eeee2222333344445555666677778888"
         with tempfile.TemporaryDirectory() as tmpdir:

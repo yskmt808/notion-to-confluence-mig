@@ -1332,7 +1332,17 @@ class NotionToConfluenceConverter:
                 target_info = None
                 anchor_name = None
 
-                if href and "#" in href:
+                is_external_http_non_notion = False
+                if href:
+                    href_low = href.strip().lower()
+                    if (
+                        href_low.startswith(("http://", "https://"))
+                        and "notion.so" not in href_low
+                        and "notion.site" not in href_low
+                    ):
+                        is_external_http_non_notion = True
+
+                if href and "#" in href and not is_external_http_non_notion:
                     anchor_part = urllib.parse.unquote(href.split("#", 1)[1].strip())
                     if anchor_part:
                         norm_anchor = anchor_part.replace("-", "").lower()
@@ -1373,11 +1383,11 @@ class NotionToConfluenceConverter:
                         target_title = getattr(self, "current_page_title", None)
 
                 # href にアンカー (#) が含まれる場合の自ページ判定
-                if not target_title and not target_info and href and "#" in href:
-                    base_href = href.split("#", 1)[0].strip()
-                    if not base_href or getattr(self, "current_page_title", None):
-                        target_uuid = (getattr(self, "current_node_id", None) or "").replace("-", "").lower()
-                        target_title = getattr(self, "current_page_title", None)
+                # ※ 外部URL（例: https://talk.worksmobile.com/# や https://example.com/doc#sec）を
+                #   自ページリンクとして誤認しないよう、相対アンカー (#...) のみに限定する
+                if not target_title and not target_info and href and href.startswith("#"):
+                    target_uuid = (getattr(self, "current_node_id", None) or "").replace("-", "").lower()
+                    target_title = getattr(self, "current_page_title", None)
 
                 if target_info and target_info.get("node_type") == "database":
                     simple_html = self._render_database_simple_link(
