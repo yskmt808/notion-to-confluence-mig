@@ -494,6 +494,144 @@ class TestRollbackSubtree(unittest.TestCase):
             self.assertEqual(list(cp_batch_after["nodes"].keys()), ["00001111-2222-3333-4444-555566667777"])
             self.assertEqual(cp_batch_after["stats"]["total_recorded_nodes"], 1)
 
+    def test_replace_resolved_in_storage_preserves_ac_layout_across_multiple_db_macros(self):
+        """先頭の別DBマクロから </ac:layout> を跨いで対象DBマクロまで呑み込まないこと"""
+        from src.rollback import _check_storage_xml, _replace_resolved_in_storage
+
+        body = (
+            '<ac:layout>'
+            '<ac:layout-section ac:type="single">'
+            '<ac:layout-cell>'
+            '<ac:structured-macro ac:name="native-embed:database" ac:schema-version="1">'
+            '<ac:parameter ac:name="url">https://example.atlassian.net/wiki/spaces/TEST/database/9999?view=1</ac:parameter>'
+            '</ac:structured-macro>'
+            '</ac:layout-cell>'
+            '</ac:layout-section>'
+            '</ac:layout>'
+            '<ac:structured-macro ac:name="native-embed:database" ac:schema-version="1">'
+            '<ac:parameter ac:name="url">https://example.atlassian.net/wiki/spaces/TEST/database/3001?savedViewId=v1</ac:parameter>'
+            '</ac:structured-macro>'
+        )
+        ref = {
+            "id": "u-db-3001",
+            "marker_id": "u-db-3001",
+            "ref_type": "db_view",
+            "target_notion_id": "bbbb1111222233334444555566667777",
+            "target_raw_title": "Sub DB",
+            "resolved_url": "https://example.atlassian.net/wiki/spaces/TEST/database/3001",
+        }
+        updated, changed = _replace_resolved_in_storage(
+            body,
+            ref,
+            deleted_titles={"Sub DB"},
+            deleted_urls={"https://example.atlassian.net/wiki/spaces/TEST/database/3001"},
+        )
+        self.assertTrue(changed)
+        self.assertIsNone(_check_storage_xml(updated))
+        self.assertIn("database/9999", updated)
+        self.assertIn("</ac:layout>", updated)
+        self.assertIn("unresolved-start:u-db-3001", updated)
+        self.assertNotIn("database/3001", updated)
+
+    def test_replace_resolved_in_storage_preserves_surrounding_p_tags_and_uses_inline_placeholder(self):
+        """<p> 内のインラインリンク置換で <p>/</p> の片方だけ削らず、ブロック note マクロも混入させないこと"""
+        from src.rollback import _check_storage_xml, _replace_resolved_in_storage
+
+        body = (
+            '<ac:layout><ac:layout-section ac:type="single"><ac:layout-cell>'
+            '<p>参照: <ac:link><ri:page ri:content-title="Subtree A" />'
+            '<ac:link-body>Subtree A</ac:link-body></ac:link> を確認</p>'
+            '<p>関連DB: <a href="https://example.atlassian.net/wiki/spaces/TEST/database/30010">別DB</a> '
+            'と <a href="https://example.atlassian.net/wiki/spaces/TEST/database/3001?view=2">対象DB</a> です</p>'
+            '<p local-id="p-standalone"><ac:link><ri:page ri:content-title="Standalone B" />'
+            '<ac:link-body>Standalone B</ac:link-body></ac:link></p>'
+            '</ac:layout-cell></ac:layout-section></ac:layout>'
+        )
+
+        ref_inline_page = {
+            "id": "u-inline-page",
+            "marker_id": "u-inline-page",
+            "ref_type": "link_to_page",
+            "target_notion_id": "aaaa1111222233334444555566667777",
+            "target_raw_title": "Subtree A",
+        }
+        updated, changed = _replace_resolved_in_storage(body, ref_inline_page, {"Subtree A"}, set())
+        self.assertTrue(changed)
+        self.assertIsNone(_check_storage_xml(updated))
+        self.assertIn("<p>参照: ", updated)
+        self.assertIn(" を確認</p>", updated)
+        self.assertNotIn('ac:name="note"', updated)
+
+        ref_inline_db = {
+            "id": "u-inline-db",
+            "marker_id": "u-inline-db",
+            "ref_type": "db_view",
+            "target_notion_id": "bbbb1111222233334444555566667777",
+            "target_raw_title": "対象DB",
+            "resolved_url": "https://example.atlassian.net/wiki/spaces/TEST/database/3001",
+        }
+        updated, changed = _replace_resolved_in_storage(updated, ref_inline_db, {"対象DB"}, set())
+        self.assertTrue(changed)
+        self.assertIsNone(_check_storage_xml(updated))
+        # /database/30010 は誤一致せず保持され、/database/3001 のみ置換されること
+        self.assertIn("database/30010", updated)
+        self.assertNotIn("database/3001?view=2", updated)
+        self.assertIn(" です</p>", updated)
+        self.assertNotIn('ac:name="note"', updated)
+
+        ref_standalone_page = {
+            "id": "u-standalone-page",
+            "marker_id": "u-standalone-page",
+            "ref_type": "link_to_page",
+            "target_notion_id": "cccc1111222233334444555566667777",
+            "target_raw_title": "Standalone B",
+        }
+        updated, changed = _replace_resolved_in_storage(updated, ref_standalone_page, {"Standalone B"}, set())
+        self.assertTrue(changed)
+        self.assertIsNone(_check_storage_xml(updated))
+        self.assertNotIn('local-id="p-standalone"', updated)
+        self.assertIn('ac:name="note"', updated)
+
+    def test_revert_resolved_references_skips_unsafe_xml_replacement(self):
+        """置換後XMLが不正になった場合は update_page を呼ばずスキップすること"""
+        from src.rollback import revert_resolved_references_in_registry
+
+        reg_data = {
+            "nodes": {
+                "tgt1": {"notion_id": "tgt1", "confluence_id": "2001", "title": "Subtree A", "url": "https://x/pages/2001"},
+            },
+            "resolved_references": [
+                {
+                    "id": "u-bad",
+                    "marker_id": "u-bad",
+                    "ref_type": "link_to_page",
+                    "source_confluence_id": "1001",
+                    "target_notion_id": "tgt1",
+                    "target_raw_title": "Subtree A",
+                    "resolved_confluence_id": "2001",
+                }
+            ],
+            "unresolved_references": [],
+        }
+        mock_client = MagicMock()
+        mock_client.get_page_by_id.return_value = {
+            "id": "1001",
+            "title": "詳細ページ一覧",
+            "version": {"number": 2},
+            "space": {"key": "TEST"},
+            "body": {"storage": {"value": "<ac:layout><p>ok</p></ac:layout>"}},
+        }
+        with patch("src.rollback._replace_resolved_in_storage", return_value=("<ac:layout><p>broken", True)):
+            res = revert_resolved_references_in_registry(
+                reg_data=reg_data,
+                rollback_nids={"tgt1"},
+                deleted_conf_ids={"2001"},
+                confluence_client=mock_client,
+                default_space_key="TEST",
+            )
+        mock_client.update_page.assert_not_called()
+        self.assertEqual(res["reverted_references"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

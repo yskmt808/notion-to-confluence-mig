@@ -1439,9 +1439,36 @@ class ConfluenceClient:
     @staticmethod
     def _is_non_retryable_xhtml_error(status_code: int, text: str) -> bool:
         """再試行しても回復しない Confluence XHTML パースエラーかを判定する。"""
-        if status_code != 500 or not text:
+        if status_code not in (400, 500) or not text:
             return False
-        return ("MissingAttributeException" in text) or ("XhtmlException" in text)
+        return (
+            ("MissingAttributeException" in text)
+            or ("XhtmlException" in text)
+            or ("Error parsing xhtml" in text)
+            or ("Unexpected close tag" in text)
+        )
+
+    @staticmethod
+    def _diagnose_xml_error(body: str) -> str:
+        """送信本文を簡易XMLパースし、タグ不整合や不正文字の箇所を1行で返す。"""
+        import xml.etree.ElementTree as ET
+        if not body:
+            return "empty"
+        # Confluence Storage の代表的なHTML名前付き実体は検査時に一時置換して誤検知を減らす
+        safe_body = re.sub(r"&(nbsp|copy|reg|trade|mdash|ndash|hellip|lsquo|rsquo|ldquo|rdquo|times|divide|plusmn|rarr|larr|uarr|darr);", " ", body)
+        wrapped = f'<xml xmlns:ac="urn:ac" xmlns:ri="urn:ri">{safe_body}</xml>'
+        try:
+            ET.fromstring(wrapped)
+            return f"well-formed(len={len(body)})"
+        except ET.ParseError as exc:
+            line, col = exc.position
+            lines = wrapped.splitlines()
+            snippet = ""
+            if 1 <= line <= len(lines):
+                ln = lines[line - 1]
+                s0 = max(0, col - 80)
+                snippet = ln[s0:col + 80]
+            return f"{exc} | snippet={snippet!r}"
 
     def _update_page_v2(
         self,
@@ -1543,7 +1570,10 @@ class ConfluenceClient:
                 suspect_ri = self._find_malformed_ri_tags(body) if res.status_code == 500 else []
                 diag = f" | malformed_ri_tags={suspect_ri}" if suspect_ri else ""
                 if self._is_non_retryable_xhtml_error(res.status_code, res.text or ""):
+                    xml_diag = self._diagnose_xml_error(body)
                     dump_path = self._dump_xhtml_error_body(page_id, body)
+                    if xml_diag:
+                        diag += f" | xml_check={xml_diag}"
                     if dump_path:
                         diag += f" | xhtml_dump={dump_path}"
                 err_msg = f"Failed to update page [{title}] ({page_id}) via v2: {res.status_code} - {res.text}{diag}"
@@ -1664,7 +1694,10 @@ class ConfluenceClient:
                 suspect_ri = self._find_malformed_ri_tags(body) if res.status_code == 500 else []
                 diag = f" | malformed_ri_tags={suspect_ri}" if suspect_ri else ""
                 if self._is_non_retryable_xhtml_error(res.status_code, res.text or ""):
+                    xml_diag = self._diagnose_xml_error(body)
                     dump_path = self._dump_xhtml_error_body(page_id, body)
+                    if xml_diag:
+                        diag += f" | xml_check={xml_diag}"
                     if dump_path:
                         diag += f" | xhtml_dump={dump_path}"
                 err_msg = f"Failed to update page [{title}] ({page_id}): {res.status_code} - {res.text}{diag}"

@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import tempfile
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.converter import NotionToConfluenceConverter
@@ -101,7 +102,102 @@ def _collect_rollback_targets(
     return rollback_nids, delete_targets
 
 
-def _render_unresolved_placeholder(ref: Dict[str, Any]) -> str:
+_HTML_ENTITY_RE = re.compile(
+    r"&(nbsp|copy|reg|trade|mdash|ndash|hellip|lsquo|rsquo|ldquo|rdquo|times|divide|plusmn|rarr|larr|uarr|darr);"
+)
+_MACRO_TAG_RE = re.compile(r"<(/?)ac:structured-macro\b([^>]*)>")
+_MACRO_NAME_ATTR_RE = re.compile(r'\bac:name="([^"]*)"')
+_INLINE_CONTAINER_TAG_RE = re.compile(r"<(/?)(p|h[1-6]|a|span|strong|em|code)\b([^>]*)>")
+
+
+def _check_storage_xml(body_html: str) -> Optional[str]:
+    """Confluence Storage XML の整形式を検査し、不正な場合のみ1行の診断文字列を返す。"""
+    if not body_html:
+        return None
+    safe_body = _HTML_ENTITY_RE.sub(" ", body_html)
+    wrapped = f'<xml xmlns:ac="urn:ac" xmlns:ri="urn:ri">{safe_body}</xml>'
+    try:
+        ET.fromstring(wrapped)
+        return None
+    except ET.ParseError as exc:
+        line, col = exc.position
+        lines = wrapped.splitlines()
+        snippet = ""
+        if 1 <= line <= len(lines):
+            ln = lines[line - 1]
+            s0 = max(0, col - 80)
+            snippet = ln[s0:col + 80]
+        return f"{exc} | snippet={snippet!r}"
+
+
+def _iter_balanced_macro_spans(body_html: str, macro_name: str):
+    """ネストや </ac:layout> を絶対に跨がずに、指定 ac:name の <ac:structured-macro> 単体の (start, end) を順に返す。"""
+    pos = 0
+    while True:
+        m = _MACRO_TAG_RE.search(body_html, pos)
+        if not m:
+            break
+        is_close = bool(m.group(1))
+        attrs = m.group(2) or ""
+        if is_close:
+            pos = m.end()
+            continue
+        nm = _MACRO_NAME_ATTR_RE.search(attrs)
+        if not nm or nm.group(1) != macro_name:
+            pos = m.end()
+            continue
+        start = m.start()
+        if attrs.rstrip().endswith("/"):
+            yield start, m.end()
+            pos = m.end()
+            continue
+        depth = 1
+        scan = m.end()
+        end = -1
+        while depth > 0:
+            inner_m = _MACRO_TAG_RE.search(body_html, scan)
+            if not inner_m:
+                break
+            if inner_m.group(1):
+                depth -= 1
+                if depth == 0:
+                    end = inner_m.end()
+                    break
+            elif not (inner_m.group(2) or "").rstrip().endswith("/"):
+                depth += 1
+            scan = inner_m.end()
+        if end != -1:
+            yield start, end
+            pos = end
+        else:
+            # 未閉じマクロは安全のためスキップ
+            pos = m.end()
+
+
+def _is_inside_inline_container(body_html: str, pos: int) -> bool:
+    """pos が <p> / <h1>..<h6> / <span> / <a> 等のインライン専用要素の内部にあるかを判定する。"""
+    # 直前の </ac:layout-cell> / </ac:rich-text-body> / </td> 以降〜最大8KBだけ走査する
+    window_start = max(0, pos - 8192)
+    tail = body_html[window_start:pos]
+    for boundary in ("</ac:rich-text-body>", "<ac:rich-text-body>", "</ac:layout-cell>", "<ac:layout-cell>", "</td>", "<td>"):
+        idx = tail.rfind(boundary)
+        if idx != -1:
+            tail = tail[idx + len(boundary):]
+    depth: Dict[str, int] = {}
+    for m in _INLINE_CONTAINER_TAG_RE.finditer(tail):
+        is_close = bool(m.group(1))
+        tag = m.group(2)
+        attrs = m.group(3) or ""
+        if not is_close and attrs.rstrip().endswith("/"):
+            continue
+        if is_close:
+            depth[tag] = max(0, depth.get(tag, 0) - 1)
+        else:
+            depth[tag] = depth.get(tag, 0) + 1
+    return any(v > 0 for v in depth.values())
+
+
+def _render_unresolved_placeholder(ref: Dict[str, Any], inline: bool = False) -> str:
     """復元用の未展開ブロック／インラインプレースホルダー（アンカー境界マーカー付き）を生成する。"""
     marker_id = str(ref.get("marker_id") or ref.get("id") or "").strip()
     if not marker_id:
@@ -114,12 +210,12 @@ def _render_unresolved_placeholder(ref: Dict[str, Any]) -> str:
     label = ref.get("target_raw_title") or ref.get("link_label") or ref.get("target_notion_id") or "外部参照"
     conv = NotionToConfluenceConverter()
 
-    if ref_type in ("db_view", "link_to_page_db"):
+    if not inline and ref_type in ("db_view", "link_to_page_db"):
         inner = conv._render_warning_note_macro(
             f"未展開の外部データベース: {label}",
             "<p>移行対象外（エクスポートZIP未収録）の外部データベースのため展開できませんでした。</p>",
         )
-    elif ref_type == "link_to_page":
+    elif not inline and ref_type == "link_to_page":
         inner = conv._render_warning_note_macro(
             f"移行対象外の外部ページ: {label}",
             "<p>参照先ページがエクスポートZIPに含まれていないためリンクを解決できませんでした。</p>",
@@ -127,7 +223,12 @@ def _render_unresolved_placeholder(ref: Dict[str, Any]) -> str:
     else:
         tid = normalize_notion_id(ref.get("target_notion_id"))
         escaped_lbl = html.escape(str(label))
-        if tid and len(tid) == 32:
+        if ref_type in ("db_view", "link_to_page_db"):
+            if tid and len(tid) == 32:
+                inner = f'<a href="https://www.notion.so/{tid}">{escaped_lbl}</a>（⚠️ 未展開の外部データベース）'
+            else:
+                inner = f'<span>{escaped_lbl}（⚠️ 未展開の外部データベース）</span>'
+        elif tid and len(tid) == 32:
             inner = f'<a href="https://www.notion.so/{tid}">{escaped_lbl}</a>（⚠️ 移行対象外ページ）'
         else:
             inner = f'<span>{escaped_lbl}（⚠️ 移行対象外ページ）</span>'
@@ -145,50 +246,97 @@ def _replace_resolved_in_storage(
     deleted_titles: Set[str],
     deleted_urls: Set[str],
 ) -> Tuple[str, bool]:
-    """解決済みの DB ビュー埋め込みや <ac:link> を未展開プレースホルダーへ戻す。"""
-    placeholder = _render_unresolved_placeholder(ref)
+    """解決済みの DB ビュー埋め込みや <ac:link> を XML 構造を壊さず未展開プレースホルダーへ戻す。"""
+    block_placeholder = _render_unresolved_placeholder(ref, inline=False)
+    inline_placeholder = _render_unresolved_placeholder(ref, inline=True)
     ref_type = ref.get("ref_type") or ""
     res_url = str(ref.get("resolved_url") or "").strip()
-    candidate_urls = {u for u in ([res_url] + list(deleted_urls)) if u}
-    candidate_titles = {t for t in ([ref.get("target_raw_title"), ref.get("link_label")] + list(deleted_titles)) if t}
+    ordered_urls: List[str] = []
+    seen_u: Set[str] = set()
+    for raw_u in [res_url, *sorted(deleted_urls)]:
+        u = str(raw_u or "").strip()
+        base_u = u.split("?")[0].split("#")[0].rstrip("/")
+        if base_u and base_u not in seen_u:
+            seen_u.add(base_u)
+            ordered_urls.append(base_u)
+
+    ordered_titles: List[str] = []
+    seen_t: Set[str] = set()
+    for raw_t in [ref.get("target_raw_title"), ref.get("link_label"), *sorted(deleted_titles)]:
+        t = str(raw_t or "")
+        if t.strip() and t not in seen_t:
+            seen_t.add(t)
+            ordered_titles.append(t)
 
     updated = body_html
     changed = False
 
     if ref_type in ("db_view", "link_to_page_db"):
-        for u in candidate_urls:
-            base_u = u.split("?")[0]
-            # 1) native-embed:database マクロ
-            macro_pat = re.compile(
-                rf'<ac:structured-macro[^>]*ac:name="native-embed:database"[^>]*>.*?'
-                rf'{re.escape(base_u)}[^<]*</ac:parameter>.*?</ac:structured-macro>',
-                re.DOTALL,
+        for base_u in ordered_urls:
+            url_param_pat = re.compile(
+                rf'<ac:parameter\b[^>]*>\s*{re.escape(base_u)}/?(?:[?#][^<]*)?\s*</ac:parameter>'
             )
-            if macro_pat.search(updated):
-                updated = macro_pat.sub(lambda _m: placeholder, updated, count=1)
+            # 1) native-embed:database マクロ（単一マクロ境界内でのみ一致判定し、</ac:layout> 等を跨がない）
+            matched_span: Optional[Tuple[int, int]] = None
+            for start, end in _iter_balanced_macro_spans(updated, "native-embed:database"):
+                if url_param_pat.search(updated[start:end]):
+                    matched_span = (start, end)
+                    break
+            if matched_span is not None:
+                s, e = matched_span
+                rep = inline_placeholder if _is_inside_inline_container(updated, s) else block_placeholder
+                updated = updated[:s] + rep + updated[e:]
                 changed = True
                 break
-            # 2) <p><a href="...database/...">...</a></p>
-            link_pat = re.compile(
-                rf'(?:<p>)?<a[^>]*href="{re.escape(base_u)}[^"]*"[^>]*>.*?</a>(?:</p>)?',
+
+            url_href_pat = rf'{re.escape(base_u)}/?(?:[?#][^"]*)?'
+            # 2a) 単独段落 <p><a href="...database/...">...</a></p>（<p> と </p> を必ずペアで置換）
+            link_p_pat = re.compile(
+                rf'<p(?:\s[^>]*)?>\s*<a\b[^>]*href="{url_href_pat}"[^>]*>(?:(?!<a\b).)*?</a>\s*</p>',
                 re.DOTALL,
             )
-            if link_pat.search(updated):
-                updated = link_pat.sub(lambda _m: placeholder, updated, count=1)
+            m_lp = link_p_pat.search(updated)
+            if m_lp:
+                rep = inline_placeholder if _is_inside_inline_container(updated, m_lp.start()) else block_placeholder
+                updated = updated[:m_lp.start()] + rep + updated[m_lp.end():]
+                changed = True
+                break
+
+            # 2b) インライン <a href="...database/...">...</a>（前後の <p> / </p> は絶対に削らない）
+            link_pat = re.compile(
+                rf'<a\b[^>]*href="{url_href_pat}"[^>]*>(?:(?!<a\b).)*?</a>',
+                re.DOTALL,
+            )
+            m_l = link_pat.search(updated)
+            if m_l:
+                rep = inline_placeholder if _is_inside_inline_container(updated, m_l.start()) else block_placeholder
+                updated = updated[:m_l.start()] + rep + updated[m_l.end():]
                 changed = True
                 break
     else:
-        for t in candidate_titles:
+        for t in ordered_titles:
             esc_t = re.escape(html.escape(t))
             raw_t = re.escape(t)
             for t_pat in (esc_t, raw_t):
-                ac_pat = re.compile(
-                    rf'(?:<p>)?<ac:link[^>]*>\s*<ri:page[^>]*ri:content-title="{t_pat}"[^>]*/>\s*'
-                    rf'(?:<ac:link-body>.*?</ac:link-body>\s*)?</ac:link>(?:</p>)?',
-                    re.DOTALL,
+                link_core = (
+                    rf'<ac:link\b[^>]*>\s*<ri:page\b[^>]*ri:content-title="{t_pat}"[^>]*/>\s*'
+                    rf'(?:<ac:link-body>(?:(?!</ac:link>).)*?</ac:link-body>\s*)?</ac:link>'
                 )
-                if ac_pat.search(updated):
-                    updated = ac_pat.sub(lambda _m: placeholder, updated, count=1)
+                # 1) 単独段落 <p><ac:link>...</ac:link></p>（<p> と </p> を必ずペアで置換）
+                ac_p_pat = re.compile(rf'<p(?:\s[^>]*)?>\s*{link_core}\s*</p>', re.DOTALL)
+                m_ap = ac_p_pat.search(updated)
+                if m_ap:
+                    rep = inline_placeholder if _is_inside_inline_container(updated, m_ap.start()) else block_placeholder
+                    updated = updated[:m_ap.start()] + rep + updated[m_ap.end():]
+                    changed = True
+                    break
+
+                # 2) インライン <ac:link>...</ac:link>（前後の <p> / </p> は絶対に削らない）
+                ac_pat = re.compile(link_core, re.DOTALL)
+                m_a = ac_pat.search(updated)
+                if m_a:
+                    rep = inline_placeholder if _is_inside_inline_container(updated, m_a.start()) else block_placeholder
+                    updated = updated[:m_a.start()] + rep + updated[m_a.end():]
                     changed = True
                     break
             if changed:
@@ -262,6 +410,13 @@ def revert_resolved_references_in_registry(
                     p_title = page_obj.get("title") or ""
                     p_space = ((page_obj.get("space") or {}).get("key")) or default_space_key
 
+                    orig_xml_err = _check_storage_xml(body_val)
+                    if orig_xml_err is not None:
+                        logger.warning(
+                            f"[Rollback] Source page [{p_title}] (ID: {src_cid}) storage XML is already invalid "
+                            f"before revert: {orig_xml_err}"
+                        )
+
                     updated_body = body_val
                     page_changed = False
                     for ref in refs:
@@ -270,6 +425,19 @@ def revert_resolved_references_in_registry(
                             updated_body, ref, deleted_titles=eff_titles, deleted_urls=eff_urls
                         )
                         if did_replace:
+                            new_xml_err = _check_storage_xml(new_body) if orig_xml_err is None else None
+                            if new_xml_err is not None:
+                                logger.warning(
+                                    f"[Rollback] Skip unsafe replacement on page [{p_title}] (ID: {src_cid}) "
+                                    f"for ref [{ref.get('id') or ''}] ({ref.get('ref_type') or ''}): "
+                                    f"XML became invalid: {new_xml_err}"
+                                )
+                                if not is_synth:
+                                    ref.pop("resolved_at", None)
+                                    ref.pop("resolved_confluence_id", None)
+                                    ref.pop("resolved_url", None)
+                                    unresolved_list.append(ref)
+                                continue
                             updated_body = new_body
                             page_changed = True
                             ref.pop("resolved_at", None)
@@ -284,6 +452,13 @@ def revert_resolved_references_in_registry(
                             unresolved_list.append(ref)
 
                     if page_changed and updated_body != body_val:
+                        final_xml_err = _check_storage_xml(updated_body) if orig_xml_err is None else None
+                        if final_xml_err is not None:
+                            logger.warning(
+                                f"[Rollback] Abort updating page [{p_title}] (ID: {src_cid}): "
+                                f"final storage XML is invalid: {final_xml_err}"
+                            )
+                            continue
                         confluence_client.update_page(
                             page_id=src_cid,
                             space_key=p_space,
