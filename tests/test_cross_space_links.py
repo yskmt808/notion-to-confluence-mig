@@ -552,6 +552,26 @@ class TestImporterBackwardResolveCrossSpace(unittest.TestCase):
         self.assertIn("https://www.notion.so/55555555555555555555555555555555", ltp_html)
         self.assertNotIn("<ri:page", ltp_html)
 
+        # 4b. Unmigrated child_database block titled "Untitled" (e.g. linked DB view from api_backfill)
+        # must NOT emit bare <ri:page ri:content-title="Untitled" /> or match unrelated "Untitled" entries
+        conv.migration_map = {
+            "99999999999999999999999999999999": {
+                "confluence_id": "999",
+                "title": "Untitled",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SPACEA/pages/999",
+            }
+        }
+        cdb_html = conv.blocks_to_storage_format([{
+            "id": "66666666-6666-6666-6666-666666666666",
+            "type": "child_database",
+            "child_database": {"title": "Untitled"},
+        }])
+        self.assertIn("unresolved-start:", cdb_html)
+        self.assertIn("未展開の外部データベース: 66666666666666666666666666666666", cdb_html)
+        self.assertNotIn("<ri:page", cdb_html)
+        self.assertNotIn("pages/999", cdb_html)
+
         # 5. _render_resolved_reference_html for inline mention pointing to DB omits <p> wrapper
         with patch("src.importer.ConfluenceClient") as mock_cls:
             client = mock_cls.return_value

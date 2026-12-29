@@ -2257,9 +2257,14 @@ class NotionToConfluenceConverter:
                     is_consolidated_alias = False
                     consolidated_view_id = None
                     cand_db_ids = [b.get("id")] if b.get("id") else []
+                    lookup_db_name = (
+                        ""
+                        if str(db_title or "").strip().lower() in ("untitled", "untitled database", "(無題)", "無題")
+                        else db_title
+                    )
                     m_entry = self._lookup_database_entry(
                         cand_db_ids,
-                        source_name=db_title,
+                        source_name=lookup_db_name,
                         allow_page=True,
                     )
                     if m_entry and m_entry.get("node_type") in ("database", "page"):
@@ -2274,10 +2279,11 @@ class NotionToConfluenceConverter:
                         )
                         if simple_html:
                             output.append(f"<p>{simple_html}</p>")
-                        elif b.get("_is_unresolved_external_db"):
+                        elif not m_entry and (b.get("_is_unresolved_external_db") or getattr(self, "emit_unresolved_markers", False)):
                             norm_bid = str(b.get("id") or "").replace("-", "").strip().lower()
+                            disp_db = db_title if lookup_db_name else (norm_bid or db_title)
                             note_html = self._render_warning_note_macro(
-                                f"未展開の外部データベース: {db_title}",
+                                f"未展開の外部データベース: {disp_db}",
                                 "<p>移行対象外（未移行サブツリー）のデータベースのため、後続実行で自動連結されます。</p>",
                             )
                             output.append(
@@ -2330,10 +2336,11 @@ class NotionToConfluenceConverter:
                             output.append(
                                 f'<p><a href="{escaped_db_url}" data-card-appearance="inline">{escaped_db_url}</a></p>'
                             )
-                    elif b.get("_is_unresolved_external_db"):
+                    elif not m_entry and (b.get("_is_unresolved_external_db") or getattr(self, "emit_unresolved_markers", False)):
                         norm_bid = str(b.get("id") or "").replace("-", "").strip().lower()
+                        disp_db = db_title if lookup_db_name else (norm_bid or db_title)
                         note_html = self._render_warning_note_macro(
-                            f"未展開の外部データベース: {db_title}",
+                            f"未展開の外部データベース: {disp_db}",
                             "<p>移行対象外（未移行サブツリー）のデータベースのため、後続実行で自動連結されます。</p>",
                         )
                         output.append(
