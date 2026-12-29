@@ -409,11 +409,17 @@ class NotionBackfillClient:
             if not collected and not batch:
                 return {"status": "ok", "has_body": False, "blocks": []}
             for blk in batch:
-                if blk.get("has_children") and _depth < max_depth and blk.get("type") not in ("child_page", "child_database"):
-                    sub = self.fetch_block_children_recursive(blk["id"], max_depth=max_depth, _depth=_depth + 1)
-                    if sub.get("status") == "ok" and sub.get("blocks"):
-                        blk = dict(blk)
-                        blk["children_blocks"] = sub["blocks"]
+                if blk.get("has_children") and blk.get("type") not in ("child_page", "child_database"):
+                    if _depth < max_depth:
+                        sub = self.fetch_block_children_recursive(blk["id"], max_depth=max_depth, _depth=_depth + 1)
+                        if sub.get("status") == "ok" and sub.get("blocks"):
+                            blk = dict(blk)
+                            blk["children_blocks"] = sub["blocks"]
+                    else:
+                        self._emit(
+                            f"    ⚠️ ブロック再帰上限 (max_depth={max_depth}) に到達したため子ブロックを省略: "
+                            f"block_id={blk.get('id')} type={blk.get('type')}"
+                        )
                 collected.append(blk)
             if not data.get("has_more"):
                 break
@@ -489,7 +495,13 @@ class NotionBackfillClient:
         _depth: int = 0,
     ) -> List[Dict[str, Any]]:
         """ブロック内の child_page / child_database を再帰的に取得してシリアライズ済み辞書リストを返す。"""
-        if _depth >= max_page_depth or not blocks:
+        if not blocks:
+            return []
+        if _depth >= max_page_depth:
+            if _iter_child_node_refs(blocks):
+                self._emit(
+                    f"    ⚠️ 子ページ/子DB再帰上限 (max_page_depth={max_page_depth}) に到達したため配下展開を省略しました"
+                )
             return []
         seen = visited_ids if visited_ids is not None else set()
         results: List[Dict[str, Any]] = []
@@ -1010,6 +1022,11 @@ def backfill_database_rows(
         if show_progress:
             _emit("\n    🛑 中断を検知したため現在の進捗を meta.json に保存しました。再実行で続きから再開できます。")
         raise
+    except Exception:
+        _save_meta("PARTIAL_ERROR")
+        if show_progress:
+            _emit("\n    ⚠️ 例外発生のため現在の進捗を meta.json に保存しました。")
+        raise
 
     _save_meta("PARTIAL_ERROR" if result["error_rows"] else "OK")
     result["elapsed_sec"] = round(time.monotonic() - db_t0, 2)
@@ -1021,7 +1038,14 @@ def overlay_backfill_onto_tree(root_node: Any, backfill_dir: str) -> Dict[str, i
     `api_backfill/` のローカルキャッシュを PageNode ツリーへオーバーレイする（API 呼び出しゼロ）。
     仮 ID (`{db_id}_row_N`) の行を正規化タイトルで照合し、実 UUID・本文ブロック・更新時刻を補完する。
     """
-    stats = {"dbs_applied": 0, "rows_replaced_id": 0, "rows_hydrated_body": 0, "children_restored": 0}
+    stats = {
+        "dbs_applied": 0,
+        "rows_replaced_id": 0,
+        "rows_hydrated_body": 0,
+        "children_restored": 0,
+        "rows_skipped_empty_title": 0,
+        "rows_ambiguous_title": 0,
+    }
     dbs_dir = os.path.join(backfill_dir, "dbs")
     if not root_node or not os.path.isdir(dbs_dir):
         return stats
@@ -1035,10 +1059,22 @@ def overlay_backfill_onto_tree(root_node: Any, backfill_dir: str) -> Dict[str, i
             meta = _read_json_safe(os.path.join(db_dir, "meta.json")) if db_dir and os.path.isdir(db_dir) else None
             if meta and isinstance(meta.get("rows"), dict):
                 rows_idx = meta["rows"]
+                # 既に ZIP 側で実 UUID を持つ行は照合候補から除外し、同名仮ID行への誤割り当てを防ぐ
+                real_zip_ids: Set[str] = set()
+                for ch in (getattr(node, "children", None) or []):
+                    if getattr(ch, "node_type", "") != "database_row":
+                        continue
+                    ch_norm = normalize_notion_id(getattr(ch, "id", "") or "")
+                    if ch_norm and _UUID_32_RE.match(ch_norm):
+                        real_zip_ids.add(ch_norm)
+
                 # タイトル -> 未使用の API キャッシュ行候補リスト
                 by_title: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
                 for rn, rmeta in rows_idx.items():
                     if not isinstance(rmeta, dict) or rmeta.get("deleted_in_api"):
+                        continue
+                    rn_norm = normalize_notion_id(rn) or rn
+                    if rn_norm in real_zip_ids:
                         continue
                     tk = _norm_title_key(rmeta.get("title") or "")
                     if tk:
@@ -1054,9 +1090,14 @@ def overlay_backfill_onto_tree(root_node: Any, backfill_dir: str) -> Dict[str, i
                     if ch_norm and _UUID_32_RE.match(ch_norm):
                         continue
                     tk = _norm_title_key(getattr(ch, "title", "") or "")
+                    if not tk:
+                        stats["rows_skipped_empty_title"] += 1
+                        continue
                     slot = by_title.get(tk)
                     if not slot:
                         continue
+                    if len(slot) > 1:
+                        stats["rows_ambiguous_title"] += 1
                     rn, rmeta = slot.pop(0)
                     ch.id = rmeta.get("id") or rn
                     ch.last_edited_time = rmeta.get("last_edited_time") or getattr(ch, "last_edited_time", None)

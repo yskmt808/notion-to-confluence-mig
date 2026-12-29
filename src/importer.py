@@ -5873,6 +5873,9 @@ class ConfluenceImporter:
                                             nid_bf = getattr(n_bf, "id", None)
                                             if nid_bf:
                                                 self.converter.id_to_title_map.setdefault(nid_bf, n_bf.title)
+                                                nid_norm = normalize_notion_id(nid_bf)
+                                                if nid_norm:
+                                                    self.converter.id_to_title_map.setdefault(nid_norm, n_bf.title)
                                             for ch_bf in (getattr(n_bf, "children", None) or []):
                                                 _reg_bf_titles(ch_bf)
                                         with self._lock:

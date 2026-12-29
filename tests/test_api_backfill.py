@@ -574,6 +574,88 @@ class TestApiBackfill(unittest.TestCase):
         self.assertEqual(imp.client.upload_attachment.call_args_list[0].kwargs["file_bytes"], b"IMG_A")
         self.assertEqual(imp.client.upload_attachment.call_args_list[1].kwargs["file_bytes"], b"IMG_B")
 
+    def test_overlay_excludes_real_zip_ids_and_tracks_empty_and_ambiguous_titles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_id = "aaaa1111-1111-1111-1111-111111111111"
+            db_norm = db_id.replace("-", "")
+            zip_row_id = "11111111-1111-1111-1111-111111111111"
+            zip_row_norm = zip_row_id.replace("-", "")
+            miss_row_id = "22222222-2222-2222-2222-222222222222"
+            miss_row_norm = miss_row_id.replace("-", "")
+
+            rows_dir = os.path.join(tmp, "dbs", db_norm, "rows")
+            os.makedirs(rows_dir, exist_ok=True)
+            with open(os.path.join(rows_dir, f"{zip_row_norm}.json"), "w", encoding="utf-8") as f:
+                json.dump({"id": zip_row_id, "norm_id": zip_row_norm, "title": "Same", "blocks": [{"id": "zb", "type": "paragraph"}], "children": []}, f)
+            with open(os.path.join(rows_dir, f"{miss_row_norm}.json"), "w", encoding="utf-8") as f:
+                json.dump({"id": miss_row_id, "norm_id": miss_row_norm, "title": "Same", "blocks": [{"id": "mb", "type": "paragraph"}], "children": []}, f)
+            with open(os.path.join(tmp, "dbs", db_norm, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": 1,
+                        "db_id": db_id,
+                        "norm_id": db_norm,
+                        "title": "DB",
+                        "rows": {
+                            zip_row_norm: {"id": zip_row_id, "title": "Same", "has_body": True, "children_fetched": True},
+                            miss_row_norm: {"id": miss_row_id, "title": "Same", "has_body": True, "children_fetched": True},
+                        },
+                    },
+                    f,
+                )
+
+            zip_node = PageNode(id=zip_row_id, title="Same", node_type="database_row", blocks=[{"id": "orig", "type": "paragraph"}])
+            synth_same = PageNode(id=f"{db_id}_row_0", title="Same", node_type="database_row", blocks=[])
+            synth_empty = PageNode(id=f"{db_id}_row_1", title="", node_type="database_row", blocks=[])
+            db_node = PageNode(id=db_id, title="DB", node_type="database", children=[zip_node, synth_same, synth_empty])
+            root = PageNode(id="root-1", title="Root", node_type="page", children=[db_node])
+
+            stats = overlay_backfill_onto_tree(root, tmp)
+            # zip_row_id が除外されるため、synth_same には miss_row_id が割り当てられ曖昧扱いにもならない
+            self.assertEqual(synth_same.id, miss_row_id)
+            self.assertEqual(synth_same.blocks[0]["id"], "mb")
+            self.assertEqual(stats["rows_replaced_id"], 1)
+            self.assertEqual(stats["rows_skipped_empty_title"], 1)
+            self.assertEqual(stats["rows_ambiguous_title"], 0)
+
+    def test_backfill_saves_meta_on_unexpected_exception(self):
+        class _BoomClient:
+            min_interval = 0.0
+
+            def __init__(self):
+                self.calls = 0
+
+            def query_database_rows(self, db_id, show_progress=False):
+                return {
+                    "status": "ok",
+                    "rows": [
+                        {"id": "11111111-1111-1111-1111-111111111111", "norm_id": "11111111111111111111111111111111", "title": "R1", "last_edited_time": "t1", "properties": {}},
+                        {"id": "22222222-2222-2222-2222-222222222222", "norm_id": "22222222222222222222222222222222", "title": "R2", "last_edited_time": "t2", "properties": {}},
+                    ],
+                }
+
+            def fetch_block_children_recursive(self, block_id, max_depth=8, _depth=0):
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("boom")
+                return {"status": "ok", "has_body": False, "blocks": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_cand = {
+                "db_id": "aaaa1111-1111-1111-1111-111111111111",
+                "norm_id": "aaaa1111111111111111111111111111",
+                "title": "DB",
+                "real_uuid_ids": set(),
+            }
+            with self.assertRaises(RuntimeError):
+                backfill_database_rows(db_cand, tmp, _BoomClient(), workers=1)
+            meta_path = os.path.join(tmp, "dbs", db_cand["norm_id"], "meta.json")
+            self.assertTrue(os.path.exists(meta_path))
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual(meta["status"], "PARTIAL_ERROR")
+            self.assertIn("11111111111111111111111111111111", meta["rows"])
+
 
 if __name__ == "__main__":
     unittest.main()
