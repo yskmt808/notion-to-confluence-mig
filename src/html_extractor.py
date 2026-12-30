@@ -5135,7 +5135,8 @@ class MultiZipExtractor:
                     f"(再接続累計={reattached_child_cnt}件)"
                 )
                 merge_last_log_ts = now_mp
-            dir_to_parent: Dict[str, PageNode] = {}
+            dir_to_parent: Dict[str, Optional[PageNode]] = {}
+            dir_ambiguous: Set[str] = set()
             canon_dir_to_parents: Dict[str, List[Tuple[PageNode, Tuple[Tuple[str, str], ...], FrozenSet[str]]]] = {}
             suffix_candidates: Dict[str, List[PageNode]] = {}
             child_ref_to_parent: Dict[str, PageNode] = {}
@@ -5154,8 +5155,22 @@ class MultiZipExtractor:
                 cur_anc_uids = (anc_uids | {n_short}) if n_short else anc_uids
                 for d in getattr(n, "_child_dir_candidates", None) or []:
                     d_norm = unicodedata.normalize("NFC", d.replace("\\", "/").rstrip("/"))
-                    if d_norm and d_norm not in dir_to_parent:
-                        dir_to_parent[d_norm] = n
+                    if d_norm:
+                        if d_norm in dir_ambiguous:
+                            pass
+                        elif d_norm not in dir_to_parent:
+                            dir_to_parent[d_norm] = n
+                        else:
+                            existing_p = dir_to_parent[d_norm]
+                            if (
+                                existing_p is not None
+                                and (normalize_id(existing_p.id) or id(existing_p))
+                                != (normalize_id(n.id) or id(n))
+                            ):
+                                # 同一の無印ディレクトリ候補を別ノード（同名兄弟DB等）が共有している場合は
+                                # 先着1件へ誤投入せず canon_dir_to_parents のID/タイトル照合へ委譲する
+                                dir_to_parent[d_norm] = None
+                                dir_ambiguous.add(d_norm)
                     if not in_deeper_csv and d_norm:
                         c_dir, c_segs = _canon_dir_and_segs(d_norm)
                         if c_dir:
@@ -5235,23 +5250,30 @@ class MultiZipExtractor:
                                 else:
                                     r_nid_tmp = normalize_id(r.id)
                                     r_key_tmp = _norm_row_key(r.title)
-                                    ref_matched = [
+                                    id_matched = [
                                         c for c in top_cands
-                                        if r_nid_tmp and r_nid_tmp in (getattr(c, "_child_dir_ref_ids", None) or set())
+                                        if r_nid_tmp and r_nid_tmp in _get_parent_id_map(c)
                                     ]
-                                    if len(ref_matched) == 1:
-                                        target_parent = ref_matched[0]
+                                    if len(id_matched) == 1:
+                                        target_parent = id_matched[0]
                                     else:
-                                        db_matched = [
+                                        ref_matched = [
                                             c for c in top_cands
-                                            if getattr(c, "node_type", "") == "database"
-                                            and r_key_tmp
-                                            and _get_db_title_map(c).get(r_key_tmp)
+                                            if r_nid_tmp and r_nid_tmp in (getattr(c, "_child_dir_ref_ids", None) or set())
                                         ]
-                                        if len(db_matched) == 1:
-                                            target_parent = db_matched[0]
-                                        elif len({normalize_id(c.id) for c in top_cands if c.id}) == 1:
-                                            target_parent = top_cands[0]
+                                        if len(ref_matched) == 1:
+                                            target_parent = ref_matched[0]
+                                        else:
+                                            db_matched = [
+                                                c for c in top_cands
+                                                if getattr(c, "node_type", "") == "database"
+                                                and r_key_tmp
+                                                and _get_db_title_map(c).get(r_key_tmp)
+                                            ]
+                                            if len(db_matched) == 1:
+                                                target_parent = db_matched[0]
+                                            elif len({normalize_id(c.id) for c in top_cands if c.id}) == 1:
+                                                target_parent = top_cands[0]
                     if target_parent is None and "/" in parent_dir:
                         suf = parent_dir.split("/", 1)[1]
                         raw_cands = suffix_candidates.get(suf) or []

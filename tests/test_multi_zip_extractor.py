@@ -1274,6 +1274,45 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertIn("UTF16 Page", child_titles)
             self.assertIn("Raw 0xFF", child_titles)
 
+    def test_merge_split_zip_roots_disambiguates_same_name_sibling_dbs_with_unsuffixed_folder(self):
+        """同名兄弟DBが同一の無印フォルダを共有していても、先着1件へ誤投入せず ID/ref/CSVタイトルで振り分けること。"""
+        from src.extractor import PageNode
+
+        id_2025 = "1c6d000000000000000000000000a393"
+        id_2024 = "1f87000000000000000000000000fcd4"
+        parent = PageNode(id="00000000000000000000000000000001", title="Parent", node_type="page")
+
+        db_2025 = PageNode(id=id_2025, title="同名DB", node_type="database")
+        setattr(db_2025, "_child_dir_candidates", ["Parent/同名DB 1c6d-a393/", "Parent/同名DB/"])
+        db_2025.children.append(PageNode(id=f"{id_2025}_row_0", title="Row2025A", node_type="database_row"))
+
+        db_2024 = PageNode(id=id_2024, title="同名DB", node_type="database")
+        setattr(db_2024, "_child_dir_candidates", ["Parent/同名DB 1f87-fcd4/", "Parent/同名DB/"])
+        setattr(db_2024, "_child_dir_ref_ids", {"aaaa0000000000000000000000000002"})
+        db_2024.children.append(PageNode(id=f"{id_2024}_row_0", title="Row2024B", node_type="database_row"))
+        db_2024.children.append(PageNode(id=f"{id_2024}_row_1", title="Row2024C", node_type="database_row"))
+
+        parent.children = [db_2025, db_2024]
+
+        # 分割ZIPの無印フォルダ (Parent/同名DB/) に置かれた各DB行HTML
+        orphan_2025a = PageNode(id="aaaa0000000000000000000000000001", title="Row2025A", node_type="page")
+        setattr(orphan_2025a, "_source_html_path", "Parent/同名DB/Row2025A aaaa0000000000000000000000000001.html")
+
+        orphan_2024b = PageNode(id="aaaa0000000000000000000000000002", title="Row2024B", node_type="page")
+        setattr(orphan_2024b, "_source_html_path", "Parent/同名DB/Row2024B aaaa0000000000000000000000000002.html")
+
+        orphan_2024c = PageNode(id="aaaa0000000000000000000000000003", title="Row2024C", node_type="page")
+        setattr(orphan_2024c, "_source_html_path", "Parent/同名DB/Row2024C aaaa0000000000000000000000000003.html")
+
+        merged = MultiZipExtractor._merge_split_zip_roots([parent, orphan_2025a, orphan_2024b, orphan_2024c])
+        self.assertEqual(len(merged), 1)
+        out_2025, out_2024 = merged[0].children
+        self.assertEqual([c.id for c in out_2025.children], ["aaaa0000000000000000000000000001"])
+        self.assertEqual(
+            [c.id for c in out_2024.children],
+            ["aaaa0000000000000000000000000002", "aaaa0000000000000000000000000003"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
