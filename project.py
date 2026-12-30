@@ -2615,7 +2615,12 @@ def _run_auto_split(
     elif args.env == "prod" and phase == "pre":
         update_group_fields(proj_dir, args.group_id, {"phase_status": "pre_transferred"})
 
-    return 0 if total_errors == 0 else 1
+    if total_errors > 0:
+        print(
+            f"⚠️ 全 {total_batches} バッチは正常終了しましたが、個別レポートエラーが {total_errors} 件記録されています。"
+            f"（マニフェスト / migration_issues_*.md を確認して必要に応じて個別リカバリしてください）"
+        )
+    return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:

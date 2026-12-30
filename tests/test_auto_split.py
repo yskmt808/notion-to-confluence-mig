@@ -712,6 +712,62 @@ class TestAutoSplit(unittest.TestCase):
             self.assertEqual(s_legacy["batches"][0]["checkpoint"]["shell_created"], 1)
             self.assertIn("❌ failed", format_split_status_report(s_legacy))
 
+    def test_auto_split_returns_zero_when_all_batches_completed_with_report_errors(self):
+        """全バッチが returncode=0 で completed の場合、個別レポートエラーがあっても終了コード 0 を返すこと"""
+        import contextlib
+        import io
+        from unittest.mock import MagicMock, patch
+        import project as proj_cli
+        from src.auto_split import get_split_progress_path, load_split_progress
+        from src.project_manager import add_group, get_env_paths, init_project
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj_dir = init_project("p_rpt", base_dir=tmpdir, test_space_key="TESTSP", prod_space_key="PRODSP")
+            zp = os.path.join(tmpdir, "exp.zip")
+            with open(zp, "wb") as zf:
+                zf.write(b"PK\x05\x06" + b"\x00" * 18)
+            add_group(proj_dir, "G1", source_type="zip", pre_source_path=zp)
+            paths = get_env_paths(proj_dir, "prod", "G1")
+
+            fake_root = PageNode(
+                id="root-1",
+                title="Root G1",
+                node_type="page",
+                children=[PageNode(id="child-1", title="Child 1", node_type="page")],
+            )
+
+            def _fake_run(cmd, *args, **kwargs):
+                rpt_dir = cmd[cmd.index("--debug-report-dir") + 1]
+                os.makedirs(rpt_dir, exist_ok=True)
+                with open(os.path.join(rpt_dir, "migration_issues_20261230_120000.md"), "w", encoding="utf-8") as rf:
+                    rf.write(
+                        "# 移行レポート\n\n## エラー一覧\n"
+                        "- 移動エラー1\n- 移動エラー2\n- 添付エラー3\n"
+                    )
+                return MagicMock(returncode=0)
+
+            buf = io.StringIO()
+            with patch.object(proj_cli, "_extract_group_tree", return_value=fake_root), \
+                 patch.object(proj_cli.subprocess, "run", side_effect=_fake_run), \
+                 patch.object(proj_cli, "_load_migration_result_mapping", return_value=({}, 1.0)), \
+                 patch.object(proj_cli, "build_tree_snapshot", return_value={"nodes": {}}), \
+                 patch.object(proj_cli, "save_snapshot"), \
+                 patch.object(proj_cli, "estimate_notion_mark_targets", return_value={"total": 0, "pages": 0, "databases": 0, "external_ref_rows": 0, "estimated_seconds": 0.0}), \
+                 patch.object(proj_cli, "_build_confluence_client_from_env"), \
+                 patch.object(proj_cli, "reorder_split_parent_siblings", return_value={"parents": 0, "moved": 0, "failed": 0}), \
+                 contextlib.redirect_stdout(buf):
+                rc = proj_cli.main([
+                    "--base-dir", tmpdir, "run", "p_rpt", "G1",
+                    "--env", "prod", "--phase", "pre", "--auto-split", "--apply",
+                ])
+
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("個別レポートエラーが 3 件記録されています", out)
+            prog = load_split_progress(get_split_progress_path(paths["runs_dir"], "prod", "G1", "pre"))
+            self.assertEqual(prog["batches"][0]["status"], "completed")
+            self.assertEqual(prog["batches"][0]["errors_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
