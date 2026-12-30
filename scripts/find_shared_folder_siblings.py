@@ -71,10 +71,73 @@ def _list_group_zips(proj_dir: str, group_row: Dict[str, str], phase: str) -> Li
     return expand_bundle_zips(raw_zips)
 
 
+_PRIVATE_SHARED_NAMES = ("プライベート、シェア", "Private & Shared", "プライベート & シェア")
+
+
+def _is_under_private_shared(canon_path: str) -> bool:
+    segs = [s for s in canon_path.split("/") if s]
+    return any(s in _PRIVATE_SHARED_NAMES for s in segs)
+
+
+def _resolve_subtree_root_prefixes(
+    zip_paths: List[str],
+    subtree_ids: List[str],
+) -> List[str]:
+    """subtree_ids (UUIDまたはタイトル) に一致するルートノードの正規化ディレクトリプレフィックス一覧を返す。"""
+    norm_queries: Set[str] = set()
+    title_queries: Set[str] = set()
+    for q in subtree_ids:
+        qs = _nfc(q).strip()
+        if not qs:
+            continue
+        nid = normalize_notion_id(qs)
+        if nid and len(nid) == 32 and re.fullmatch(r"[0-9a-f]{32}", nid):
+            norm_queries.add(nid)
+        else:
+            title_queries.add(qs.lower())
+
+    matched_prefixes: List[str] = []
+    seen: Set[str] = set()
+    for zp in zip_paths:
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                names = zf.namelist()
+        except Exception:
+            continue
+        for raw_name in names:
+            norm_name = _nfc(raw_name).replace("\\", "/")
+            if not norm_name or norm_name.endswith("/"):
+                continue
+            parent_dir, fname = posixpath.split(norm_name)
+            m_html = _FILE_UUID_HTML_RE.match(fname)
+            m_csv = _FILE_UUID_CSV_RE.match(fname) if not m_html else None
+            m = m_html or m_csv
+            if not m:
+                continue
+            base_title = m.group(1).strip()
+            uid = normalize_notion_id(m.group(2)) or ""
+            if (uid and uid in norm_queries) or (base_title and base_title.lower() in title_queries):
+                canon_parent, _ = _canon_path(parent_dir)
+                prefix = f"{canon_parent}/{base_title}" if canon_parent else base_title
+                if prefix and prefix not in seen:
+                    seen.add(prefix)
+                    matched_prefixes.append(prefix)
+    return matched_prefixes
+
+
+def _matches_any_prefix(canon_path: str, prefixes: List[str]) -> bool:
+    for p in prefixes:
+        if canon_path == p or canon_path.startswith(p + "/"):
+            return True
+    return False
+
+
 def scan_zips_for_shared_folder_siblings(
     zip_paths: List[str],
     triage_modes: Optional[Dict[str, str]] = None,
     include_pages: bool = False,
+    root_prefixes: Optional[List[str]] = None,
+    only_private_shared: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     ZIP群の namelist のみを走査し、同一 (canon_parent_dir, base_name) に
@@ -171,8 +234,13 @@ def scan_zips_for_shared_folder_siblings(
         unsuf_counts = unsuffixed_html_by_zip.get(ckey) or {}
         if not unsuf_counts:
             continue
+        if root_prefixes is not None and not _matches_any_prefix(ckey, root_prefixes):
+            continue
+        if only_private_shared and not _is_under_private_shared(ckey):
+            continue
 
         members: List[Dict[str, Any]] = []
+        without_suffixed_dir = 0
         for uid in sorted(uids_map.keys()):
             u = uids_map[uid]
             short = u["short"]
@@ -182,6 +250,8 @@ def scan_zips_for_shared_folder_siblings(
                 or suffixed_html_by_zip.get((ckey, uid))
                 or {}
             )
+            if not suf_map:
+                without_suffixed_dir += 1
             members.append({
                 "id": uid,
                 "short": short,
@@ -194,8 +264,14 @@ def scan_zips_for_shared_folder_siblings(
             })
 
         total_unsuf_html = sum(unsuf_counts.values())
+        is_multi_zip = len(zip_paths) > 1
+        # 単一ZIPで suffix付きフォルダが無い競合相手が 1 件以下なら、原則もう片方へ誤結合されないため LOW 判定
+        risk = "HIGH" if (is_multi_zip or without_suffixed_dir >= 2) else "LOW"
         findings.append({
             "canon_path": ckey,
+            "risk": risk,
+            "is_multi_zip": is_multi_zip,
+            "siblings_without_suffixed_dir": without_suffixed_dir,
             "has_db_csv": has_any_db,
             "db_csv_count": sum(1 for u in uids_map.values() if u["has_csv"]),
             "sibling_count": len(members),
@@ -204,8 +280,8 @@ def scan_zips_for_shared_folder_siblings(
             "siblings": members,
         })
 
-    # 無印フォルダ内 .html が多い順に並べる
-    findings.sort(key=lambda x: (-int(x["unsuffixed_html_total"]), x["canon_path"]))
+    # HIGH を優先し、次に無印フォルダ内 .html が多い順に並べる
+    findings.sort(key=lambda x: (0 if x["risk"] == "HIGH" else 1, -int(x["unsuffixed_html_total"]), x["canon_path"]))
     return findings
 
 
@@ -218,6 +294,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--groups", default="", help="対象グループ ID（カンマ区切り、省略時は全グループ）")
     parser.add_argument("--phase", choices=["pre", "final"], default="pre", help="対象フェーズ（既定: pre）")
     parser.add_argument("--include-pages", action="store_true", help="DB CSVを含まない同名兄弟ページ同士も検出対象に含める")
+    parser.add_argument("--only-multi-zip", action="store_true", help="複数ZIP分割グループのみをスキャンする（単独ZIPを除外）")
+    parser.add_argument("--only-private-shared", action="store_true", help="「プライベート、シェア」配下のみを対象にする（subtree_ids 指定より優先）")
+    parser.add_argument("--all-roots", action="store_true", help="groups.csv の subtree_ids や「プライベート、シェア」による自動絞り込みを無効化する")
+    parser.add_argument("--min-risk", choices=["LOW", "HIGH"], default="LOW", help="表示する最小リスク（既定: LOW）")
     parser.add_argument("--out-json", default="", help="検出結果を JSON ファイルに保存（任意）")
     args = parser.parse_args(argv)
 
@@ -234,6 +314,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     all_results: List[Dict[str, Any]] = []
     total_conflicts = 0
+    total_high = 0
     total_unsuf_html = 0
 
     for g in target_groups:
@@ -244,6 +325,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not zip_paths:
             print(f"[{gid}] ⏭️ ZIP なし（phase={args.phase}）")
             continue
+        if args.only_multi_zip and len(zip_paths) <= 1:
+            print(f"[{gid}] ⏭️ 単独ZIPのためスキップ (--only-multi-zip)")
+            continue
+
+        scope_label = "all"
+        root_prefixes: Optional[List[str]] = None
+        only_ps = False
+        if args.all_roots:
+            scope_label = "all (--all-roots)"
+        elif args.only_private_shared:
+            only_ps = True
+            scope_label = "プライベート、シェア"
+        else:
+            sub_ids = [s.strip() for s in str(g.get("subtree_ids") or "").split(",") if s.strip()]
+            if sub_ids:
+                resolved_prefixes = _resolve_subtree_root_prefixes(zip_paths, sub_ids)
+                if resolved_prefixes:
+                    root_prefixes = resolved_prefixes
+                    scope_label = f"subtree_ids({len(resolved_prefixes)}件)"
+                else:
+                    # subtree_ids が解決できない場合は安全側でプライベート、シェアか全件にフォールバック
+                    only_ps = True
+                    scope_label = "プライベート、シェア (subtree_ids未一致)"
+            else:
+                only_ps = True
+                scope_label = "プライベート、シェア"
 
         triage_rel = str(g.get("db_triage_csv") or f"triage/{gid}_db_triage.csv").strip()
         triage_abs = triage_rel if os.path.isabs(triage_rel) else os.path.join(proj_dir, triage_rel)
@@ -258,31 +365,43 @@ def main(argv: Optional[List[str]] = None) -> int:
             zip_paths=zip_paths,
             triage_modes=triage_modes,
             include_pages=bool(args.include_pages),
+            root_prefixes=root_prefixes,
+            only_private_shared=only_ps,
         )
+        # 既定の自動「プライベート、シェア」で0件かつ ZIP に該当フォルダが無い可能性に備えて注記だけ行う
+        if args.min_risk == "HIGH":
+            findings = [f for f in findings if f["risk"] == "HIGH"]
+
         g_unsuf = sum(int(f["unsuffixed_html_total"]) for f in findings)
+        g_high = sum(1 for f in findings if f["risk"] == "HIGH")
         total_conflicts += len(findings)
+        total_high += g_high
         total_unsuf_html += g_unsuf
 
         all_results.append({
             "group_id": gid,
             "zip_count": len(zip_paths),
+            "is_multi_zip": len(zip_paths) > 1,
+            "scope": scope_label,
             "conflict_count": len(findings),
+            "high_risk_count": g_high,
             "unsuffixed_html_total": g_unsuf,
             "findings": findings,
         })
 
         if not findings:
-            print(f"[{gid}] ✅ 影響なし (ZIP={len(zip_paths)}件)")
+            print(f"[{gid}] ✅ 影響なし (ZIP={len(zip_paths)}件, scope={scope_label})")
             continue
 
+        zip_kind = "複数ZIP" if len(zip_paths) > 1 else "単独ZIP"
         print(
-            f"\n[{gid}] ⚠️ 検出: {len(findings)} 箇所 "
-            f"(ZIP={len(zip_paths)}件, 無印フォルダ直下HTML計={g_unsuf}件)"
+            f"\n[{gid}] ⚠️ 検出: {len(findings)} 箇所 (HIGH={g_high}件) "
+            f"[{zip_kind}={len(zip_paths)}件, scope={scope_label}, 無印フォルダ直下HTML計={g_unsuf}件]"
         )
         for idx, f in enumerate(findings, start=1):
             kind = "DB競合" if f["db_csv_count"] >= 2 else ("DB+ページ競合" if f["has_db_csv"] else "ページ競合")
             print(
-                f"  {idx}. [{kind}] {f['canon_path']} "
+                f"  {idx}. [{f['risk']}] [{kind}] {f['canon_path']} "
                 f"(競合={f['sibling_count']}件, 無印フォルダ直下HTML={f['unsuffixed_html_total']}件)"
             )
             for zn, cnt in f["unsuffixed_dir_html_counts"].items():
@@ -306,7 +425,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(
         f"\n📊 全体サマリー: 対象グループ={len(all_results)}件 | "
-        f"検出箇所計={total_conflicts}件 | 無印フォルダ直下HTML計={total_unsuf_html}件"
+        f"検出箇所計={total_conflicts}件 (HIGH={total_high}件) | 無印フォルダ直下HTML計={total_unsuf_html}件"
     )
     if args.out_json:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_json)) or ".", exist_ok=True)
@@ -316,7 +435,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "project_id": args.project_id,
                     "phase": args.phase,
                     "include_pages": bool(args.include_pages),
+                    "only_multi_zip": bool(args.only_multi_zip),
+                    "min_risk": args.min_risk,
                     "total_conflicts": total_conflicts,
+                    "total_high_risk": total_high,
                     "total_unsuffixed_html": total_unsuf_html,
                     "groups": all_results,
                 },
