@@ -2003,6 +2003,99 @@ class HtmlZipExtractor:
 
         consumed_files = getattr(self, "_consumed_files", None)
         preparsed_map = getattr(self, "_preparsed_html_map", None)
+
+        # 同一親ディレクトリに同名兄弟DBがあり無印フォルダ ({DB名}/) を共有している場合、
+        # 他方DBが参照している行HTMLを誤消費（特に Step 5 部分一致 / Step 6 無題一致）しないよう事前除外する
+        other_claimed_row_ids: Set[str] = set()
+        other_claimed_title_keys: Set[str] = set()
+        has_competing_db_siblings = False
+        stripped_db_base, db_has_title = self._strip_html_title_base(clean_db_path)
+        unsuffixed_db_dir = f"{stripped_db_base}/" if db_has_title else ""
+        if db_has_title and base_dir == unsuffixed_db_dir and row_candidates:
+            parent_dir_path = os.path.dirname(clean_db_path.replace("\\", "/"))
+            parent_dir_key = (parent_dir_path.rstrip("/") + "/") if parent_dir_path else ""
+            sibling_entries = dir_map.get(parent_dir_key)
+            if sibling_entries is None:
+                all_names = getattr(self, "_file_list", None) or zf.namelist()
+                sibling_entries = [
+                    fn for fn in all_names
+                    if ((os.path.dirname(fn.replace("\\", "/")).rstrip("/") + "/") if os.path.dirname(fn.replace("\\", "/")) else "") == parent_dir_key
+                ]
+            self_uid_norm = normalize_id(getattr(db_node, "id", "") or "")
+            competing_db_files: Dict[str, Dict[str, str]] = {}
+            for sib in sibling_entries:
+                if not sib.endswith((".html", ".csv")):
+                    continue
+                sib_norm = sib.replace("\\", "/")
+                sib_base = os.path.basename(sib_norm)
+                sib_m_html = re.match(r"^(.*?)\s+([0-9a-fA-F]{32})\.html$", sib_base)
+                sib_m_csv = re.match(r"^(.*?)\s+([0-9a-fA-F]{32})(?:_all)?\.csv$", sib_base) if not sib_m_html else None
+                sib_m = sib_m_html or sib_m_csv
+                if not sib_m:
+                    continue
+                sib_title_part = sib_m.group(1)
+                sib_uid_norm = normalize_id(sib_m.group(2))
+                if not sib_title_part.strip() or sib_uid_norm == self_uid_norm:
+                    continue
+                sib_stripped = f"{parent_dir_key}{sib_title_part}" if parent_dir_key else sib_title_part
+                if sib_stripped != stripped_db_base:
+                    continue
+                # 独自の suffix 付きフォルダを持つ兄弟は無印フォルダと競合しない
+                sib_hex = re.sub(r"[^0-9a-fA-F]", "", sib_uid_norm).lower()
+                has_own_dir = False
+                if len(sib_hex) == 32:
+                    for own_cand in (
+                        f"{sib_stripped} {sib_hex[:4]}-{sib_hex[-4:]}/",
+                        f"{sib_stripped} {sib_hex}/",
+                    ):
+                        if dir_map.get(own_cand):
+                            has_own_dir = True
+                            break
+                if has_own_dir:
+                    continue
+                slot = competing_db_files.setdefault(sib_uid_norm, {})
+                if sib_m_html:
+                    slot["html"] = sib
+                elif "csv" not in slot or not sib.endswith("_all.csv"):
+                    slot["csv"] = sib
+
+            if competing_db_files:
+                has_competing_db_siblings = True
+                _re_sib_uid_attr = re.compile(r'data-notion-page-id=["\']([^"\']+)["\']', re.IGNORECASE)
+                _re_sib_href = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
+                for _sib_uid, _sib_paths in competing_db_files.items():
+                    sib_h = _sib_paths.get("html")
+                    if sib_h:
+                        try:
+                            sib_h_txt = self._decode_text_bytes(zf.read(sib_h))
+                            for m_pid in _re_sib_uid_attr.finditer(sib_h_txt):
+                                other_claimed_row_ids.add(normalize_id(m_pid.group(1)))
+                            for m_hr in _re_sib_href.finditer(sib_h_txt):
+                                for u in extract_uuids(m_hr.group(1)):
+                                    other_claimed_row_ids.add(normalize_id(u))
+                        except Exception:
+                            pass
+                    sib_c = _sib_paths.get("csv")
+                    if sib_c:
+                        try:
+                            sib_c_txt = self._decode_csv_bytes(zf.read(sib_c))
+                            sib_reader = csv.DictReader(io.StringIO(sib_c_txt, newline=""))
+                            sib_fns = [fn.lstrip("\ufeff").strip() for fn in (sib_reader.fieldnames or []) if fn is not None]
+                            sib_tcol = next((cand for cand in ("タスク名", "名前", "Title", "Name", "タイトル") if cand in sib_fns), sib_fns[0] if sib_fns else None)
+                            if sib_tcol:
+                                for sr in sib_reader:
+                                    sval = ""
+                                    for sk, sv in sr.items():
+                                        if sk is not None and sk.lstrip("\ufeff").strip() == sib_tcol:
+                                            sval = sv or ""
+                                            break
+                                    sval_c = urllib.parse.unquote(re.sub(r"[\r\n]+", " ", re.sub(r"\s*\([^)]*\.html\)$", "", sval)).strip())
+                                    snk = _norm_title_key(sval_c)
+                                    if snk:
+                                        other_claimed_title_keys.add(snk)
+                        except Exception:
+                            pass
+
         row_html_map: Dict[str, str] = {}  # row_id -> html_path
         row_html_by_title: Dict[str, List[Tuple[str, str]]] = {}  # norm_title -> [(row_id, html_path), ...]
         row_html_by_stem: Dict[str, List[Tuple[str, str]]] = {}  # norm_stem -> [(row_id, html_path), ...]
@@ -2102,6 +2195,25 @@ class HtmlZipExtractor:
                 del db_html_text
             except Exception as e:
                 logger.debug(f"Failed parsing db_html_path for row mapping: {e}")
+
+        # DB HTML 自身がリンク・data-notion-page-id で参照している行 UUID は self 専有として保護する
+        self_html_row_ids: Set[str] = {
+            u for u_list in html_title_to_uuid.values() for u in u_list if u
+        }
+        if has_competing_db_siblings and other_claimed_row_ids:
+            blocked_ids = other_claimed_row_ids - self_html_row_ids
+            if blocked_ids:
+                row_html_map = {rid: rpath for rid, rpath in row_html_map.items() if rid not in blocked_ids}
+                row_html_by_title = {
+                    k: [(rid, rp) for rid, rp in lst if rid not in blocked_ids]
+                    for k, lst in row_html_by_title.items()
+                }
+                row_html_by_title = {k: v for k, v in row_html_by_title.items() if v}
+                row_html_by_stem = {
+                    k: [(rid, rp) for rid, rp in lst if rid not in blocked_ids]
+                    for k, lst in row_html_by_stem.items()
+                }
+                row_html_by_stem = {k: v for k, v in row_html_by_stem.items() if v}
 
         self._attached_db_count = getattr(self, "_attached_db_count", 0) + 1
         self._attached_db_row_total = getattr(self, "_attached_db_row_total", 0) + len(rows)
@@ -2252,19 +2364,27 @@ class HtmlZipExtractor:
             row_id = None
             row_html_file = None
 
-            # 1. タイトル列に埋め込まれたUUID
+            # 1. タイトル列に埋め込まれたUUID（同名DB間での二重消費を防止）
             if title_col_val:
                 t_uids = extract_uuids(title_col_val)
                 if t_uids:
                     cand_id = normalize_id(t_uids[-1])
-                    if cand_id in row_html_map and cand_id not in used_row_ids:
+                    if (
+                        cand_id in row_html_map
+                        and cand_id not in used_row_ids
+                        and (consumed_files is None or row_html_map[cand_id] not in consumed_files)
+                    ):
                         row_id = cand_id
                         row_html_file = row_html_map[cand_id]
 
-            # 2. DB HTML の cell-title からのマッピング
+            # 2. DB HTML の cell-title からのマッピング（同名DB間での二重消費を防止）
             if not row_html_file and norm_k in html_title_to_uuid:
                 for cand_id in html_title_to_uuid[norm_k]:
-                    if cand_id in row_html_map and cand_id not in used_row_ids:
+                    if (
+                        cand_id in row_html_map
+                        and cand_id not in used_row_ids
+                        and (consumed_files is None or row_html_map[cand_id] not in consumed_files)
+                    ):
                         row_id = cand_id
                         row_html_file = row_html_map[cand_id]
                         break
@@ -2296,6 +2416,12 @@ class HtmlZipExtractor:
                 for r_id, r_path, r_norm_path in row_html_norm_paths:
                     if r_id in used_row_ids or (consumed_files is not None and r_path in consumed_files):
                         continue
+                    if has_competing_db_siblings and r_id not in self_html_row_ids and r_id not in row_html_map:
+                        continue
+                    if has_competing_db_siblings and r_id not in self_html_row_ids and other_claimed_title_keys:
+                        r_stem_no_id = re.sub(r"\s+[0-9a-fA-F]{32}$", "", os.path.splitext(os.path.basename(r_path))[0]).strip()
+                        if _norm_title_key(r_stem_no_id) in other_claimed_title_keys:
+                            continue
                     if norm_k in r_norm_path:
                         row_id = r_id
                         row_html_file = r_path

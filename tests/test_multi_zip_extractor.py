@@ -1313,6 +1313,57 @@ class TestMultiZipExtractor(unittest.TestCase):
             ["aaaa0000000000000000000000000002", "aaaa0000000000000000000000000003"],
         )
 
+    def test_single_zip_same_name_sibling_dbs_do_not_steal_rows_in_shared_unsuffixed_folder(self):
+        """単独ZIPで同名兄弟DBが無印フォルダを共有しても、他方DBの行HTMLを部分一致や二重消費で奪わないこと。"""
+        id_db1 = "1c6d000000000000000000000000a393"
+        id_db2 = "1f87000000000000000000000000fcd4"
+        row_db2_id = "bbbb0000000000000000000000000002"
+        row_db1_id = "bbbb0000000000000000000000000001"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zp = os.path.join(tmpdir, "single.zip")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr(
+                    "Parent 00000000000000000000000000000001.html",
+                    "<html><head><title>Parent</title></head><body><div class='page-body'></div></body></html>",
+                )
+                # DB1 は短いタイトル「テスト」を持ち、DB2 は「テスト計画」を持つ
+                zf.writestr(f"Parent/同名DB {id_db1}.csv", "Name\nテスト\n")
+                zf.writestr(f"Parent/同名DB {id_db2}.csv", "Name\nテスト計画\n")
+                zf.writestr(
+                    f"Parent/同名DB {id_db1}.html",
+                    (
+                        "<html><head><title>同名DB</title></head><body><table>"
+                        f"<tr><td class='cell-title'><a data-notion-page-id='{row_db1_id}' href='同名DB/テスト {row_db1_id}.html'>テスト</a></td></tr>"
+                        "</table></body></html>"
+                    ),
+                )
+                zf.writestr(
+                    f"Parent/同名DB {id_db2}.html",
+                    (
+                        "<html><head><title>同名DB</title></head><body><table>"
+                        f"<tr><td class='cell-title'><a data-notion-page-id='{row_db2_id}' href='同名DB/テスト計画 {row_db2_id}.html'>テスト計画</a></td></tr>"
+                        "</table></body></html>"
+                    ),
+                )
+                zf.writestr(
+                    f"Parent/同名DB/テスト {row_db1_id}.html",
+                    "<html><head><title>テスト</title></head><body><div class='page-body'><p>DB1本文</p></div></body></html>",
+                )
+                zf.writestr(
+                    f"Parent/同名DB/テスト計画 {row_db2_id}.html",
+                    "<html><head><title>テスト計画</title></head><body><div class='page-body'><p>DB2本文</p></div></body></html>",
+                )
+
+            tree = MultiZipExtractor([zp]).extract_tree()
+            db_map = {c.id.replace("-", "").lower(): c for c in tree.children}
+            self.assertIn(id_db1, db_map)
+            self.assertIn(id_db2, db_map)
+            self.assertEqual([r.id.replace("-", "").lower() for r in db_map[id_db1].children], [row_db1_id])
+            self.assertEqual([r.id.replace("-", "").lower() for r in db_map[id_db2].children], [row_db2_id])
+            # それぞれの本文が正しく独立していること
+            self.assertIn("DB1本文", str(db_map[id_db1].children[0].blocks))
+            self.assertIn("DB2本文", str(db_map[id_db2].children[0].blocks))
+
 
 if __name__ == "__main__":
     unittest.main()
