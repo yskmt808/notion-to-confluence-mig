@@ -1811,8 +1811,11 @@ class HtmlZipExtractor:
         processed_bases = set()
         processed_uuids = set()
         children_nodes: List[PageNode] = []
+        consumed_files = getattr(self, "_consumed_files", None)
         for f in sorted_dir_children:
             if f != parent_html_file:
+                if consumed_files is not None and f in consumed_files:
+                    continue
                 base_f = os.path.splitext(f)[0]
                 f_uids = UUID_PATTERN.findall(os.path.basename(f))
                 f_norm_id = normalize_id(f_uids[-1]) if f_uids else None

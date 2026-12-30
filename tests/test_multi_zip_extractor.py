@@ -1364,6 +1364,40 @@ class TestMultiZipExtractor(unittest.TestCase):
             self.assertIn("DB1本文", str(db_map[id_db1].children[0].blocks))
             self.assertIn("DB2本文", str(db_map[id_db2].children[0].blocks))
 
+    def test_single_zip_competing_sibling_pages_do_not_duplicate_consumed_child_db(self):
+        """同名兄弟ページが無印フォルダを共有しても、消費済み子DBファイルを二重構築しないこと。"""
+        shared_db_id = "aaaa1111222233334444555566667777"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zp = os.path.join(tmpdir, "dup_child_db.zip")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr(
+                    "Root 00000000000000000000000000000001.html",
+                    "<html><head><title>Root</title></head><body><div class='page-body'></div></body></html>",
+                )
+                # 両方の兄弟ページ本文に「無題」という文字が含まれており、共有フォルダ Root/新宿オフィス/ を走査する
+                for sid in ("11111111111111111111111111111111", "22222222222222222222222222222222"):
+                    zf.writestr(
+                        f"Root/新宿オフィス {sid}.html",
+                        "<html><head><title>新宿オフィス</title></head><body><div class='page-body'><p>無題を参照</p></div></body></html>",
+                    )
+                zf.writestr(f"Root/新宿オフィス/無題 {shared_db_id}.csv", "Name\nRow1\n")
+                zf.writestr(
+                    f"Root/新宿オフィス/無題 {shared_db_id}.html",
+                    "<html><head><title>新宿オフィス</title></head><body><div class='page-body'></div></body></html>",
+                )
+
+            tree = MultiZipExtractor([zp]).extract_tree()
+            found_dbs = []
+
+            def _walk(n):
+                if getattr(n, "node_type", "") == "database":
+                    found_dbs.append(n)
+                for c in (getattr(n, "children", None) or []):
+                    _walk(c)
+
+            _walk(tree)
+            self.assertEqual(len(found_dbs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

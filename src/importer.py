@@ -9428,7 +9428,15 @@ class ConfluenceImporter:
                             break
                         except Exception as dup_err:
                             err_l = str(dup_err).lower()
-                            if ("already exists" in err_l or "duplicate" in err_l) and _dup_attempt < 4:
+                            if (
+                                (
+                                    "already exists" in err_l
+                                    or "duplicate" in err_l
+                                    or "same title" in err_l
+                                    or "title already" in err_l
+                                )
+                                and _dup_attempt < 4
+                            ):
                                 logger.warning(
                                     f"Duplicate title detected while creating aggregated detail page [{agg_page_title}] "
                                     f"for DB [{db_node.title}] (ID: {db_node.id}); re-resolving unique title."
@@ -11719,6 +11727,9 @@ class ConfluenceImporter:
                                 "already exists" in db_err_l
                                 or "duplicate" in db_err_l
                                 or "unique" in db_err_l
+                                or "same title" in db_err_l
+                                or "title already" in db_err_l
+                                or "already in use" in db_err_l
                             )
                             is_non_dup_err = (not has_explicit_dup) and any(
                                 kw in db_err_l

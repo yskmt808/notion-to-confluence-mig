@@ -490,10 +490,17 @@ def collect_db_triage_rows(
     referenced_db_ids = _collect_column_referenced_db_ids(root_node)
     row_linked_db_ids = _collect_row_linked_db_ids(root_node)
 
+    seen_db_ids: Set[str] = set()
+
     def _walk(node: Any):
         ntype = getattr(node, "node_type", "")
         title = getattr(node, "title", "") or "(無題)"
         if ntype == "database":
+            norm_id = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
+            if norm_id and norm_id in seen_db_ids:
+                return
+            if norm_id:
+                seen_db_ids.add(norm_id)
             stats = analyze_database_child_page_stats(node)
             children = getattr(node, "children", None) or []
             total_body_blocks = sum(
@@ -501,7 +508,6 @@ def collect_db_triage_rows(
                 for c in children
                 if not is_empty_database_row(c) and database_row_has_substantive_body(c)
             )
-            norm_id = normalize_notion_id(getattr(node, "id", "") or "") or (getattr(node, "id", "") or "")
             emb_cnt = embedded_counts.get(norm_id, 0)
             actual_emb_cnt = actual_embedded_counts.get(norm_id, 0)
             has_col_ref = norm_id in referenced_db_ids
