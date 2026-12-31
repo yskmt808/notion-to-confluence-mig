@@ -1440,6 +1440,55 @@ class TestRepairCrossSpaceLinksScript(unittest.TestCase):
                 upd_kwargs["body"],
             )
 
+    def test_unmigrated_targets_emit_markers_for_child_page_relation_and_url_prop(self):
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        conv.space_key = "SP1"
+        conv.emit_unresolved_markers = True
+        existing_id = "11111111111111111111111111111111"
+        missing_child_id = "22222222222222222222222222222222"
+        missing_rel_id = "33333333333333333333333333333333"
+        missing_url_id = "44444444444444444444444444444444"
+        conv.migration_map = {
+            existing_id: {
+                "notion_id": existing_id,
+                "confluence_id": "900",
+                "title": "タスク管理",
+                "space_key": "SP1",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP1/pages/900",
+            }
+        }
+        conv.id_to_title_map = {
+            missing_rel_id: "未移行リレーション",
+            missing_url_id: "未移行URL先",
+        }
+
+        # 1. child_page with exact UUID must NOT fuzzy-match "タスク管理" and must NOT emit <ri:page>
+        out_child = conv.blocks_to_storage_format([
+            {"id": missing_child_id, "type": "child_page", "child_page": {"title": "タスク"}},
+        ])
+        self.assertNotIn("<ri:page", out_child)
+        self.assertIn("unresolved-start:", out_child)
+        self.assertIn(f"https://www.notion.so/{missing_child_id}", out_child)
+        self.assertIn("移行対象外ページ", out_child)
+
+        # 2. relation property pointing to unmigrated UUID
+        out_rel = conv.format_property_for_confluence({"type": "relation", "relations": [{"id": missing_rel_id}]})
+        self.assertNotIn("<ri:page", out_rel)
+        self.assertIn("unresolved-start:", out_rel)
+        self.assertIn(f"https://www.notion.so/{missing_rel_id}", out_rel)
+
+        # 3. url property pointing to unmigrated Notion URL with UUID
+        out_url = conv.format_property_for_confluence({
+            "type": "url",
+            "url": f"https://www.notion.so/ws/Page-{missing_url_id}",
+        })
+        self.assertNotIn("<ri:page", out_url)
+        self.assertIn("unresolved-start:", out_url)
+        self.assertIn(missing_url_id, out_url)
+
 
 if __name__ == "__main__":
     unittest.main()
