@@ -517,6 +517,20 @@ class TestListUndefinedLinks(unittest.TestCase):
             self.assertEqual(grouped[2]["is_other"], True)
             self.assertEqual(grouped[2]["db_title"], "(非詳細ページ / その他)")
 
+    def test_apply_is_blocked_and_redirects_to_notion_resolver(self):
+        import io
+        from contextlib import redirect_stderr
+        from scripts.list_undefined_links import main
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            rc = main(["--project", "my_proj", "--env", "prod", "--space-key", "SP1", "--apply"])
+        self.assertEqual(rc, 2)
+        err = buf.getvalue()
+        self.assertIn("resolve_undefined_links_via_notion.py", err)
+        self.assertIn("--space-key SP1", err)
+        self.assertIn("--apply", err)
+
 
 if __name__ == "__main__":
     unittest.main()

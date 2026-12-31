@@ -34,8 +34,8 @@ Confluence スペース内の全現行ページを REST API v2 (body-format=atla
   # 2回目以降（キャッシュから高速再解析 + view 検証）
   python scripts/list_undefined_links.py --project my_proj --env prod --space-key MYSPACE --verify-view --csv reports/undefined_links.csv
 
-  # 確定ケースのみ自動修正（適用前にも view 検証を自動実行）
-  python scripts/list_undefined_links.py --project my_proj --env prod --space-key MYSPACE --apply --csv reports/undefined_links_applied.csv
+  # 修復（タイトル一致のみの --apply は誤リンク防止のため廃止。Notion 裏取り付きのスクリプトを使用）
+  python scripts/resolve_undefined_links_via_notion.py --project my_proj --env prod --space-key MYSPACE --apply --csv reports/undefined_links_notion_applied.csv
 """
 
 from __future__ import annotations
@@ -1297,12 +1297,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--cache", default="", help="軽量スキャンキャッシュ JSON パス（--project 指定時は自動設定）")
     parser.add_argument("--refresh-cache", action="store_true", help="既存キャッシュを無視して Confluence API から再取得・上書きする")
     parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
-    parser.add_argument("--verify-view", action="store_true", help="AUTO_FIX_* 候補のリンク元ページを body-format=view で再検証する（--apply 時は自動有効）")
+    parser.add_argument("--verify-view", action="store_true", help="AUTO_FIX_* 候補のリンク元ページを body-format=view で再検証する")
     parser.add_argument("--group-by-db", action="store_true", help="詳細ページ一覧の親DBごとに UNDEFINED リンクを集約して一覧表示する")
     parser.add_argument("--csv", default="", help="結果を出力する CSV ファイルパス")
     parser.add_argument("--max-pages", type=int, default=0, help="デバッグ用: スキャンする最大ページ数（0=全件）")
-    parser.add_argument("--apply", action="store_true", help="AUTO_FIX_PAGE / AUTO_FIX_AGG_ROW のリンクを実際に更新する（既定は DRY-RUN）")
+    parser.add_argument("--apply", action="store_true", help="[廃止] 誤リンク防止のため resolve_undefined_links_via_notion.py --apply へ統合済み（指定時は案内して終了）")
     args = parser.parse_args(argv)
+
+    if args.apply:
+        proj_arg = f" --project {args.project}" if args.project else ""
+        env_arg = f" --env {args.env}" if args.project else ""
+        sk_arg = f" --space-key {args.space_key}" if args.space_key else ""
+        csv_arg = f" --csv {args.csv}" if args.csv else ""
+        print(
+            "[ERROR] list_undefined_links.py の --apply は、タイトル一致のみによる誤リンク"
+            "（移行対象外ページが同名ページ/集約行へ接続される問題）を防ぐため廃止されました。\n"
+            "代わりに Notion 裏取り・行アンカースコープ対応の scripts/resolve_undefined_links_via_notion.py を使用してください:\n"
+            f"  .venv/bin/python scripts/resolve_undefined_links_via_notion.py{proj_arg}{env_arg}{sk_arg} --apply{csv_arg}",
+            file=sys.stderr,
+        )
+        return 2
 
     space_key = str(args.space_key or "").strip()
     if not space_key:
@@ -1488,19 +1502,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"[{r['classification']}] [{r['source_title']}] (ID:{r['source_id']}) -> "
                 f"space={r['target_space_key']} title={r['target_title']!r} (x{r['count']}){extra}"
             )
-
-    if args.apply:
-        if not reg_paths:
-            print("[ERROR] --apply には --registry または --project が必要です。", file=sys.stderr)
-            return 2
-        fixable = [r for r in findings if r["classification"] in ("AUTO_FIX_PAGE", "AUTO_FIX_DATABASE", "AUTO_FIX_AGG_ROW")]
-        if fixable:
-            upd_cnt, fail_cnt = apply_fixes(session, base_url, auth, space_key, findings)
-            print(f"自動修正完了: 更新ページ={upd_cnt} 件, 失敗={fail_cnt} 件")
-            if fail_cnt > 0:
-                return 1
-        else:
-            print("自動修正対象（AUTO_FIX_PAGE / AUTO_FIX_DATABASE / AUTO_FIX_AGG_ROW）はありませんでした。")
 
     if args.csv:
         out_dir = os.path.dirname(os.path.abspath(args.csv))
