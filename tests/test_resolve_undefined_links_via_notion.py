@@ -345,6 +345,190 @@ class TestResolveUndefinedLinksViaNotion(unittest.TestCase):
         self.assertEqual(rows[1]["applied"], "skipped_target_page_missing")
         self.assertEqual(len(sess.put_calls), 1)
 
+    def test_expand_anchor_scoping_and_valid_row_nids_filter(self):
+        parent_nid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        sub_nid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        foreign_nid = "ffffffffffffffffffffffffffffffff"
+        adf = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {
+                    "type": "extension",
+                    "attrs": {
+                        "extensionKey": "anchor",
+                        "parameters": {"macroParams": {"": {"value": f"row-{parent_nid}"}}},
+                    },
+                },
+                {
+                    "type": "extension",
+                    "attrs": {
+                        "extensionKey": "anchor",
+                        "parameters": {"macroParams": {"": {"value": f"row-{foreign_nid}"}}},
+                    },
+                },
+                {
+                    "type": "expand",
+                    "attrs": {"title": "📄 子ページ"},
+                    "content": [
+                        {
+                            "type": "extension",
+                            "attrs": {
+                                "extensionKey": "anchor",
+                                "parameters": {"macroParams": {"": {"value": f"row-{sub_nid}"}}},
+                            },
+                        },
+                        {
+                            "type": "paragraph",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "タスク管理",
+                                    "marks": [
+                                        {
+                                            "type": "link",
+                                            "attrs": {
+                                                "href": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP1&title=%E3%82%BF%E3%82%B9%E3%82%AF%E7%AE%A1%E7%90%86"
+                                            },
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "type": "extension",
+                    "attrs": {
+                        "extensionKey": "other-macro",
+                        "parameters": {"macroParams": {"ref": {"value": f"row-{sub_nid}"}}},
+                    },
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "タスク管理",
+                            "marks": [
+                                {
+                                    "type": "link",
+                                    "attrs": {
+                                        "href": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP1&title=%E3%82%BF%E3%82%B9%E3%82%AF%E7%AE%A1%E7%90%86"
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+        valid = {parent_nid, sub_nid}
+        occs = extract_adf_createpage_occurrences(adf, default_space_key="SP1", valid_row_nids=valid)
+        self.assertEqual(len(occs), 2)
+        self.assertEqual(occs[0]["row_nid"], sub_nid)
+        self.assertEqual(occs[1]["row_nid"], parent_nid)
+
+        # Storage fallback also filters out foreign row UUIDs
+        storage = (
+            f'<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">row-{foreign_nid}</ac:parameter></ac:structured-macro>'
+            '<p><ac:link><ri:page ri:content-title="Target A" /></ac:link></p>'
+            f'<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">row-{parent_nid}</ac:parameter></ac:structured-macro>'
+            '<p><ac:link><ri:page ri:content-title="Target A" /></ac:link></p>'
+        )
+        self.assertEqual(extract_storage_row_anchors_for_titles(storage, valid_row_nids=valid), {"target a": [parent_nid]})
+
+    def test_row_scoped_patch_prevents_cross_row_overwrite(self):
+        row_a = "11111111111111111111111111111111"
+        row_b = "22222222222222222222222222222222"
+        adf = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {
+                    "type": "extension",
+                    "attrs": {
+                        "extensionKey": "anchor",
+                        "parameters": {"macroParams": {"": {"value": f"row-{row_a}"}}},
+                    },
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "タスク管理",
+                            "marks": [
+                                {
+                                    "type": "link",
+                                    "attrs": {
+                                        "href": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP1&title=%E3%82%BF%E3%82%B9%E3%82%AF%E7%AE%A1%E7%90%86"
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "type": "extension",
+                    "attrs": {
+                        "extensionKey": "anchor",
+                        "parameters": {"macroParams": {"": {"value": f"row-{row_b}"}}},
+                    },
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "タスク管理",
+                            "marks": [
+                                {
+                                    "type": "link",
+                                    "attrs": {
+                                        "href": "https://example.atlassian.net/wiki/pages/createpage.action?spaceKey=SP1&title=%E3%82%BF%E3%82%B9%E3%82%AF%E7%AE%A1%E7%90%86"
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+        sess = _DummySession(adf)
+        rows = [
+            {
+                "source_space_key": "SP1",
+                "source_id": "555",
+                "row_nid": row_a,
+                "target_space_key": "SP1",
+                "target_title": "タスク管理",
+                "link_label": "タスク管理",
+                "notion_resolution": "RESOLVED_MIGRATED_PAGE",
+                "notion_fix_mode": "page",
+                "notion_fix_url": "https://example.atlassian.net/wiki/spaces/SP2/pages/202",
+                "notion_fix_cid": "202",
+                "applied": "",
+            }
+        ]
+        upd, fail = _apply_notion_fixes_for_space(
+            sess,
+            "https://example.atlassian.net/wiki",
+            ("u", "t"),
+            "SP1",
+            rows,
+            verify_page_exists=lambda cid: True,
+            verify_database_exists=lambda cid: True,
+            valid_row_nids_by_page={"555": {row_a, row_b}},
+        )
+        self.assertEqual((upd, fail), (1, 0))
+        patched_doc = json.loads(sess.put_calls[0]["json"]["body"]["value"])
+        href_a = patched_doc["content"][1]["content"][0]["marks"][0]["attrs"]["href"]
+        href_b = patched_doc["content"][3]["content"][0]["marks"][0]["attrs"]["href"]
+        self.assertEqual(href_a, "https://example.atlassian.net/wiki/spaces/SP2/pages/202")
+        # Row B was unresolved, so it must NOT be overwritten by Row A's fix!
+        self.assertIn("createpage.action", href_b)
+
 
 if __name__ == "__main__":
     unittest.main()

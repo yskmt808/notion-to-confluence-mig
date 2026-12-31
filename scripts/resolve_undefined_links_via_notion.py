@@ -143,13 +143,51 @@ def _find_row_nid_in_obj(obj: Any) -> str:
     return m.group(1).lower() if m else ""
 
 
+_SCOPED_ADF_CONTAINERS = ("expand", "nestedExpand", "bodiedExtension")
+
+
+def _extract_valid_anchor_row_nid(
+    node: Dict[str, Any],
+    valid_row_nids: Optional[Set[str]] = None,
+) -> str:
+    """
+    ADF のアンカーマクロ（extension / inlineExtension / bodiedExtension）または heading 属性から
+    `row-<32hex>` を抽出する。`valid_row_nids` 指定時はその集合に含まれる UUID のみ採用する。
+    """
+    ntype = str(node.get("type") or "")
+    attrs = node.get("attrs") or {}
+    if not isinstance(attrs, dict):
+        return ""
+    found_nid = ""
+    if ntype in ("extension", "bodiedExtension", "inlineExtension"):
+        ext_key = str(attrs.get("extensionKey") or "").lower()
+        if "anchor" in ext_key:
+            found_nid = _find_row_nid_in_obj(attrs)
+        elif not ext_key and valid_row_nids:
+            cand = _find_row_nid_in_obj(attrs)
+            if cand and cand in valid_row_nids:
+                found_nid = cand
+    elif ntype == "heading":
+        found_nid = _find_row_nid_in_obj(attrs)
+
+    if not found_nid:
+        return ""
+    if valid_row_nids is not None and found_nid not in valid_row_nids:
+        return ""
+    return found_nid
+
+
 def extract_adf_createpage_occurrences(
     adf_doc: Any,
     default_space_key: str = "",
+    valid_row_nids: Optional[Set[str]] = None,
 ) -> List[Dict[str, str]]:
     """
     ADF を文書順に走査し、createpage.action の出現箇所ごとに
     `space_key`, `title`, `kind`, `link_label`, `section_heading`, `row_nid`, `context_snippet` を返す。
+    - `expand` / `nestedExpand` / `bodiedExtension` の前後で `current_row_nid` と `current_heading` を退避・復元し、
+      ネストした子ページのアンカーが後続の親行へ漏れるのを防ぐ。
+    - `valid_row_nids` 指定時は registry 上で該当 Confluence ページに属する行 UUID のみ採用する。
     """
     occurrences: List[Dict[str, str]] = []
     current_row_nid = ""
@@ -174,17 +212,9 @@ def extract_adf_createpage_occurrences(
                 current_heading = txt
 
         # 集約詳細ページのアンカーマクロ (row-<32hex>) を追跡
-        if ntype in ("extension", "bodiedExtension", "inlineExtension"):
-            ext_key = str((node.get("attrs") or {}).get("extensionKey") or "").lower()
-            if "anchor" in ext_key or "row-" in json.dumps(node.get("attrs") or {}, ensure_ascii=False).lower():
-                found_nid = _find_row_nid_in_obj(node.get("attrs") or {})
-                if found_nid:
-                    current_row_nid = found_nid
-        elif ntype == "heading":
-            # 万一 heading の localId / id に row-<32hex> が埋め込まれている場合も拾う
-            found_nid = _find_row_nid_in_obj(node.get("attrs") or {})
-            if found_nid:
-                current_row_nid = found_nid
+        found_nid = _extract_valid_anchor_row_nid(node, valid_row_nids=valid_row_nids)
+        if found_nid:
+            current_row_nid = found_nid
 
         if ntype in ("inlineCard", "blockCard"):
             u = str((node.get("attrs") or {}).get("url") or "")
@@ -219,17 +249,32 @@ def extract_adf_createpage_occurrences(
                             "context_snippet": next_ctx,
                         })
 
-        for ch in node.get("content") or []:
-            _walk(ch, block_ctx=next_ctx)
+        children = node.get("content") or []
+        if ntype in _SCOPED_ADF_CONTAINERS:
+            saved_row_nid = current_row_nid
+            saved_heading = current_heading
+            try:
+                for ch in children:
+                    _walk(ch, block_ctx=next_ctx)
+            finally:
+                current_row_nid = saved_row_nid
+                current_heading = saved_heading
+        else:
+            for ch in children:
+                _walk(ch, block_ctx=next_ctx)
 
     _walk(adf_doc)
     return occurrences
 
 
-def extract_storage_row_anchors_for_titles(storage_html: str) -> Dict[str, List[str]]:
+def extract_storage_row_anchors_for_titles(
+    storage_html: str,
+    valid_row_nids: Optional[Set[str]] = None,
+) -> Dict[str, List[str]]:
     """
     ADF に row-<32hex> が現れなかった集約詳細ページ向けフォールバック。
     Confluence Storage HTML 内の anchor マクロと直後の ri:content-title を対応付ける。
+    `valid_row_nids` 指定時は該当 Confluence ページに属する行 UUID のみ採用する。
     Returns: {norm_cf(ri_title): [row_nid, ...]}
     """
     if not storage_html or "row-" not in storage_html:
@@ -239,7 +284,9 @@ def extract_storage_row_anchors_for_titles(storage_html: str) -> Dict[str, List[
         param_txt = html.unescape(m.group(1) or "").strip()
         rm = _RE_ROW_ANCHOR.search(param_txt)
         if rm:
-            events.append((m.start(), "anchor", rm.group(1).lower()))
+            rnid = rm.group(1).lower()
+            if valid_row_nids is None or rnid in valid_row_nids:
+                events.append((m.start(), "anchor", rnid))
     for m in _RE_STORAGE_CREATEPAGE.finditer(storage_html):
         t = html.unescape(m.group(1) or "").strip()
         if t:
@@ -776,21 +823,29 @@ def match_notion_candidates(
 
 def patch_adf_with_notion_fixes(
     adf_doc: Any,
-    fix_by_key: Dict[Tuple[str, str, str], Dict[str, str]],
+    fix_by_key: Dict[Tuple[Any, ...], Dict[str, str]],
     default_space_key: str = "",
+    valid_row_nids: Optional[Set[str]] = None,
 ) -> Tuple[Any, int]:
     """
     ADF JSON 内の createpage.action リンクを Notion 確定済みターゲットで置換する。
-    キーは `(space_key_cf, target_title_cf, link_label_cf)`。
+    キー形式:
+    - 4タプル `(row_nid, space_key_cf, target_title_cf, link_label_cf)`（行スコープ厳密一致）
+    - 3タプル `(space_key_cf, target_title_cf, link_label_cf)`（後方互換・ページ全体）
     `link_label_cf == ""` はカードノード（inlineCard/blockCard）または空ラベルリンクのみに厳密一致させ、
     非空ラベルの text_link へ誤適用しない。
+    `expand` / `nestedExpand` / `bodiedExtension` の前後で `current_row_nid` を退避・復元する。
     """
     replaced = 0
+    current_row_nid = ""
 
-    def _lookup(sk: str, title: str, label: str) -> Optional[Dict[str, str]]:
+    def _lookup(row_nid: str, sk: str, title: str, label: str) -> Optional[Dict[str, str]]:
         eff_sk = (sk or default_space_key).strip().casefold()
         t_cf = _norm_cf(title)
         l_cf = _norm_cf(label)
+        hit = fix_by_key.get((row_nid, eff_sk, t_cf, l_cf))
+        if hit is not None:
+            return hit
         return fix_by_key.get((eff_sk, t_cf, l_cf))
 
     def _build_unmigrated_nodes(label: str, url: str, orig_marks: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
@@ -802,19 +857,23 @@ def patch_adf_with_notion_fixes(
         ]
 
     def _walk_list(items: List[Any]) -> List[Any]:
-        nonlocal replaced
+        nonlocal replaced, current_row_nid
         out: List[Any] = []
         for it in items:
             if not isinstance(it, dict):
                 out.append(it)
                 continue
             ntype = str(it.get("type") or "")
+            found_nid = _extract_valid_anchor_row_nid(it, valid_row_nids=valid_row_nids)
+            if found_nid:
+                current_row_nid = found_nid
+
             if ntype in ("inlineCard", "blockCard"):
                 u = str((it.get("attrs") or {}).get("url") or "")
                 parsed = parse_createpage_url(u)
                 if parsed:
                     sk, title = parsed
-                    fix = _lookup(sk, title, "")
+                    fix = _lookup(current_row_nid, sk, title, "")
                     if fix:
                         replaced += 1
                         mode = fix.get("mode") or ""
@@ -856,7 +915,7 @@ def patch_adf_with_notion_fixes(
                         parsed = parse_createpage_url(href)
                         if parsed:
                             sk, title = parsed
-                            fix = _lookup(sk, title, str(it.get("text") or ""))
+                            fix = _lookup(current_row_nid, sk, title, str(it.get("text") or ""))
                             if fix:
                                 matched_fix = fix
                                 break
@@ -882,13 +941,27 @@ def patch_adf_with_notion_fixes(
                     new_node = dict(it)
                     new_node["marks"] = new_marks
                     if "content" in it and isinstance(it["content"], list):
-                        new_node["content"] = _walk_list(it["content"])
+                        if ntype in _SCOPED_ADF_CONTAINERS:
+                            saved_row_nid = current_row_nid
+                            try:
+                                new_node["content"] = _walk_list(it["content"])
+                            finally:
+                                current_row_nid = saved_row_nid
+                        else:
+                            new_node["content"] = _walk_list(it["content"])
                     out.append(new_node)
                     continue
 
             new_node = dict(it)
             if "content" in it and isinstance(it["content"], list):
-                new_node["content"] = _walk_list(it["content"])
+                if ntype in _SCOPED_ADF_CONTAINERS:
+                    saved_row_nid = current_row_nid
+                    try:
+                        new_node["content"] = _walk_list(it["content"])
+                    finally:
+                        current_row_nid = saved_row_nid
+                else:
+                    new_node["content"] = _walk_list(it["content"])
             out.append(new_node)
         return out
 
@@ -967,6 +1040,7 @@ def _apply_notion_fixes_for_space(
     audit_rows: List[Dict[str, Any]],
     verify_page_exists: Optional[Callable[[str], bool]] = None,
     verify_database_exists: Optional[Callable[[str], bool]] = None,
+    valid_row_nids_by_page: Optional[Dict[str, Set[str]]] = None,
 ) -> Tuple[int, int]:
     applicable_statuses = {
         "RESOLVED_MIGRATED_PAGE",
@@ -975,8 +1049,8 @@ def _apply_notion_fixes_for_space(
         "RESOLVED_UNMIGRATED",
         "RESOLVED_EXTERNAL_URL",
     }
-    by_page: Dict[str, Dict[Tuple[str, str, str], Dict[str, str]]] = defaultdict(dict)
-    conflict_keys_by_page: Dict[str, Set[Tuple[str, str, str]]] = defaultdict(set)
+    by_page: Dict[str, Dict[Tuple[str, str, str, str], Dict[str, str]]] = defaultdict(dict)
+    conflict_keys_by_page: Dict[str, Set[Tuple[str, str, str, str]]] = defaultdict(set)
     rows_by_page: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
 
     for r in audit_rows:
@@ -998,7 +1072,12 @@ def _apply_notion_fixes_for_space(
                 r["applied"] = "skipped_target_db_missing"
                 continue
         pid = r["source_id"]
-        k = (r["target_space_key"].casefold(), _norm_cf(r["target_title"]), _norm_cf(r.get("link_label") or ""))
+        k = (
+            str(r.get("row_nid") or ""),
+            r["target_space_key"].casefold(),
+            _norm_cf(r["target_title"]),
+            _norm_cf(r.get("link_label") or ""),
+        )
         new_val = {
             "url": r["notion_fix_url"],
             "label": r.get("link_label") or r["target_title"],
@@ -1017,7 +1096,12 @@ def _apply_notion_fixes_for_space(
         for ck in conflict_keys_by_page.get(pid, set()):
             fix_map.pop(ck, None)
             for r in rows_by_page[pid]:
-                rk = (r["target_space_key"].casefold(), _norm_cf(r["target_title"]), _norm_cf(r.get("link_label") or ""))
+                rk = (
+                    str(r.get("row_nid") or ""),
+                    r["target_space_key"].casefold(),
+                    _norm_cf(r["target_title"]),
+                    _norm_cf(r.get("link_label") or ""),
+                )
                 if rk == ck:
                     r["applied"] = "skipped_same_page_conflict"
         if not fix_map:
@@ -1042,7 +1126,12 @@ def _apply_notion_fixes_for_space(
             title = str(pdata.get("title") or "")
             raw_adf = ((pdata.get("body") or {}).get("atlas_doc_format") or {}).get("value") or "{}"
             adf_doc = json.loads(raw_adf) if isinstance(raw_adf, str) else raw_adf
-            patched_doc, replaced_cnt = patch_adf_with_notion_fixes(adf_doc, fix_map, default_space_key=space_key)
+            patched_doc, replaced_cnt = patch_adf_with_notion_fixes(
+                adf_doc,
+                fix_map,
+                default_space_key=space_key,
+                valid_row_nids=(valid_row_nids_by_page.get(pid) if valid_row_nids_by_page else None),
+            )
             if replaced_cnt == 0:
                 ok = True
                 for r in rows_by_page[pid]:
@@ -1260,18 +1349,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             doc = {}
         adf_cache[pid] = doc
         sk_of_pid = next((it["source_space_key"] for it in active_items if it["source_id"] == pid), space_keys[0])
-        occs = extract_adf_createpage_occurrences(doc, default_space_key=sk_of_pid)
+        cid_ents = registry_by_cid.get(pid) or []
+        valid_nids: Optional[Set[str]] = (
+            {e["notion_id"] for e in cid_ents if e.get("notion_id") and len(e["notion_id"]) == 32}
+            if cid_ents
+            else None
+        )
+        occs = extract_adf_createpage_occurrences(
+            doc,
+            default_space_key=sk_of_pid,
+            valid_row_nids=valid_nids,
+        )
         occ_by_src[pid] = occs
 
         # 集約詳細ページで ADF に row-<32hex> が見当たらなければ Storage HTML で補完
-        cid_ents = registry_by_cid.get(pid) or []
         if len(cid_ents) > 1 and occs and not any(o.get("row_nid") for o in occs):
             sr = _http_request_with_retry(
                 session, "get", f"{base_url}/api/v2/pages/{pid}", auth=auth, params={"body-format": "storage"}, timeout=30
             )
             if sr.status_code == 200:
                 sval = str((((sr.json() or {}).get("body") or {}).get("storage") or {}).get("value") or "")
-                storage_row_map_cache[pid] = extract_storage_row_anchors_for_titles(sval)
+                storage_row_map_cache[pid] = extract_storage_row_anchors_for_titles(sval, valid_row_nids=valid_nids)
     print("", file=sys.stderr)
 
     # 3. 出現箇所ごとの調査対象 Notion UUID を確定し、api_backfill を優先ロード
@@ -1314,6 +1412,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             needed_nids.update(src_nids)
             work_units.append({
                 "finding": it,
+                "row_nid": row_nid,
                 "link_label": link_label,
                 "section_heading": sample_o.get("section_heading") or "",
                 "context_snippet": sample_o.get("context_snippet") or "",
@@ -1457,6 +1556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "match_tier": match_tier,
             "source_id": it["source_id"],
             "source_title": it["source_title"],
+            "row_nid": wu.get("row_nid") or "",
             "source_notion_ids": ",".join(src_nids[:5]),
             "source_pick_method": wu["source_pick_method"],
             "data_source": ",".join(sorted(data_sources)),
@@ -1504,6 +1604,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  - {k:34s}: {v} 件")
 
     if args.apply:
+        valid_row_nids_by_page = {
+            pid: {e["notion_id"] for e in ents if e.get("notion_id") and len(e["notion_id"]) == 32}
+            for pid, ents in registry_by_cid.items()
+            if ents
+        }
         total_upd = 0
         total_fail = 0
         for sk in space_keys:
@@ -1515,6 +1620,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 audit_rows,
                 verify_page_exists=_verify_page_exists,
                 verify_database_exists=_verify_database_exists,
+                valid_row_nids_by_page=valid_row_nids_by_page,
             )
             total_upd += u
             total_fail += fl
@@ -1545,6 +1651,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "match_tier",
         "source_id",
         "source_title",
+        "row_nid",
         "source_notion_ids",
         "source_pick_method",
         "data_source",
