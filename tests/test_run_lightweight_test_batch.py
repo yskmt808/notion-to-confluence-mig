@@ -113,7 +113,8 @@ class TestRunLightweightTestBatch(unittest.TestCase):
             self.assertNotIn("--base-dir", cmds[3])
             self.assertIn("--space-key", cmds[3])
             self.assertEqual(cmds[3][cmds[3].index("--space-key") + 1], "TESTSP")
-            self.assertEqual(cmds[3][cmds[3].index("--project") + 1], proj_dir)
+            self.assertNotIn("--project", cmds[3])
+            self.assertEqual(cmds[3][2], proj_dir)
 
             summary_jsons = [n for n in os.listdir(p1["runs_dir"]) if n.startswith("lightweight_test_summary_") and n.endswith(".json")]
             summary_mds = [n for n in os.listdir(p1["runs_dir"]) if n.startswith("lightweight_test_summary_") and n.endswith(".md")]

@@ -5,8 +5,9 @@ Confluence スペース内の全現行ページを REST API v2 (body-format=atla
 検出・分類し、確定できるケースのみ安全に自動修正（既定は DRY-RUN、--apply で反映）するスクリプト。
 
 キャッシュ（33,000+ ページでも数 MB / 1 秒未満で再解析可能）:
-- `--project` + `--env` 指定時は既定で `<project>/<env>/runs/undefined_links_cache_<space_key>.json` を自動利用・作成。
-- `--cache <path>` で任意パスを指定可能。`--refresh-cache` で再取得、`--no-cache` でキャッシュ無効。
+- `project_id` 指定時は既定で `<project>/<env>/runs/undefined_links_cache_<space_key>.json` を自動利用・作成。
+- `--space-key` 省略時はプロジェクト設定（`project.json` / `groups.csv`）の全スペースを対象とする。
+- `--cache <path>` で任意パスを指定可能（単一スペース時）。`--refresh-cache` で再取得、`--no-cache` でキャッシュ無効。
 - 格納するのは全ページの `[id, title, webui]` と、`createpage.action` を含むページの抽出済みリンクのみ。
 
 誤検知対策:
@@ -28,14 +29,14 @@ Confluence スペース内の全現行ページを REST API v2 (body-format=atla
 - FALSE_POSITIVE_VIEW_OK   : --verify-view で Confluence 描画(view)上は正常リンクと確認済み
 
 例:
-  # 初回（キャッシュ自動作成）
-  python scripts/list_undefined_links.py --project my_proj --env prod --space-key MYSPACE --csv reports/undefined_links.csv
+  # 初回（プロジェクト全スペースを対象・キャッシュ自動作成）
+  python scripts/list_undefined_links.py my_proj --env prod --csv reports/undefined_links.csv
 
-  # 2回目以降（キャッシュから高速再解析 + view 検証）
-  python scripts/list_undefined_links.py --project my_proj --env prod --space-key MYSPACE --verify-view --csv reports/undefined_links.csv
+  # 特定スペースのみ指定（複数回またはカンマ区切り可）
+  python scripts/list_undefined_links.py my_proj --env prod --space-key MYSPACE --verify-view --csv reports/undefined_links.csv
 
   # 修復（タイトル一致のみの --apply は誤リンク防止のため廃止。Notion 裏取り付きのスクリプトを使用）
-  python scripts/resolve_undefined_links_via_notion.py --project my_proj --env prod --space-key MYSPACE --apply --csv reports/undefined_links_notion_applied.csv
+  python scripts/resolve_undefined_links_via_notion.py my_proj --env prod --apply --csv reports/undefined_links_notion_applied.csv
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from src.project_manager import resolve_project_dir
+from src.project_manager import get_project_space_keys, resolve_project_dir
 
 CACHE_VERSION = 1
 _RE_CONFLICT_SUFFIX = re.compile(r"\s+\((\d+|[0-9a-fA-F]{8}(?:-\d+)?)\)$")
@@ -1283,18 +1284,31 @@ def apply_fixes(
     return updated_pages, failed_pages
 
 
+def _normalize_space_keys(raw_keys: List[str], env_default: str = "") -> List[str]:
+    out: List[str] = []
+    for raw in raw_keys:
+        for part in str(raw or "").split(","):
+            sk = part.strip()
+            if sk and sk not in out:
+                out.append(sk)
+    if not out and env_default:
+        out.append(env_default.strip())
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     from dotenv import load_dotenv
 
     load_dotenv(".env")
     parser = argparse.ArgumentParser(
-        description="Confluence スペース内の UNDEFINED リンクを ADF ベースで検出し、キャッシュ再利用・誤検知除外の上で修正します。"
+        description="Confluence スペース内の UNDEFINED リンクを ADF ベースで検出し、キャッシュ再利用・誤検知除外の上で一覧化します。"
     )
-    parser.add_argument("--space-key", default=os.environ.get("CONFLUENCE_SPACE_KEY", ""), help="対象スペースキー（既定: .env の CONFLUENCE_SPACE_KEY）")
+    parser.add_argument("project_id", nargs="?", default="", help="プロジェクト ID またはディレクトリパス（--registry のみ指定時は省略可）")
+    parser.add_argument("--base-dir", default="projects", help="プロジェクト親ディレクトリ（既定: projects）")
+    parser.add_argument("--space-key", action="append", default=[], help="対象スペースキー（複数指定またはカンマ区切り可。省略時はプロジェクト内の全スペース）")
     parser.add_argument("--registry", action="append", default=[], help="registry.json パス（複数指定可）")
-    parser.add_argument("--project", default="", help="プロジェクト名またはディレクトリパス（--env と併用）")
-    parser.add_argument("--env", choices=("test", "prod"), default="prod", help="--project 使用時の環境（既定: prod）")
-    parser.add_argument("--cache", default="", help="軽量スキャンキャッシュ JSON パス（--project 指定時は自動設定）")
+    parser.add_argument("--env", choices=("test", "prod"), default="prod", help="対象環境（既定: prod）")
+    parser.add_argument("--cache", default="", help="軽量スキャンキャッシュ JSON パス（単一スペース時・project_id 指定時は自動設定）")
     parser.add_argument("--refresh-cache", action="store_true", help="既存キャッシュを無視して Confluence API から再取得・上書きする")
     parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
     parser.add_argument("--verify-view", action="store_true", help="AUTO_FIX_* 候補のリンク元ページを body-format=view で再検証する")
@@ -1304,10 +1318,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--apply", action="store_true", help="[廃止] 誤リンク防止のため resolve_undefined_links_via_notion.py --apply へ統合済み（指定時は案内して終了）")
     args = parser.parse_args(argv)
 
+    norm_sks = _normalize_space_keys(args.space_key)
     if args.apply:
-        proj_arg = f" --project {args.project}" if args.project else ""
-        env_arg = f" --env {args.env}" if args.project else ""
-        sk_arg = f" --space-key {args.space_key}" if args.space_key else ""
+        proj_arg = f" {args.project_id}" if args.project_id else ""
+        env_arg = f" --env {args.env}" if args.project_id else ""
+        sk_arg = "".join(f" --space-key {sk}" for sk in norm_sks)
         csv_arg = f" --csv {args.csv}" if args.csv else ""
         print(
             "[ERROR] list_undefined_links.py の --apply は、タイトル一致のみによる誤リンク"
@@ -1318,28 +1333,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    space_key = str(args.space_key or "").strip()
-    if not space_key:
-        parser.error("--space-key を指定するか .env に CONFLUENCE_SPACE_KEY を設定してください。")
-
     reg_paths: List[str] = list(args.registry)
     proj_dir = ""
-    if args.project:
-        proj_dir = resolve_project_dir(args.project)
+    if args.project_id:
+        proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
         p = os.path.join(proj_dir, args.env, "registry.json")
         if p not in reg_paths:
             reg_paths.append(p)
 
-    cache_path = ""
-    if not args.no_cache:
-        if args.cache:
-            cache_path = args.cache
-        elif proj_dir:
-            safe_sk = re.sub(r"[^A-Za-z0-9_.-]+", "_", space_key)
-            cache_path = os.path.join(proj_dir, args.env, "runs", f"undefined_links_cache_{safe_sk}.json")
-        else:
-            safe_sk = re.sub(r"[^A-Za-z0-9_.-]+", "_", space_key)
-            cache_path = os.path.join("reports", f"undefined_links_cache_{safe_sk}.json")
+    space_keys = list(norm_sks)
+    if not space_keys and proj_dir:
+        space_keys = get_project_space_keys(proj_dir, env=args.env)
+    if not space_keys:
+        space_keys = _normalize_space_keys([], os.environ.get("CONFLUENCE_SPACE_KEY", ""))
+    if not space_keys:
+        parser.error("--space-key を指定するか、プロジェクト設定（project.json / groups.csv）または .env に CONFLUENCE_SPACE_KEY を設定してください。")
 
     base_url = (os.environ.get("CONFLUENCE_API_URL") or os.environ.get("CONFLUENCE_URL") or "").strip().rstrip("/")
     web_base_url = (os.environ.get("CONFLUENCE_URL") or base_url).strip().rstrip("/")
@@ -1358,38 +1366,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth = (username, token)
     session = requests.Session()
 
-    reg_entries = load_registry_entries(reg_paths, default_space_key=space_key) if reg_paths else []
+    reg_entries = load_registry_entries(reg_paths, default_space_key=space_keys[0]) if reg_paths else []
     if reg_paths:
         print(f"[INFO] レジストリ読み込み: {len(reg_entries)} 件 ({', '.join(reg_paths)})", file=sys.stderr)
-
-    snapshot: Optional[Dict[str, Any]] = None
-    if cache_path and not args.refresh_cache and not args.max_pages:
-        snapshot = load_scan_cache(cache_path, expected_space_key=space_key)
-        if snapshot is not None:
-            print(
-                f"[CACHE] キャッシュを読み込みました: {cache_path} "
-                f"({snapshot.get('page_count')} ページ, createpage候補={len(snapshot.get('pages_with_createpage') or [])}, "
-                f"取得日時={snapshot.get('fetched_at')})",
-                file=sys.stderr,
-            )
-
-    if snapshot is None:
-        space_id = _get_space_id(session, base_url, auth, space_key)
-        if not space_id:
-            print(f"[ERROR] スペース {space_key!r} が見つかりませんでした。", file=sys.stderr)
-            return 2
-        snapshot = _fetch_space_snapshot_streaming(
-            session,
-            base_url,
-            auth,
-            space_id,
-            space_key=space_key,
-            max_pages=(args.max_pages or None),
-            progress_label=space_key,
-        )
-        if cache_path and not args.max_pages:
-            save_scan_cache(cache_path, snapshot)
-            print(f"[CACHE] スキャンキャッシュを保存しました: {cache_path}", file=sys.stderr)
 
     def _verify_page_exists(cid: str) -> bool:
         r = _http_request_with_retry(
@@ -1428,109 +1407,165 @@ def main(argv: Optional[List[str]] = None) -> int:
             return None
         return str(((r.json() or {}).get("body") or {}).get("view", {}).get("value") or "")
 
-    do_verify_view = bool(args.verify_view or args.apply)
-    findings = classify_snapshot_undefined_links(
-        snapshot,
-        space_key=space_key,
-        web_base_url=web_base_url,
-        registry_entries=reg_entries,
-        verify_page_exists=_verify_page_exists,
-        verify_database_exists=_verify_database_exists,
-        fetch_view_html=(_fetch_view_html if do_verify_view else None),
-    )
+    do_verify_view = bool(args.verify_view)
+    all_csv_rows: List[Dict[str, Any]] = []
+    multi_space = len(space_keys) > 1
+    if multi_space:
+        print(f"[INFO] 対象スペース ({len(space_keys)} 件): {', '.join(space_keys)}", file=sys.stderr)
 
-    counts_by_cls: Dict[str, int] = defaultdict(int)
-    for r in findings:
-        counts_by_cls[r["classification"]] += 1
-    auto_fix_same_title = sum(
-        1 for r in findings if r["classification"] == "AUTO_FIX_PAGE" and r["same_title_match"] == "yes"
-    )
-    auto_fix_renamed = counts_by_cls.get("AUTO_FIX_PAGE", 0) - auto_fix_same_title
+    for sp_idx, space_key in enumerate(space_keys, start=1):
+        if multi_space:
+            print(f"\n=== スペース: {space_key} ({sp_idx}/{len(space_keys)}) ===")
+        cache_path = ""
+        if not args.no_cache:
+            if args.cache and not multi_space:
+                cache_path = args.cache
+            elif proj_dir:
+                safe_sk = re.sub(r"[^A-Za-z0-9_.-]+", "_", space_key)
+                cache_path = os.path.join(proj_dir, args.env, "runs", f"undefined_links_cache_{safe_sk}.json")
+            else:
+                safe_sk = re.sub(r"[^A-Za-z0-9_.-]+", "_", space_key)
+                cache_path = os.path.join("reports", f"undefined_links_cache_{safe_sk}.json")
 
-    src_pages_cnt = len({
-        r["source_id"]
-        for r in findings
-        if not r["classification"].startswith("FALSE_POSITIVE_")
-    })
-    print(
-        f"スキャン完了: {snapshot.get('page_count', 0)} ページ / "
-        f"有効 UNDEFINED リンク: {sum(v for k, v in counts_by_cls.items() if not k.startswith('FALSE_POSITIVE_'))} 件（対象ページ: {src_pages_cnt} 件）"
-    )
-    for cls_name in (
-        "AUTO_FIX_PAGE",
-        "AUTO_FIX_DATABASE",
-        "AUTO_FIX_AGG_ROW",
-        "AMBIGUOUS",
-        "CANDIDATE_REGISTRY_BASE",
-        "CANDIDATE_LIVE_ONLY",
-        "NOT_FOUND",
-        "FALSE_POSITIVE_EXISTS_LIVE",
-        "FALSE_POSITIVE_VIEW_OK",
-    ):
-        extra_info = ""
-        if cls_name == "AUTO_FIX_PAGE" and counts_by_cls.get(cls_name, 0):
-            extra_info = f" (リネーム={auto_fix_renamed}, 同一タイトル={auto_fix_same_title})"
-        print(f"  - {cls_name:26s}: {counts_by_cls.get(cls_name, 0)} 件{extra_info}")
+        snapshot: Optional[Dict[str, Any]] = None
+        if cache_path and not args.refresh_cache and not args.max_pages:
+            snapshot = load_scan_cache(cache_path, expected_space_key=space_key)
+            if snapshot is not None:
+                print(
+                    f"[CACHE] キャッシュを読み込みました: {cache_path} "
+                    f"({snapshot.get('page_count')} ページ, createpage候補={len(snapshot.get('pages_with_createpage') or [])}, "
+                    f"取得日時={snapshot.get('fetched_at')})",
+                    file=sys.stderr,
+                )
 
-    if args.group_by_db:
-        detail_to_db = build_detail_page_to_parent_db_map(reg_paths, default_space_key=space_key)
-        node_to_grp = build_node_to_group_map(proj_dir, env=args.env, space_key=space_key) if proj_dir else None
-        grouped = aggregate_findings_by_parent_db(findings, detail_to_db, node_to_group_map=node_to_grp)
-        print(f"\n=== 親DB別 集約一覧 ({len(grouped)} グループ) ===")
-        for idx, g in enumerate(grouped, start=1):
-            cls_summary = ", ".join(f"{k}={v}" for k, v in sorted(g["counts_by_cls"].items()))
-            id_parts = []
-            if g.get("group_ids"):
-                id_parts.append(f"group={','.join(g['group_ids'])}")
-            if g["db_notion_id"]:
-                id_parts.append(f"notion_id={g['db_notion_id']}")
-            if g["db_confluence_id"]:
-                id_parts.append(f"db_id={g['db_confluence_id']}")
-            id_disp = f" ({', '.join(id_parts)})" if id_parts else ""
-            print(
-                f"[{idx}] {g['db_title']}{id_disp} | "
-                f"リンク={g['total_links']}件 (延べx{g['total_occurrences']}, 対象ページ={g['source_page_count']}枚) | {cls_summary}"
+        if snapshot is None:
+            space_id = _get_space_id(session, base_url, auth, space_key)
+            if not space_id:
+                print(f"[ERROR] スペース {space_key!r} が見つかりませんでした。", file=sys.stderr)
+                return 2
+            snapshot = _fetch_space_snapshot_streaming(
+                session,
+                base_url,
+                auth,
+                space_id,
+                space_key=space_key,
+                max_pages=(args.max_pages or None),
+                progress_label=space_key,
             )
-    else:
+            if cache_path and not args.max_pages:
+                save_scan_cache(cache_path, snapshot)
+                print(f"[CACHE] スキャンキャッシュを保存しました: {cache_path}", file=sys.stderr)
+
+        findings = classify_snapshot_undefined_links(
+            snapshot,
+            space_key=space_key,
+            web_base_url=web_base_url,
+            registry_entries=reg_entries,
+            verify_page_exists=_verify_page_exists,
+            verify_database_exists=_verify_database_exists,
+            fetch_view_html=(_fetch_view_html if do_verify_view else None),
+        )
+
+        counts_by_cls: Dict[str, int] = defaultdict(int)
         for r in findings:
-            if r["classification"].startswith("FALSE_POSITIVE_"):
-                continue
-            extra = f"  [{r['note']}]" if r["note"] else ""
-            if r["candidates"] and r["classification"] in ("AMBIGUOUS", "CANDIDATE_REGISTRY_BASE", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
-                extra += f"  cands={r['candidates']}"
-            print(
-                f"[{r['classification']}] [{r['source_title']}] (ID:{r['source_id']}) -> "
-                f"space={r['target_space_key']} title={r['target_title']!r} (x{r['count']}){extra}"
-            )
+            counts_by_cls[r["classification"]] += 1
+        auto_fix_same_title = sum(
+            1 for r in findings if r["classification"] == "AUTO_FIX_PAGE" and r["same_title_match"] == "yes"
+        )
+        auto_fix_renamed = counts_by_cls.get("AUTO_FIX_PAGE", 0) - auto_fix_same_title
+
+        src_pages_cnt = len({
+            r["source_id"]
+            for r in findings
+            if not r["classification"].startswith("FALSE_POSITIVE_")
+        })
+        print(
+            f"スキャン完了: {snapshot.get('page_count', 0)} ページ / "
+            f"有効 UNDEFINED リンク: {sum(v for k, v in counts_by_cls.items() if not k.startswith('FALSE_POSITIVE_'))} 件（対象ページ: {src_pages_cnt} 件）"
+        )
+        for cls_name in (
+            "AUTO_FIX_PAGE",
+            "AUTO_FIX_DATABASE",
+            "AUTO_FIX_AGG_ROW",
+            "AMBIGUOUS",
+            "CANDIDATE_REGISTRY_BASE",
+            "CANDIDATE_LIVE_ONLY",
+            "NOT_FOUND",
+            "FALSE_POSITIVE_EXISTS_LIVE",
+            "FALSE_POSITIVE_VIEW_OK",
+        ):
+            extra_info = ""
+            if cls_name == "AUTO_FIX_PAGE" and counts_by_cls.get(cls_name, 0):
+                extra_info = f" (リネーム={auto_fix_renamed}, 同一タイトル={auto_fix_same_title})"
+            print(f"  - {cls_name:26s}: {counts_by_cls.get(cls_name, 0)} 件{extra_info}")
+
+        if args.group_by_db:
+            detail_to_db = build_detail_page_to_parent_db_map(reg_paths, default_space_key=space_key)
+            node_to_grp = build_node_to_group_map(proj_dir, env=args.env, space_key=space_key) if proj_dir else None
+            grouped = aggregate_findings_by_parent_db(findings, detail_to_db, node_to_group_map=node_to_grp)
+            print(f"\n=== 親DB別 集約一覧 ({len(grouped)} グループ) ===")
+            for idx, g in enumerate(grouped, start=1):
+                cls_summary = ", ".join(f"{k}={v}" for k, v in sorted(g["counts_by_cls"].items()))
+                id_parts = []
+                if g.get("group_ids"):
+                    id_parts.append(f"group={','.join(g['group_ids'])}")
+                if g["db_notion_id"]:
+                    id_parts.append(f"notion_id={g['db_notion_id']}")
+                if g["db_confluence_id"]:
+                    id_parts.append(f"db_id={g['db_confluence_id']}")
+                id_disp = f" ({', '.join(id_parts)})" if id_parts else ""
+                print(
+                    f"[{idx}] {g['db_title']}{id_disp} | "
+                    f"リンク={g['total_links']}件 (延べx{g['total_occurrences']}, 対象ページ={g['source_page_count']}枚) | {cls_summary}"
+                )
+        else:
+            for r in findings:
+                if r["classification"].startswith("FALSE_POSITIVE_"):
+                    continue
+                extra = f"  [{r['note']}]" if r["note"] else ""
+                if r["candidates"] and r["classification"] in ("AMBIGUOUS", "CANDIDATE_REGISTRY_BASE", "CANDIDATE_LIVE_ONLY", "NOT_FOUND"):
+                    extra += f"  cands={r['candidates']}"
+                print(
+                    f"[{r['classification']}] [{r['source_title']}] (ID:{r['source_id']}) -> "
+                    f"space={r['target_space_key']} title={r['target_title']!r} (x{r['count']}){extra}"
+                )
+
+        if multi_space:
+            for r in findings:
+                row_copy = {"source_space_key": space_key}
+                row_copy.update(r)
+                all_csv_rows.append(row_copy)
+        else:
+            all_csv_rows.extend(findings)
 
     if args.csv:
         out_dir = os.path.dirname(os.path.abspath(args.csv))
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
+        fieldnames = [
+            "classification",
+            "source_id",
+            "source_title",
+            "source_url",
+            "target_space_key",
+            "target_title",
+            "count",
+            "adf_node_types",
+            "fix_mode",
+            "fix_url",
+            "fix_target_title",
+            "same_title_match",
+            "candidates",
+            "note",
+            "sample_raw_url",
+            "applied",
+        ]
+        if multi_space:
+            fieldnames = ["source_space_key"] + fieldnames
         with open(args.csv, "w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=[
-                    "classification",
-                    "source_id",
-                    "source_title",
-                    "source_url",
-                    "target_space_key",
-                    "target_title",
-                    "count",
-                    "adf_node_types",
-                    "fix_mode",
-                    "fix_url",
-                    "fix_target_title",
-                    "same_title_match",
-                    "candidates",
-                    "note",
-                    "sample_raw_url",
-                    "applied",
-                ],
-            )
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
-            writer.writerows(findings)
+            writer.writerows(all_csv_rows)
         print(f"CSV を出力しました: {args.csv}")
 
     return 0

@@ -211,7 +211,6 @@ def _run_undefined_links_scan(project_id: str, base_dir: str, proj_dir: str = ""
     cmd = [
         sys.executable,
         script_path,
-        "--project",
         target_proj,
         "--env",
         "test",

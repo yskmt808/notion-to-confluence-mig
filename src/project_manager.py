@@ -205,6 +205,32 @@ def load_groups(project_dir: str) -> List[Dict[str, str]]:
     return rows
 
 
+def get_project_space_keys(project_dir: str, env: str = "prod") -> List[str]:
+    """project.json および groups.csv から対象環境の全ユニーク Confluence スペースキーを出現順で返す。"""
+    env_name = "test" if env == "test" else "prod"
+    default_sk = ""
+    cfg_path = os.path.join(project_dir, "project.json")
+    if os.path.exists(cfg_path):
+        try:
+            cfg = load_project_config(project_dir)
+            env_cfg = ((cfg.get("environments") or {}).get(env_name) or {})
+            default_sk = str(env_cfg.get("confluence_space_key") or "").strip()
+        except Exception:
+            default_sk = ""
+
+    keys: List[str] = []
+    for g in load_groups(project_dir):
+        if env_name == "test":
+            sk = (g.get("test_confluence_space_key") or default_sk).strip()
+        else:
+            sk = (g.get("confluence_space_key") or default_sk).strip()
+        if sk and sk not in keys:
+            keys.append(sk)
+    if not keys and default_sk:
+        keys.append(default_sk)
+    return keys
+
+
 def save_groups(project_dir: str, rows: List[Dict[str, Any]]) -> str:
     groups_path = os.path.join(project_dir, "groups.csv")
     os.makedirs(project_dir, exist_ok=True)

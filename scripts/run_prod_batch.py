@@ -177,7 +177,6 @@ def _run_undefined_links_scan_for_space(proj_dir: str, space_key: str) -> Dict[s
     cmd = [
         sys.executable,
         script_path,
-        "--project",
         proj_dir,
         "--env",
         "prod",

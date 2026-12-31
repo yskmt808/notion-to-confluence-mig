@@ -55,7 +55,8 @@ class TestRunProdBatch(unittest.TestCase):
             self.assertEqual(scanned_spaces, ["PRODDEF", "PRODA", "PRODB"])
             for s_cmd in cmds[4:7]:
                 self.assertNotIn("--base-dir", s_cmd)
-                self.assertEqual(s_cmd[s_cmd.index("--project") + 1], proj_dir)
+                self.assertNotIn("--project", s_cmd)
+                self.assertEqual(s_cmd[2], proj_dir)
 
             prog = rpb.load_prod_batch_progress(rpb.get_prod_batch_progress_path(proj_dir, "pre"))
             self.assertEqual(prog["groups"]["g1"]["status"], "COMPLETED")

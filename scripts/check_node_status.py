@@ -136,8 +136,8 @@ def inspect_split_progress(path: str, target_norm: str) -> bool:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="指定 Notion ID のレジストリ / チェックポイント / 分割進捗ステータス確認")
+    parser.add_argument("project_id", nargs="?", default="", help="プロジェクト ID またはディレクトリパス（--registry のみ指定時は省略可）")
     parser.add_argument("notion_id", help="確認対象の Notion ID（ハイフン有無不問）")
-    parser.add_argument("--project", default="", help="プロジェクト ID")
     parser.add_argument("--env", choices=["test", "prod"], default="prod", help="対象環境（既定: prod）")
     parser.add_argument("--group", default="", help="対象グループ ID（チェックポイント・分割進捗の絞り込み）")
     parser.add_argument("--base-dir", default="projects", help="プロジェクト親ディレクトリ（既定: projects）")
@@ -157,8 +157,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     cp_paths: List[str] = list(args.checkpoint or [])
     split_paths: List[str] = []
 
-    if args.project:
-        proj_dir = resolve_project_dir(args.project, base_dir=args.base_dir)
+    if args.project_id:
+        proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
         env_dir = os.path.join(proj_dir, args.env)
         if not reg_path:
             reg_path = os.path.join(env_dir, "registry.json")

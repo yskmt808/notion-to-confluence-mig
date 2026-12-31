@@ -14,15 +14,12 @@ Notion 側（api_backfill キャッシュ優先 → 不足分のみ Notion API�
   最新 version で安全に ADF PUT 更新する。
 
 使用例:
-  # まずは DRY-RUN で全件の原因調査と解決可否を確認（複数スペース指定可）
-  .venv/bin/python scripts/resolve_undefined_links_via_notion.py \\
-    --project my_proj --env prod \\
-    --space-key SPACE1 --space-key SPACE2 \\
+  # まずは DRY-RUN でプロジェクト全スペースをまとめて検証
+  .venv/bin/python scripts/resolve_undefined_links_via_notion.py my_proj --env prod \\
     --csv reports/undefined_links_notion_audit.csv
 
-  # 結果を確認後、Notion 確定分のみ安全に適用
-  .venv/bin/python scripts/resolve_undefined_links_via_notion.py \\
-    --project my_proj --env prod \\
+  # 特定スペースのみ対象にして適用
+  .venv/bin/python scripts/resolve_undefined_links_via_notion.py my_proj --env prod \\
     --space-key SPACE1 --space-key SPACE2 \\
     --apply \\
     --csv reports/undefined_links_notion_applied.csv
@@ -68,7 +65,7 @@ from src.api_backfill import (
     get_api_backfill_dir,
 )
 from src.converter import _is_external_non_notion_http_url, extract_uuids
-from src.project_manager import resolve_project_dir
+from src.project_manager import get_project_space_keys, resolve_project_dir
 from src.registry import normalize_notion_id
 
 _RE_ROW_ANCHOR = re.compile(r"\brow-([0-9a-fA-F]{32})\b")
@@ -1186,10 +1183,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="list_undefined_links.py 検出結果を全件 Notion API / api_backfill で検証・分類し、安全に修復します。"
     )
-    parser.add_argument("--space-key", action="append", default=[], help="対象スペースキー（複数指定またはカンマ区切り可）")
+    parser.add_argument("project_id", nargs="?", default="", help="プロジェクト ID またはディレクトリパス（--registry のみ指定時は省略可）")
+    parser.add_argument("--base-dir", default="projects", help="プロジェクト親ディレクトリ（既定: projects）")
+    parser.add_argument("--space-key", action="append", default=[], help="対象スペースキー（複数指定またはカンマ区切り可。省略時はプロジェクト内の全スペース）")
     parser.add_argument("--registry", action="append", default=[], help="registry.json パス（複数指定可）")
-    parser.add_argument("--project", default="", help="プロジェクト名またはディレクトリパス")
-    parser.add_argument("--env", choices=("test", "prod"), default="prod", help="--project 使用時の環境（既定: prod）")
+    parser.add_argument("--env", choices=("test", "prod"), default="prod", help="対象環境（既定: prod）")
     parser.add_argument("--cache", default="", help="単一スペース時のキャッシュ JSON パス")
     parser.add_argument("--refresh-cache", action="store_true", help="キャッシュを無視して Confluence から再取得する")
     parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
@@ -1203,22 +1201,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--apply", action="store_true", help="Notion 側で一意確定できたリンクを Confluence へ反映する（既定: DRY-RUN）")
     args = parser.parse_args(argv)
 
-    space_keys = _normalize_space_keys(args.space_key, os.environ.get("CONFLUENCE_SPACE_KEY", ""))
+    proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir) if args.project_id else ""
+    space_keys = _normalize_space_keys(args.space_key, "")
+    if not space_keys and proj_dir:
+        space_keys = get_project_space_keys(proj_dir, env=args.env)
     if not space_keys:
-        parser.error("--space-key を指定するか .env に CONFLUENCE_SPACE_KEY を設定してください。")
+        space_keys = _normalize_space_keys([], os.environ.get("CONFLUENCE_SPACE_KEY", ""))
+    if not space_keys:
+        parser.error("--space-key を指定するか、プロジェクト設定（project.json / groups.csv）または .env の CONFLUENCE_SPACE_KEY を設定してください。")
 
     notion_token = (args.notion_token or os.environ.get("NOTION_TOKEN") or "").strip()
     if not notion_token:
         parser.error("--notion-token を指定するか .env に NOTION_TOKEN を設定してください。")
 
-    proj_dir = resolve_project_dir(args.project) if args.project else ""
     reg_paths: List[str] = list(args.registry)
     if proj_dir:
         p = os.path.join(proj_dir, args.env, "registry.json")
         if p not in reg_paths:
             reg_paths.append(p)
     if not reg_paths:
-        parser.error("--project または --registry が必要です。")
+        parser.error("project_id または --registry が必要です。")
 
     base_url = (os.environ.get("CONFLUENCE_API_URL") or os.environ.get("CONFLUENCE_URL") or "").strip().rstrip("/")
     web_base_url = (os.environ.get("CONFLUENCE_URL") or base_url).strip().rstrip("/")

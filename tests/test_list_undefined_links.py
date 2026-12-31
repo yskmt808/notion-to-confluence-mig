@@ -524,12 +524,36 @@ class TestListUndefinedLinks(unittest.TestCase):
 
         buf = io.StringIO()
         with redirect_stderr(buf):
-            rc = main(["--project", "my_proj", "--env", "prod", "--space-key", "SP1", "--apply"])
+            rc = main(["my_proj", "--env", "prod", "--space-key", "SP1", "--apply"])
         self.assertEqual(rc, 2)
         err = buf.getvalue()
-        self.assertIn("resolve_undefined_links_via_notion.py", err)
-        self.assertIn("--space-key SP1", err)
-        self.assertIn("--apply", err)
+        self.assertIn("resolve_undefined_links_via_notion.py my_proj --env prod --space-key SP1 --apply", err)
+
+    def test_get_project_space_keys_returns_unique_env_spaces(self):
+        from src.project_manager import get_project_space_keys, save_groups, save_project_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save_project_config(
+                tmp,
+                {
+                    "project_id": "demo",
+                    "environments": {
+                        "test": {"confluence_space_key": "TESTDEF"},
+                        "prod": {"confluence_space_key": "PRODDEF"},
+                    },
+                },
+            )
+            save_groups(
+                tmp,
+                [
+                    {"group_id": "g1", "confluence_space_key": "", "test_confluence_space_key": ""},
+                    {"group_id": "g2", "confluence_space_key": "PRODA", "test_confluence_space_key": "TESTA"},
+                    {"group_id": "g3", "confluence_space_key": "PRODA", "test_confluence_space_key": ""},
+                    {"group_id": "g4", "confluence_space_key": "PRODB", "test_confluence_space_key": "TESTB"},
+                ],
+            )
+            self.assertEqual(get_project_space_keys(tmp, env="prod"), ["PRODDEF", "PRODA", "PRODB"])
+            self.assertEqual(get_project_space_keys(tmp, env="test"), ["TESTDEF", "TESTA", "TESTB"])
 
 
 if __name__ == "__main__":

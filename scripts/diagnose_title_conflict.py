@@ -314,9 +314,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="レジストリ内のタイトル競合・残留エントリを読み取り専用で診断します。"
     )
+    parser.add_argument("project_id", nargs="?", default="", help="プロジェクト ID またはディレクトリパス（--registry のみ指定時は省略可）")
+    parser.add_argument("--base-dir", default="projects", help="プロジェクト親ディレクトリ（既定: projects）")
     parser.add_argument("--registry", action="append", default=[], help="registry.json / migration_result.json のパス（複数指定可）")
-    parser.add_argument("--project", default="", help="プロジェクト名またはディレクトリパス（--env と併用）")
-    parser.add_argument("--env", choices=("test", "prod"), default="prod", help="--project 使用時の環境（既定: prod）")
+    parser.add_argument("--env", choices=("test", "prod"), default="prod", help="対象環境（既定: prod）")
     parser.add_argument("--title", action="append", default=[], help="検索するタイトル（複数指定可）")
     parser.add_argument("--notion-id", action="append", default=[], help="検索する Notion ID（複数指定可）")
     parser.add_argument("--space-key", default="", help="比較・絞り込み対象の Confluence Space Key")
@@ -326,13 +327,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     reg_paths: List[str] = list(args.registry)
-    if args.project:
-        proj_dir = resolve_project_dir(args.project)
+    if args.project_id:
+        proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
         p = os.path.join(proj_dir, args.env, "registry.json")
         if p not in reg_paths:
             reg_paths.append(p)
     if not reg_paths:
-        parser.error("--registry または --project を指定してください。")
+        parser.error("project_id または --registry を指定してください。")
     if not (args.title or args.notion_id or args.list_duplicates):
         parser.error("--title, --notion-id, --list-duplicates のいずれかを指定してください。")
 
