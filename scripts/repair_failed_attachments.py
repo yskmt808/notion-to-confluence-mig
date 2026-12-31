@@ -27,6 +27,7 @@ import urllib.parse
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+import requests
 from dotenv import load_dotenv
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -651,6 +652,80 @@ def _extract_block_source_url(block: Dict[str, Any]) -> str:
     return ""
 
 
+def _probe_remote_file_size(url: str, timeout: int = 15) -> Optional[int]:
+    """署名付きURLに対して本体をダウンロードせず HEAD / Range: bytes=0-0 で総バイト数を取得する。"""
+    if not url:
+        return None
+    try:
+        r_head = requests.head(url, allow_redirects=True, timeout=timeout)
+        if 200 <= r_head.status_code < 400:
+            cl = str((r_head.headers or {}).get("Content-Length") or "").strip()
+            if cl.isdigit():
+                return int(cl)
+    except Exception:
+        pass
+    try:
+        with requests.get(
+            url,
+            headers={"Range": "bytes=0-0"},
+            stream=True,
+            allow_redirects=True,
+            timeout=timeout,
+        ) as r_rng:
+            if r_rng.status_code == 206:
+                cr = str((r_rng.headers or {}).get("Content-Range") or "").strip()
+                m_cr = re.search(r"/(\d+)\s*$", cr)
+                if m_cr:
+                    return int(m_cr.group(1))
+            elif r_rng.status_code == 200:
+                cl = str((r_rng.headers or {}).get("Content-Length") or "").strip()
+                if cl.isdigit():
+                    return int(cl)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_notion_api_file_size(importer: ConfluenceImporter, src: Dict[str, Any]) -> Optional[int]:
+    """Notion API から最新署名付きURLのみ取得し、本体を落とさずにファイルサイズ(バイト)を確認する。"""
+    token = getattr(importer, "notion_token", "") or ""
+    if not token:
+        return None
+    is_cover = (src.get("source") == "api_cover")
+    target_raw = str(src.get("node_id") if is_cover else src.get("block_id") or "")
+    norm = re.sub(r"[^0-9a-fA-F]", "", target_raw)
+    if len(norm) != 32:
+        return None
+    fmt_id = f"{norm[:8]}-{norm[8:12]}-{norm[12:16]}-{norm[16:20]}-{norm[20:]}"
+    api_url = (
+        f"https://api.notion.com/v1/pages/{fmt_id}"
+        if is_cover
+        else f"https://api.notion.com/v1/blocks/{fmt_id}"
+    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Notion-Version": "2022-06-28",
+    }
+    try:
+        meta_resp = requests.get(api_url, headers=headers, timeout=20)
+        if meta_resp.status_code != 200:
+            return None
+        meta = meta_resp.json() or {}
+    except Exception:
+        return None
+    fresh_url = ""
+    if is_cover:
+        cov = meta.get("cover") or {}
+        if isinstance(cov, dict) and cov.get("type") == "file":
+            fresh_url = str((cov.get("file") or {}).get("url") or "").strip()
+    else:
+        bt = str(src.get("block_type") or meta.get("type") or "")
+        bobj = meta.get(bt) or {}
+        if isinstance(bobj, dict):
+            fresh_url = str((bobj.get("file") or {}).get("url") or "").strip()
+    return _probe_remote_file_size(fresh_url)
+
+
 def _find_candidate_source_for_item(
     *,
     notion_ids: List[str],
@@ -735,9 +810,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--phase", choices=["pre", "final"], default="pre", help="ZIP ソース参照フェーズ（既定: pre）")
     parser.add_argument("--no-zip", action="store_true", help="ローカル ZIP を参照せず api_backfill / Notion API のみでリカバリする")
     parser.add_argument("--force-reupload", action="store_true", help="すでに Confluence 上に同名添付が存在しても再取得・上書きアップロードする（プレビュー不可・破損添付の修復用）")
+    parser.add_argument("--max-upload-mb", type=float, default=100.0, help="アップロード上限サイズ MB（既定: 100、0で無制限。超過時はダウンロード・アップロード前に SKIPPED_TOO_LARGE）")
     parser.add_argument("--out-json", default="", help="実行結果 JSON 保存先パス")
     parser.add_argument("--apply", action="store_true", help="実際にアップロード・本文差し替えを実行する（省略時は DRY-RUN）")
     args = parser.parse_args(argv)
+    if args.max_upload_mb < 0:
+        parser.error("--max-upload-mb must be >= 0")
+    max_upload_bytes = int(args.max_upload_mb * 1024 * 1024) if args.max_upload_mb > 0 else 0
 
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir)
     if args.report:
@@ -953,11 +1032,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
 
             rec["source_kind"] = src["source"]
+            probed_size: Optional[int] = None
+            if max_upload_bytes > 0:
+                if src["source"] in ("zip_bytes", "zip_cover"):
+                    probed_size = len(src["bytes"])
+                elif src["source"] in ("api_block", "api_cover"):
+                    probed_size = _probe_notion_api_file_size(importer, src)
+            if probed_size is not None:
+                rec["file_size"] = probed_size
+            size_note = f", size={probed_size / (1024 * 1024):.1f}MB" if probed_size is not None else ""
+            if max_upload_bytes > 0 and probed_size is not None and probed_size > max_upload_bytes:
+                rec["status"] = "SKIPPED_TOO_LARGE"
+                counts["SKIPPED_TOO_LARGE"] += 1
+                results.append(rec)
+                print(
+                    f"  ⏭️ [SKIPPED_TOO_LARGE] {page_label} | {fn} "
+                    f"({probed_size / (1024 * 1024):.1f}MB > {args.max_upload_mb:g}MB via {src['source']})"
+                )
+                continue
+
             if not args.apply:
                 rec["status"] = "READY_TO_RECOVER"
                 counts["READY_TO_RECOVER"] += 1
                 results.append(rec)
-                print(f"  🔍 [DRY-RUN READY] {page_label} | {fn} via {src['source']}")
+                print(f"  🔍 [DRY-RUN READY] {page_label} | {fn} via {src['source']}{size_note}")
                 continue
 
             raw_bytes: Optional[bytes] = None
@@ -985,6 +1083,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 counts["FETCH_FAILED"] += 1
                 results.append(rec)
                 print(f"  ❌ [FETCH_FAILED] {page_label} | {fn}: {rec['error']}")
+                continue
+            if max_upload_bytes > 0 and len(raw_bytes) > max_upload_bytes:
+                rec["file_size"] = len(raw_bytes)
+                rec["status"] = "SKIPPED_TOO_LARGE"
+                counts["SKIPPED_TOO_LARGE"] += 1
+                results.append(rec)
+                print(
+                    f"  ⏭️ [SKIPPED_TOO_LARGE] {page_label} | {resolved_fn or fn} "
+                    f"({len(raw_bytes) / (1024 * 1024):.1f}MB > {args.max_upload_mb:g}MB)"
+                )
                 continue
 
             upload_res = client.upload_attachment(page_id, resolved_fn or fn, raw_bytes)

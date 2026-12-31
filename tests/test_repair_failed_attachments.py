@@ -372,6 +372,87 @@ class TestRepairFailedAttachments(unittest.TestCase):
         self.assertEqual(out2.count('ri:filename="monthly_report_q4.png"'), 1)
         self.assertEqual(out2.count("<ri:url "), 1)
 
+    def test_max_upload_mb_skips_oversized_zip_and_api_attachments_without_download(self):
+        # 1) HEAD Content-Length / Range Content-Range fallback
+        with patch.object(rfa.requests, "head") as mock_head:
+            mock_head.return_value = MagicMock(status_code=200, headers={"Content-Length": str(120 * 1024 * 1024)})
+            self.assertEqual(rfa._probe_remote_file_size("https://s3.example/big.mp4"), 120 * 1024 * 1024)
+
+        with patch.object(rfa.requests, "head", return_value=MagicMock(status_code=403, headers={})), \
+             patch.object(rfa.requests, "get") as mock_get:
+            rng_resp = MagicMock(status_code=206, headers={"Content-Range": "bytes 0-0/150000000"})
+            rng_resp.__enter__.return_value = rng_resp
+            rng_resp.__exit__.return_value = False
+            mock_get.return_value = rng_resp
+            self.assertEqual(rfa._probe_remote_file_size("https://s3.example/big2.mp4"), 150000000)
+
+        # 2) main() で zip_bytes と api_block の超過がともに SKIPPED_TOO_LARGE になり upload/fetch が呼ばれないこと
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = init_project("p_big", base_dir=tmp, test_space_key="TESTSP", prod_space_key="PRODSP")
+            rep_dir = os.path.join(proj_dir, "prod", "runs", "20261231_G1_pre_reports")
+            os.makedirs(rep_dir, exist_ok=True)
+            with open(os.path.join(rep_dir, "migration_issues_20261231.md"), "w", encoding="utf-8") as f:
+                f.write(
+                    "- Failed to upload attachment [big_api.mp4] to page 9001: 413\n"
+                    "- Failed to upload attachment [big_zip.mp4] to page 9002: 413\n"
+                )
+            n1 = "11111111111111111111111111111111"
+            n2 = "22222222222222222222222222222222"
+            save_registry_file(
+                os.path.join(proj_dir, "prod", "registry.json"),
+                {
+                    "version": 1,
+                    "nodes": {
+                        n1: {"confluence_id": "9001", "node_type": "page", "title": "P1"},
+                        n2: {"confluence_id": "9002", "node_type": "page", "title": "P2"},
+                    },
+                },
+            )
+            bf_rows_dir = os.path.join(proj_dir, "api_backfill", "dbs", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "rows")
+            os.makedirs(bf_rows_dir, exist_ok=True)
+            with open(os.path.join(bf_rows_dir, f"{n1}.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "id": n1,
+                        "norm_id": n1,
+                        "title": "P1",
+                        "blocks": [{
+                            "id": "55555555-5555-5555-5555-555555555555",
+                            "type": "video",
+                            "video": {"type": "file", "file": {"url": "https://old.s3/big_api.mp4"}},
+                        }],
+                        "children": [],
+                    },
+                    f,
+                )
+
+            class _FakeZipNode:
+                id = n2
+                blocks = [{
+                    "id": "66666666-6666-6666-6666-666666666666",
+                    "type": "file",
+                    "file": {"type": "file", "file": {"url": "big_zip.mp4"}},
+                    "_attachment_filename": "big_zip.mp4",
+                    "_attachment_bytes": b"x" * (2 * 1024 * 1024),
+                }]
+
+            mock_client = MagicMock()
+            mock_client.get_page_attachments.return_value = []
+            out_json = os.path.join(tmp, "out.json")
+            with patch.object(rfa, "_build_confluence_clients", return_value=(mock_client, mock_client)), \
+                 patch.object(rfa, "load_groups", return_value=[{"group_id": "G1"}]), \
+                 patch.object(rfa, "_load_group_tree_index", return_value={n2: _FakeZipNode()}), \
+                 patch.object(rfa, "_probe_notion_api_file_size", return_value=150 * 1024 * 1024), \
+                 patch.object(rfa.ConfluenceImporter, "_fetch_notion_api_file_bytes") as mock_fetch, \
+                 patch.dict(os.environ, {"NOTION_TOKEN": "tok", "CONFLUENCE_URL": "https://x", "CONFLUENCE_USERNAME": "u", "CONFLUENCE_API_TOKEN": "t"}):
+                rc = rfa.main(["p_big", "--env", "prod", "--base-dir", tmp, "--max-upload-mb", "1", "--out-json", out_json, "--apply"])
+            self.assertEqual(rc, 0)
+            with open(out_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["counts"]["SKIPPED_TOO_LARGE"], 2)
+            mock_fetch.assert_not_called()
+            mock_client.upload_attachment.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
