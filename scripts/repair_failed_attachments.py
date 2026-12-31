@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import glob
 import html
 import json
@@ -521,16 +522,21 @@ def patch_page_body_for_attachment(
     return body, "not_found"
 
 
-def _index_backfill_nodes(backfill_dir: str) -> Dict[str, Dict[str, Any]]:
-    """api_backfill/dbs/*/rows/*.json から norm_id -> node_dict（再帰子ページ・子DB行含む）の索引を作る。"""
+def _index_backfill_nodes(
+    backfill_dir: str,
+    needed_notion_ids: Optional[Set[str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """api_backfill/dbs/*/rows/*.json から対象 norm_id -> node_dict の索引を作る（省メモリのため対象IDのみ保持）。"""
     idx: Dict[str, Dict[str, Any]] = {}
     dbs_dir = os.path.join(backfill_dir, "dbs")
     if not os.path.isdir(dbs_dir):
         return idx
+    if needed_notion_ids is not None and not needed_notion_ids:
+        return idx
 
     def _walk_dict(d: Dict[str, Any]) -> None:
         nid = normalize_notion_id(d.get("id") or d.get("norm_id") or "")
-        if nid:
+        if nid and (needed_notion_ids is None or nid in needed_notion_ids):
             idx[nid] = d
         for ch in (d.get("children") or []):
             if isinstance(ch, dict):
@@ -594,8 +600,15 @@ def _resolve_existing_attachment_names(client: ConfluenceClient, page_id: str) -
     return set(_resolve_existing_attachments_meta(client, page_id).keys())
 
 
-def _load_group_tree_index(proj_dir: str, group_row: Dict[str, str], phase: str) -> Dict[str, Any]:
-    """グループの ZIP ツリーを step1_cache 再利用付きで読み込み、norm_id -> PageNode 辞書を返す。"""
+def _load_group_tree_index(
+    proj_dir: str,
+    group_row: Dict[str, str],
+    phase: str,
+    needed_notion_ids: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """グループの ZIP ツリーを step1_cache 再利用付きで読み込み、対象 norm_id -> PageNode 辞書を返す（読み込み後にツリー全体を解放）。"""
+    if needed_notion_ids is not None and not needed_notion_ids:
+        return {}
     src_flag, src_path = resolve_group_source(proj_dir, group_row, phase=phase)
     if src_flag == "--zip":
         zip_files = [src_path]
@@ -615,12 +628,18 @@ def _load_group_tree_index(proj_dir: str, group_row: Dict[str, str], phase: str)
         if node is None:
             return
         nid = normalize_notion_id(getattr(node, "id", "") or "")
-        if nid:
+        if nid and (needed_notion_ids is None or nid in needed_notion_ids):
             idx[nid] = node
         for ch in (getattr(node, "children", None) or []):
             _walk(ch)
 
     _walk(tree)
+    # 巨大ツリー全体を保持したまま次グループを読まないよう参照を切る
+    for node in idx.values():
+        if hasattr(node, "children") and isinstance(node.children, list):
+            node.children = []
+    del tree
+    gc.collect()
     return idx
 
 
@@ -664,7 +683,9 @@ def _find_candidate_source_for_item(
                         "source_url": _extract_block_source_url(b),
                     }
 
-    # 2. 見つからなければローカル ZIP ツリーを遅延ロードして検索
+    # 2. 見つからなければローカル ZIP ツリーを遅延ロードして検索（対象 notion_ids が空ならロードしない）
+    if not notion_ids:
+        return None
     zip_idx = zip_node_loader()
     for nid in notion_ids:
         node = zip_idx.get(nid)
@@ -746,26 +767,47 @@ def main(argv: Optional[List[str]] = None) -> int:
             if nk and nk not in cid_to_notion_ids[cid]:
                 cid_to_notion_ids[cid].append(nk)
 
+    needed_notion_ids: Set[str] = set()
+    for it in failed_items:
+        for nid in cid_to_notion_ids.get(it["page_id"], []):
+            if nid:
+                needed_notion_ids.add(nid)
+
     backfill_dir = os.path.join(proj_dir, "api_backfill")
-    backfill_idx = _index_backfill_nodes(backfill_dir)
+    backfill_idx = _index_backfill_nodes(backfill_dir, needed_notion_ids=needed_notion_ids)
 
     zip_idx_cache: Optional[Dict[str, Any]] = None
 
     def _get_zip_idx() -> Dict[str, Any]:
         nonlocal zip_idx_cache
-        if args.no_zip:
+        if args.no_zip or not needed_notion_ids:
             return {}
         if zip_idx_cache is not None:
             return zip_idx_cache
         merged: Dict[str, Any] = {}
-        groups = load_groups(proj_dir)
-        for g in groups:
+        remaining = set(needed_notion_ids)
+        if not remaining:
+            zip_idx_cache = merged
+            return zip_idx_cache
+        groups = [
+            g for g in load_groups(proj_dir)
+            if not args.group or str(g.get("group_id") or "").strip() == args.group
+        ]
+        print(
+            f"📦 未解決ノード {len(remaining)} 件のためローカル ZIP を1グループずつ省メモリ走査します "
+            f"(対象グループ={len(groups)}件)...",
+            flush=True,
+        )
+        for g_idx, g in enumerate(groups, start=1):
+            if not remaining:
+                break
             gid = str(g.get("group_id") or "").strip()
-            if args.group and gid != args.group:
-                continue
+            print(f"   [{g_idx}/{len(groups)}] {gid} 読込中 (残り未発見={len(remaining)}件)...", flush=True)
             try:
-                sub_idx = _load_group_tree_index(proj_dir, g, phase=args.phase)
-                merged.update(sub_idx)
+                sub_idx = _load_group_tree_index(proj_dir, g, phase=args.phase, needed_notion_ids=remaining)
+                if sub_idx:
+                    merged.update(sub_idx)
+                    remaining -= set(sub_idx.keys())
             except Exception as exc:
                 print(f"⚠️ グループ {gid} の ZIP 読み込みをスキップ: {exc}", file=sys.stderr)
         zip_idx_cache = merged
