@@ -1328,6 +1328,118 @@ class TestRepairCrossSpaceLinksScript(unittest.TestCase):
                 updated,
             )
 
+    def test_v2_page_response_populates_space_key_for_cross_space_resolution(self):
+        from src.importer import ConfluenceClient, ConfluenceImporter
+
+        # 1. _normalize_v2_page_response extracts space.key from _links.webui without extra HTTP call
+        norm = ConfluenceClient._normalize_v2_page_response(
+            {
+                "id": "101",
+                "title": "Source Page",
+                "spaceId": "999",
+                "version": {"number": 2},
+                "body": {"storage": {"value": "<p>ok</p>"}},
+                "_links": {"webui": "/spaces/SP1/pages/101/Source+Page"},
+            }
+        )
+        self.assertEqual(norm["space"]["id"], "999")
+        self.assertEqual(norm["space"]["key"], "SP1")
+
+        # 2. _get_page_by_id_v2 falls back to /api/v2/spaces/{spaceId} when _links.webui is missing
+        client = ConfluenceClient("https://example.atlassian.net/wiki", "u", "t")
+        client._prefer_v2_content_read = True
+        calls = []
+
+        def _fake_req(method, url, **kwargs):
+            calls.append(url)
+            resp = MagicMock()
+            resp.status_code = 200
+            if url.endswith("/api/v2/pages/102"):
+                resp.json.return_value = {
+                    "id": "102",
+                    "title": "No WebUI Page",
+                    "spaceId": "888",
+                    "version": {"number": 1},
+                    "body": {"storage": {"value": "<p>hi</p>"}},
+                }
+            elif url.endswith("/api/v2/spaces/888"):
+                resp.json.return_value = {"id": "888", "key": "SP1"}
+            else:
+                resp.status_code = 404
+            return resp
+
+        with patch.object(client, "_request_with_retry", side_effect=_fake_req), patch.object(
+            client, "_get_with_transient_retry", side_effect=lambda url, **kw: _fake_req("get", url, **kw)
+        ):
+            p1 = client.get_page_by_id("102", expand="body.storage,version")
+            p2 = client.get_page_by_id("102", expand="body.storage,version")
+        self.assertEqual(p1["space"]["key"], "SP1")
+        self.assertEqual(p2["space"]["key"], "SP1")
+        # /api/v2/spaces/888 is cached and only fetched once
+        self.assertEqual(sum(1 for u in calls if u.endswith("/api/v2/spaces/888")), 1)
+
+        # 3. resolve_pending_external_references emits ri:space-key using _links.webui when space.key is absent
+        with patch("src.importer.ConfluenceClient") as mock_cls:
+            fake_client = mock_cls.return_value
+            fake_client.base_url = "https://example.atlassian.net/wiki"
+            fake_client.web_url = "https://example.atlassian.net/wiki"
+            fake_client.get_page_by_id.return_value = {
+                "id": "101",
+                "title": "Source In SP1",
+                "version": {"number": 2},
+                "space": {"id": "999"},
+                "_links": {"webui": "/spaces/SP1/pages/101/Source+In+SP1"},
+                "body": {
+                    "storage": {
+                        "value": (
+                            '<p>'
+                            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:m1</ac:parameter></ac:structured-macro>'
+                            '<span>Target（⚠️ 移行対象外ページ）</span>'
+                            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:m1</ac:parameter></ac:structured-macro>'
+                            '</p>'
+                        )
+                    }
+                },
+            }
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP2",  # current job is target space SP2, NOT source space SP1!
+                page_workers=1,
+            )
+            imp.migration_map["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] = {
+                "notion_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "confluence_id": "202",
+                "title": "Target Page",
+                "space_key": "SP2",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP2/pages/202",
+            }
+            imp._registry_data = {
+                "unresolved_references": [
+                    {
+                        "id": "m1",
+                        "marker_id": "m1",
+                        "ref_type": "page_link",
+                        "source_confluence_id": "101",
+                        "source_notion_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "target_notion_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "target_raw_title": "Target Page",
+                        "link_label": "Target Page",
+                    }
+                ],
+                "resolved_references": [],
+            }
+            resolved_cnt = imp.resolve_pending_external_references()
+            self.assertEqual(resolved_cnt, 1)
+            upd_kwargs = fake_client.update_page.call_args.kwargs
+            self.assertEqual(upd_kwargs["space_key"], "SP1")
+            self.assertIn(
+                '<ri:page ri:space-key="SP2" ri:content-title="Target Page" />',
+                upd_kwargs["body"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

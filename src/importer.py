@@ -613,6 +613,7 @@ class ConfluenceClient:
         self._prefer_v2_comment_create: bool = False
         self._prefer_v2_space_read: bool = False
         self._space_id_cache: Dict[str, str] = {}
+        self._space_key_by_id_cache: Dict[str, str] = {}
         self._database_put_unsupported: bool = False
         self._thread_local = threading.local()
         self._page_attachments_cache: Dict[str, Dict[str, str]] = {}
@@ -856,6 +857,12 @@ class ConfluenceClient:
         parent_id = v2_data.get("parentId")
         storage_val = ((v2_data.get("body") or {}).get("storage") or {}).get("value", "")
         pid = str(v2_data.get("id") or fallback_id)
+        space_obj: Dict[str, Any] = {"id": v2_data.get("spaceId", "")}
+        links = v2_data.get("_links") if isinstance(v2_data.get("_links"), dict) else None
+        if links:
+            inferred_sk = extract_space_key_from_url(links.get("webui"))
+            if inferred_sk:
+                space_obj["key"] = inferred_sk
         out: Dict[str, Any] = {
             "id": pid,
             "title": v2_data.get("title", ""),
@@ -865,10 +872,10 @@ class ConfluenceClient:
                 "storage": {"value": storage_val},
                 "view": {"value": ""},
             },
-            "space": {"id": v2_data.get("spaceId", "")},
+            "space": space_obj,
         }
-        if isinstance(v2_data.get("_links"), dict):
-            out["_links"] = v2_data["_links"]
+        if links is not None:
+            out["_links"] = links
         return out
 
     def _get_page_by_title_v2(
@@ -1032,7 +1039,15 @@ class ConfluenceClient:
             )
             if v2_res.status_code == 200:
                 v2_data = v2_res.json() or {}
-                return self._normalize_v2_page_response(v2_data, fallback_id=page_id)
+                out = self._normalize_v2_page_response(v2_data, fallback_id=page_id)
+                space_obj = out.get("space")
+                if isinstance(space_obj, dict) and not space_obj.get("key"):
+                    sid = str(space_obj.get("id") or "").strip()
+                    if sid:
+                        resolved_sk = self._get_space_key_by_id_cached(sid)
+                        if resolved_sk:
+                            space_obj["key"] = resolved_sk
+                return out
             if v2_res.status_code != 404:
                 self._set_last_lookup_error(True)
                 logger.warning(f"Failed to get page {page_id} via v2: HTTP {v2_res.status_code}")
@@ -2254,7 +2269,38 @@ class ConfluenceClient:
         if resolved:
             with self._cache_lock:
                 self._space_id_cache[sk] = resolved
+                self._space_key_by_id_cache[str(resolved)] = sk
         return resolved
+
+    def _get_space_key_by_id_cached(self, space_id: str) -> Optional[str]:
+        """v2 ページレスポンスの spaceId から Space Key をキャッシュ付きで逆引き解決する。"""
+        sid = str(space_id or "").strip()
+        if not sid:
+            return None
+        with self._cache_lock:
+            cached = self._space_key_by_id_cache.get(sid)
+            if cached:
+                return cached
+            for sk_k, sid_v in self._space_id_cache.items():
+                if str(sid_v) == sid and sk_k:
+                    self._space_key_by_id_cache[sid] = sk_k
+                    return sk_k
+        try:
+            res = self._get_with_transient_retry(
+                f"{self.base_url}/api/v2/spaces/{sid}",
+                params={},
+                timeout=20,
+            )
+            if res.status_code == 200:
+                skey = str((res.json() or {}).get("key") or "").strip()
+                if skey:
+                    with self._cache_lock:
+                        self._space_key_by_id_cache[sid] = skey
+                        self._space_id_cache.setdefault(skey, sid)
+                    return skey
+        except Exception as e:
+            logger.debug(f"Failed to resolve space key for spaceId={sid}: {e}")
+        return None
 
     def get_space_id(self, space_key: str) -> Optional[str]:
         """スペースキーからSpace IDを取得する。"""
@@ -6499,7 +6545,11 @@ class ConfluenceImporter:
                 body_val = storage_container.get("value") if has_valid_body else ""
                 current_version = (page_obj.get("version") or {}).get("number", 1)
                 page_title = page_obj.get("title") or ""
-                space_key = ((page_obj.get("space") or {}).get("key")) or self.space_key
+                space_key = (
+                    ((page_obj.get("space") or {}).get("key"))
+                    or extract_space_key_from_url(((page_obj.get("_links") or {}).get("webui")))
+                    or self.space_key
+                )
 
                 updated_body = body_val
                 page_resolved_refs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
