@@ -1557,6 +1557,77 @@ class TestRepairCrossSpaceLinksScript(unittest.TestCase):
         self.assertIn("移行対象外ページ", out_url)
         self.assertIn(unknown_id, out_url)
 
+    def test_backward_resolve_remaps_stale_source_confluence_id_via_source_notion_id(self):
+        from src.importer import ConfluenceImporter
+
+        src_nid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        tgt_nid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        with patch("src.importer.ConfluenceClient") as mock_cls:
+            fake_client = mock_cls.return_value
+            fake_client.base_url = "https://example.atlassian.net/wiki"
+            fake_client.web_url = "https://example.atlassian.net/wiki"
+            fake_client.get_page_by_id.return_value = {
+                "id": "999",  # new live confluence_id (old stale id was "111")
+                "title": "Recreated Source",
+                "version": {"number": 2},
+                "space": {"key": "SP1"},
+                "body": {
+                    "storage": {
+                        "value": (
+                            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:m99</ac:parameter></ac:structured-macro>'
+                            '<ac:structured-macro ac:name="note"><ac:parameter ac:name="title">移行対象外の外部ページ: Target Page</ac:parameter></ac:structured-macro>'
+                            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:m99</ac:parameter></ac:structured-macro>'
+                        )
+                    }
+                },
+            }
+            imp = ConfluenceImporter(
+                url="https://example.atlassian.net/wiki",
+                username="u",
+                token="t",
+                space_key="SP1",
+                page_workers=1,
+            )
+            imp.migration_map[src_nid] = {
+                "notion_id": src_nid,
+                "confluence_id": "999",
+                "title": "Recreated Source",
+                "space_key": "SP1",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP1/pages/999",
+            }
+            imp.migration_map[tgt_nid] = {
+                "notion_id": tgt_nid,
+                "confluence_id": "202",
+                "title": "Target Page",
+                "space_key": "SP1",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP1/pages/202",
+            }
+            imp._registry_data = {
+                "unresolved_references": [
+                    {
+                        "id": "m99",
+                        "marker_id": "m99",
+                        "ref_type": "link_to_page",
+                        "source_confluence_id": "111",  # stale old ID!
+                        "source_notion_id": src_nid,
+                        "target_notion_id": tgt_nid,
+                        "target_raw_title": "Target Page",
+                        "link_label": "Target Page",
+                    }
+                ],
+                "resolved_references": [],
+            }
+            resolved_cnt = imp.resolve_pending_external_references()
+            self.assertEqual(resolved_cnt, 1)
+            fake_client.get_page_by_id.assert_called_with("999", expand="body.storage,version,title,space")
+            upd_body = fake_client.update_page.call_args.kwargs["body"]
+            self.assertIn(
+                '<ac:link ac:card-appearance="inline"><ri:page ri:content-title="Target Page" /><ac:link-body>Target Page</ac:link-body></ac:link>',
+                upd_body,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

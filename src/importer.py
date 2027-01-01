@@ -6501,16 +6501,28 @@ class ConfluenceImporter:
         )
         lookup_index = self._build_registry_lookup_index(target_stores)
 
+        by_norm_id, _ = lookup_index
         matched_by_page: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
         still_unresolved: List[Dict[str, Any]] = []
+        remapped_src_count = 0
         for ref in pending:
-            src_page_id = str(ref.get("source_confluence_id") or "").strip()
+            stored_src_cid = str(ref.get("source_confluence_id") or "").strip()
+            src_nid = normalize_notion_id(ref.get("source_notion_id"))
+            live_src_info = by_norm_id.get(src_nid) if src_nid else None
+            live_src_cid = str((live_src_info or {}).get("confluence_id") or "").strip()
+            if live_src_cid and stored_src_cid and live_src_cid != stored_src_cid:
+                remapped_src_count += 1
+            src_page_id = live_src_cid or stored_src_cid
             marker_id = str(ref.get("marker_id") or ref.get("id") or "").strip()
             target_info = self._match_registry_target(ref, lookup_index=lookup_index)
             if src_page_id and marker_id and target_info:
                 matched_by_page.setdefault(src_page_id, []).append((ref, target_info))
             else:
                 still_unresolved.append(ref)
+        if remapped_src_count:
+            logger.info(
+                f"Backward reference resolution: remapped {remapped_src_count} stale source_confluence_id(s) via source_notion_id."
+            )
 
         if not matched_by_page:
             logger.info(
