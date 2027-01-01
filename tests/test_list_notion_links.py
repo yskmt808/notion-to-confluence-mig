@@ -270,6 +270,38 @@ class TestListNotionLinks(unittest.TestCase):
                 puts[0]["body"]["value"],
             )
 
+    def test_convert_applied_matches_slug_query_and_skips_anchor(self):
+        entry = {
+            "confluence_id": "201",
+            "title": "Cross Title",
+            "space_key": "SP2",
+            "node_type": "page",
+            "is_agg": False,
+            "url": "",
+        }
+        storage = (
+            '<p><a href="/wiki/spaces/SP2/pages/201/Cross+Title?atlOrigin=abc">表示ラベル</a> '
+            '<a href="https://example.atlassian.net/wiki/pages/viewpage.action?pageId=201">VP</a> '
+            '<a href="https://example.atlassian.net/wiki/spaces/SP2/pages/201#row-abc">アンカー維持</a></p>'
+        )
+        out, cnt = patch_storage_migrated_notion_links(
+            storage,
+            {},
+            source_space_key="SP1",
+            web_base_url="https://example.atlassian.net/wiki",
+            fix_by_cid={"201": {"entry": entry, "strip_marker": ""}},
+        )
+        self.assertEqual(cnt, 2)
+        self.assertIn(
+            '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>表示ラベル</ac:link-body></ac:link>',
+            out,
+        )
+        self.assertIn(
+            '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>VP</ac:link-body></ac:link>',
+            out,
+        )
+        self.assertIn('#row-abc">アンカー維持</a>', out)
+
 
 if __name__ == "__main__":
     unittest.main()

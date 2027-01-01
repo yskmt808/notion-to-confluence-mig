@@ -59,6 +59,26 @@ _STORAGE_A_TAG_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_CONF_PAGES_PATH_RE = re.compile(r"/pages/(\d+)(?:/|$|\?)", re.IGNORECASE)
+
+
+def _extract_confluence_page_id_from_url(url: str) -> str:
+    """Confluence ページURL（絶対/相対・スラッグ付き・viewpage.action）から pageId を抽出する。アンカー(#)付きは除外。"""
+    if not url or "#" in url:
+        return ""
+    s = str(url).strip()
+    m = _CONF_PAGES_PATH_RE.search(s)
+    if m:
+        return m.group(1)
+    if "viewpage.action" in s:
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(s).query)
+            pids = qs.get("pageId") or []
+            if pids and pids[0].isdigit():
+                return pids[0]
+        except Exception:
+            pass
+    return ""
 
 
 def _build_storage_replacement_for_notion_link(
@@ -119,10 +139,12 @@ def patch_storage_migrated_notion_links(
     source_space_key: str,
     web_base_url: str,
     title_by_cid: Optional[Dict[str, str]] = None,
+    fix_by_cid: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[str, int]:
     """
     Storage Format XML 内の MIGRATED_* URL (`<a href="...">`) を
     `<ac:link><ri:page .../></ac:link>`（集約行は `#row-...` URL、DB はスマートリンク）へ置換する。
+    `fix_by_cid` が渡された場合は Confluence URL のスラッグ・クエリ・相対パス差も吸収して `pageId` で一致させる。
     `strip_marker` が真の場合は直後の `（⚠️ 移行対象外ページ）` 注記も除去する。
     """
     replaced = 0
@@ -131,6 +153,10 @@ def patch_storage_migrated_notion_links(
         nonlocal replaced
         raw_href = html.unescape(m.group(3) or "").strip()
         fix = fix_by_notion_url.get(raw_href) or fix_by_notion_url.get(raw_href.rstrip("/"))
+        if not fix and fix_by_cid:
+            cid = _extract_confluence_page_id_from_url(raw_href)
+            if cid:
+                fix = fix_by_cid.get(cid)
         if not fix:
             return m.group(0)
         replaced += 1
@@ -174,6 +200,7 @@ def convert_applied_csv_links_to_ri_page(
         if e.get("confluence_id") and e.get("title") and e.get("node_type") == "page"
     }
     by_page: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+    by_page_cid: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
     space_by_page: Dict[str, str] = {}
     cand_links = 0
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
@@ -188,7 +215,7 @@ def convert_applied_csv_links_to_ri_page(
                 continue
             if entry.get("node_type") == "database" and not entry.get("wrapper_page_id"):
                 continue
-            fix_url, _, _ = _resolve_migrated_fix_url(entry, web_base_url, row.get("source_space_key") or "")
+            fix_url, _, vid = _resolve_migrated_fix_url(entry, web_base_url, row.get("source_space_key") or "")
             if not fix_url or "/pages/" not in fix_url:
                 continue
             pid = str(row.get("source_id") or "").strip()
@@ -199,6 +226,8 @@ def convert_applied_csv_links_to_ri_page(
             by_page[pid][fix_url.rstrip("/")] = fix_obj
             if entry.get("url"):
                 by_page[pid][str(entry["url"]).strip().rstrip("/")] = fix_obj
+            if vid:
+                by_page_cid[pid][str(vid)] = fix_obj
             cand_links += 1
 
     print(f"[CONVERT-RI] 対象: {cand_links} 件 / {len(by_page)} ページ (mode={'APPLY' if apply else 'DRY-RUN'})")
@@ -207,6 +236,7 @@ def convert_applied_csv_links_to_ri_page(
 
     updated = 0
     failed = 0
+    diag_shown = 0
     for pid, fix_map in by_page.items():
         ok = False
         last_err = ""
@@ -227,8 +257,26 @@ def convert_applied_csv_links_to_ri_page(
                 source_space_key=space_by_page.get(pid) or "",
                 web_base_url=web_base_url,
                 title_by_cid=title_by_cid,
+                fix_by_cid=by_page_cid.get(pid),
             )
             if cnt == 0 or patched_body == storage_body:
+                if cnt == 0 and diag_shown < 3:
+                    diag_shown += 1
+                    sample_hrefs = [
+                        html.unescape(m.group(3) or "")
+                        for m in _STORAGE_A_TAG_RE.finditer(storage_body)
+                        if any(cid in (m.group(3) or "") for cid in (by_page_cid.get(pid) or {}))
+                    ][:3]
+                    sample_ri = [
+                        m.group(0)[:160]
+                        for m in re.finditer(r"<ac:link\b[^>]*>.*?</ac:link>", storage_body, re.I | re.S)
+                        if any((f.get("title") or "") and (f.get("title") in m.group(0)) for f in fix_map.values())
+                    ][:3]
+                    print(
+                        f"[SKIP-DIAG] [{title}] (ID:{pid}) target_cids={list((by_page_cid.get(pid) or {}).keys())[:5]} "
+                        f"sample_a={sample_hrefs} sample_ac_link={sample_ri}",
+                        file=sys.stderr,
+                    )
                 ok = True
                 break
             pr = _http_request_with_retry(
