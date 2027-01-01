@@ -46,7 +46,7 @@ from scripts.list_undefined_links import (
     _normalize_space_keys,
     _resolve_next_url,
 )
-from src.converter import extract_uuids, format_ri_page
+from src.converter import extract_uuids, format_ri_page, should_use_inline_card_for_link
 from src.project_manager import get_project_space_keys, resolve_project_dir
 from src.registry import normalize_notion_id
 
@@ -111,7 +111,9 @@ def _build_storage_replacement_for_notion_link(
             if w_title:
                 w_ri = format_ri_page(w_title, current_space_key=source_space_key, target_space_key=tgt_sk)
                 w_body = html.escape(w_title) if is_raw_url else inner_html
-                return f'<ac:link ac:card-appearance="inline">{w_ri}<ac:link-body>{w_body}</ac:link-body></ac:link>'
+                w_plain = html.unescape(_TAG_STRIP_RE.sub("", w_body)).strip()
+                w_card = ' ac:card-appearance="inline"' if should_use_inline_card_for_link(w_plain, w_title) else ""
+                return f'<ac:link{w_card}>{w_ri}<ac:link-body>{w_body}</ac:link-body></ac:link>'
             w_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{wrapper_id}"
             return f'<a href="{html.escape(w_url)}" data-card-appearance="inline">{html.escape(w_url)}</a>'
         db_url = url or (f"{web_base_url}/spaces/{tgt_sk}/database/{cid}" if cid else "")
@@ -124,8 +126,10 @@ def _build_storage_replacement_for_notion_link(
         current_space_key=source_space_key,
         target_space_key=tgt_sk,
     )
+    body_plain = html.unescape(_TAG_STRIP_RE.sub("", body_html)).strip()
+    card_attr = ' ac:card-appearance="inline"' if should_use_inline_card_for_link(body_plain, title) else ""
     return (
-        f'<ac:link ac:card-appearance="inline">'
+        f'<ac:link{card_attr}>'
         f"{ri_page_xml}"
         f"<ac:link-body>{body_html}</ac:link-body>"
         f"</ac:link>"
@@ -174,7 +178,44 @@ def patch_storage_migrated_notion_links(
             out += trailing_marker
         return out
 
-    return _STORAGE_A_TAG_RE.sub(_repl, storage_html), replaced
+    patched = _STORAGE_A_TAG_RE.sub(_repl, storage_html)
+
+    # 既に Confluence 側で <ac:link><ri:page ... /></ac:link> 化されたリンクのうち、
+    # 表示名がリンク先ページ名と一致し ac:card-appearance が無いもののみインラインカードへ昇格する
+    if fix_by_cid:
+        target_titles_by_space: Dict[str, Set[str]] = defaultdict(set)
+        for fx in fix_by_cid.values():
+            ent = fx.get("entry") or {}
+            t_val = str(ent.get("title") or "").strip()
+            sk_val = str(ent.get("space_key") or source_space_key or "").strip().casefold()
+            if t_val:
+                target_titles_by_space[sk_val].add(t_val.casefold())
+
+        def _upgrade_ac_link(m: re.Match[str]) -> str:
+            nonlocal replaced
+            full = m.group(0)
+            open_tag = m.group(1)
+            inner = m.group(2)
+            if "ac:card-appearance=" in open_tag.lower() or "ac:anchor=" in open_tag.lower():
+                return full
+            mt = re.search(r'ri:content-title="([^"]*)"', inner, re.IGNORECASE)
+            if not mt:
+                return full
+            ri_title = html.unescape(mt.group(1)).strip()
+            ms = re.search(r'ri:space-key="([^"]*)"', inner, re.IGNORECASE)
+            ri_space = (html.unescape(ms.group(1)).strip() if ms else source_space_key).casefold()
+            if ri_title.casefold() not in target_titles_by_space.get(ri_space, set()):
+                return full
+            mb = re.search(r"<ac:link-body>(.*?)</ac:link-body>", inner, re.IGNORECASE | re.DOTALL)
+            lbl = html.unescape(_TAG_STRIP_RE.sub("", mb.group(1) or "")).strip() if mb else ""
+            if not should_use_inline_card_for_link(lbl, ri_title):
+                return full
+            replaced += 1
+            return f'<ac:link ac:card-appearance="inline"{open_tag[len("<ac:link"):]}{inner}</ac:link>'
+
+        patched = re.sub(r"(<ac:link\b[^>]*>)(.*?)</ac:link>", _upgrade_ac_link, patched, flags=re.IGNORECASE | re.DOTALL)
+
+    return patched, replaced
 
 
 def convert_applied_csv_links_to_ri_page(

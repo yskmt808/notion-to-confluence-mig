@@ -43,6 +43,29 @@ def resolve_target_space_key(target_info: Optional[Dict[str, Any]]) -> str:
     )
 
 
+def should_use_inline_card_for_link(
+    label: Optional[str],
+    target_title: Optional[str],
+    *,
+    is_in_page_link: bool = False,
+) -> bool:
+    """
+    ページ間リンクに ac:card-appearance="inline" を付与すべきかを判定する。
+    - 自ページ内リンク / アンカー付きリンクは False（アンカー・表示名を維持）
+    - 表示名が空 / URL そのまま / リンク先ページ名と一致（NFC + casefold）なら True（プレビュー可能なカード）
+    - 表示名とリンク先ページ名が異なるカスタム表示名なら False（カスタム表示名を維持）
+    """
+    if is_in_page_link:
+        return False
+    raw_lbl = str(label or "").strip()
+    raw_tgt = str(target_title or "").strip()
+    if not raw_lbl or not raw_tgt:
+        return True
+    if raw_lbl.lower().startswith(("http://", "https://")):
+        return True
+    return unicodedata.normalize("NFC", raw_lbl).casefold() == unicodedata.normalize("NFC", raw_tgt).casefold()
+
+
 def format_ri_page(
     title: str,
     target_info: Optional[Dict[str, Any]] = None,
@@ -543,8 +566,10 @@ class NotionToConfluenceConverter:
                 w_space = resolve_target_space_key(wrapper_info) or resolve_target_space_key(db_info)
                 ri_page_xml = format_ri_page(w_title, current_space_key=cur_sk, target_space_key=w_space)
                 body_html = link_body_html if link_body_html is not None else html.escape(label or w_title)
+                plain_body = html.unescape(re.sub(r"<[^>]+>", "", body_html)).strip()
+                card_attr = ' ac:card-appearance="inline"' if should_use_inline_card_for_link(plain_body, w_title) else ""
                 return (
-                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ac:link{card_attr}>'
                     f'{ri_page_xml}'
                     f'<ac:link-body>{body_html}</ac:link-body>'
                     f'</ac:link>'
@@ -569,8 +594,10 @@ class NotionToConfluenceConverter:
             if p_title:
                 ri_page_xml = format_ri_page(p_title, target_info=db_info, current_space_key=cur_sk)
                 body_html = link_body_html if link_body_html is not None else html.escape(label or p_title)
+                plain_body = html.unescape(re.sub(r"<[^>]+>", "", body_html)).strip()
+                card_attr = ' ac:card-appearance="inline"' if should_use_inline_card_for_link(plain_body, p_title) else ""
                 return (
-                    f'<ac:link ac:card-appearance="inline">'
+                    f'<ac:link{card_attr}>'
                     f'{ri_page_xml}'
                     f'<ac:link-body>{body_html}</ac:link-body>'
                     f'</ac:link>'
@@ -1588,11 +1615,16 @@ class NotionToConfluenceConverter:
                             ):
                                 self.inpage_repair_candidates.append(cand)
 
-                    # ページ内リンク（アンカー指定あり、または同一自ページへのリンク）は、Confluenceがインラインカード化して
-                    # アンカーや表示テキスト（例:「熊本城」）をページ名に置き換えるのを防ぐため card-appearance を付与しない。
-                    # 一方、別ページへのリンク（ページ間リンク）は、常にConfluenceのインラインリンクオブジェクト（ac:card-appearance="inline"）とする。
+                    # ページ内リンク（アンカー指定あり、または同一自ページへのリンク）および
+                    # 表示名がリンク先ページ名と異なるカスタム表示名リンクは、Confluenceがインラインカード化して
+                    # アンカーや表示テキストを上書きするのを防ぐため card-appearance を付与しない。
+                    # 表示名とページ名が一致する別ページリンクのみプレビュー可能なインラインカードにする。
                     is_in_page_link = bool(anchor_name or is_self_page)
-                    card_attr = "" if is_in_page_link else ' ac:card-appearance="inline"'
+                    card_attr = (
+                        ' ac:card-appearance="inline"'
+                        if should_use_inline_card_for_link(clean_plain, disp_title, is_in_page_link=is_in_page_link)
+                        else ""
+                    )
                     anchor_attr = f' ac:anchor="{html.escape(anchor_name)}"' if anchor_name else ""
                     if (
                         not target_info

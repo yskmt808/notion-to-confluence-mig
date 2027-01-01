@@ -94,6 +94,7 @@ from src.converter import (
     format_ri_page,
     make_aggregated_row_anchor_id,
     resolve_target_space_key,
+    should_use_inline_card_for_link,
 )
 from src.checkpoint import CheckpointWriteError
 from src.db_triage import (
@@ -6440,7 +6441,8 @@ class ConfluenceImporter:
 
         # page_link / mention / link_to_page
         target_title = target_info.get("title") or ref.get("link_label") or ref.get("target_raw_title") or "Page"
-        link_label = html.escape(ref.get("link_label") or target_title)
+        raw_link_label = ref.get("link_label") or target_title
+        link_label = html.escape(raw_link_label)
         anchor_name = ref.get("anchor") or ""
         anchor_attr = f' ac:anchor="{html.escape(anchor_name)}"' if anchor_name else ""
         src_nid = normalize_notion_id(ref.get("source_notion_id"))
@@ -6449,7 +6451,11 @@ class ConfluenceImporter:
         is_cross_space = bool(src_space_key and raw_tgt_space and raw_tgt_space != src_space_key)
         is_self_page = bool(not is_cross_space and src_nid and tgt_nid and src_nid == tgt_nid)
         is_self_anchor = bool(anchor_name and is_self_page)
-        card_attr = "" if (anchor_name or is_self_page) else ' ac:card-appearance="inline"'
+        card_attr = (
+            ' ac:card-appearance="inline"'
+            if should_use_inline_card_for_link(raw_link_label, target_title, is_in_page_link=bool(anchor_name or is_self_page))
+            else ""
+        )
         ri_page_xml = (
             ""
             if is_self_anchor

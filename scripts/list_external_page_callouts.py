@@ -39,7 +39,7 @@ from scripts.list_undefined_links import (
     _normalize_space_keys,
     _resolve_next_url,
 )
-from src.converter import format_ri_page
+from src.converter import format_ri_page, should_use_inline_card_for_link
 from src.project_manager import get_project_space_keys, resolve_project_dir
 from src.registry import RegistryLock, normalize_notion_id, save_registry_file
 
@@ -459,6 +459,9 @@ def _build_callout_replacement_html(
         return f'<p><a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a></p>'
 
     # 通常の移行済みページ（ri:space-key は source_space_key と比較して正しく付与）
+    # 表示名とリンク先ページ名が一致する場合のみインラインカード化し、カスタム表示名は通常リンクを維持
+    raw_label = label or title
+    card_attr = ' ac:card-appearance="inline"' if should_use_inline_card_for_link(raw_label, title) else ""
     ri_page_xml = format_ri_page(
         title,
         target_info=entry,
@@ -466,7 +469,7 @@ def _build_callout_replacement_html(
         target_space_key=tgt_sk,
     )
     return (
-        f'<p><ac:link ac:card-appearance="inline">'
+        f'<p><ac:link{card_attr}>'
         f"{ri_page_xml}"
         f"<ac:link-body>{disp}</ac:link-body>"
         f"</ac:link></p>"

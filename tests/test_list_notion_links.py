@@ -197,8 +197,9 @@ class TestListNotionLinks(unittest.TestCase):
             '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>Cross Title</ac:link-body></ac:link>',
             out,
         )
+        # Custom label keeps plain <ac:link> without card-appearance
         self.assertIn(
-            '<ac:link ac:card-appearance="inline"><ri:page ri:content-title="Same Title" /><ac:link-body>元ラベル</ac:link-body></ac:link>',
+            '<ac:link><ri:page ri:content-title="Same Title" /><ac:link-body>元ラベル</ac:link-body></ac:link>',
             out,
         )
         self.assertNotIn('Same Title</ac:link-body></ac:link>（⚠️ 移行対象外ページ）', out)
@@ -281,8 +282,10 @@ class TestListNotionLinks(unittest.TestCase):
         }
         storage = (
             '<p><a href="/wiki/spaces/SP2/pages/201/Cross+Title?atlOrigin=abc">表示ラベル</a> '
-            '<a href="https://example.atlassian.net/wiki/pages/viewpage.action?pageId=201">VP</a> '
-            '<a href="https://example.atlassian.net/wiki/spaces/SP2/pages/201#row-abc">アンカー維持</a></p>'
+            '<a href="https://example.atlassian.net/wiki/pages/viewpage.action?pageId=201">Cross Title</a> '
+            '<a href="https://example.atlassian.net/wiki/spaces/SP2/pages/201#row-abc">アンカー維持</a> '
+            '<ac:link><ri:page ri:space-key="SP2" ri:content-title="Cross Title" ri:version-at-save="4" /><ac:link-body>Cross Title</ac:link-body></ac:link> '
+            '<ac:link><ri:page ri:space-key="SP2" ri:content-title="Cross Title" ri:version-at-save="4" /><ac:link-body>カスタム表示</ac:link-body></ac:link></p>'
         )
         out, cnt = patch_storage_migrated_notion_links(
             storage,
@@ -291,13 +294,21 @@ class TestListNotionLinks(unittest.TestCase):
             web_base_url="https://example.atlassian.net/wiki",
             fix_by_cid={"201": {"entry": entry, "strip_marker": ""}},
         )
-        self.assertEqual(cnt, 2)
+        self.assertEqual(cnt, 3)
         self.assertIn(
-            '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>表示ラベル</ac:link-body></ac:link>',
+            '<ac:link><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>表示ラベル</ac:link-body></ac:link>',
             out,
         )
         self.assertIn(
-            '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>VP</ac:link-body></ac:link>',
+            '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>Cross Title</ac:link-body></ac:link>',
+            out,
+        )
+        self.assertIn(
+            '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" ri:version-at-save="4" /><ac:link-body>Cross Title</ac:link-body></ac:link>',
+            out,
+        )
+        self.assertIn(
+            '<ac:link><ri:page ri:space-key="SP2" ri:content-title="Cross Title" ri:version-at-save="4" /><ac:link-body>カスタム表示</ac:link-body></ac:link>',
             out,
         )
         self.assertIn('#row-abc">アンカー維持</a>', out)

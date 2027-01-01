@@ -191,7 +191,7 @@ class TestConverterCrossSpaceLinks(unittest.TestCase):
         self.assertIn('<ri:page ri:content-title="Same Space Page" />', out_same)
         self.assertNotIn("ri:space-key", out_same)
 
-        # 3. Same-title page in another space is NOT treated as self-page
+        # 3. Same-title page in another space is NOT treated as self-page; custom label omits inline card
         out_shared = conv.convert_rich_text([
             {
                 "type": "text",
@@ -200,8 +200,20 @@ class TestConverterCrossSpaceLinks(unittest.TestCase):
                 "annotations": {},
             }
         ])
-        self.assertIn('ac:card-appearance="inline"', out_shared)
+        self.assertNotIn('ac:card-appearance="inline"', out_shared)
         self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Shared Title" />', out_shared)
+
+        # 3b. Matching display label == target title gets inline card
+        out_shared_exact = conv.convert_rich_text([
+            {
+                "type": "text",
+                "text": {"content": "Shared Title", "link": {"url": "https://www.notion.so/bbbb1111222233334444555566667777"}},
+                "plain_text": "Shared Title",
+                "annotations": {},
+            }
+        ])
+        self.assertIn('ac:card-appearance="inline"', out_shared_exact)
+        self.assertIn('<ri:page ri:space-key="SPACEA" ri:content-title="Shared Title" />', out_shared_exact)
 
         # 4. Page mention
         out_mention = conv.convert_rich_text([
