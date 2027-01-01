@@ -39,8 +39,9 @@ from scripts.list_undefined_links import (
     _normalize_space_keys,
     _resolve_next_url,
 )
+from src.converter import format_ri_page
 from src.project_manager import get_project_space_keys, resolve_project_dir
-from src.registry import normalize_notion_id
+from src.registry import RegistryLock, normalize_notion_id, save_registry_file
 
 CACHE_VERSION = 1
 _CALLOUT_PREFIX = "移行対象外の外部ページ"
@@ -160,6 +161,9 @@ def load_registry_diagnostic_index(
                     "node_type": str(info.get("node_type") or "page").strip(),
                     "url": url,
                     "is_agg": _is_aggregated_entry(info),
+                    "wrapper_page_id": str(info.get("wrapper_page_id") or "").strip(),
+                    "aggregated_page_title": str(info.get("aggregated_page_title") or "").strip(),
+                    "aggregated_anchor": str(info.get("aggregated_anchor") or "").strip(),
                 }
                 if nid and _UUID32_RE.match(nid):
                     prev = nodes_by_nid.get(nid)
@@ -331,6 +335,15 @@ def classify_snapshot_callouts(
             ref_list = str(ref.get("_ref_list") or "missing_in_registry") if ref else ("no_marker" if not marker_id else "missing_in_registry")
             raw_tid = str((ref or {}).get("target_notion_id") or "").strip()
             norm_tid = normalize_notion_id(raw_tid)
+            ref_src_cid = str((ref or {}).get("source_confluence_id") or "").strip()
+            if not ref:
+                ref_src_cid_status = "no_ref"
+            elif not ref_src_cid:
+                ref_src_cid_status = "empty"
+            elif ref_src_cid == src_id:
+                ref_src_cid_status = "match"
+            else:
+                ref_src_cid_status = "mismatch"
             if not norm_tid:
                 tid_kind = "empty"
             elif _UUID32_RE.match(norm_tid):
@@ -388,6 +401,9 @@ def classify_snapshot_callouts(
                 "source_title": src_title,
                 "source_url": src_url,
                 "marker_id": marker_id,
+                "ref_source_confluence_id": ref_src_cid,
+                "ref_src_cid_status": ref_src_cid_status,
+                "ref_type": str((ref or {}).get("ref_type") or ""),
                 "label": label,
                 "target_notion_id": norm_tid,
                 "target_space_key": tgt_sk,
@@ -395,6 +411,7 @@ def classify_snapshot_callouts(
                 "target_title": tgt_title,
                 "target_url": tgt_url,
                 "candidates": candidates,
+                "applied": "",
             })
 
     cls_order = {
@@ -417,6 +434,217 @@ def classify_snapshot_callouts(
     return findings
 
 
+def _build_callout_replacement_html(
+    entry: Dict[str, Any],
+    *,
+    source_space_key: str,
+    label: str,
+    web_base_url: str,
+) -> str:
+    """MIGRATED_MARKER_STUCK_* のコールアウトを正規の Confluence リンク Storage XML へ変換する。"""
+    tgt_sk = str(entry.get("space_key") or source_space_key or "").strip()
+    cid = str(entry.get("confluence_id") or "").strip()
+    title = str(entry.get("title") or label or "Page").strip()
+    disp = html.escape(label or title)
+    url = str(entry.get("url") or "").strip()
+
+    if entry.get("is_agg") and url and "#" in url:
+        return f'<p><a href="{html.escape(url)}">{disp}</a></p>'
+    if entry.get("node_type") == "database":
+        wrapper_id = str(entry.get("wrapper_page_id") or "").strip()
+        if wrapper_id:
+            w_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{wrapper_id}"
+            return f'<p><a href="{html.escape(w_url)}" data-card-appearance="inline">{html.escape(w_url)}</a></p>'
+        db_url = url or f"{web_base_url}/spaces/{tgt_sk}/database/{cid}"
+        return f'<p><a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a></p>'
+
+    # 通常の移行済みページ（ri:space-key は source_space_key と比較して正しく付与）
+    ri_page_xml = format_ri_page(
+        title,
+        target_info=entry,
+        current_space_key=source_space_key,
+        target_space_key=tgt_sk,
+    )
+    return (
+        f'<p><ac:link ac:card-appearance="inline">'
+        f"{ri_page_xml}"
+        f"<ac:link-body>{disp}</ac:link-body>"
+        f"</ac:link></p>"
+    )
+
+
+def apply_stuck_marker_fixes(
+    session: requests.Session,
+    base_url: str,
+    web_base_url: str,
+    auth: Tuple[str, str],
+    findings: List[Dict[str, Any]],
+    nodes_by_nid: Dict[str, Dict[str, Any]],
+    registry_path: str = "",
+) -> Tuple[int, int, int]:
+    """
+    `MIGRATED_MARKER_STUCK_*` のみを最新 Storage Format で安全に置換し、
+    `registry_path` 指定時は `unresolved_references` から `resolved_references` へ移動する。
+    Returns: (updated_pages, failed_pages, resolved_markers)
+    """
+    import time as _time
+
+    exists_cache: Dict[Tuple[str, str], bool] = {}
+
+    def _exists(entry: Dict[str, Any]) -> bool:
+        cid = str(entry.get("confluence_id") or "").strip()
+        if not cid:
+            return False
+        is_db = entry.get("node_type") == "database" and not entry.get("wrapper_page_id")
+        target_id = str(entry.get("wrapper_page_id") or cid).strip() if entry.get("node_type") == "database" else cid
+        ck = ("db" if is_db else "page", target_id)
+        if ck in exists_cache:
+            return exists_cache[ck]
+        ep = "databases" if is_db else "pages"
+        r = _http_request_with_retry(session, "get", f"{base_url}/api/v2/{ep}/{target_id}", auth=auth, timeout=20)
+        ok = r.status_code == 200 and str((r.json() or {}).get("status") or "current").lower() == "current"
+        exists_cache[ck] = ok
+        return ok
+
+    by_page: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in findings:
+        if r.get("classification") not in ("MIGRATED_MARKER_STUCK_SAME_SPACE", "MIGRATED_MARKER_STUCK_CROSS_SPACE"):
+            continue
+        mid = str(r.get("marker_id") or "").strip()
+        nid = str(r.get("target_notion_id") or "").strip()
+        entry = nodes_by_nid.get(nid)
+        if not mid or not entry:
+            r["applied"] = "skipped_missing_marker_or_entry"
+            continue
+        if not _exists(entry):
+            r["applied"] = "skipped_target_missing"
+            continue
+        by_page[str(r["source_id"])].append(r)
+
+    updated_pages = 0
+    failed_pages = 0
+    resolved_info_by_marker: Dict[str, Dict[str, str]] = {}
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    for pid, rows in by_page.items():
+        ok = False
+        last_err = ""
+        for _ in range(3):
+            gr = _http_request_with_retry(
+                session,
+                "get",
+                f"{base_url}/api/v2/pages/{pid}",
+                auth=auth,
+                params={"body-format": "storage"},
+                timeout=30,
+            )
+            if gr.status_code != 200:
+                last_err = f"GET HTTP {gr.status_code}"
+                break
+            pdata = gr.json() or {}
+            ver = int(((pdata.get("version") or {}).get("number")) or 1)
+            title = str(pdata.get("title") or "")
+            body = str((((pdata.get("body") or {}).get("storage") or {}).get("value")) or "")
+            updated_body = body
+            applied_rows: List[Dict[str, Any]] = []
+            for r in rows:
+                mid = str(r["marker_id"]).strip()
+                entry = nodes_by_nid[r["target_notion_id"]]
+                pat = re.compile(
+                    rf'<ac:structured-macro[^>]*ac:name="anchor"[^>]*>\s*'
+                    rf'<ac:parameter[^>]*>unresolved-start:{re.escape(mid)}</ac:parameter>\s*'
+                    rf'</ac:structured-macro>.*?'
+                    rf'<ac:structured-macro[^>]*ac:name="anchor"[^>]*>\s*'
+                    rf'<ac:parameter[^>]*>unresolved-end:{re.escape(mid)}</ac:parameter>\s*'
+                    rf'</ac:structured-macro>',
+                    re.DOTALL,
+                )
+                if not pat.search(updated_body):
+                    r["applied"] = "skipped_marker_not_found"
+                    continue
+                repl = _build_callout_replacement_html(
+                    entry,
+                    source_space_key=r["source_space_key"],
+                    label=r.get("label") or entry.get("title") or "",
+                    web_base_url=web_base_url,
+                )
+                updated_body = pat.sub(lambda _m, s=repl: s, updated_body, count=1)
+                applied_rows.append(r)
+
+            if not applied_rows or updated_body == body:
+                ok = True
+                break
+
+            pr = _http_request_with_retry(
+                session,
+                "put",
+                f"{base_url}/api/v2/pages/{pid}",
+                auth=auth,
+                json_body={
+                    "id": pid,
+                    "status": "current",
+                    "title": title,
+                    "body": {"representation": "storage", "value": updated_body},
+                    "version": {"number": ver + 1},
+                },
+                timeout=60,
+            )
+            if pr.status_code == 200:
+                ok = True
+                updated_pages += 1
+                for r in applied_rows:
+                    r["applied"] = f"updated(v{ver + 1})"
+                    ent = nodes_by_nid[r["target_notion_id"]]
+                    resolved_info_by_marker[str(r["marker_id"])] = {
+                        "resolved_at": now_iso,
+                        "resolved_confluence_id": str(ent.get("confluence_id") or ""),
+                        "resolved_url": str(ent.get("url") or ""),
+                    }
+                print(f"[UPDATED] [{title}] (ID:{pid}, v{ver + 1}, 置換={len(applied_rows)}件)")
+                break
+            if pr.status_code == 409:
+                _time.sleep(1.0)
+                continue
+            last_err = f"PUT HTTP {pr.status_code} - {pr.text[:200]}"
+            break
+
+        if not ok:
+            failed_pages += 1
+            for r in rows:
+                if not r.get("applied"):
+                    r["applied"] = f"error:{last_err}"
+            print(f"[ERROR] page {pid} 更新失敗: {last_err}", file=sys.stderr)
+
+    # registry.json の unresolved_references -> resolved_references を整合更新
+    if registry_path and os.path.exists(registry_path) and resolved_info_by_marker:
+        with RegistryLock(registry_path):
+            with open(registry_path, "r", encoding="utf-8") as f:
+                reg_data = json.load(f)
+            if isinstance(reg_data, dict):
+                old_unres = list(reg_data.get("unresolved_references") or [])
+                old_res = list(reg_data.get("resolved_references") or [])
+                new_unres = []
+                moved = 0
+                for ref in old_unres:
+                    if not isinstance(ref, dict):
+                        continue
+                    mid = str(ref.get("marker_id") or ref.get("id") or "").strip()
+                    if mid in resolved_info_by_marker:
+                        rec = dict(ref)
+                        rec.update(resolved_info_by_marker[mid])
+                        old_res.append(rec)
+                        moved += 1
+                    else:
+                        new_unres.append(ref)
+                if moved:
+                    reg_data["unresolved_references"] = new_unres
+                    reg_data["resolved_references"] = old_res
+                    save_registry_file(registry_path, reg_data)
+                    print(f"[REGISTRY] {registry_path}: {moved} 件を resolved_references へ移動しました。")
+
+    return updated_pages, failed_pages, len(resolved_info_by_marker)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     from dotenv import load_dotenv
 
@@ -434,6 +662,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
     parser.add_argument("--show-all", action="store_true", help="UNMIGRATED_CONFIRMED_MARKER も明細表示する")
     parser.add_argument("--limit", type=int, default=100, help="明細表示の上限件数（0=全件、既定: 100）")
+    parser.add_argument("--apply", action="store_true", help="MIGRATED_MARKER_STUCK_* を確定 Confluence リンクへ置換し registry.json を更新する（既定: DRY-RUN）")
     parser.add_argument("--csv", default="", help="結果 CSV 出力パス")
     args = parser.parse_args(argv)
 
@@ -522,10 +751,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     by_cls: Dict[str, int] = defaultdict(int)
-    by_diag: Dict[Tuple[str, str, str], int] = defaultdict(int)
+    by_diag: Dict[Tuple[str, str, str, str], int] = defaultdict(int)
     for r in all_findings:
         by_cls[r["classification"]] += 1
-        by_diag[(r["classification"], r["ref_list"], r["target_id_kind"])] += 1
+        by_diag[(r["classification"], r["ref_list"], r["target_id_kind"], r["ref_src_cid_status"])] += 1
 
     print(f"\n=== 「移行対象外の外部ページ」コールアウト分類サマリー ({len(all_findings)} 件) ===")
     for cls_name in (
@@ -539,9 +768,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ):
         print(f"  - {cls_name:36s}: {by_cls.get(cls_name, 0)} 件")
 
-    print("\n=== 原因切り分け内訳 (分類 / registry参照リスト / target_id種別) ===")
-    for (cls_name, ref_list, tid_kind), cnt in sorted(by_diag.items(), key=lambda x: (-x[1], x[0])):
-        print(f"  - {cls_name:36s} | {ref_list:20s} | {tid_kind:8s}: {cnt} 件")
+    print("\n=== 原因切り分け内訳 (分類 / registry参照リスト / target_id種別 / source_cid整合) ===")
+    for (cls_name, ref_list, tid_kind, src_st), cnt in sorted(by_diag.items(), key=lambda x: (-x[1], x[0])):
+        print(f"  - {cls_name:36s} | {ref_list:20s} | {tid_kind:8s} | src_cid={src_st:8s}: {cnt} 件")
 
     shown = 0
     for r in all_findings:
@@ -561,6 +790,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"label={r['label']!r} marker={r['marker_id'] or '-'} ({r['ref_list']}/{r['target_id_kind']}){tgt}"
         )
 
+    rc_exit = 0
+    if args.apply:
+        primary_reg = reg_paths[0] if len(reg_paths) == 1 else (
+            os.path.join(proj_dir, args.env, "registry.json") if proj_dir else ""
+        )
+        upd_cnt, fail_cnt, res_cnt = apply_stuck_marker_fixes(
+            session, base_url, web_base_url, auth, all_findings, nodes_by_nid, registry_path=primary_reg
+        )
+        print(f"\n自動修正完了: 更新ページ={upd_cnt} 件, 解決マーカー={res_cnt} 件, 失敗={fail_cnt} 件")
+        if fail_cnt > 0:
+            rc_exit = 1
+
     if args.csv:
         out_dir = os.path.dirname(os.path.abspath(args.csv))
         if out_dir:
@@ -573,6 +814,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "classification",
                     "ref_list",
                     "target_id_kind",
+                    "ref_source_confluence_id",
+                    "ref_src_cid_status",
+                    "ref_type",
                     "source_id",
                     "source_title",
                     "source_url",
@@ -584,13 +828,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "target_title",
                     "target_url",
                     "candidates",
+                    "applied",
                 ],
             )
             writer.writeheader()
             writer.writerows(all_findings)
         print(f"CSV を出力しました: {args.csv}")
 
-    return 0
+    return rc_exit
 
 
 if __name__ == "__main__":

@@ -1,9 +1,47 @@
+import json
+import os
+import tempfile
 import unittest
 
 from scripts.list_external_page_callouts import (
+    apply_stuck_marker_fixes,
     classify_snapshot_callouts,
     extract_storage_external_page_callouts,
 )
+
+
+class _DummyResp:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = json.dumps(payload, ensure_ascii=False)
+
+    def json(self):
+        return self._payload
+
+
+class _DummySession:
+    def __init__(self, storage_body):
+        self.storage_body = storage_body
+        self.put_calls = []
+
+    def request(self, method, url, params=None, json=None, auth=None, timeout=None):
+        if method.upper() == "GET":
+            if params and params.get("body-format") == "storage":
+                return _DummyResp(
+                    200,
+                    {
+                        "id": "101",
+                        "title": "Parent",
+                        "version": {"number": 2},
+                        "body": {"storage": {"value": self.storage_body}},
+                    },
+                )
+            return _DummyResp(200, {"id": "201", "status": "current"})
+        if method.upper() == "PUT":
+            self.put_calls.append(json)
+            return _DummyResp(200, {"id": "101"})
+        raise AssertionError(method)
 
 
 class TestListExternalPageCallouts(unittest.TestCase):
@@ -90,6 +128,84 @@ class TestListExternalPageCallouts(unittest.TestCase):
         self.assertEqual(by_lbl["未移行C"]["classification"], "UNMIGRATED_CONFIRMED_MARKER")
         self.assertEqual(by_lbl["子ページB"]["classification"], "MIGRATED_TITLE_MATCH_SAME_SPACE")
         self.assertEqual(by_lbl["子ページB"]["target_id_kind"], "non_uuid")
+
+    def test_apply_stuck_marker_fixes_updates_page_and_registry(self):
+        nid_same = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        nid_unmig = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        storage = (
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:m1</ac:parameter></ac:structured-macro>'
+            '<ac:structured-macro ac:name="note"><ac:parameter ac:name="title">移行対象外の外部ページ: 子ページA</ac:parameter>'
+            '<ac:rich-text-body><p>body</p></ac:rich-text-body></ac:structured-macro>'
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:m1</ac:parameter></ac:structured-macro>'
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:m2</ac:parameter></ac:structured-macro>'
+            '<ac:structured-macro ac:name="note"><ac:parameter ac:name="title">移行対象外の外部ページ: 未移行C</ac:parameter>'
+            '<ac:rich-text-body><p>body</p></ac:rich-text-body></ac:structured-macro>'
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:m2</ac:parameter></ac:structured-macro>'
+        )
+        sess = _DummySession(storage)
+        nodes = {
+            nid_same: {
+                "notion_id": nid_same,
+                "confluence_id": "201",
+                "title": "子ページA",
+                "space_key": "SP1",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP1/pages/201",
+                "is_agg": False,
+            }
+        }
+        findings = [
+            {
+                "classification": "MIGRATED_MARKER_STUCK_SAME_SPACE",
+                "source_space_key": "SP1",
+                "source_id": "101",
+                "marker_id": "m1",
+                "target_notion_id": nid_same,
+                "label": "子ページA",
+                "applied": "",
+            },
+            {
+                "classification": "UNMIGRATED_CONFIRMED_MARKER",
+                "source_space_key": "SP1",
+                "source_id": "101",
+                "marker_id": "m2",
+                "target_notion_id": nid_unmig,
+                "label": "未移行C",
+                "applied": "",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = os.path.join(tmp, "registry.json")
+            with open(reg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "nodes": nodes,
+                        "unresolved_references": [
+                            {"marker_id": "m1", "target_notion_id": nid_same, "source_confluence_id": "101"},
+                            {"marker_id": "m2", "target_notion_id": nid_unmig, "source_confluence_id": "101"},
+                        ],
+                        "resolved_references": [],
+                    },
+                    f,
+                )
+            upd, fail, res = apply_stuck_marker_fixes(
+                sess,
+                "https://example.atlassian.net/wiki",
+                "https://example.atlassian.net/wiki",
+                ("u", "t"),
+                findings,
+                nodes,
+                registry_path=reg_path,
+            )
+            self.assertEqual((upd, fail, res), (1, 0, 1))
+            body_out = sess.put_calls[0]["body"]["value"]
+            self.assertIn('<ri:page ri:content-title="子ページA" />', body_out)
+            self.assertNotIn("unresolved-start:m1", body_out)
+            self.assertIn("unresolved-start:m2", body_out)
+            with open(reg_path, "r", encoding="utf-8") as f:
+                reg_after = json.load(f)
+            self.assertEqual([r["marker_id"] for r in reg_after["unresolved_references"]], ["m2"])
+            self.assertEqual([r["marker_id"] for r in reg_after["resolved_references"]], ["m1"])
 
 
 if __name__ == "__main__":

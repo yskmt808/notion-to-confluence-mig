@@ -2,10 +2,12 @@ import unittest
 
 from scripts.list_notion_links import (
     classify_snapshot_notion_links,
+    convert_applied_csv_links_to_ri_page,
     extract_adf_notion_links,
     extract_notion_page_uuid_from_url,
     is_notion_web_url,
     patch_adf_migrated_notion_links,
+    patch_storage_migrated_notion_links,
 )
 
 
@@ -164,6 +166,109 @@ class TestListNotionLinks(unittest.TestCase):
         # Unmigrated link and its marker remain untouched
         self.assertEqual(nodes[3]["marks"][0]["attrs"]["href"], unmig_url)
         self.assertEqual(nodes[4]["text"], "（⚠️ 移行対象外ページ）")
+
+    def test_patch_storage_migrated_notion_links_uses_ri_page(self):
+        cross_url = "https://www.notion.so/ws/Cross?a=1&b=2"
+        same_url = "https://www.notion.so/ws/Same-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        unmig_url = "https://www.notion.so/ws/Out-dddddddddddddddddddddddddddddddd"
+        storage = (
+            f'<p><a href="https://www.notion.so/ws/Cross?a=1&amp;b=2">{cross_url.replace("&", "&amp;")}</a> '
+            f'<a href="{same_url}">元ラベル</a>（⚠️ 移行対象外ページ） '
+            f'<a href="{unmig_url}">未移行</a>（⚠️ 移行対象外ページ）</p>'
+        )
+        fixes = {
+            cross_url: {
+                "entry": {"confluence_id": "201", "title": "Cross Title", "space_key": "SP2", "node_type": "page", "is_agg": False, "url": ""},
+                "strip_marker": "",
+            },
+            same_url: {
+                "entry": {"confluence_id": "102", "title": "Same Title", "space_key": "SP1", "node_type": "page", "is_agg": False, "url": ""},
+                "strip_marker": "1",
+            },
+        }
+        out, cnt = patch_storage_migrated_notion_links(
+            storage,
+            fixes,
+            source_space_key="SP1",
+            web_base_url="https://example.atlassian.net/wiki",
+        )
+        self.assertEqual(cnt, 2)
+        self.assertIn(
+            '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>Cross Title</ac:link-body></ac:link>',
+            out,
+        )
+        self.assertIn(
+            '<ac:link ac:card-appearance="inline"><ri:page ri:content-title="Same Title" /><ac:link-body>元ラベル</ac:link-body></ac:link>',
+            out,
+        )
+        self.assertNotIn('Same Title</ac:link-body></ac:link>（⚠️ 移行対象外ページ）', out)
+        self.assertIn(f'<a href="{unmig_url}">未移行</a>（⚠️ 移行対象外ページ）', out)
+
+    def test_convert_applied_csv_links_to_ri_page(self):
+        import csv
+        import json
+        import os
+        import tempfile
+
+        nid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        conf_url = "https://example.atlassian.net/wiki/spaces/SP2/pages/201"
+        storage = f'<p><a href="{conf_url}">Cross Title</a></p>'
+        puts = []
+
+        class _Resp:
+            def __init__(self, code, payload):
+                self.status_code = code
+                self._payload = payload
+                self.text = json.dumps(payload, ensure_ascii=False)
+
+            def json(self):
+                return self._payload
+
+        class _Sess:
+            def request(self, method, url, params=None, json=None, auth=None, timeout=None):
+                if method.upper() == "GET":
+                    return _Resp(200, {"id": "101", "title": "Src", "version": {"number": 4}, "body": {"storage": {"value": storage}}})
+                puts.append(json)
+                return _Resp(200, {"id": "101"})
+
+        reg = {
+            nid: {
+                "notion_id": nid,
+                "confluence_id": "201",
+                "title": "Cross Title",
+                "space_key": "SP2",
+                "node_type": "page",
+                "url": conf_url,
+                "is_agg": False,
+                "wrapper_page_id": "",
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_p = os.path.join(tmp, "applied.csv")
+            with open(csv_p, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["source_space_key", "source_id", "classification", "target_notion_id", "applied"])
+                w.writeheader()
+                w.writerow({
+                    "source_space_key": "SP1",
+                    "source_id": "101",
+                    "classification": "MIGRATED_CROSS_SPACE",
+                    "target_notion_id": nid,
+                    "applied": "updated(v4)",
+                })
+            cands, upd, fail = convert_applied_csv_links_to_ri_page(
+                _Sess(),
+                "https://example.atlassian.net/wiki",
+                "https://example.atlassian.net/wiki",
+                ("u", "t"),
+                csv_p,
+                reg,
+                apply=True,
+            )
+            self.assertEqual((cands, upd, fail), (1, 1, 0))
+            self.assertIn(
+                '<ac:link ac:card-appearance="inline"><ri:page ri:space-key="SP2" ri:content-title="Cross Title" /><ac:link-body>Cross Title</ac:link-body></ac:link>',
+                puts[0]["body"]["value"],
+            )
 
 
 if __name__ == "__main__":

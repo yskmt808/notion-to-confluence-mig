@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
+import html
 import json
 import os
 import re
@@ -45,7 +46,7 @@ from scripts.list_undefined_links import (
     _normalize_space_keys,
     _resolve_next_url,
 )
-from src.converter import extract_uuids
+from src.converter import extract_uuids, format_ri_page
 from src.project_manager import get_project_space_keys, resolve_project_dir
 from src.registry import normalize_notion_id
 
@@ -53,6 +54,211 @@ CACHE_VERSION = 1
 _NOTION_HOSTS = ("notion.so", "notion.site", "notion.com")
 _MARKER_KEYWORD = "移行対象外ページ"
 _MARKER_STRIP_RE = re.compile(r"\s*[（(]?\s*⚠️?\s*移行対象外ページ\s*[）)]?\s*")
+_STORAGE_A_TAG_RE = re.compile(
+    r'<a\b([^>]*?)\bhref=(["\'])(.*?)\2([^>]*)>(.*?)</a>(\s*[（(]?\s*⚠️?\s*移行対象外ページ\s*[）)]?\s*)?',
+    re.IGNORECASE | re.DOTALL,
+)
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _build_storage_replacement_for_notion_link(
+    entry: Dict[str, Any],
+    *,
+    source_space_key: str,
+    inner_html: str,
+    web_base_url: str,
+    title_by_cid: Optional[Dict[str, str]] = None,
+) -> str:
+    """移行済み registry エントリから Storage Format の置換 HTML（通常ページ/DBラッパーは <ri:page>）を生成する。"""
+    tgt_sk = str(entry.get("space_key") or source_space_key or "").strip()
+    cid = str(entry.get("confluence_id") or "").strip()
+    title = str(entry.get("title") or "Page").strip()
+    url = str(entry.get("url") or "").strip()
+    plain_inner = html.unescape(_TAG_STRIP_RE.sub("", inner_html or "")).strip()
+    is_raw_url = (
+        not plain_inner
+        or is_notion_web_url(plain_inner)
+        or (cid and f"/pages/{cid}" in plain_inner)
+    )
+    body_html = html.escape(title) if is_raw_url else inner_html
+
+    if entry.get("is_agg") and url and "#" in url:
+        return f'<a href="{html.escape(url)}">{body_html}</a>'
+    if entry.get("node_type") == "database":
+        wrapper_id = str(entry.get("wrapper_page_id") or "").strip()
+        if wrapper_id:
+            w_title = (title_by_cid or {}).get(wrapper_id) or ""
+            if w_title:
+                w_ri = format_ri_page(w_title, current_space_key=source_space_key, target_space_key=tgt_sk)
+                w_body = html.escape(w_title) if is_raw_url else inner_html
+                return f'<ac:link ac:card-appearance="inline">{w_ri}<ac:link-body>{w_body}</ac:link-body></ac:link>'
+            w_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{wrapper_id}"
+            return f'<a href="{html.escape(w_url)}" data-card-appearance="inline">{html.escape(w_url)}</a>'
+        db_url = url or (f"{web_base_url}/spaces/{tgt_sk}/database/{cid}" if cid else "")
+        if db_url:
+            return f'<a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a>'
+
+    ri_page_xml = format_ri_page(
+        title,
+        target_info=entry,
+        current_space_key=source_space_key,
+        target_space_key=tgt_sk,
+    )
+    return (
+        f'<ac:link ac:card-appearance="inline">'
+        f"{ri_page_xml}"
+        f"<ac:link-body>{body_html}</ac:link-body>"
+        f"</ac:link>"
+    )
+
+
+def patch_storage_migrated_notion_links(
+    storage_html: str,
+    fix_by_notion_url: Dict[str, Dict[str, Any]],
+    *,
+    source_space_key: str,
+    web_base_url: str,
+    title_by_cid: Optional[Dict[str, str]] = None,
+) -> Tuple[str, int]:
+    """
+    Storage Format XML 内の MIGRATED_* URL (`<a href="...">`) を
+    `<ac:link><ri:page .../></ac:link>`（集約行は `#row-...` URL、DB はスマートリンク）へ置換する。
+    `strip_marker` が真の場合は直後の `（⚠️ 移行対象外ページ）` 注記も除去する。
+    """
+    replaced = 0
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal replaced
+        raw_href = html.unescape(m.group(3) or "").strip()
+        fix = fix_by_notion_url.get(raw_href) or fix_by_notion_url.get(raw_href.rstrip("/"))
+        if not fix:
+            return m.group(0)
+        replaced += 1
+        entry = fix["entry"]
+        inner_html = m.group(5) or ""
+        trailing_marker = m.group(6) or ""
+        out = _build_storage_replacement_for_notion_link(
+            entry,
+            source_space_key=source_space_key,
+            inner_html=inner_html,
+            web_base_url=web_base_url,
+            title_by_cid=title_by_cid,
+        )
+        if not fix.get("strip_marker") and trailing_marker:
+            out += trailing_marker
+        return out
+
+    return _STORAGE_A_TAG_RE.sub(_repl, storage_html), replaced
+
+
+def convert_applied_csv_links_to_ri_page(
+    session: requests.Session,
+    base_url: str,
+    web_base_url: str,
+    auth: Tuple[str, str],
+    csv_path: str,
+    registry_by_nid: Dict[str, Dict[str, Any]],
+    *,
+    apply: bool = False,
+) -> Tuple[int, int, int]:
+    """
+    旧 ADF 版 `list_notion_links.py --apply` が出力した CSV を読み込み、
+    更新済みの `<a href=".../spaces/.../pages/<ID>">` を `<ac:link><ri:page .../></ac:link>` へ変換する。
+    Returns: (candidate_links, updated_pages, failed_pages)
+    """
+    import time as _time
+
+    title_by_cid = {
+        str(e["confluence_id"]): str(e["title"])
+        for e in registry_by_nid.values()
+        if e.get("confluence_id") and e.get("title") and e.get("node_type") == "page"
+    }
+    by_page: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+    space_by_page: Dict[str, str] = {}
+    cand_links = 0
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            if not str(row.get("applied") or "").startswith("updated("):
+                continue
+            if row.get("classification") not in ("MIGRATED_CROSS_SPACE", "MIGRATED_SAME_SPACE", "MIGRATED_WITH_MARKER", "MIGRATED_DATABASE"):
+                continue
+            nid = normalize_notion_id(row.get("target_notion_id") or "")
+            entry = registry_by_nid.get(nid)
+            if not entry or entry.get("is_agg"):
+                continue
+            if entry.get("node_type") == "database" and not entry.get("wrapper_page_id"):
+                continue
+            fix_url, _, _ = _resolve_migrated_fix_url(entry, web_base_url, row.get("source_space_key") or "")
+            if not fix_url or "/pages/" not in fix_url:
+                continue
+            pid = str(row.get("source_id") or "").strip()
+            if not pid:
+                continue
+            space_by_page[pid] = str(row.get("source_space_key") or "")
+            fix_obj = {"entry": entry, "url": fix_url, "title": str(entry.get("title") or ""), "strip_marker": ""}
+            by_page[pid][fix_url.rstrip("/")] = fix_obj
+            if entry.get("url"):
+                by_page[pid][str(entry["url"]).strip().rstrip("/")] = fix_obj
+            cand_links += 1
+
+    print(f"[CONVERT-RI] 対象: {cand_links} 件 / {len(by_page)} ページ (mode={'APPLY' if apply else 'DRY-RUN'})")
+    if not apply:
+        return cand_links, 0, 0
+
+    updated = 0
+    failed = 0
+    for pid, fix_map in by_page.items():
+        ok = False
+        last_err = ""
+        for _ in range(3):
+            gr = _http_request_with_retry(
+                session, "get", f"{base_url}/api/v2/pages/{pid}", auth=auth, params={"body-format": "storage"}, timeout=30
+            )
+            if gr.status_code != 200:
+                last_err = f"GET HTTP {gr.status_code}"
+                break
+            pdata = gr.json() or {}
+            ver = int(((pdata.get("version") or {}).get("number")) or 1)
+            title = str(pdata.get("title") or "")
+            storage_body = str((((pdata.get("body") or {}).get("storage") or {}).get("value")) or "")
+            patched_body, cnt = patch_storage_migrated_notion_links(
+                storage_body,
+                fix_map,
+                source_space_key=space_by_page.get(pid) or "",
+                web_base_url=web_base_url,
+                title_by_cid=title_by_cid,
+            )
+            if cnt == 0 or patched_body == storage_body:
+                ok = True
+                break
+            pr = _http_request_with_retry(
+                session,
+                "put",
+                f"{base_url}/api/v2/pages/{pid}",
+                auth=auth,
+                json_body={
+                    "id": pid,
+                    "status": "current",
+                    "title": title,
+                    "body": {"representation": "storage", "value": patched_body},
+                    "version": {"number": ver + 1},
+                },
+                timeout=60,
+            )
+            if pr.status_code == 200:
+                ok = True
+                updated += 1
+                print(f"[CONVERTED] [{title}] (ID:{pid}, v{ver + 1}, ri:page化={cnt}箇所)")
+                break
+            if pr.status_code == 409:
+                _time.sleep(1.0)
+                continue
+            last_err = f"PUT HTTP {pr.status_code} - {pr.text[:200]}"
+            break
+        if not ok:
+            failed += 1
+            print(f"[ERROR] page {pid} 変換失敗: {last_err}", file=sys.stderr)
+    return cand_links, updated, failed
 
 
 def _resolve_migrated_fix_url(entry: Dict[str, Any], web_base_url: str, fallback_space_key: str) -> Tuple[str, str, str]:
@@ -197,7 +403,8 @@ def apply_migrated_notion_link_fixes(
         exists_cache[ck] = ok
         return ok
 
-    by_page: Dict[str, Dict[str, Dict[str, str]]] = defaultdict(dict)
+    by_page: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+    space_by_page: Dict[str, str] = {}
     rows_by_page: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in findings:
         if not str(r.get("classification") or "").startswith("MIGRATED_"):
@@ -215,16 +422,23 @@ def apply_migrated_notion_link_fixes(
             r["applied"] = f"skipped_target_{vkind}_missing"
             continue
         pid = str(r["source_id"])
+        space_by_page[pid] = str(r.get("source_space_key") or "")
         u_key = str(r["notion_url"]).strip()
         is_marked = r.get("classification") == "MIGRATED_WITH_MARKER"
         prev_fix = by_page[pid].get(u_key)
         by_page[pid][u_key] = {
+            "entry": entry,
             "url": fix_url,
             "title": str(entry.get("title") or ""),
             "strip_marker": "1" if (is_marked or (prev_fix and prev_fix.get("strip_marker"))) else "",
         }
         rows_by_page[pid].append(r)
 
+    title_by_cid = {
+        str(e["confluence_id"]): str(e["title"])
+        for e in registry_by_nid.values()
+        if e.get("confluence_id") and e.get("title") and e.get("node_type") == "page"
+    }
     updated = 0
     failed = 0
     for pid, fix_map in by_page.items():
@@ -232,7 +446,7 @@ def apply_migrated_notion_link_fixes(
         last_err = ""
         for _ in range(3):
             gr = _http_request_with_retry(
-                session, "get", f"{base_url}/api/v2/pages/{pid}", auth=auth, params={"body-format": "atlas_doc_format"}, timeout=30
+                session, "get", f"{base_url}/api/v2/pages/{pid}", auth=auth, params={"body-format": "storage"}, timeout=30
             )
             if gr.status_code != 200:
                 last_err = f"GET HTTP {gr.status_code}"
@@ -240,10 +454,15 @@ def apply_migrated_notion_link_fixes(
             pdata = gr.json() or {}
             ver = int(((pdata.get("version") or {}).get("number")) or 1)
             title = str(pdata.get("title") or "")
-            raw_adf = ((pdata.get("body") or {}).get("atlas_doc_format") or {}).get("value") or "{}"
-            adf_doc = json.loads(raw_adf) if isinstance(raw_adf, str) else raw_adf
-            patched, cnt = patch_adf_migrated_notion_links(adf_doc, fix_map)
-            if cnt == 0:
+            storage_body = str((((pdata.get("body") or {}).get("storage") or {}).get("value")) or "")
+            patched_body, cnt = patch_storage_migrated_notion_links(
+                storage_body,
+                fix_map,
+                source_space_key=space_by_page.get(pid) or "",
+                web_base_url=web_base_url,
+                title_by_cid=title_by_cid,
+            )
+            if cnt == 0 or patched_body == storage_body:
                 ok = True
                 for r in rows_by_page[pid]:
                     r["applied"] = "skipped_already_fixed"
@@ -257,7 +476,7 @@ def apply_migrated_notion_link_fixes(
                     "id": pid,
                     "status": "current",
                     "title": title,
-                    "body": {"representation": "atlas_doc_format", "value": json.dumps(patched, ensure_ascii=False)},
+                    "body": {"representation": "storage", "value": patched_body},
                     "version": {"number": ver + 1},
                 },
                 timeout=60,
@@ -642,7 +861,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
     parser.add_argument("--show-all", action="store_true", help="UNMIGRATED_WITH_MARKER も明細表示する")
     parser.add_argument("--limit", type=int, default=100, help="明細表示の上限件数（0=全件、既定: 100）")
-    parser.add_argument("--apply", action="store_true", help="MIGRATED_* の Notion URL を registry.json の確定 Confluence URL へ置換する（既定: DRY-RUN）")
+    parser.add_argument("--apply", action="store_true", help="MIGRATED_* の Notion URL を registry.json の確定 Confluence リンク（通常ページは <ri:page>）へ置換する（既定: DRY-RUN）")
+    parser.add_argument("--convert-applied-csv", default="", help="旧 ADF 版 --apply の出力 CSV を読み込み、置換済み URL を <ri:page> へ変換する（--apply で反映）")
     parser.add_argument("--csv", default="", help="結果 CSV 出力パス")
     args = parser.parse_args(argv)
 
@@ -676,8 +896,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     auth = (username, token)
     session = requests.Session()
-    registry_by_nid = load_registry_by_nid(reg_paths, default_space_key=space_keys[0])
+    registry_by_nid = load_registry_by_nid(reg_paths, default_space_key=(space_keys[0] if space_keys else ""))
     print(f"[INFO] レジストリ読み込み: {len(registry_by_nid)} notion_id ({', '.join(reg_paths)})", file=sys.stderr)
+
+    if args.convert_applied_csv:
+        _cands, upd_cnt, fail_cnt = convert_applied_csv_links_to_ri_page(
+            session,
+            base_url,
+            web_base_url,
+            auth,
+            args.convert_applied_csv,
+            registry_by_nid,
+            apply=bool(args.apply),
+        )
+        if args.apply:
+            print(f"ri:page 変換完了: 更新ページ={upd_cnt} 件, 失敗={fail_cnt} 件")
+        return 1 if fail_cnt > 0 else 0
+
     print(f"[INFO] 対象スペース ({len(space_keys)} 件): {', '.join(space_keys)}", file=sys.stderr)
 
     all_findings: List[Dict[str, Any]] = []
