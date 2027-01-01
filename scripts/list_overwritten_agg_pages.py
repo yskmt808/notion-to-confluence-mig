@@ -191,7 +191,7 @@ def _update_page_body_v2(
             "PUT",
             url,
             auth=auth,
-            json=payload,
+            json_body=payload,
             timeout=put_timeout,
         )
     except Exception as e:

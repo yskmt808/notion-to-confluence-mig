@@ -176,6 +176,31 @@ class TestListOverwrittenAggPages(unittest.TestCase):
         self.assertEqual(args[2], "https://example.atlassian.net/wiki/api/v2/pages/100")
         self.assertEqual(kwargs["params"], {"body-format": "storage", "version": 1})
 
+    def test_update_page_body_v2_passes_json_body_to_real_helper(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        dummy_session = MagicMock()
+        dummy_session.request.return_value = mock_resp
+
+        code, err = mod._update_page_body_v2(
+            dummy_session,
+            "https://example.atlassian.net/wiki",
+            ("u", "t"),
+            page_id="100",
+            title="Row 1 - 子ページ集約 (2)",
+            body='<ac:parameter ac:name="">row-subpages-top</ac:parameter>',
+            current_version=3,
+            message="Restore aggregated page from v2",
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(err, "")
+        dummy_session.request.assert_called_once()
+        req_args, req_kwargs = dummy_session.request.call_args
+        self.assertEqual(req_args[0], "PUT")
+        self.assertEqual(req_args[1], "https://example.atlassian.net/wiki/api/v2/pages/100")
+        self.assertEqual(req_kwargs["json"]["version"]["number"], 4)
+        self.assertEqual(req_kwargs["json"]["title"], "Row 1 - 子ページ集約 (2)")
+
 
 if __name__ == "__main__":
     unittest.main()
