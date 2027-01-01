@@ -39,12 +39,13 @@ from scripts.list_undefined_links import (
     _normalize_space_keys,
     _resolve_next_url,
 )
-from src.converter import format_ri_page, should_use_inline_card_for_link
+from src.converter import NotionToConfluenceConverter, format_ri_page, should_use_inline_card_for_link
 from src.project_manager import get_project_space_keys, resolve_project_dir
 from src.registry import RegistryLock, normalize_notion_id, save_registry_file
 
-CACHE_VERSION = 2
-_CALLOUT_PREFIX = "移行対象外の外部ページ"
+CACHE_VERSION = 3
+_CALLOUT_PREFIXES = ("移行対象外の外部ページ", "未展開の外部データベース")
+_DB_CALLOUT_PREFIX = "未展開の外部データベース"
 
 _MACRO_TOKEN_RE = re.compile(
     r"<ac:structured-macro\b[^>]*>|</ac:structured-macro>",
@@ -52,7 +53,7 @@ _MACRO_TOKEN_RE = re.compile(
 )
 _MACRO_NAME_NOTE_RE = re.compile(r'\bac:name=["\']note["\']', re.IGNORECASE)
 _MACRO_TITLE_PARAM_RE = re.compile(
-    r'<ac:parameter\b[^>]*\bac:name=["\']title["\'][^>]*>\s*(移行対象外の外部ページ\s*[:：]?\s*.*?)\s*</ac:parameter>',
+    r'<ac:parameter\b[^>]*\bac:name=["\']title["\'][^>]*>\s*((?:移行対象外の外部ページ|未展開の外部データベース)\s*[:：]?\s*.*?)\s*</ac:parameter>',
     re.IGNORECASE | re.DOTALL,
 )
 _UNRES_START_RE = re.compile(
@@ -76,18 +77,23 @@ def _norm_cf(text: str) -> str:
 
 def _strip_callout_prefix(title: str) -> str:
     s = html.unescape(str(title or "")).strip()
-    m = re.match(r"^移行対象外の外部ページ\s*[:：]\s*(.*)$", s)
+    m = re.match(r"^(?:移行対象外の外部ページ|未展開の外部データベース)\s*[:：]\s*(.*)$", s)
     if m:
         return m.group(1).strip()
     return s
 
 
+def _callout_kind_from_title(title: str) -> str:
+    s = html.unescape(str(title or "")).strip()
+    return "external_db" if s.startswith(_DB_CALLOUT_PREFIX) else "external_page"
+
+
 def extract_storage_external_page_callouts(storage_html: str) -> List[Dict[str, str]]:
     """
-    Storage Format XML から「移行対象外の外部ページ」note マクロをすべて抽出し、
+    Storage Format XML から「移行対象外の外部ページ」「未展開の外部データベース」note マクロをすべて抽出し、
     直前の `unresolved-start:<marker_id>`（対応する `unresolved-end:<marker_id>` が後方にあるもの）を紐付ける。
     """
-    if not storage_html or _CALLOUT_PREFIX not in storage_html:
+    if not storage_html or not any(pfx in storage_html for pfx in _CALLOUT_PREFIXES):
         return []
 
     marker_spans: List[Tuple[int, int, str]] = []
@@ -129,6 +135,7 @@ def extract_storage_external_page_callouts(storage_html: str) -> List[Dict[str, 
                     best_span_len = slen
                     marker_id = mid
         hits.append({
+            "callout_kind": _callout_kind_from_title(raw_title),
             "callout_title": raw_title,
             "label": label,
             "marker_id": marker_id,
@@ -183,6 +190,8 @@ def load_registry_diagnostic_index(
                     "wrapper_page_id": str(info.get("wrapper_page_id") or "").strip(),
                     "aggregated_page_title": str(info.get("aggregated_page_title") or "").strip(),
                     "aggregated_anchor": str(info.get("aggregated_anchor") or "").strip(),
+                    "views": info.get("views") if isinstance(info.get("views"), dict) else {},
+                    "views_info": info.get("views_info") if isinstance(info.get("views_info"), list) else [],
                 }
                 if nid and _UUID32_RE.match(nid):
                     prev = nodes_by_nid.get(nid)
@@ -273,7 +282,7 @@ def _fetch_space_callouts_streaming(
         for p in batch:
             page_count += 1
             raw_adf = ((p.get("body") or {}).get("atlas_doc_format") or {}).get("value")
-            if raw_adf and _CALLOUT_PREFIX in str(raw_adf):
+            if raw_adf and any(pfx in str(raw_adf) for pfx in _CALLOUT_PREFIXES):
                 candidate_pages.append({
                     "id": str(p.get("id") or ""),
                     "title": str(p.get("title") or ""),
@@ -413,6 +422,7 @@ def classify_snapshot_callouts(
 
             findings.append({
                 "source_space_key": space_key,
+                "callout_kind": str(co.get("callout_kind") or _callout_kind_from_title(co.get("callout_title") or "")),
                 "classification": cls_name,
                 "ref_list": ref_list,
                 "target_id_kind": tid_kind,
@@ -423,6 +433,8 @@ def classify_snapshot_callouts(
                 "ref_source_confluence_id": ref_src_cid,
                 "ref_src_cid_status": ref_src_cid_status,
                 "ref_type": str((ref or {}).get("ref_type") or ""),
+                "is_simple_link": "1" if (ref or {}).get("is_simple_link") else "",
+                "view_spec": (ref or {}).get("view_spec") if isinstance((ref or {}).get("view_spec"), dict) else {},
                 "label": label,
                 "target_notion_id": norm_tid,
                 "target_space_key": tgt_sk,
@@ -453,14 +465,40 @@ def classify_snapshot_callouts(
     return findings
 
 
+def _select_database_view_id(entry: Dict[str, Any], view_spec: Optional[Dict[str, Any]]) -> Optional[str]:
+    conf_views = entry.get("views") or {}
+    views_info = entry.get("views_info") or []
+    v_spec = view_spec if isinstance(view_spec, dict) else {}
+    v_type = str(v_spec.get("type") or "").lower()
+    v_name = str(v_spec.get("name") or "")
+    target_view_id = None
+    if v_type == "board" or "ボード" in v_name:
+        target_view_id = next((v.get("id") for v in views_info if isinstance(v, dict) and v.get("type") == "board"), None)
+        if not target_view_id:
+            target_view_id = next((vid for name, vid in conf_views.items() if "ボード" in name or "board" in name.lower()), None)
+    elif v_type == "gallery" or "ギャラリー" in v_name:
+        target_view_id = next((v.get("id") for v in views_info if isinstance(v, dict) and v.get("type") == "gallery"), None)
+        if not target_view_id:
+            target_view_id = next((vid for name, vid in conf_views.items() if "ギャラリー" in name or "gallery" in name.lower()), None)
+    elif v_name and v_name in conf_views:
+        target_view_id = conf_views[v_name]
+    if not target_view_id and conf_views:
+        target_view_id = next(iter(conf_views.values()), None)
+    return str(target_view_id) if target_view_id else None
+
+
 def _build_callout_replacement_html(
     entry: Dict[str, Any],
     *,
     source_space_key: str,
     label: str,
     web_base_url: str,
+    ref_type: str = "",
+    is_simple_link: bool = False,
+    view_spec: Optional[Dict[str, Any]] = None,
+    title_by_cid: Optional[Dict[str, str]] = None,
 ) -> str:
-    """MIGRATED_MARKER_STUCK_* のコールアウトを正規の Confluence リンク Storage XML へ変換する。"""
+    """MIGRATED_MARKER_STUCK_* のコールアウトを正規の Confluence Storage XML へ変換する。"""
     tgt_sk = str(entry.get("space_key") or source_space_key or "").strip()
     cid = str(entry.get("confluence_id") or "").strip()
     title = str(entry.get("title") or label or "Page").strip()
@@ -470,11 +508,21 @@ def _build_callout_replacement_html(
     if entry.get("is_agg") and url and "#" in url:
         return f'<p><a href="{html.escape(url)}">{disp}</a></p>'
     if entry.get("node_type") == "database":
+        db_url = url or f"{web_base_url}/spaces/{tgt_sk}/database/{cid}"
+        if ref_type == "db_view" or (ref_type == "link_to_page_db" and not is_simple_link):
+            conv = NotionToConfluenceConverter()
+            vid = _select_database_view_id(entry, view_spec)
+            return conv.generate_database_view_embed(db_url, vid)
         wrapper_id = str(entry.get("wrapper_page_id") or "").strip()
         if wrapper_id:
+            w_title = (title_by_cid or {}).get(wrapper_id) or ""
+            if w_title:
+                raw_lbl = label or w_title
+                w_card = ' ac:card-appearance="inline"' if should_use_inline_card_for_link(raw_lbl, w_title) else ""
+                w_ri = format_ri_page(w_title, current_space_key=source_space_key, target_space_key=tgt_sk)
+                return f'<p><ac:link{w_card}>{w_ri}<ac:link-body>{html.escape(raw_lbl)}</ac:link-body></ac:link></p>'
             w_url = f"{web_base_url}/spaces/{tgt_sk}/pages/{wrapper_id}"
             return f'<p><a href="{html.escape(w_url)}" data-card-appearance="inline">{html.escape(w_url)}</a></p>'
-        db_url = url or f"{web_base_url}/spaces/{tgt_sk}/database/{cid}"
         return f'<p><a href="{html.escape(db_url)}" data-card-appearance="inline">{html.escape(db_url)}</a></p>'
 
     # 通常の移行済みページ（ri:space-key は source_space_key と比較して正しく付与）
@@ -543,6 +591,11 @@ def apply_stuck_marker_fixes(
             continue
         by_page[str(r["source_id"])].append(r)
 
+    title_by_cid = {
+        str(e["confluence_id"]): str(e["title"])
+        for e in nodes_by_nid.values()
+        if e.get("confluence_id") and e.get("title") and e.get("node_type") == "page"
+    }
     updated_pages = 0
     failed_pages = 0
     resolved_info_by_marker: Dict[str, Dict[str, str]] = {}
@@ -589,6 +642,10 @@ def apply_stuck_marker_fixes(
                     source_space_key=r["source_space_key"],
                     label=r.get("label") or entry.get("title") or "",
                     web_base_url=web_base_url,
+                    ref_type=str(r.get("ref_type") or ""),
+                    is_simple_link=bool(r.get("is_simple_link")),
+                    view_spec=(r.get("view_spec") if isinstance(r.get("view_spec"), dict) else None),
+                    title_by_cid=title_by_cid,
                 )
                 updated_body = pat.sub(lambda _m, s=repl: s, updated_body, count=1)
                 applied_rows.append(r)
@@ -773,12 +830,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     by_cls: Dict[str, int] = defaultdict(int)
-    by_diag: Dict[Tuple[str, str, str, str], int] = defaultdict(int)
+    by_diag: Dict[Tuple[str, str, str, str, str], int] = defaultdict(int)
     for r in all_findings:
         by_cls[r["classification"]] += 1
-        by_diag[(r["classification"], r["ref_list"], r["target_id_kind"], r["ref_src_cid_status"])] += 1
+        by_diag[(r.get("callout_kind") or "external_page", r["classification"], r["ref_list"], r["target_id_kind"], r["ref_src_cid_status"])] += 1
 
-    print(f"\n=== 「移行対象外の外部ページ」コールアウト分類サマリー ({len(all_findings)} 件) ===")
+    print(f"\n=== 外部ページ／外部DB コールアウト分類サマリー ({len(all_findings)} 件) ===")
     for cls_name in (
         "MIGRATED_MARKER_STUCK_SAME_SPACE",
         "MIGRATED_MARKER_STUCK_CROSS_SPACE",
@@ -790,9 +847,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ):
         print(f"  - {cls_name:36s}: {by_cls.get(cls_name, 0)} 件")
 
-    print("\n=== 原因切り分け内訳 (分類 / registry参照リスト / target_id種別 / source_cid整合) ===")
-    for (cls_name, ref_list, tid_kind, src_st), cnt in sorted(by_diag.items(), key=lambda x: (-x[1], x[0])):
-        print(f"  - {cls_name:36s} | {ref_list:20s} | {tid_kind:8s} | src_cid={src_st:8s}: {cnt} 件")
+    print("\n=== 原因切り分け内訳 (種別 / 分類 / registry参照リスト / target_id種別 / source_cid整合) ===")
+    for (ckind, cls_name, ref_list, tid_kind, src_st), cnt in sorted(by_diag.items(), key=lambda x: (-x[1], x[0])):
+        print(f"  - {ckind:13s} | {cls_name:36s} | {ref_list:20s} | {tid_kind:8s} | src_cid={src_st:8s}: {cnt} 件")
 
     shown = 0
     for r in all_findings:
@@ -808,7 +865,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             else (f" cands={r['candidates']}" if r["candidates"] else "")
         )
         print(
-            f"[{r['classification']}] {r['source_space_key']} [{r['source_title']}] (ID:{r['source_id']}) "
+            f"[{r.get('callout_kind', 'external_page')}/{r['classification']}] {r['source_space_key']} [{r['source_title']}] (ID:{r['source_id']}) "
             f"label={r['label']!r} marker={r['marker_id'] or '-'} ({r['ref_list']}/{r['target_id_kind']}){tgt}"
         )
 
@@ -833,6 +890,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f,
                 fieldnames=[
                     "source_space_key",
+                    "callout_kind",
                     "classification",
                     "ref_list",
                     "target_id_kind",
@@ -852,6 +910,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "candidates",
                     "applied",
                 ],
+                extrasaction="ignore",
             )
             writer.writeheader()
             writer.writerows(all_findings)

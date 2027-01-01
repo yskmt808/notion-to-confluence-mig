@@ -225,6 +225,65 @@ class TestListExternalPageCallouts(unittest.TestCase):
             self.assertEqual([r["marker_id"] for r in reg_after["unresolved_references"]], ["m2"])
             self.assertEqual([r["marker_id"] for r in reg_after["resolved_references"]], ["m1"])
 
+    def test_extract_and_apply_external_db_callout(self):
+        db_nid = "cccccccccccccccccccccccccccccccc"
+        storage = (
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:db1</ac:parameter></ac:structured-macro>'
+            '<ac:structured-macro ac:name="note">'
+            '<ac:parameter ac:name="title">未展開の外部データベース: タスクDB</ac:parameter>'
+            '<ac:rich-text-body><p>body</p></ac:rich-text-body>'
+            '</ac:structured-macro>'
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:db1</ac:parameter></ac:structured-macro>'
+        )
+        hits = extract_storage_external_page_callouts(storage)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["callout_kind"], "external_db")
+        self.assertEqual(hits[0]["label"], "タスクDB")
+        self.assertEqual(hits[0]["marker_id"], "db1")
+
+        sess = _DummySession(storage)
+        nodes = {
+            db_nid: {
+                "notion_id": db_nid,
+                "confluence_id": "777",
+                "title": "タスクDB",
+                "space_key": "SP1",
+                "node_type": "database",
+                "url": "https://example.atlassian.net/wiki/spaces/SP1/database/777",
+                "is_agg": False,
+                "views": {"すべてのデータ": "v-default", "ボード": "v-board"},
+                "views_info": [{"id": "v-board", "type": "board"}],
+            }
+        }
+        findings = [
+            {
+                "callout_kind": "external_db",
+                "classification": "MIGRATED_MARKER_STUCK_SAME_SPACE",
+                "source_space_key": "SP1",
+                "source_id": "101",
+                "marker_id": "db1",
+                "ref_type": "db_view",
+                "is_simple_link": "",
+                "view_spec": {"type": "board", "name": "ボード"},
+                "target_notion_id": db_nid,
+                "label": "タスクDB",
+                "applied": "",
+            }
+        ]
+        upd, fail, res = apply_stuck_marker_fixes(
+            sess,
+            "https://example.atlassian.net/wiki",
+            "https://example.atlassian.net/wiki",
+            ("u", "t"),
+            findings,
+            nodes,
+        )
+        self.assertEqual((upd, fail, res), (1, 0, 1))
+        out_body = sess.put_calls[0]["body"]["value"]
+        self.assertIn("https://example.atlassian.net/wiki/spaces/SP1/database/777", out_body)
+        self.assertIn("v-board", out_body)
+        self.assertNotIn("unresolved-start:db1", out_body)
+
 
 if __name__ == "__main__":
     unittest.main()
