@@ -71,17 +71,31 @@ class TestListOverwrittenAggPages(unittest.TestCase):
                     return 200, {
                         "status": "current",
                         "title": "Row 1 - 子ページ集約 (2)",
-                        "version": {"number": 3},
+                        "version": {"number": 4},
                         "space": {"key": "SP1"},
                         "body": {"storage": {"value": "<p>single child body</p>"}},
                         "ancestors": [{"id": "50", "title": "Row 1"}],
+                    }, ""
+                if pid == "100" and version == 3:
+                    return 200, {
+                        "status": "current",
+                        "title": "Row 1 - 子ページ集約 (2)",
+                        "version": {"number": 3},
+                        "body": {"storage": {"value": '<ac:parameter ac:name="">row-subpages-top</ac:parameter><p>pass2</p>'}},
+                    }, ""
+                if pid == "100" and version == 2:
+                    return 200, {
+                        "status": "current",
+                        "title": "Row 1 - 子ページ集約 (2)",
+                        "version": {"number": 2},
+                        "body": {"storage": {"value": '<ac:parameter ac:name="">row-subpages-top</ac:parameter><p>pass1</p>'}},
                     }, ""
                 if pid == "100" and version == 1:
                     return 200, {
                         "status": "current",
                         "title": "Row 1 - 子ページ集約 (2)",
                         "version": {"number": 1},
-                        "body": {"storage": {"value": '<ac:parameter ac:name="">row-subpages-top</ac:parameter>'}},
+                        "body": {"storage": {"value": "<p>子ページ集約ページを生成中...</p>"}},
                     }, ""
                 if pid == "101":
                     return 200, {
@@ -96,21 +110,29 @@ class TestListOverwrittenAggPages(unittest.TestCase):
                     return 200, {
                         "status": "current",
                         "title": "DB1 - 詳細",
-                        "version": {"number": 2},
+                        "version": {"number": 3},
                         "space": {"key": "SP1"},
                         "body": {"storage": {"value": "<p>single row body</p>"}},
                         "ancestors": [{"id": "99", "title": "DB1"}],
+                    }, ""
+                if pid == "200" and version == 2:
+                    return 200, {
+                        "status": "current",
+                        "title": "DB1 - 詳細",
+                        "version": {"number": 2},
+                        "body": {"storage": {"value": "<p><strong>📑 目次（集約レコード一覧）</strong></p>"}},
                     }, ""
                 if pid == "200" and version == 1:
                     return 200, {
                         "status": "current",
                         "title": "DB1 - 詳細",
                         "version": {"number": 1},
-                        "body": {"storage": {"value": "<p><strong>📑 目次（集約レコード一覧）</strong></p>"}},
+                        "body": {"storage": {"value": "<p>詳細ページを生成中...</p>"}},
                     }, ""
                 return 404, None, "not found"
 
-            with patch.object(mod, "_fetch_page_body", side_effect=_fake_fetch):
+            with patch.object(mod, "_fetch_page_body", side_effect=_fake_fetch), \
+                 patch.object(mod, "_update_page_body_v2", return_value=(200, "")) as mock_upd:
                 results = mod.inspect_agg_targets(
                     MagicMock(),
                     "https://example.atlassian.net/wiki",
@@ -119,15 +141,21 @@ class TestListOverwrittenAggPages(unittest.TestCase):
                     targets,
                     members,
                     workers=2,
+                    restore_latest_agg=True,
+                    apply_restore=True,
                 )
 
             by_cid = {r["confluence_id"]: r for r in results}
             self.assertEqual(by_cid["100"]["status"], "OVERWRITTEN_SUBPAGES")
-            self.assertEqual(by_cid["100"]["v1_had_agg_marker"], "true")
+            self.assertEqual(by_cid["100"]["latest_agg_version"], 3)
+            self.assertEqual(by_cid["100"]["restore_status"], "RESTORED")
             self.assertEqual(by_cid["100"]["parent_id"], "50")
             self.assertEqual(by_cid["200"]["status"], "OVERWRITTEN_DETAILS")
-            self.assertEqual(by_cid["200"]["v1_had_agg_marker"], "true")
+            self.assertEqual(by_cid["200"]["latest_agg_version"], 2)
+            self.assertEqual(by_cid["200"]["restore_status"], "RESTORED")
             self.assertEqual(by_cid["101"]["status"], "OK")
+            self.assertEqual(mock_upd.call_count, 2)
+            self.assertIn("pass2", [c.kwargs["body"] for c in mock_upd.call_args_list][0] + [c.kwargs["body"] for c in mock_upd.call_args_list][1])
 
     def test_fetch_page_body_uses_v2_endpoint_and_version_param(self):
         mock_resp = MagicMock()

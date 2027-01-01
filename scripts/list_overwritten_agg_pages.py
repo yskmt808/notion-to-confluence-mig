@@ -9,8 +9,11 @@ InPageLinkRepairer 等の不具合で特定の子ページ/レコード単体本
   # プロジェクト全スペースを検査
   .venv/bin/python scripts/list_overwritten_agg_pages.py my_proj --env prod --csv reports/overwritten_agg.csv
 
-  # 特定スペース・子ページ集約のみ検査
-  .venv/bin/python scripts/list_overwritten_agg_pages.py my_proj --env prod --space-key SP1 --kind subpages
+  # 出力済み CSV の異常ページだけを対象に最新正常バージョンを確認 (DRY-RUN)
+  .venv/bin/python scripts/list_overwritten_agg_pages.py my_proj --env prod --from-csv reports/overwritten_agg.csv --restore-latest-agg
+
+  # 実際に最新正常バージョンへ復元 (v2 API PUT)
+  .venv/bin/python scripts/list_overwritten_agg_pages.py my_proj --env prod --from-csv reports/overwritten_agg.csv --restore-latest-agg --apply
 """
 
 from __future__ import annotations
@@ -157,6 +160,90 @@ def _fetch_page_body(
         return 200, None, f"json decode error: {e}"
 
 
+def _update_page_body_v2(
+    session: requests.Session,
+    base_url: str,
+    auth: Tuple[str, str],
+    page_id: str,
+    title: str,
+    body: str,
+    current_version: int,
+    message: str = "",
+) -> Tuple[int, str]:
+    url = f"{base_url}/api/v2/pages/{page_id}"
+    version_obj: Dict[str, Any] = {"number": int(current_version) + 1}
+    if message:
+        version_obj["message"] = message
+    payload: Dict[str, Any] = {
+        "id": str(page_id),
+        "status": "current",
+        "title": title,
+        "body": {
+            "representation": "storage",
+            "value": body,
+        },
+        "version": version_obj,
+    }
+    put_timeout = max(120, min(300, 90 + (len(body or "") // 8192)))
+    try:
+        resp = _http_request_with_retry(
+            session,
+            "PUT",
+            url,
+            auth=auth,
+            json=payload,
+            timeout=put_timeout,
+        )
+    except Exception as e:
+        return 0, str(e)
+    if resp.status_code != 200:
+        return resp.status_code, (resp.text or "")[:300]
+    return 200, ""
+
+
+def _find_latest_valid_agg_version(
+    session: requests.Session,
+    base_url: str,
+    auth: Tuple[str, str],
+    page_id: str,
+    kind: str,
+    cur_ver: int,
+    max_lookback: int = 20,
+) -> Tuple[Optional[int], str, str, str]:
+    """cur_ver - 1 から過去方向へ遡り、集約マーカーを含む最新の正常バージョンを返す。
+    戻り値: (version_number or None, title, storage_body, error_note)
+    """
+    if cur_ver < 2:
+        return None, "", "", "cur_ver=1 (no prior version)"
+    low_ver = max(1, cur_ver - max(1, int(max_lookback)))
+    errors: List[str] = []
+    for v in range(cur_ver - 1, low_ver - 1, -1):
+        code, data, err = _fetch_page_body(session, base_url, auth, page_id, version=v)
+        if code != 200 or not isinstance(data, dict):
+            errors.append(f"v{v}:HTTP {code}" if code else f"v{v}:{err}")
+            continue
+        v_body = (((data.get("body") or {}).get("storage") or {}).get("value")) or ""
+        if _has_agg_marker(kind, v_body):
+            return v, str(data.get("title") or ""), v_body, ""
+    if errors:
+        return None, "", "", f"no agg marker in v{cur_ver - 1}..v{low_ver} ({', '.join(errors[:3])})"
+    return None, "", "", f"no agg marker in v{cur_ver - 1}..v{low_ver}"
+
+
+def load_issue_cids_from_csv(csv_path: str) -> List[str]:
+    """前回出力 CSV から OVERWRITTEN_* の confluence_id 一覧を読み込む。"""
+    cids: List[str] = []
+    seen = set()
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            st = str(row.get("status") or "").strip()
+            cid = str(row.get("confluence_id") or "").strip()
+            if st in ("OVERWRITTEN_SUBPAGES", "OVERWRITTEN_DETAILS") and cid and cid not in seen:
+                seen.add(cid)
+                cids.append(cid)
+    return cids
+
+
 def inspect_agg_targets(
     session: requests.Session,
     base_url: str,
@@ -165,8 +252,11 @@ def inspect_agg_targets(
     targets: List[Dict[str, Any]],
     members_by_cid: Dict[str, List[Dict[str, str]]],
     workers: int = 6,
+    restore_latest_agg: bool = False,
+    apply_restore: bool = False,
+    max_lookback: int = 20,
 ) -> List[Dict[str, Any]]:
-    """対象集約ページ群を並列取得し、本文マーカー欠落（上書き被害）を判定する。"""
+    """対象集約ページ群を並列取得し、本文マーカー欠落（上書き被害）判定および必要時の過去正常バージョン復元を行う。"""
     def _check_one(t: Dict[str, Any]) -> Dict[str, Any]:
         cid = t["confluence_id"]
         kind = t["kind"]
@@ -183,8 +273,10 @@ def inspect_agg_targets(
             "current_version": "",
             "parent_id": "",
             "parent_title": "",
-            "v1_had_agg_marker": "",
-            "v1_title": "",
+            "latest_agg_version": "",
+            "latest_agg_title": "",
+            "latest_agg_body_len": "",
+            "restore_status": "",
             "member_count": len(members),
             "members_preview": " | ".join(
                 f"{m['title']}({m['notion_id'][:8]})" for m in members[:5]
@@ -229,18 +321,45 @@ def inspect_agg_targets(
             return row
 
         row["status"] = "OVERWRITTEN_SUBPAGES" if kind == "subpages" else "OVERWRITTEN_DETAILS"
-        if cur_ver >= 2:
-            v1_code, v1_data, v1_err = _fetch_page_body(session, base_url, auth, cid, version=1)
-            if v1_code == 200 and isinstance(v1_data, dict):
-                v1_body = (((v1_data.get("body") or {}).get("storage") or {}).get("value")) or ""
-                row["v1_title"] = str(v1_data.get("title") or "")
-                row["v1_had_agg_marker"] = "true" if _has_agg_marker(kind, v1_body) else "false"
+        found_ver, found_title, found_body, hist_note = _find_latest_valid_agg_version(
+            session,
+            base_url,
+            auth,
+            cid,
+            kind=kind,
+            cur_ver=cur_ver,
+            max_lookback=max_lookback,
+        )
+        if hist_note:
+            row["note"] = hist_note
+        if found_ver is None:
+            row["restore_status"] = "NO_VALID_HISTORY"
+            return row
+
+        row["latest_agg_version"] = found_ver
+        row["latest_agg_title"] = found_title
+        row["latest_agg_body_len"] = len(found_body)
+        if restore_latest_agg:
+            if not apply_restore:
+                row["restore_status"] = "DRY_RUN_READY"
             else:
-                row["v1_had_agg_marker"] = "unknown"
-                row["note"] = f"v1 fetch HTTP {v1_code}: {v1_err}"
+                upd_code, upd_err = _update_page_body_v2(
+                    session,
+                    base_url,
+                    auth,
+                    page_id=cid,
+                    title=cur_title,
+                    body=found_body,
+                    current_version=cur_ver,
+                    message=f"Restore aggregated page from v{found_ver}",
+                )
+                if upd_code == 200:
+                    row["restore_status"] = "RESTORED"
+                else:
+                    row["restore_status"] = "RESTORE_FAILED"
+                    row["note"] = f"PUT HTTP {upd_code}: {upd_err}" if upd_code else f"PUT error: {upd_err}"
         else:
-            row["v1_had_agg_marker"] = "false"
-            row["note"] = "cur_ver=1 (never had agg marker)"
+            row["restore_status"] = "CANDIDATE_FOUND"
         return row
 
     results: List[Dict[str, Any]] = []
@@ -273,9 +392,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--registry", action="append", default=[], help="registry.json パス（複数指定可）")
     parser.add_argument("--kind", choices=("all", "subpages", "details"), default="all", help="検査対象種別（既定: all）")
     parser.add_argument("--workers", type=int, default=6, help="並列 GET ワーカー数（既定: 6）")
+    parser.add_argument("--from-csv", default="", help="前回出力 CSV から OVERWRITTEN_* の confluence_id のみ再検査・復元する")
+    parser.add_argument("--max-lookback", type=int, default=20, help="過去バージョンを遡る最大バージョン数（既定: 20）")
+    parser.add_argument("--restore-latest-agg", action="store_true", help="集約マーカーを持つ最新過去バージョンへ復元（既定 DRY-RUN）")
+    parser.add_argument("--apply", action="store_true", help="--restore-latest-agg 時に実際に Confluence を更新する")
     parser.add_argument("--limit", type=int, default=100, help="異常明細の表示上限（0=全件、既定: 100）")
     parser.add_argument("--csv", default="", help="結果 CSV 出力パス")
     args = parser.parse_args(argv)
+    if args.apply and not args.restore_latest_agg:
+        parser.error("--apply は --restore-latest-agg と併用してください。")
 
     proj_dir = resolve_project_dir(args.project_id, base_dir=args.base_dir) if args.project_id else ""
     reg_paths: List[str] = list(args.registry)
@@ -308,6 +433,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         space_keys=space_keys,
         kind_filter=args.kind,
     )
+    if args.from_csv:
+        only_cids = set(load_issue_cids_from_csv(args.from_csv))
+        targets = [t for t in targets if t["confluence_id"] in only_cids]
     print(
         f"[INFO] 検査対象: {len(targets)} ページ (kind={args.kind}, spaces={', '.join(space_keys) or 'ALL'})",
         file=sys.stderr,
@@ -325,15 +453,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         targets=targets,
         members_by_cid=members_by_cid,
         workers=args.workers,
+        restore_latest_agg=args.restore_latest_agg,
+        apply_restore=args.apply,
+        max_lookback=args.max_lookback,
     )
 
     by_status: Dict[str, int] = defaultdict(int)
+    by_restore: Dict[str, int] = defaultdict(int)
     for r in results:
         by_status[r["status"]] += 1
+        if r.get("restore_status"):
+            by_restore[r["restore_status"]] += 1
 
     print(f"\n=== 集約ページ上書き検査サマリー ({len(results)} ページ) ===")
     for st in ("OVERWRITTEN_SUBPAGES", "OVERWRITTEN_DETAILS", "NOT_FOUND_OR_ERROR", "TRASHED", "OK"):
         print(f"  - {st:22s}: {by_status.get(st, 0)} 件")
+    if by_restore:
+        print("\n=== 復元ステータス集計 ===")
+        for rst, cnt in sorted(by_restore.items()):
+            print(f"  - {rst:22s}: {cnt} 件")
 
     issues = [r for r in results if r["status"] != "OK"]
     shown = 0
@@ -343,8 +481,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"... (limit={args.limit} 件で打ち切り。全件は --csv で出力してください)")
             break
         print(
-            f"[{r['status']}] {r['space_key']} [{r['current_title'] or r['registry_title']}] "
-            f"(ID:{r['confluence_id']}, v{r['current_version'] or '?'}, v1_agg={r['v1_had_agg_marker'] or '-'}) "
+            f"[{r['status']}/{r['restore_status'] or '-'}] {r['space_key']} [{r['current_title'] or r['registry_title']}] "
+            f"(ID:{r['confluence_id']}, cur=v{r['current_version'] or '?'}, restore=v{r['latest_agg_version'] or '-'}, "
+            f"len={r['latest_agg_body_len'] or '-'}) "
             f"base_nid={r['base_notion_id']} parent={r['parent_title']!r}({r['parent_id']}) "
             f"members={r['member_count']}"
         )
@@ -362,6 +501,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f,
                 fieldnames=[
                     "status",
+                    "restore_status",
                     "kind",
                     "space_key",
                     "confluence_id",
@@ -370,8 +510,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "registry_title",
                     "current_title",
                     "current_version",
-                    "v1_had_agg_marker",
-                    "v1_title",
+                    "latest_agg_version",
+                    "latest_agg_title",
+                    "latest_agg_body_len",
                     "parent_id",
                     "parent_title",
                     "member_count",
@@ -385,7 +526,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             writer.writerows(results)
         print(f"CSV を出力しました: {args.csv}")
 
-    return 0
+    return 1 if by_restore.get("RESTORE_FAILED", 0) > 0 else 0
 
 
 if __name__ == "__main__":
