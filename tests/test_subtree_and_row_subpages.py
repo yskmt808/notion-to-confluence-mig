@@ -685,6 +685,85 @@ class TestMigrateCliSubtreeOption(unittest.TestCase):
             self.assertIn("[Sub B]", out)
             self.assertNotIn("[Sub C]", out)
 
+    def test_aggregated_subpage_cannot_overwrite_subpages_agg_page(self):
+        import json
+        import os
+        from src.importer import ConfluenceImporter
+
+        sub_id = "sub-agg-1"
+        row_id = "row-agg-1"
+        sub_node = PageNode(id=sub_id, title="Child Sub", node_type="page", blocks=[_pblock("sub body")])
+        row_node = PageNode(id=row_id, title="Row 1", node_type="database_row", blocks=[_pblock("row body")], children=[sub_node])
+
+        client = MagicMock()
+        client.web_url = "https://example.atlassian.net/wiki"
+        client.get_page_by_id.return_value = {"id": "conf-subagg", "title": "Row 1 - 子ページ集約 (2)", "status": "current", "version": {"number": 1}}
+        client.get_page_by_title.return_value = None
+        client.get_database_by_title.return_value = None
+        client.create_page.return_value = {"id": "conf-new-sub", "_links": {"webui": "/spaces/SP/pages/conf-new-sub"}}
+
+        imp = ConfluenceImporter(
+            url="https://example.atlassian.net/wiki",
+            username="u@example.com",
+            token="tok",
+            space_key="SP",
+            aggregate_row_subpages=True,
+            row_subpage_max_blocks=50,
+            page_workers=1,
+        )
+        imp.client = client
+        agg_entry = {
+            "confluence_id": "conf-subagg",
+            "title": "Child Sub",
+            "space_key": "SP",
+            "url": "https://example.atlassian.net/wiki/spaces/SP/pages/conf-subagg#row-subagg1",
+            "node_type": "page",
+            "aggregated_page_title": "Row 1 - 子ページ集約 (2)",
+            "aggregated_anchor": "row-subagg1",
+        }
+        imp.migration_map[sub_id] = dict(agg_entry)
+        imp.external_migration_map[sub_id] = dict(agg_entry)
+
+        # 1. save_inpage_repair_candidates must not attach sub_agg_id to aggregated subpage
+        imp.converter.inpage_repair_candidates = [{
+            "page_id": sub_id,
+            "page_title": "Child Sub",
+            "block_id": "blk-1",
+            "link_text": "sec",
+            "status": "unresolved_in_page_link",
+        }]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "cand.json")
+            imp.save_inpage_repair_candidates(output_path=out_path)
+            with open(out_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        self.assertNotIn("confluence_page_id", saved[0])
+        self.assertTrue(saved[0].get("is_aggregated_target"))
+        self.assertEqual(saved[0].get("status"), "skipped_aggregated_target")
+
+        # 2. Pass 2 _resolve_and_update_single_node must skip aggregated entry
+        self.assertFalse(imp._resolve_and_update_single_node(sub_node))
+        client.update_page.assert_not_called()
+
+        # 3. _provision_page_shell must not reuse sub_agg_id from external_migration_map
+        cid, _, _, _ = imp._provision_page_shell(sub_node, parent_id="conf-parent", overwrite=True)
+        self.assertEqual(cid, "conf-new-sub")
+
+        # 4. Resuming a pass1-done database_row must still aggregate small subpages and skip standalone child import
+        cp = MagicMock()
+        cp.is_pass1_done.side_effect = lambda nid: nid == row_id
+        cp.is_shell_created.return_value = False
+        cp.get_node_info.side_effect = lambda nid: {
+            row_id: {"confluence_id": "conf-row", "title": "Row 1", "url": "https://example.atlassian.net/wiki/spaces/SP/pages/conf-row"},
+        }.get(nid)
+        imp.checkpoint = cp
+        imp.verify_resume_remote = False
+        with patch.object(imp, "_provision_row_subpage_agg_page") as mock_prov, \
+             patch.object(imp, "_import_children_concurrently") as mock_imp_children:
+            imp._import_node_recursive(row_node, parent_id="conf-db", overwrite=True)
+        mock_prov.assert_called_once()
+        mock_imp_children.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

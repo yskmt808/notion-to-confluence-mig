@@ -152,22 +152,82 @@ class InPageLinkRepairer:
             by_page.setdefault(p_id, []).append(c)
 
         node_map: Dict[str, PageNode] = {}
+        aggregated_subpage_ids = set()
         if root_node:
+            def _mark_agg_descendants(sp: PageNode):
+                aggregated_subpage_ids.add(sp.id)
+                aggregated_subpage_ids.add(sp.id.replace("-", "").lower())
+                for g in getattr(sp, "children", None) or []:
+                    if getattr(g, "node_type", "") == "page":
+                        _mark_agg_descendants(g)
+
             def _map_nodes(n: PageNode):
                 node_map[n.id] = n
                 norm = n.id.replace("-", "").lower()
                 node_map[norm] = n
+                for sp in getattr(n, "_aggregated_subpages", None) or []:
+                    _mark_agg_descendants(sp)
                 for ch in n.children:
                     _map_nodes(ch)
             _map_nodes(root_node)
+
+        def _is_aggregated_entry(info: Any) -> bool:
+            if not isinstance(info, dict):
+                return False
+            if info.get("aggregated_page_title") or info.get("aggregated_anchor"):
+                return True
+            return (
+                str(info.get("node_type") or "") == "database_row"
+                and "#" in str(info.get("url") or "")
+            )
+
+        map_stores = [
+            s for s in (
+                getattr(converter, "migration_map", None),
+                getattr(converter, "external_migration_map", None),
+            )
+            if isinstance(s, dict)
+        ]
+        agg_container_cids = set()
+        for store in map_stores:
+            for m_key, m_val in store.items():
+                if not isinstance(m_val, dict) or not m_val.get("confluence_id"):
+                    continue
+                ks = str(m_key)
+                if ks.endswith("__subpages") or ks.endswith("__details") or "__details__" in ks:
+                    agg_container_cids.add(str(m_val["confluence_id"]))
 
         repaired_count = 0
         failed_count = 0
 
         for p_id, page_candidates in by_page.items():
+            p_norm = p_id.replace("-", "").lower()
             conf_id = page_candidates[0].get("confluence_page_id")
             page_title = page_candidates[0].get("page_title", p_id)
-            node = node_map.get(p_id) or node_map.get(p_id.replace("-", "").lower())
+            node = node_map.get(p_id) or node_map.get(p_norm)
+
+            map_entry = None
+            for store in map_stores:
+                map_entry = store.get(p_id) or store.get(p_norm)
+                if isinstance(map_entry, dict):
+                    break
+
+            is_agg_target = (
+                p_id in aggregated_subpage_ids
+                or p_norm in aggregated_subpage_ids
+                or any(c.get("is_aggregated_target") or c.get("status") == "skipped_aggregated_target" for c in page_candidates)
+                or _is_aggregated_entry(map_entry)
+                or (conf_id is not None and str(conf_id) in agg_container_cids)
+            )
+            if is_agg_target:
+                logger.warning(
+                    f"  ⚠️ 集約ページ上書き防止のためページ内リンク修復をスキップしました: "
+                    f"[{page_title}] (Notion ID: {p_id}, Confluence ID: {conf_id})"
+                )
+                for cand in page_candidates:
+                    cand["is_aggregated_target"] = True
+                    cand["status"] = "skipped_aggregated_target"
+                continue
 
             resolved_anchors_for_page: Dict[str, str] = {}
             for cand in page_candidates:

@@ -251,6 +251,75 @@ class TestInPageLinkRepairer(unittest.TestCase):
             report2 = json.load(f)
         self.assertEqual(report2[0]["status"], "skipped_empty_body")
 
+    def test_repair_pages_skips_aggregated_subpage_and_container_targets(self):
+        """集約子ページや集約詳細ページ自体を指す候補は上書き防止のためスキップすること"""
+        sub_id = "sub-1111"
+        row_id = "row-1111"
+        sub_node = PageNode(id=sub_id, title="Aggregated Child", node_type="page", blocks=[{"type": "paragraph"}])
+        row_node = PageNode(id=row_id, title="DB Row", node_type="database_row", blocks=[{"type": "paragraph"}], children=[sub_node])
+        row_node._aggregated_subpages = [sub_node]
+
+        candidates = [
+            {
+                "page_id": sub_id,
+                "page_title": "Aggregated Child",
+                "confluence_page_id": "conf-subagg-2",
+                "block_id": "blk-sub",
+                "link_text": "セクション",
+                "status": "unresolved_in_page_link",
+            },
+            {
+                "page_id": "other-row",
+                "page_title": "Other Agg Row",
+                "confluence_page_id": "conf-details-1",
+                "block_id": "blk-row",
+                "link_text": "見出し",
+                "status": "unresolved_in_page_link",
+            },
+        ]
+        os.makedirs(os.path.dirname(self.report_path), exist_ok=True)
+        with open(self.report_path, "w", encoding="utf-8") as f:
+            json.dump(candidates, f, ensure_ascii=False)
+
+        mock_client = MagicMock()
+        mock_client.get_page_by_id.return_value = {
+            "id": "conf-subagg-2",
+            "title": "DB Row - 子ページ集約 (2)",
+            "version": {"number": 1},
+            "space": {"key": "SP"},
+        }
+        conv = NotionToConfluenceConverter()
+        conv.migration_map = {
+            f"{row_id}__subpages": {
+                "confluence_id": "conf-subagg-2",
+                "title": "DB Row - 子ページ集約 (2)",
+                "node_type": "page",
+            },
+            sub_id: {
+                "confluence_id": "conf-subagg-2",
+                "title": "Aggregated Child",
+                "node_type": "page",
+                "aggregated_page_title": "DB Row - 子ページ集約 (2)",
+                "aggregated_anchor": "row-sub1111",
+            },
+            "db1__details__1": {
+                "confluence_id": "conf-details-1",
+                "title": "DB - 詳細",
+                "node_type": "page",
+            },
+        }
+        repairer = InPageLinkRepairer(mock_client, notion_token="secret_test", report_path=self.report_path, space_key="SP")
+
+        with patch.object(repairer, "fetch_notion_block") as mock_fetch:
+            result = repairer.repair_pages(root_node=row_node, converter=conv)
+
+        mock_fetch.assert_not_called()
+        mock_client.update_page.assert_not_called()
+        self.assertEqual(result["repaired_count"], 0)
+        with open(self.report_path, "r", encoding="utf-8") as f:
+            updated = json.load(f)
+        self.assertEqual([u["status"] for u in updated], ["skipped_aggregated_target", "skipped_aggregated_target"])
+
 
 if __name__ == "__main__":
     unittest.main()

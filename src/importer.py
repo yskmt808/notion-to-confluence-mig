@@ -6927,10 +6927,18 @@ class ConfluenceImporter:
         with self._lock:
             for c in candidates:
                 p_id = c.get("page_id")
-                if p_id and p_id in self.migration_map:
-                    c["confluence_page_id"] = self.migration_map[p_id].get("confluence_id")
+                m_info = None
+                if p_id:
+                    m_info = self.migration_map.get(p_id) or self.migration_map.get(normalize_notion_id(p_id))
+                if m_info:
+                    if self._is_aggregated_registry_entry(m_info):
+                        c.pop("confluence_page_id", None)
+                        c["is_aggregated_target"] = True
+                        c["status"] = "skipped_aggregated_target"
+                        continue
+                    c["confluence_page_id"] = m_info.get("confluence_id")
                     if not c.get("page_title"):
-                        c["page_title"] = self.migration_map[p_id].get("title", "")
+                        c["page_title"] = m_info.get("title", "")
 
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         try:
@@ -7083,6 +7091,16 @@ class ConfluenceImporter:
                 pass1_body_sha1 = self._pass1_body_hashes.get(node.id)
                 pass1_emoji_done = node.id in self._pass1_emoji_ok
             if page_info:
+                if self._is_aggregated_registry_entry(page_info):
+                    logger.debug(
+                        f"Pass 2 skipped aggregated entry [{node.title}] "
+                        f"(target aggregation page ID: {page_info.get('confluence_id')})"
+                    )
+                    if self.checkpoint:
+                        self.checkpoint.record_pass2(node.id)
+                    if self.dashboard:
+                        self.dashboard.record_pass2_skip(node.title)
+                    return False
                 conf_id = page_info["confluence_id"]
                 try:
                     if self.dashboard:
@@ -11149,6 +11167,26 @@ class ConfluenceImporter:
                                     allow_sub_parallel=allow_sub_parallel,
                                     depth=depth + 1,
                                 )
+                elif node.node_type == "database_row" and self.aggregate_row_subpages:
+                    agg_subs, rem_subs = self._prepare_row_subpage_aggregation(node)
+                    if agg_subs:
+                        self._provision_row_subpage_agg_page(
+                            row_node=node,
+                            parent_id=confluence_page_id,
+                            parent_title=saved_title,
+                            parent_url=confluence_url,
+                            overwrite=overwrite,
+                            is_resume=True,
+                        )
+                    if rem_subs:
+                        self._import_children_concurrently(
+                            parent_node=node,
+                            children=rem_subs,
+                            parent_id=confluence_page_id,
+                            overwrite=overwrite,
+                            allow_sub_parallel=allow_sub_parallel,
+                            depth=depth + 1,
+                        )
                 elif node.children:
                     self._import_children_concurrently(
                         parent_node=node,
@@ -12230,6 +12268,12 @@ class ConfluenceImporter:
                 [node.id],
                 allowed_types=("page", "database_row"),
             )
+            if ext_entry and self._is_aggregated_registry_entry(ext_entry):
+                logger.debug(
+                    f"Skipping registry page reuse for aggregated entry [{node.title}] "
+                    f"(ID: {node.id}, aggregation page ID: {ext_entry.get('confluence_id')})"
+                )
+                ext_entry = None
             ext_conf_id = str((ext_entry or {}).get("confluence_id") or "").strip()
             ext_space = str((ext_entry or {}).get("space_key") or "").strip()
             if ext_conf_id and (not ext_space or not self.space_key or ext_space == self.space_key):

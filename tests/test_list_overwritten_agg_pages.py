@@ -1,0 +1,134 @@
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from scripts import list_overwritten_agg_pages as mod
+
+
+class TestListOverwrittenAggPages(unittest.TestCase):
+    def test_collect_and_inspect_detects_overwritten_subpages_and_details(self):
+        reg = {
+            "version": 1,
+            "nodes": {
+                "row1__subpages": {
+                    "confluence_id": "100",
+                    "title": "Row 1 - 子ページ集約 (2)",
+                    "space_key": "SP1",
+                    "node_type": "page",
+                },
+                "sub1": {
+                    "notion_id": "sub1",
+                    "confluence_id": "100",
+                    "title": "Child Sub 1",
+                    "space_key": "SP1",
+                    "node_type": "page",
+                    "aggregated_page_title": "Row 1 - 子ページ集約 (2)",
+                    "aggregated_anchor": "row-sub1",
+                },
+                "row2__subpages": {
+                    "confluence_id": "101",
+                    "title": "Row 2 - 子ページ集約",
+                    "space_key": "SP1",
+                    "node_type": "page",
+                },
+                "db1__details__1": {
+                    "confluence_id": "200",
+                    "title": "DB1 - 詳細",
+                    "space_key": "SP1",
+                    "node_type": "page",
+                },
+                "r1": {
+                    "notion_id": "r1",
+                    "confluence_id": "200",
+                    "title": "Rec 1",
+                    "space_key": "SP1",
+                    "node_type": "database_row",
+                    "aggregated_page_title": "DB1 - 詳細",
+                    "aggregated_anchor": "row-r1",
+                },
+                "other__subpages": {
+                    "confluence_id": "300",
+                    "title": "Other Space",
+                    "space_key": "SP2",
+                    "node_type": "page",
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = os.path.join(tmpdir, "registry.json")
+            with open(reg_path, "w", encoding="utf-8") as f:
+                json.dump(reg, f)
+
+            targets, members = mod.collect_agg_targets_from_registry([reg_path], space_keys=["SP1"])
+            self.assertEqual([t["confluence_id"] for t in targets], ["200", "100", "101"])
+            self.assertEqual(len(members["100"]), 1)
+            self.assertEqual(len(members["200"]), 1)
+
+            def _fake_fetch(_sess, _base, _auth, pid, version=None):
+                if pid == "100" and version is None:
+                    return 200, {
+                        "status": "current",
+                        "title": "Row 1 - 子ページ集約 (2)",
+                        "version": {"number": 3},
+                        "space": {"key": "SP1"},
+                        "body": {"storage": {"value": "<p>single child body</p>"}},
+                        "ancestors": [{"id": "50", "title": "Row 1"}],
+                    }, ""
+                if pid == "100" and version == 1:
+                    return 200, {
+                        "status": "current",
+                        "title": "Row 1 - 子ページ集約 (2)",
+                        "version": {"number": 1},
+                        "body": {"storage": {"value": '<ac:parameter ac:name="">row-subpages-top</ac:parameter>'}},
+                    }, ""
+                if pid == "101":
+                    return 200, {
+                        "status": "current",
+                        "title": "Row 2 - 子ページ集約",
+                        "version": {"number": 2},
+                        "space": {"key": "SP1"},
+                        "body": {"storage": {"value": '<ac:parameter ac:name="">row-subpages-top</ac:parameter>'}},
+                        "ancestors": [],
+                    }, ""
+                if pid == "200" and version is None:
+                    return 200, {
+                        "status": "current",
+                        "title": "DB1 - 詳細",
+                        "version": {"number": 2},
+                        "space": {"key": "SP1"},
+                        "body": {"storage": {"value": "<p>single row body</p>"}},
+                        "ancestors": [{"id": "99", "title": "DB1"}],
+                    }, ""
+                if pid == "200" and version == 1:
+                    return 200, {
+                        "status": "current",
+                        "title": "DB1 - 詳細",
+                        "version": {"number": 1},
+                        "body": {"storage": {"value": "<p><strong>📑 目次（集約レコード一覧）</strong></p>"}},
+                    }, ""
+                return 404, None, "not found"
+
+            with patch.object(mod, "_fetch_page_body", side_effect=_fake_fetch):
+                results = mod.inspect_agg_targets(
+                    MagicMock(),
+                    "https://example.atlassian.net/wiki",
+                    "https://example.atlassian.net/wiki",
+                    ("u", "t"),
+                    targets,
+                    members,
+                    workers=2,
+                )
+
+            by_cid = {r["confluence_id"]: r for r in results}
+            self.assertEqual(by_cid["100"]["status"], "OVERWRITTEN_SUBPAGES")
+            self.assertEqual(by_cid["100"]["v1_had_agg_marker"], "true")
+            self.assertEqual(by_cid["100"]["parent_id"], "50")
+            self.assertEqual(by_cid["200"]["status"], "OVERWRITTEN_DETAILS")
+            self.assertEqual(by_cid["200"]["v1_had_agg_marker"], "true")
+            self.assertEqual(by_cid["101"]["status"], "OK")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3301,10 +3301,15 @@ def _main_cli():
                 or repair_importer._lookup_external_entry([p_id])
             )
             if entry and entry.get("confluence_id"):
-                cand["confluence_page_id"] = str(entry["confluence_id"])
-                if not cand.get("page_title") and entry.get("title"):
-                    cand["page_title"] = entry["title"]
-            elif not cand.get("confluence_page_id") and cand.get("page_title"):
+                if repair_importer._is_aggregated_registry_entry(entry):
+                    cand.pop("confluence_page_id", None)
+                    cand["is_aggregated_target"] = True
+                    cand["status"] = "skipped_aggregated_target"
+                else:
+                    cand["confluence_page_id"] = str(entry["confluence_id"])
+                    if not cand.get("page_title") and entry.get("title"):
+                        cand["page_title"] = entry["title"]
+            elif not cand.get("confluence_page_id") and not cand.get("is_aggregated_target") and cand.get("page_title"):
                 found_page = repair_importer.client.get_page_by_title(
                     space_key=conf_space,
                     title=str(cand["page_title"]),
