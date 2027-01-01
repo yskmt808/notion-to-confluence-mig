@@ -129,6 +129,25 @@ class TestListOverwrittenAggPages(unittest.TestCase):
             self.assertEqual(by_cid["200"]["v1_had_agg_marker"], "true")
             self.assertEqual(by_cid["101"]["status"], "OK")
 
+    def test_fetch_page_body_uses_v2_endpoint_and_version_param(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"id": "100", "version": {"number": 1}}
+        with patch.object(mod, "_http_request_with_retry", return_value=mock_resp) as mock_req:
+            code, data, err = mod._fetch_page_body(
+                MagicMock(),
+                "https://example.atlassian.net/wiki",
+                ("u", "t"),
+                "100",
+                version=1,
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(err, "")
+        self.assertEqual(data["id"], "100")
+        args, kwargs = mock_req.call_args
+        self.assertEqual(args[2], "https://example.atlassian.net/wiki/api/v2/pages/100")
+        self.assertEqual(kwargs["params"], {"body-format": "storage", "version": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ import argparse
 import concurrent.futures
 import csv
 import os
+import re
 import sys
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
@@ -118,6 +119,14 @@ def collect_agg_targets_from_registry(
     return targets, members_by_cid
 
 
+_WEBUI_SPACE_RE = re.compile(r"/spaces/([^/?#]+)", re.IGNORECASE)
+
+
+def _extract_space_key_from_webui(webui: str) -> str:
+    m = _WEBUI_SPACE_RE.search(str(webui or ""))
+    return m.group(1) if m else ""
+
+
 def _fetch_page_body(
     session: requests.Session,
     base_url: str,
@@ -125,11 +134,10 @@ def _fetch_page_body(
     page_id: str,
     version: Optional[int] = None,
 ) -> Tuple[int, Optional[Dict[str, Any]], str]:
-    params: Dict[str, Any] = {"expand": "body.storage,version,space,ancestors"}
+    params: Dict[str, Any] = {"body-format": "storage"}
     if version is not None:
-        params["status"] = "historical"
         params["version"] = int(version)
-    url = f"{base_url}/rest/api/content/{page_id}"
+    url = f"{base_url}/api/v2/pages/{page_id}"
     try:
         resp = _http_request_with_retry(
             session,
@@ -193,7 +201,13 @@ def inspect_agg_targets(
         page_status = str(data.get("status") or "")
         cur_title = str(data.get("title") or "")
         cur_ver = int((data.get("version") or {}).get("number") or 0)
-        cur_sk = str((data.get("space") or {}).get("key") or t["space_key"] or "")
+        webui = str(((data.get("_links") or {}).get("webui")) or "")
+        cur_sk = (
+            str((data.get("space") or {}).get("key") or "")
+            or _extract_space_key_from_webui(webui)
+            or t["space_key"]
+            or ""
+        )
         cur_body = (((data.get("body") or {}).get("storage") or {}).get("value")) or ""
         ancestors = data.get("ancestors") or []
         parent = ancestors[-1] if (isinstance(ancestors, list) and ancestors and isinstance(ancestors[-1], dict)) else {}
@@ -201,10 +215,10 @@ def inspect_agg_targets(
         row["space_key"] = cur_sk
         row["current_title"] = cur_title
         row["current_version"] = cur_ver
-        row["parent_id"] = str(parent.get("id") or "")
+        row["parent_id"] = str(parent.get("id") or data.get("parentId") or "")
         row["parent_title"] = str(parent.get("title") or "")
         if cur_sk:
-            row["url"] = t["url"] or f"{web_base_url}/spaces/{cur_sk}/pages/{cid}"
+            row["url"] = t["url"] or (f"{web_base_url}{webui}" if webui else f"{web_base_url}/spaces/{cur_sk}/pages/{cid}")
 
         if page_status == "trashed":
             row["status"] = "TRASHED"
