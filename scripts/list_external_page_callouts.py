@@ -43,13 +43,16 @@ from src.converter import format_ri_page, should_use_inline_card_for_link
 from src.project_manager import get_project_space_keys, resolve_project_dir
 from src.registry import RegistryLock, normalize_notion_id, save_registry_file
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 _CALLOUT_PREFIX = "移行対象外の外部ページ"
 
-_NOTE_CALLOUT_RE = re.compile(
-    r'<ac:structured-macro\b[^>]*\bac:name=["\']note["\'][^>]*>.*?'
-    r'<ac:parameter\b[^>]*\bac:name=["\']title["\'][^>]*>\s*(移行対象外の外部ページ\s*[:：]?\s*.*?)\s*</ac:parameter>.*?'
-    r'</ac:structured-macro>',
+_MACRO_TOKEN_RE = re.compile(
+    r"<ac:structured-macro\b[^>]*>|</ac:structured-macro>",
+    re.IGNORECASE,
+)
+_MACRO_NAME_NOTE_RE = re.compile(r'\bac:name=["\']note["\']', re.IGNORECASE)
+_MACRO_TITLE_PARAM_RE = re.compile(
+    r'<ac:parameter\b[^>]*\bac:name=["\']title["\'][^>]*>\s*(移行対象外の外部ページ\s*[:：]?\s*.*?)\s*</ac:parameter>',
     re.IGNORECASE | re.DOTALL,
 )
 _UNRES_START_RE = re.compile(
@@ -96,11 +99,27 @@ def extract_storage_external_page_callouts(storage_html: str) -> List[Dict[str, 
         if starts.get(mid):
             marker_spans.append((starts[mid].pop(0), m.start(), mid))
 
+    # バランス走査で各 <ac:structured-macro ac:name="note"> の正確な開始・終了位置を取得
+    # （直前に別の note マクロがあっても跨いで誤結合しない）
+    note_spans: List[Tuple[int, int]] = []
+    stack: List[Tuple[int, bool]] = []
+    for tm in _MACRO_TOKEN_RE.finditer(storage_html):
+        tok = tm.group(0)
+        if tok.lower().startswith("<ac:structured-macro"):
+            stack.append((tm.start(), bool(_MACRO_NAME_NOTE_RE.search(tok))))
+        elif stack:
+            s_pos, is_note = stack.pop()
+            if is_note:
+                note_spans.append((s_pos, tm.end()))
+
     hits: List[Dict[str, str]] = []
-    for m in _NOTE_CALLOUT_RE.finditer(storage_html):
-        raw_title = html.unescape(m.group(1) or "").strip()
+    for pos_s, pos_e in sorted(note_spans):
+        frag = storage_html[pos_s:pos_e]
+        mt = _MACRO_TITLE_PARAM_RE.search(frag)
+        if not mt:
+            continue
+        raw_title = html.unescape(mt.group(1) or "").strip()
         label = _strip_callout_prefix(raw_title)
-        pos_s, pos_e = m.start(), m.end()
         marker_id = ""
         best_span_len: Optional[int] = None
         for ms, me, mid in marker_spans:

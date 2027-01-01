@@ -65,6 +65,24 @@ class TestListExternalPageCallouts(unittest.TestCase):
         self.assertEqual(hits[1]["label"], "子ページB")
         self.assertEqual(hits[1]["marker_id"], "")
 
+    def test_extract_does_not_bridge_preceding_note_macro(self):
+        storage = (
+            '<ac:structured-macro ac:name="note">'
+            '<ac:parameter ac:name="title">通常の注記</ac:parameter>'
+            '<ac:rich-text-body><p>unrelated</p></ac:rich-text-body>'
+            '</ac:structured-macro>'
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-start:m99</ac:parameter></ac:structured-macro>'
+            '<ac:structured-macro ac:name="note">'
+            '<ac:parameter ac:name="title">移行対象外の外部ページ: 子ページX</ac:parameter>'
+            '<ac:rich-text-body><p>body</p></ac:rich-text-body>'
+            '</ac:structured-macro>'
+            '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">unresolved-end:m99</ac:parameter></ac:structured-macro>'
+        )
+        hits = extract_storage_external_page_callouts(storage)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["label"], "子ページX")
+        self.assertEqual(hits[0]["marker_id"], "m99")
+
     def test_classify_snapshot_callouts(self):
         nid_same = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         nid_unmig = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
