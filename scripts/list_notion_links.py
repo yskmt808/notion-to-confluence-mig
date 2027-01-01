@@ -52,6 +52,234 @@ from src.registry import normalize_notion_id
 CACHE_VERSION = 1
 _NOTION_HOSTS = ("notion.so", "notion.site", "notion.com")
 _MARKER_KEYWORD = "移行対象外ページ"
+_MARKER_STRIP_RE = re.compile(r"\s*[（(]?\s*⚠️?\s*移行対象外ページ\s*[）)]?\s*")
+
+
+def _resolve_migrated_fix_url(entry: Dict[str, Any], web_base_url: str, fallback_space_key: str) -> Tuple[str, str, str]:
+    """registry エントリから (fix_url, verify_kind, verify_id) を決定する。"""
+    eff_sk = str(entry.get("space_key") or fallback_space_key or "").strip()
+    cid = str(entry.get("confluence_id") or "").strip()
+    url = str(entry.get("url") or "").strip()
+    if entry.get("is_agg") and url and "#" in url:
+        return url, "page", cid
+    if entry.get("node_type") == "database":
+        wrapper_id = str(entry.get("wrapper_page_id") or "").strip()
+        if wrapper_id:
+            return f"{web_base_url}/spaces/{eff_sk}/pages/{wrapper_id}", "page", wrapper_id
+        if url:
+            return url, "database", cid
+        if cid:
+            return f"{web_base_url}/spaces/{eff_sk}/database/{cid}", "database", cid
+    if cid:
+        return f"{web_base_url}/spaces/{eff_sk}/pages/{cid}", "page", cid
+    return url, "", ""
+
+
+def patch_adf_migrated_notion_links(
+    adf_doc: Any,
+    fix_by_notion_url: Dict[str, Dict[str, str]],
+) -> Tuple[Any, int]:
+    """
+    ADF JSON 内の MIGRATED_* 判定済み Notion URL を Confluence URL へ安全に置換する。
+    `MIGRATED_WITH_MARKER` の場合は直後の `（⚠️ 移行対象外ページ）` 注記も除去する。
+    """
+    replaced = 0
+
+    def _walk_list(items: List[Any]) -> List[Any]:
+        nonlocal replaced
+        out: List[Any] = []
+        skip_marker_next = 0
+        for node in items:
+            if skip_marker_next > 0 and isinstance(node, dict) and node.get("type") == "text":
+                txt = str(node.get("text") or "")
+                if _MARKER_KEYWORD in txt:
+                    cleaned = _MARKER_STRIP_RE.sub("", txt)
+                    skip_marker_next = 0
+                    if cleaned == "":
+                        continue
+                    nn = dict(node)
+                    nn["text"] = cleaned
+                    out.append(nn)
+                    continue
+                if txt.strip() == "":
+                    out.append(node)
+                    skip_marker_next -= 1
+                    continue
+                skip_marker_next = 0
+
+            if not isinstance(node, dict):
+                out.append(node)
+                continue
+
+            ntype = str(node.get("type") or "")
+            if ntype in ("inlineCard", "blockCard"):
+                u = str((node.get("attrs") or {}).get("url") or "").strip()
+                fix = fix_by_notion_url.get(u)
+                if fix:
+                    replaced += 1
+                    new_node = dict(node)
+                    new_attrs = dict(node.get("attrs") or {})
+                    new_attrs.pop("__confluenceMetadata", None)
+                    new_attrs["url"] = fix["url"]
+                    new_node["attrs"] = new_attrs
+                    out.append(new_node)
+                    if fix.get("strip_marker"):
+                        skip_marker_next = 2
+                    continue
+
+            marks = node.get("marks")
+            if isinstance(marks, list) and ntype == "text":
+                matched_fix: Optional[Dict[str, str]] = None
+                new_marks = []
+                for m in marks:
+                    if isinstance(m, dict) and m.get("type") == "link":
+                        href = str((m.get("attrs") or {}).get("href") or "").strip()
+                        fix = fix_by_notion_url.get(href)
+                        if fix:
+                            matched_fix = fix
+                            nm = dict(m)
+                            na = dict(m.get("attrs") or {})
+                            na.pop("__confluenceMetadata", None)
+                            na["href"] = fix["url"]
+                            nm["attrs"] = na
+                            new_marks.append(nm)
+                            continue
+                    new_marks.append(m)
+                if matched_fix is not None:
+                    replaced += 1
+                    nn = dict(node)
+                    nn["marks"] = new_marks
+                    cur_txt = str(node.get("text") or "").strip()
+                    if is_notion_web_url(cur_txt) and matched_fix.get("title"):
+                        nn["text"] = matched_fix["title"]
+                    out.append(nn)
+                    if matched_fix.get("strip_marker"):
+                        skip_marker_next = 2
+                    continue
+
+            nn = dict(node)
+            if isinstance(node.get("content"), list):
+                nn["content"] = _walk_list(node["content"])
+            out.append(nn)
+        return out
+
+    if isinstance(adf_doc, dict) and isinstance(adf_doc.get("content"), list):
+        nd = dict(adf_doc)
+        nd["content"] = _walk_list(adf_doc["content"])
+        return nd, replaced
+    if isinstance(adf_doc, list):
+        return _walk_list(adf_doc), replaced
+    return adf_doc, 0
+
+
+def apply_migrated_notion_link_fixes(
+    session: requests.Session,
+    base_url: str,
+    web_base_url: str,
+    auth: Tuple[str, str],
+    findings: List[Dict[str, Any]],
+    registry_by_nid: Dict[str, Dict[str, Any]],
+) -> Tuple[int, int]:
+    """MIGRATED_* の Notion URL を最新 version で安全に Confluence URL へ置換する。"""
+    import time as _time
+
+    exists_cache: Dict[Tuple[str, str], bool] = {}
+
+    def _exists(kind: str, cid: str) -> bool:
+        if not cid or not kind:
+            return True
+        ck = (kind, cid)
+        if ck in exists_cache:
+            return exists_cache[ck]
+        ep = "databases" if kind == "database" else "pages"
+        r = _http_request_with_retry(session, "get", f"{base_url}/api/v2/{ep}/{cid}", auth=auth, timeout=20)
+        ok = r.status_code == 200 and str((r.json() or {}).get("status") or "current").lower() == "current"
+        exists_cache[ck] = ok
+        return ok
+
+    by_page: Dict[str, Dict[str, Dict[str, str]]] = defaultdict(dict)
+    rows_by_page: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in findings:
+        if not str(r.get("classification") or "").startswith("MIGRATED_"):
+            continue
+        nid = str(r.get("target_notion_id") or "")
+        entry = registry_by_nid.get(nid)
+        if not entry:
+            r["applied"] = "skipped_missing_registry"
+            continue
+        fix_url, vkind, vid = _resolve_migrated_fix_url(entry, web_base_url, r.get("source_space_key") or "")
+        if not fix_url:
+            r["applied"] = "skipped_no_fix_url"
+            continue
+        if vid and not _exists(vkind, vid):
+            r["applied"] = f"skipped_target_{vkind}_missing"
+            continue
+        pid = str(r["source_id"])
+        u_key = str(r["notion_url"]).strip()
+        is_marked = r.get("classification") == "MIGRATED_WITH_MARKER"
+        prev_fix = by_page[pid].get(u_key)
+        by_page[pid][u_key] = {
+            "url": fix_url,
+            "title": str(entry.get("title") or ""),
+            "strip_marker": "1" if (is_marked or (prev_fix and prev_fix.get("strip_marker"))) else "",
+        }
+        rows_by_page[pid].append(r)
+
+    updated = 0
+    failed = 0
+    for pid, fix_map in by_page.items():
+        ok = False
+        last_err = ""
+        for _ in range(3):
+            gr = _http_request_with_retry(
+                session, "get", f"{base_url}/api/v2/pages/{pid}", auth=auth, params={"body-format": "atlas_doc_format"}, timeout=30
+            )
+            if gr.status_code != 200:
+                last_err = f"GET HTTP {gr.status_code}"
+                break
+            pdata = gr.json() or {}
+            ver = int(((pdata.get("version") or {}).get("number")) or 1)
+            title = str(pdata.get("title") or "")
+            raw_adf = ((pdata.get("body") or {}).get("atlas_doc_format") or {}).get("value") or "{}"
+            adf_doc = json.loads(raw_adf) if isinstance(raw_adf, str) else raw_adf
+            patched, cnt = patch_adf_migrated_notion_links(adf_doc, fix_map)
+            if cnt == 0:
+                ok = True
+                for r in rows_by_page[pid]:
+                    r["applied"] = "skipped_already_fixed"
+                break
+            pr = _http_request_with_retry(
+                session,
+                "put",
+                f"{base_url}/api/v2/pages/{pid}",
+                auth=auth,
+                json_body={
+                    "id": pid,
+                    "status": "current",
+                    "title": title,
+                    "body": {"representation": "atlas_doc_format", "value": json.dumps(patched, ensure_ascii=False)},
+                    "version": {"number": ver + 1},
+                },
+                timeout=60,
+            )
+            if pr.status_code == 200:
+                ok = True
+                updated += 1
+                for r in rows_by_page[pid]:
+                    r["applied"] = f"updated(v{ver + 1})"
+                print(f"[UPDATED] [{title}] (ID:{pid}, v{ver + 1}, 置換={cnt}箇所)")
+                break
+            if pr.status_code == 409:
+                _time.sleep(1.0)
+                continue
+            last_err = f"PUT HTTP {pr.status_code} - {pr.text[:200]}"
+            break
+        if not ok:
+            failed += 1
+            for r in rows_by_page[pid]:
+                r["applied"] = f"error:{last_err}"
+            print(f"[ERROR] page {pid} 更新失敗: {last_err}", file=sys.stderr)
+    return updated, failed
 
 
 def is_notion_web_url(url: str) -> bool:
@@ -373,6 +601,7 @@ def classify_snapshot_notion_links(
                 "link_label": meta["label"],
                 "notion_url": url,
                 "count": meta["count"],
+                "applied": "",
             })
 
     cls_order = {
@@ -413,6 +642,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-cache", action="store_true", help="キャッシュの読み書きを行わない")
     parser.add_argument("--show-all", action="store_true", help="UNMIGRATED_WITH_MARKER も明細表示する")
     parser.add_argument("--limit", type=int, default=100, help="明細表示の上限件数（0=全件、既定: 100）")
+    parser.add_argument("--apply", action="store_true", help="MIGRATED_* の Notion URL を registry.json の確定 Confluence URL へ置換する（既定: DRY-RUN）")
     parser.add_argument("--csv", default="", help="結果 CSV 出力パス")
     args = parser.parse_args(argv)
 
@@ -537,6 +767,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"{tgt_info} label={r['link_label']!r} (x{r['count']})"
         )
 
+    rc_exit = 0
+    if args.apply:
+        upd_cnt, fail_cnt = apply_migrated_notion_link_fixes(
+            session, base_url, web_base_url, auth, all_findings, registry_by_nid
+        )
+        print(f"\n自動修正完了: 更新ページ={upd_cnt} 件, 失敗={fail_cnt} 件")
+        if fail_cnt > 0:
+            rc_exit = 1
+
     if args.csv:
         out_dir = os.path.dirname(os.path.abspath(args.csv))
         if out_dir:
@@ -560,13 +799,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "link_label",
                     "notion_url",
                     "count",
+                    "applied",
                 ],
             )
             writer.writeheader()
             writer.writerows(all_findings)
         print(f"CSV を出力しました: {args.csv}")
 
-    return 0
+    return rc_exit
 
 
 if __name__ == "__main__":

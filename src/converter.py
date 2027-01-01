@@ -97,6 +97,43 @@ def _is_external_non_notion_http_url(url: Optional[str]) -> bool:
     return True
 
 
+def _is_notion_web_url(url: Optional[str]) -> bool:
+    """http/https の URL が Notion Web ドメイン (notion.so / notion.site / notion.com) か判定する。"""
+    if not url:
+        return False
+    s = str(url).strip()
+    if not s.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        host = (urllib.parse.urlparse(s).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host or host == "api.notion.com":
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in ("notion.so", "notion.site", "notion.com"))
+
+
+def _extract_notion_url_preferred_uuid(url: Optional[str]) -> str:
+    """Notion Web URL から `?p=<uuid>` 優先、次いでパス末尾の32桁正規化 UUID を返す。"""
+    if not url or not isinstance(url, str):
+        return ""
+    base_url = url.split("#", 1)[0]
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+    except ValueError:
+        return ""
+    qs = urllib.parse.parse_qs(parsed.query)
+    p_vals = qs.get("p") or []
+    if p_vals:
+        uuids = extract_uuids(p_vals[0])
+        if uuids:
+            return uuids[0].replace("-", "").lower()
+    path_uuids = extract_uuids(parsed.path)
+    if path_uuids:
+        return path_uuids[-1].replace("-", "").lower()
+    return ""
+
+
 def extract_uuids(text: str) -> List[str]:
     """URLエンコードされた文字列等から安全に32桁UUIDを抽出する。"""
     if not text:
@@ -619,8 +656,15 @@ class NotionToConfluenceConverter:
         """URL文字列に含まれるNotion UUIDから (target_uuid, target_info, target_title) を解決する。"""
         if not url or not isinstance(url, str):
             return None, None, None
+        ordered_uuids: List[str] = []
+        pref = _extract_notion_url_preferred_uuid(url)
+        if pref:
+            ordered_uuids.append(pref)
         for u in extract_uuids(url):
-            u_norm = u.replace("-", "").lower()
+            un = u.replace("-", "").lower()
+            if un not in ordered_uuids:
+                ordered_uuids.append(un)
+        for u_norm in ordered_uuids:
             target_info = None
             target_title = None
             for key in (u_norm, f"{u_norm[:8]}-{u_norm[8:12]}-{u_norm[12:16]}-{u_norm[16:20]}-{u_norm[20:]}"):
@@ -989,6 +1033,21 @@ class NotionToConfluenceConverter:
                     f'{ri_page_xml}'
                     f'<ac:link-body>{escaped_title}</ac:link-body>'
                     f'</ac:link>'
+                )
+            if (
+                getattr(self, "emit_unresolved_markers", False)
+                and _is_notion_web_url(s_url)
+                and (pref_uid := _extract_notion_url_preferred_uuid(s_url))
+            ):
+                ph = f'<a href="{html.escape(s_url)}">{html.escape(s_url)}</a>（⚠️ 移行対象外ページ）'
+                return self._wrap_unresolved_marker(
+                    "page_link",
+                    ph,
+                    {
+                        "target_notion_id": pref_uid,
+                        "target_raw_title": s_url,
+                        "link_label": s_url,
+                    },
                 )
             return f'<a href="{html.escape(s_url)}">{html.escape(s_url)}</a>'
 
@@ -1601,7 +1660,30 @@ class NotionToConfluenceConverter:
                     )
                 elif href:
                     safe_href = f"https://www.notion.so{href}" if href.startswith("/") else href
-                    escaped = f'<a href="{html.escape(safe_href)}">{escaped}</a>'
+                    if (
+                        getattr(self, "emit_unresolved_markers", False)
+                        and _is_notion_web_url(safe_href)
+                        and (pref_uid := _extract_notion_url_preferred_uuid(safe_href) or (candidate_uuids[0] if candidate_uuids else ""))
+                        and len(pref_uid) == 32
+                    ):
+                        raw_label = re.sub(
+                            r"<[^>]+>",
+                            "",
+                            (item.get("plain_text") or (item.get("text") or {}).get("content", "")),
+                        ).strip()
+                        ph = f'<a href="{html.escape(safe_href)}">{escaped}</a>（⚠️ 移行対象外ページ）'
+                        escaped = self._wrap_unresolved_marker(
+                            "page_link",
+                            ph,
+                            {
+                                "target_notion_id": pref_uid,
+                                "target_raw_title": raw_label or "",
+                                "link_label": raw_label or "",
+                                "anchor": anchor_name or "",
+                            },
+                        )
+                    else:
+                        escaped = f'<a href="{html.escape(safe_href)}">{escaped}</a>'
 
             result.append(escaped)
 

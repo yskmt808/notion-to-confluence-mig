@@ -1489,6 +1489,62 @@ class TestRepairCrossSpaceLinksScript(unittest.TestCase):
         self.assertIn("unresolved-start:", out_url)
         self.assertIn(missing_url_id, out_url)
 
+    def test_residual_notion_text_link_and_url_prop_emit_unresolved_markers(self):
+        from src.converter import NotionToConfluenceConverter
+
+        conv = NotionToConfluenceConverter()
+        conv.space_key = "SP1"
+        conv.emit_unresolved_markers = True
+        db_id = "11111111111111111111111111111111"
+        target_id = "55555555555555555555555555555555"
+        conv.migration_map = {
+            db_id: {
+                "notion_id": db_id,
+                "confluence_id": "100",
+                "title": "Some DB",
+                "space_key": "SP1",
+                "node_type": "database",
+                "url": "https://example.atlassian.net/wiki/spaces/SP1/database/100",
+            },
+            target_id: {
+                "notion_id": target_id,
+                "confluence_id": "200",
+                "title": "Peek Target",
+                "space_key": "SP2",
+                "node_type": "page",
+                "url": "https://example.atlassian.net/wiki/spaces/SP2/pages/200",
+            },
+        }
+
+        # 1. _resolve_notion_url_target prefers ?p=<uuid> over DB path UUID
+        uid, info, _ = conv._resolve_notion_url_target(
+            f"https://www.notion.so/ws/DB-{db_id}?v=99999999999999999999999999999999&p={target_id}"
+        )
+        self.assertEqual(uid, target_id)
+        self.assertEqual(info["confluence_id"], "200")
+
+        # 2. rich_text plain Notion URL without _is_unresolved_external_page emits unresolved marker
+        unknown_id = "66666666666666666666666666666666"
+        out_rt = conv.convert_rich_text([
+            {
+                "type": "text",
+                "plain_text": "未解決リンク",
+                "text": {"content": "未解決リンク", "link": {"url": f"https://www.notion.so/ws/X-{unknown_id}"}},
+            }
+        ])
+        self.assertIn("unresolved-start:", out_rt)
+        self.assertIn("移行対象外ページ", out_rt)
+        self.assertIn(unknown_id, out_rt)
+
+        # 3. url property pointing to completely unknown Notion URL emits unresolved marker
+        out_url = conv.format_property_for_confluence({
+            "type": "url",
+            "url": f"https://www.notion.so/ws/Unknown-{unknown_id}",
+        })
+        self.assertIn("unresolved-start:", out_url)
+        self.assertIn("移行対象外ページ", out_url)
+        self.assertIn(unknown_id, out_url)
+
 
 if __name__ == "__main__":
     unittest.main()
